@@ -1,0 +1,55 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { ApiRequestError, getState } from "@/api/local";
+import { DevicePanel } from "@/components/device-panel";
+import { AgentsTable } from "@/components/agents-table";
+import { QueuePanel } from "@/components/queue-panel";
+import { RunsTable } from "@/components/runs-table";
+import { IssuesPanel, LiveLog } from "@/components/log-panels";
+
+export function App() {
+  const { t } = useTranslation();
+  const [selected, setSelected] = useState<string | null>(null);
+  const state = useQuery({ queryKey: ["state"], queryFn: getState, refetchInterval: 3_000 });
+
+  if (state.error instanceof ApiRequestError && state.error.status === 401) {
+    return (
+      <main className="mx-auto max-w-lg p-10">
+        <h1 className="mb-3 text-lg font-semibold">{t("auth.title")}</h1>
+        <p className="text-sm text-muted-foreground">{t("auth.body")}</p>
+      </main>
+    );
+  }
+
+  if (!state.data) {
+    return (
+      <main className="p-10 text-sm text-muted-foreground">
+        {state.error ? t("common.error", { message: state.error.message }) : t("common.loading")}
+      </main>
+    );
+  }
+
+  const { device, agents } = state.data;
+  const handle = selected && agents.some((a) => a.handle === selected) ? selected : null;
+
+  return (
+    <div className="mx-auto grid max-w-7xl gap-4 p-4 md:p-6">
+      <header>
+        <h1 className="text-lg font-semibold">{t("app.title")}</h1>
+        <p className="text-sm text-muted-foreground">
+          {t("app.subtitle")}
+          {device.project ? ` · ${device.project}` : ""}
+        </p>
+      </header>
+      <DevicePanel device={device} />
+      <AgentsTable agents={agents} selected={handle} onSelect={(h) => setSelected((cur) => (cur === h ? null : h))} />
+      {handle && <QueuePanel handle={handle} />}
+      <RunsTable handle={handle} />
+      <div className="grid gap-4 lg:grid-cols-2">
+        <IssuesPanel />
+        <LiveLog />
+      </div>
+    </div>
+  );
+}

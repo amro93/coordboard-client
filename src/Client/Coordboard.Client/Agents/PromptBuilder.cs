@@ -1,0 +1,161 @@
+using System.Text;
+using Coordboard.Client.Server;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>Builds the run prompt: role brief (fresh session) + hand-over note + claimed batch + current card.</summary>
+public static class PromptBuilder
+{
+    public static string Build(string handle, string project, string? roleBrief, string? handover, ClaimResponse claim)
+    {
+        var sb = new StringBuilder();
+        sb.Append("You are ").Append(handle).Append(" on the coordboard project ").Append(project).AppendLine(".");
+        if (!string.IsNullOrWhiteSpace(roleBrief))
+        {
+            sb.AppendLine().AppendLine("## Your role").AppendLine(roleBrief.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(handover))
+        {
+            sb.AppendLine().AppendLine("## Hand-over from your previous session").AppendLine(handover.Trim());
+        }
+
+        if (claim.CurrentCard is { } card)
+        {
+            sb.AppendLine().AppendLine("## Current card");
+            sb.Append(card.Key);
+            if (!string.IsNullOrWhiteSpace(card.Title))
+            {
+                sb.Append(" — ").Append(card.Title);
+            }
+
+            if (!string.IsNullOrWhiteSpace(card.Status))
+            {
+                sb.Append(" (").Append(card.Status).Append(')');
+            }
+
+            sb.AppendLine();
+            if (!string.IsNullOrWhiteSpace(card.Prompt))
+            {
+                sb.AppendLine(card.Prompt.Trim());
+            }
+        }
+
+        sb.AppendLine().Append("## New messages (").Append(claim.Messages.Count).AppendLine(")");
+        foreach (var m in claim.Messages)
+        {
+            sb.Append('#').Append(m.Number);
+            if (string.Equals(m.Priority, "high", StringComparison.OrdinalIgnoreCase))
+            {
+                sb.Append(" [high]");
+            }
+
+            if (!string.IsNullOrWhiteSpace(m.From))
+            {
+                sb.Append(" from ").Append(m.From);
+            }
+
+            if (!string.IsNullOrWhiteSpace(m.Title))
+            {
+                sb.Append(" — ").Append(m.Title);
+            }
+
+            if (!string.IsNullOrWhiteSpace(m.Card))
+            {
+                sb.Append(" (card ").Append(m.Card).Append(')');
+            }
+
+            if (m.StillOpen)
+            {
+                sb.Append(" (still open)");
+            }
+
+            sb.AppendLine();
+            if (!string.IsNullOrWhiteSpace(m.Body))
+            {
+                sb.AppendLine(m.Body.Trim());
+            }
+
+            sb.AppendLine();
+        }
+
+        if (!string.IsNullOrWhiteSpace(claim.Notices))
+        {
+            sb.Append("Notices: ").AppendLine(claim.Notices.Trim()).AppendLine();
+        }
+
+        sb.AppendLine("## How to work");
+        sb.AppendLine("Settle every message above (board_done, board_reply, board_blocked or board_to_card), then end your turn.");
+        sb.AppendLine("Do not wait or poll for new work: the client wakes you when there is something new.");
+        return sb.ToString();
+    }
+}
+
+/// <summary>The ≤ 2 000-character hand-over note written when a fresh session replaces an old one (SOP 12).</summary>
+public static class HandoverNote
+{
+    public const int MaxLength = 2000;
+
+    public static string Build(
+        string reason,
+        Guid? previousSession,
+        string? previousCard,
+        CurrentCard? currentCard,
+        RunRecord? lastRun,
+        string? lastProgressNote)
+    {
+        var sb = new StringBuilder();
+        sb.Append("Fresh session (").Append(reason).AppendLine(").");
+        if (previousSession is { } s)
+        {
+            sb.Append("Previous session ").Append(s);
+            if (!string.IsNullOrWhiteSpace(previousCard))
+            {
+                sb.Append(" worked on ").Append(previousCard);
+            }
+
+            sb.AppendLine(".");
+        }
+
+        if (lastRun is not null)
+        {
+            sb.Append("Last run: ").Append(lastRun.Result ?? "unknown");
+            if (lastRun.EndedAt is { } end)
+            {
+                sb.Append(" at ").Append(end.ToString("u", System.Globalization.CultureInfo.InvariantCulture));
+            }
+
+            if (lastRun.ContextTokens is { } c)
+            {
+                sb.Append(", context ").Append(c).Append(" tokens");
+            }
+
+            sb.AppendLine(".");
+        }
+
+        if (currentCard is not null)
+        {
+            sb.Append("Current card: ").Append(currentCard.Key);
+            if (!string.IsNullOrWhiteSpace(currentCard.Title))
+            {
+                sb.Append(" — ").Append(currentCard.Title);
+            }
+
+            if (!string.IsNullOrWhiteSpace(currentCard.Status))
+            {
+                sb.Append(" (").Append(currentCard.Status).Append(')');
+            }
+
+            sb.AppendLine(". Read its history with task_get and check the branch with git before you continue.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(lastProgressNote))
+        {
+            sb.AppendLine("Your last progress note:");
+            sb.AppendLine(lastProgressNote.Trim());
+        }
+
+        var text = sb.ToString().TrimEnd();
+        return text.Length <= MaxLength ? text : text[..(MaxLength - 1)] + "…";
+    }
+}

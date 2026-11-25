@@ -1,0 +1,138 @@
+// Hand-written types for the client's local API (src/Client/Coordboard.Client/Local/LocalApi.cs).
+
+const BASE = "/api/local";
+
+export type AgentStatus = "working" | "idle" | "waiting" | "stuck" | "paused" | "at limit";
+
+export type DeviceState = {
+  server: string | null;
+  tenant: string | null;
+  project: string | null;
+  deviceId: string | null;
+  name: string;
+  status: string;
+  fingerprint: string | null;
+  lastError: string | null;
+  push: string;
+  pushConnectedAt: string | null;
+  pushReconnects: number;
+  signedIn: boolean;
+  approvalUrl: string | null;
+  credentialStore: string;
+  contextLimitTokens: number;
+  maxRunMinutes: number;
+};
+
+export type Agent = {
+  handle: string;
+  participantId: string;
+  name: string | null;
+  app: string | null;
+  model: string | null;
+  roles: string[];
+  status: AgentStatus;
+  statusDetail: string | null;
+  currentCard: string | null;
+  sessionId: string | null;
+  sessionStartedAt: string | null;
+  lastWakeAt: string | null;
+  restartsToday: number;
+  lastContextTokens: number | null;
+  backoffUntil: string | null;
+  limitUntil: string | null;
+  sameUnreadRepeats: number;
+  localPaused: boolean;
+  forceFresh: boolean;
+  runningRunId: string | null;
+};
+
+export type ClientState = { device: DeviceState; agents: Agent[] };
+
+export type Run = {
+  runId: string;
+  handle: string;
+  sessionId: string;
+  startedAt: string;
+  endedAt: string | null;
+  durationSeconds: number | null;
+  freshSession: boolean;
+  handStarted: boolean;
+  card: string | null;
+  messageNumbers: number[];
+  result: string | null;
+  exitCode: number | null;
+  contextTokens: number | null;
+  tokensIn: number | null;
+  tokensOut: number | null;
+  loopDetected: boolean;
+  error: string | null;
+};
+
+export type QueueItem = {
+  number: number;
+  priority: string;
+  from: string | null;
+  title: string | null;
+  card: string | null;
+  stillOpen: boolean;
+  claimedAt: string;
+  sessionId: string;
+  state: string;
+};
+
+export type LogEntry = { seq: number; at: string; kind: string; agent: string | null; message: string };
+
+export type Settings = {
+  server: string | null;
+  tenant: string | null;
+  project: string | null;
+  deviceName: string | null;
+  contextLimitTokens: number | null;
+  maxRunMinutes: number | null;
+};
+
+export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake";
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    ...init,
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+  });
+  if (!res.ok) {
+    let message = res.statusText;
+    try {
+      const problem = (await res.json()) as { detail?: string; title?: string };
+      message = problem.detail ?? problem.title ?? message;
+    } catch {
+      // not JSON
+    }
+    throw new ApiRequestError(res.status, message);
+  }
+  if (res.status === 204) return undefined as T;
+  const text = await res.text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+export const getState = () => apiFetch<ClientState>(`${BASE}/state`);
+export const getRuns = (handle?: string) =>
+  apiFetch<Run[]>(`${BASE}/runs${handle ? `?handle=${encodeURIComponent(handle)}` : ""}`);
+export const getQueue = (handle: string) => apiFetch<QueueItem[]>(`${BASE}/agents/${encodeURIComponent(handle)}/queue`);
+export const getIssues = () => apiFetch<LogEntry[]>(`${BASE}/issues`);
+export const agentAction = (handle: string, action: AgentAction) =>
+  apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}`, { method: "POST" });
+export const rotateKey = () => apiFetch<{ fingerprint: string }>(`${BASE}/device/rotate`, { method: "POST" });
+export const enrollDevice = () => apiFetch<unknown>(`${BASE}/device/enroll`, { method: "POST" });
+export const signIn = () => apiFetch<{ authorizeUrl: string }>(`${BASE}/signin`, { method: "POST" });
+export const signOut = () => apiFetch<void>(`${BASE}/signout`, { method: "POST" });
+export const getSettings = () => apiFetch<Settings>(`${BASE}/settings`);
+export const saveSettings = (s: Settings) => apiFetch<void>(`${BASE}/settings`, { method: "PUT", body: JSON.stringify(s) });
+export const LOG_STREAM = `${BASE}/log`;

@@ -1,0 +1,231 @@
+using System.Net.Http.Headers;
+using System.Text.Json;
+using Coordboard.Client.Auth;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Microsoft.Extensions.Primitives;
+
+namespace Coordboard.Client.Proxy;
+
+/// <summary>
+/// The transparent MCP proxy (<c>POST /mcp</c>). It checks the agent's local token, appends the
+/// agent JWT, forwards the body byte-for-byte to <c>&lt;server&gt;/mcp?project=KEY</c> and streams the
+/// server's response back unchanged. There is no per-tool code: it only looks at <c>tools/call</c>
+/// names and arguments to detect loops.
+/// </summary>
+public sealed class McpProxy(
+    HttpClient http,
+    ConfigStore config,
+    LocalTokenRegistry localTokens,
+    IAgentTokenSource agentTokens,
+    LoopDetector loops,
+    ActivityLog log)
+{
+    public const string AgentHeader = "X-Coordboard-Agent";
+    public const int MaxBodyBytes = 16 * 1024 * 1024;
+
+    private static readonly string[] ForwardedRequestHeaders = ["Accept", "Mcp-Session-Id", "Mcp-Protocol-Version", "Last-Event-ID"];
+
+    private static readonly HashSet<string> HopByHop = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade",
+    };
+
+    /// <summary>Fired with (binding, tool name) for every observed tools/call (presence + live log).</summary>
+    public event Action<AgentBinding, string>? ToolCalled;
+
+    public async Task HandleAsync(HttpContext ctx)
+    {
+        var ct = ctx.RequestAborted;
+        var token = ReadLocalToken(ctx.Request);
+        if (!localTokens.TryResolve(token, out var binding))
+        {
+            await WriteProblem(ctx, StatusCodes.Status401Unauthorized, "Unknown or missing agent token. Start the agent through coordboard-client (COORDBOARD_AGENT_TOKEN).");
+            return;
+        }
+
+        var project = ctx.Request.Query["project"].ToString();
+        if (string.IsNullOrEmpty(project))
+        {
+            project = binding.Project;
+        }
+        else if (!string.Equals(project, binding.Project, StringComparison.Ordinal))
+        {
+            await WriteProblem(ctx, StatusCodes.Status403Forbidden, $"This agent token is for project {binding.Project}, not {project}.");
+            return;
+        }
+
+        if (ctx.Request.ContentLength > MaxBodyBytes)
+        {
+            await WriteProblem(ctx, StatusCodes.Status413PayloadTooLarge, "MCP request too large.");
+            return;
+        }
+
+        byte[] body;
+        using (var buffer = new MemoryStream())
+        {
+            await ctx.Request.Body.CopyToAsync(buffer, ct);
+            body = buffer.ToArray();
+        }
+
+        // Observe only; the bytes we forward are `body`, untouched.
+        var loopCall = Observe(binding, body);
+        if (loopCall is not null)
+        {
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.WriteAsync(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = loopCall.Value.Id,
+                error = new { code = -32000, message = $"Loop detected: {loopCall.Value.Tool} was called {LoopDetector.Threshold} times with the same arguments in this run. The run is stopped; end your turn." },
+            }), ct);
+            return;
+        }
+
+        var server = config.Current.ServerUri;
+        if (server is null)
+        {
+            await WriteProblem(ctx, StatusCodes.Status503ServiceUnavailable, "No server is configured.");
+            return;
+        }
+
+        var target = new Uri(server, $"/mcp?project={Uri.EscapeDataString(project)}");
+        HttpResponseMessage? response = null;
+        try
+        {
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var agentJwt = await agentTokens.GetAsync(binding.Handle, binding.SessionId, ct);
+                using var forward = BuildForward(ctx.Request, target, body, agentJwt);
+                response = await http.SendAsync(forward, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (response.StatusCode != System.Net.HttpStatusCode.Unauthorized || attempt == 1)
+                {
+                    break;
+                }
+
+                // The agent JWT may have been revoked/rotated server-side: fetch a new one once.
+                response.Dispose();
+                response = null;
+                agentTokens.Invalidate(binding.Handle, binding.SessionId);
+            }
+
+            await CopyResponseAsync(response!, ctx, ct);
+        }
+        catch (Server.ServerApiException e)
+        {
+            log.Write(LogKinds.Error, binding.Handle, $"proxy: agent token refused: {e.Message}");
+            await WriteProblem(ctx, e.Status is 401 or 403 ? StatusCodes.Status403Forbidden : StatusCodes.Status502BadGateway, e.Message);
+        }
+        catch (HttpRequestException e)
+        {
+            log.Write(LogKinds.Error, binding.Handle, $"proxy: server unreachable: {e.Message}");
+            await WriteProblem(ctx, StatusCodes.Status502BadGateway, "The coordboard server is unreachable.");
+        }
+        finally
+        {
+            response?.Dispose();
+        }
+    }
+
+    private static string? ReadLocalToken(HttpRequest request)
+    {
+        var auth = request.Headers.Authorization.ToString();
+        if (auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            return auth["Bearer ".Length..].Trim();
+        }
+
+        var header = request.Headers[AgentHeader].ToString();
+        return string.IsNullOrWhiteSpace(header) ? null : header.Trim();
+    }
+
+    private (JsonElement? Id, string Tool)? Observe(AgentBinding binding, byte[] body)
+    {
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(body);
+        }
+        catch (JsonException)
+        {
+            return null; // not JSON: forward as-is, the server answers
+        }
+
+        using (doc)
+        {
+            var calls = doc.RootElement.ValueKind == JsonValueKind.Array ? doc.RootElement.EnumerateArray().ToList() : [doc.RootElement];
+            foreach (var call in calls)
+            {
+                if (call.ValueKind != JsonValueKind.Object
+                    || !call.TryGetProperty("method", out var m) || m.ValueKind != JsonValueKind.String || m.GetString() != "tools/call"
+                    || !call.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object
+                    || !p.TryGetProperty("name", out var n) || n.ValueKind != JsonValueKind.String)
+                {
+                    continue;
+                }
+
+                var tool = n.GetString()!;
+                JsonElement? args = p.TryGetProperty("arguments", out var a) ? a : null;
+                log.Write(LogKinds.Proxy, binding.Handle, $"tools/call {tool}");
+                ToolCalled?.Invoke(binding, tool);
+                if (loops.Observe(binding.RunId, tool, args))
+                {
+                    log.Write(LogKinds.Loop, binding.Handle, $"loop: {tool} called {LoopDetector.Threshold}× with the same arguments");
+                    JsonElement? id = call.TryGetProperty("id", out var idEl) ? idEl.Clone() : null;
+                    return (id, tool);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static HttpRequestMessage BuildForward(HttpRequest request, Uri target, byte[] body, string agentJwt)
+    {
+        var msg = new HttpRequestMessage(HttpMethod.Post, target) { Content = new ByteArrayContent(body) };
+        if (!string.IsNullOrEmpty(request.ContentType))
+        {
+            msg.Content.Headers.TryAddWithoutValidation("Content-Type", request.ContentType);
+        }
+
+        foreach (var name in ForwardedRequestHeaders)
+        {
+            if (request.Headers.TryGetValue(name, out StringValues values))
+            {
+                msg.Headers.TryAddWithoutValidation(name, (IEnumerable<string>)values!);
+            }
+        }
+
+        msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agentJwt);
+        return msg;
+    }
+
+    private static async Task CopyResponseAsync(HttpResponseMessage response, HttpContext ctx, CancellationToken ct)
+    {
+        ctx.Response.StatusCode = (int)response.StatusCode;
+        foreach (var h in response.Headers.Concat(response.Content.Headers))
+        {
+            if (!HopByHop.Contains(h.Key))
+            {
+                ctx.Response.Headers[h.Key] = h.Value.ToArray();
+            }
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        var buffer = new byte[16 * 1024];
+        int read;
+        while ((read = await stream.ReadAsync(buffer, ct)) > 0)
+        {
+            await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, read), ct);
+            await ctx.Response.Body.FlushAsync(ct); // streamed (SSE responses arrive as they are produced)
+        }
+    }
+
+    private static async Task WriteProblem(HttpContext ctx, int status, string detail)
+    {
+        ctx.Response.StatusCode = status;
+        ctx.Response.ContentType = "application/problem+json";
+        await ctx.Response.WriteAsync(JsonSerializer.Serialize(new { status, title = "coordboard-client", detail }), ctx.RequestAborted);
+    }
+}

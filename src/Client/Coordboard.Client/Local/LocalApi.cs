@@ -1,0 +1,276 @@
+using System.Text.Json;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Auth;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Security;
+using Coordboard.Client.Server;
+
+namespace Coordboard.Client.Local;
+
+public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes);
+
+public sealed record AttachRequest(string Handle);
+
+public sealed record DetachRequest(int ExitCode);
+
+/// <summary>The local UI API (<c>/api/local/*</c>, SOP 25), the OIDC callback and the admin-cookie link.</summary>
+public static class LocalApi
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public static void Map(WebApplication app)
+    {
+        app.MapGet("/auth", (HttpContext ctx, LocalAdmin admin) =>
+        {
+            if (!LocalAdmin.Equal(ctx.Request.Query["t"].ToString(), admin.Secret))
+            {
+                return Results.Text("This link is not valid any more. Use the link the client printed on start.", "text/plain", statusCode: 403);
+            }
+
+            ctx.Response.Cookies.Append(LocalAdmin.CookieName, admin.Secret, new CookieOptions
+            {
+                HttpOnly = true,
+                SameSite = SameSiteMode.Strict,
+                Secure = false, // plain http on loopback
+                Path = "/",
+                IsEssential = true,
+            });
+            return Results.Redirect("/");
+        });
+
+        app.MapGet("/callback", async (HttpContext ctx, SignInService signIn, DeviceService device, ClientWorker worker, ActivityLog log) =>
+        {
+            var q = ctx.Request.Query;
+            if (q.TryGetValue("error", out var error))
+            {
+                log.Write(LogKinds.Error, null, $"sign-in failed: {error} {q["error_description"]}");
+                return Results.Content(Page("Sign-in failed", $"{error}: {q["error_description"]}"), "text/html");
+            }
+
+            try
+            {
+                await signIn.CompleteAsync(q["code"].ToString(), q["state"].ToString(), ctx.RequestAborted);
+                log.Write(LogKinds.Info, null, "signed in");
+                if (device.Status is DeviceStatuses.NotEnrolled or DeviceStatuses.SignedOut or DeviceStatuses.NotConfigured)
+                {
+                    await device.EnrollAsync(ctx.RequestAborted);
+                }
+
+                worker.Kick();
+                return Results.Redirect("/");
+            }
+            catch (Exception e) when (e is InvalidOperationException or ServerApiException or HttpRequestException)
+            {
+                log.Write(LogKinds.Error, null, $"sign-in failed: {e.Message}");
+                return Results.Content(Page("Sign-in failed", e.Message), "text/html");
+            }
+        });
+
+        var api = app.MapGroup("/api/local");
+
+        api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialStore store, CancellationToken ct) =>
+        {
+            var cfg = config.Current;
+            return Results.Json(new
+            {
+                device = new
+                {
+                    server = cfg.Server,
+                    tenant = cfg.Tenant,
+                    project = cfg.Project,
+                    deviceId = cfg.DeviceId,
+                    name = cfg.DeviceName ?? Environment.MachineName,
+                    status = device.Status,
+                    fingerprint = cfg.Fingerprint,
+                    lastError = device.LastError,
+                    push = push.State,
+                    pushConnectedAt = push.ConnectedAt,
+                    pushReconnects = push.Reconnects,
+                    signedIn = await signIn.IsSignedInAsync(ct),
+                    approvalUrl = device.ApprovalUrl(),
+                    credentialStore = store.Name,
+                    contextLimitTokens = cfg.ContextLimitTokens,
+                    maxRunMinutes = cfg.MaxRunMinutes,
+                },
+                agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal),
+            }, Json);
+        });
+
+        api.MapGet("/agents/{handle}/queue", (string handle, AgentHost host) => Results.Json(host.Queue(handle), Json));
+
+        api.MapGet("/runs", (string? handle, AgentHost host) => Results.Json(host.Runs(handle).Take(200), Json));
+
+        api.MapGet("/issues", (ActivityLog log) => Results.Json(log.Snapshot(e => LogKinds.IsIssue(e.Kind), 200).Reverse(), Json));
+
+        api.MapGet("/log", async (HttpContext ctx, ActivityLog log) =>
+        {
+            ctx.Response.Headers.ContentType = "text/event-stream";
+            ctx.Response.Headers.CacheControl = "no-cache";
+            var ct = ctx.RequestAborted;
+            foreach (var e in log.Snapshot(max: 200))
+            {
+                await WriteEvent(ctx, e, ct);
+            }
+
+            await ctx.Response.Body.FlushAsync(ct);
+            try
+            {
+                await foreach (var e in log.SubscribeAsync(ct))
+                {
+                    await WriteEvent(ctx, e, ct);
+                    await ctx.Response.Body.FlushAsync(ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // browser closed the stream
+            }
+        });
+
+        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, AgentHost host) =>
+        {
+            var ok = action switch
+            {
+                "pause" => host.Pause(handle),
+                "resume" => host.Resume(handle),
+                "fresh" => host.RequestFreshSession(handle),
+                "revoke-token" => host.RevokeToken(handle),
+                "wake" => (await host.WakeAsync(handle, "woken from the local UI")).Outcome != WakeOutcome.Unknown,
+                _ => false,
+            };
+            return ok ? Results.NoContent() : Results.NotFound();
+        });
+
+        api.MapPost("/device/rotate", async (DeviceService device, CancellationToken ct) =>
+            await Try(async () => Results.Json(new { fingerprint = await device.RotateAsync(ct) }, Json)));
+
+        api.MapPost("/device/enroll", async (DeviceService device, ClientWorker worker, CancellationToken ct) =>
+            await Try(async () =>
+            {
+                var r = await device.EnrollAsync(ct);
+                worker.Kick();
+                return Results.Json(r, Json);
+            }));
+
+        api.MapGet("/settings", (ConfigStore config) =>
+        {
+            var c = config.Current;
+            return Results.Json(new SettingsDto(c.Server, c.Tenant, c.Project, c.DeviceName, c.ContextLimitTokens, c.MaxRunMinutes), Json);
+        });
+
+        api.MapPut("/settings", async (SettingsDto dto, ConfigStore config, DeviceService device, AgentHost host, CancellationToken ct) =>
+        {
+            if (dto.Server is { Length: > 0 } s && !Uri.TryCreate(s, UriKind.Absolute, out _))
+            {
+                return Results.Problem(detail: "Server must be an absolute URL.", statusCode: 400);
+            }
+
+            var before = config.Current;
+            var target = (dto.Server?.TrimEnd('/'), dto.Project);
+            var retarget = !string.Equals(before.Server, target.Item1, StringComparison.OrdinalIgnoreCase)
+                           || !string.Equals(before.Project, target.Project, StringComparison.Ordinal);
+            if (retarget && before.DeviceId is not null)
+            {
+                // A device enrolment is for one server + project: switching means re-enrolment (SOP 25).
+                host.StopAll("server or project changed");
+                host.SyncAgents([]);
+                await device.ForgetAsync(ct);
+            }
+
+            config.Update(c =>
+            {
+                c.Server = target.Item1;
+                c.Tenant = dto.Tenant;
+                c.Project = dto.Project;
+                c.DeviceName = dto.DeviceName;
+                if (dto.ContextLimitTokens is > 0)
+                {
+                    c.ContextLimitTokens = dto.ContextLimitTokens.Value;
+                }
+
+                if (dto.MaxRunMinutes is > 0)
+                {
+                    c.MaxRunMinutes = dto.MaxRunMinutes.Value;
+                }
+            });
+            return Results.NoContent();
+        });
+
+        api.MapPost("/signin", async (SignInService signIn, IBrowserLauncher browser, CancellationToken ct) =>
+            await Try(async () =>
+            {
+                var url = await signIn.BeginAsync(ct);
+                browser.Open(url);
+                return Results.Json(new { authorizeUrl = url }, Json);
+            }));
+
+        api.MapPost("/signout", async (SignInService signIn, CancellationToken ct) =>
+        {
+            await signIn.SignOutAsync(ct);
+            return Results.NoContent();
+        });
+
+        // coordboard-client run <handle> -- <command>
+        api.MapPost("/attach", (AttachRequest req, AgentHost host) =>
+        {
+            try
+            {
+                var (token, sessionId, runId) = host.Attach(req.Handle);
+                return Results.Json(new { token, sessionId, runId, mcpUrl = host.McpUrl }, Json);
+            }
+            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException)
+            {
+                return Results.Problem(detail: e.Message, statusCode: 409);
+            }
+        });
+
+        api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host) =>
+            await host.DetachAsync(runId, req.ExitCode) ? Results.NoContent() : Results.NotFound());
+    }
+
+    private static async Task<IResult> Try(Func<Task<IResult>> action)
+    {
+        try
+        {
+            return await action();
+        }
+        catch (ServerApiException e)
+        {
+            return Results.Problem(detail: e.Message, statusCode: 502);
+        }
+        catch (Exception e) when (e is InvalidOperationException or NotSignedInException or HttpRequestException)
+        {
+            return Results.Problem(detail: e.Message, statusCode: 409);
+        }
+    }
+
+    private static async Task WriteEvent(HttpContext ctx, LogEntry e, CancellationToken ct) =>
+        await ctx.Response.WriteAsync($"event: log\ndata: {JsonSerializer.Serialize(e, Json)}\n\n", ct);
+
+    private static string Page(string title, string message) =>
+        $"<!doctype html><meta charset=utf-8><title>{System.Net.WebUtility.HtmlEncode(title)}</title>"
+        + $"<body style=\"font-family:system-ui;margin:3rem\"><h1>{System.Net.WebUtility.HtmlEncode(title)}</h1>"
+        + $"<p>{System.Net.WebUtility.HtmlEncode(message)}</p><p><a href=\"/\">Back to the client</a></p>";
+}
+
+public interface IBrowserLauncher
+{
+    void Open(Uri url);
+}
+
+public sealed class SystemBrowserLauncher : IBrowserLauncher
+{
+    public void Open(Uri url)
+    {
+        if (url.Scheme is not ("http" or "https"))
+        {
+            throw new ArgumentException("Only http(s) URLs are opened.", nameof(url));
+        }
+
+        var psi = OperatingSystem.IsWindows()
+            ? new System.Diagnostics.ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true }
+            : new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsMacOS() ? "open" : "xdg-open") { UseShellExecute = false, ArgumentList = { url.AbsoluteUri } };
+        using var _ = System.Diagnostics.Process.Start(psi);
+    }
+}

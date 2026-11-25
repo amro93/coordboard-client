@@ -1,0 +1,94 @@
+import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import type { ParseKeys } from "i18next";
+import { cn } from "@/lib/cn";
+import type { AgentStatus } from "@/api/local";
+
+type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "default" | "primary" | "danger" };
+
+export function Button({ variant = "default", className, ...props }: ButtonProps) {
+  return (
+    <button
+      type="button"
+      className={cn(
+        "inline-flex items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50",
+        variant === "default" && "bg-card hover:bg-muted",
+        variant === "primary" && "border-transparent bg-primary text-primary-foreground hover:opacity-90",
+        variant === "danger" && "border-status-stuck/40 text-status-stuck hover:bg-status-stuck/10",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export function Card({ title, actions, children, className }: { title: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
+  return (
+    <section className={cn("rounded-lg border bg-card", className)}>
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
+        <h2 className="text-sm font-semibold">{title}</h2>
+        {actions && <div className="flex flex-wrap gap-1.5">{actions}</div>}
+      </header>
+      <div className="p-4">{children}</div>
+    </section>
+  );
+}
+
+const statusKeys = {
+  working: "status.working",
+  idle: "status.idle",
+  waiting: "status.waiting",
+  stuck: "status.stuck",
+  paused: "status.paused",
+  "at limit": "status.atLimit",
+} as const satisfies Record<AgentStatus, ParseKeys<"local">>;
+
+const statusColors: Record<AgentStatus, string> = {
+  working: "bg-status-working",
+  idle: "bg-status-idle",
+  waiting: "bg-status-waiting",
+  stuck: "bg-status-stuck",
+  paused: "bg-status-paused",
+  "at limit": "bg-status-limit",
+};
+
+export function StatusBadge({ status, detail }: { status: AgentStatus; detail?: string | null }) {
+  const { t } = useTranslation();
+  const key = statusKeys[status];
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs" title={detail ?? undefined}>
+      <span className={cn("size-2 rounded-full", statusColors[status] ?? "bg-status-idle")} />
+      <span className="font-medium">{key ? t(key) : status}</span>
+      {detail && <span className="truncate text-muted-foreground">{detail}</span>}
+    </span>
+  );
+}
+
+export function Th({ children, className }: { children?: ReactNode; className?: string }) {
+  return <th className={cn("px-2 py-1.5 text-left text-xs font-medium text-muted-foreground", className)}>{children}</th>;
+}
+
+export function Td({ children, className, title }: { children?: ReactNode; className?: string; title?: string }) {
+  return (
+    <td className={cn("px-2 py-1.5 align-top text-xs", className)} title={title}>
+      {children}
+    </td>
+  );
+}
+
+export function Empty({ children }: { children: ReactNode }) {
+  return <p className="text-sm text-muted-foreground">{children}</p>;
+}
+
+export function Dl({ items }: { items: [ReactNode, ReactNode][] }) {
+  return (
+    <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5 text-sm">
+      {items.map(([k, v], i) => (
+        <div key={i} className="contents">
+          <dt className="text-muted-foreground">{k}</dt>
+          <dd className="min-w-0 break-all">{v}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}

@@ -1,0 +1,139 @@
+using System.Diagnostics;
+using System.Text;
+
+namespace Coordboard.Client.Security;
+
+/// <summary>Runs a helper CLI. Secrets go through stdin only, never the argument list (visible to other processes).</summary>
+public interface ICommandRunner
+{
+    Task<CommandResult> RunAsync(string fileName, IReadOnlyList<string> args, string? stdin, CancellationToken ct);
+}
+
+public sealed record CommandResult(int ExitCode, string StdOut, string StdErr);
+
+public sealed class SystemCommandRunner : ICommandRunner
+{
+    public async Task<CommandResult> RunAsync(string fileName, IReadOnlyList<string> args, string? stdin, CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo(fileName)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var a in args)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"Could not start {fileName}.");
+        if (stdin is not null)
+        {
+            await p.StandardInput.WriteAsync(stdin.AsMemory(), ct);
+        }
+
+        p.StandardInput.Close();
+        var outTask = p.StandardOutput.ReadToEndAsync(ct);
+        var errTask = p.StandardError.ReadToEndAsync(ct);
+        await p.WaitForExitAsync(ct);
+        return new CommandResult(p.ExitCode, await outTask, await errTask);
+    }
+}
+
+/// <summary>macOS login keychain through the <c>security</c> CLI (generic passwords, service "coordboard").</summary>
+public sealed class MacKeychainCredentialStore(ICommandRunner runner) : ICredentialStore
+{
+    private const string Service = "coordboard";
+
+    public string Name => "macOS Keychain";
+
+    public async Task<byte[]?> GetAsync(string key, CancellationToken ct = default)
+    {
+        var r = await runner.RunAsync("security", ["find-generic-password", "-s", Service, "-a", key, "-w"], null, ct);
+        if (r.ExitCode != 0)
+        {
+            return null; // 44 = not found
+        }
+
+        return Convert.FromBase64String(r.StdOut.Trim());
+    }
+
+    public async Task SetAsync(string key, byte[] secret, CancellationToken ct = default)
+    {
+        ValidateKey(key);
+        // `security -i` reads commands from stdin, so the secret never appears on a command line.
+        var command = $"add-generic-password -U -s {Service} -a \"{key}\" -l \"coordboard {key}\" -w {Convert.ToBase64String(secret)}\n";
+        var r = await runner.RunAsync("security", ["-i"], command, ct);
+        if (r.ExitCode != 0 || r.StdErr.Contains("error", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Keychain write failed: {r.StdErr.Trim()}");
+        }
+    }
+
+    public async Task<bool> DeleteAsync(string key, CancellationToken ct = default)
+    {
+        var r = await runner.RunAsync("security", ["delete-generic-password", "-s", Service, "-a", key], null, ct);
+        return r.ExitCode == 0;
+    }
+
+    private static void ValidateKey(string key)
+    {
+        if (key.Any(c => c is '"' or '\n' or '\r' or '\\'))
+        {
+            throw new ArgumentException("Credential key contains characters the keychain command cannot take.", nameof(key));
+        }
+    }
+}
+
+/// <summary>Linux Secret Service through <c>secret-tool</c> (libsecret): attributes service=coordboard, account=key.</summary>
+public sealed class SecretToolCredentialStore(ICommandRunner runner) : ICredentialStore
+{
+    public string Name => "Secret Service (secret-tool)";
+
+    public async Task<byte[]?> GetAsync(string key, CancellationToken ct = default)
+    {
+        var r = await runner.RunAsync("secret-tool", ["lookup", "service", "coordboard", "account", key], null, ct);
+        if (r.ExitCode != 0 || string.IsNullOrWhiteSpace(r.StdOut))
+        {
+            return null;
+        }
+
+        return Convert.FromBase64String(r.StdOut.Trim());
+    }
+
+    public async Task SetAsync(string key, byte[] secret, CancellationToken ct = default)
+    {
+        var r = await runner.RunAsync(
+            "secret-tool",
+            ["store", $"--label=coordboard {key}", "service", "coordboard", "account", key],
+            Convert.ToBase64String(secret),
+            ct);
+        if (r.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"secret-tool store failed: {r.StdErr.Trim()}");
+        }
+    }
+
+    public async Task<bool> DeleteAsync(string key, CancellationToken ct = default)
+    {
+        var existed = await GetAsync(key, ct) is not null;
+        var r = await runner.RunAsync("secret-tool", ["clear", "service", "coordboard", "account", key], null, ct);
+        return existed && r.ExitCode == 0;
+    }
+}
+
+internal static class Base64Url
+{
+    public static string Encode(ReadOnlySpan<byte> data) =>
+        Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    public static string Encode(string text) => Encode(Encoding.UTF8.GetBytes(text));
+
+    public static byte[] Decode(string text)
+    {
+        var s = text.Replace('-', '+').Replace('_', '/');
+        s = s.PadRight(s.Length + ((4 - (s.Length % 4)) % 4), '=');
+        return Convert.FromBase64String(s);
+    }
+}

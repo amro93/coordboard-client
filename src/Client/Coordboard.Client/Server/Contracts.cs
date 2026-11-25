@@ -1,0 +1,99 @@
+using System.Text.Json;
+
+namespace Coordboard.Client.Server;
+
+// DTOs of docs/dev/CLIENT-API.md. JSON is camelCase (System.Text.Json web defaults).
+
+public sealed record OidcDiscovery(Uri AuthorizationEndpoint, Uri TokenEndpoint, Uri? EndSessionEndpoint);
+
+public sealed record OidcTokenResponse(string AccessToken, int ExpiresIn, string? RefreshToken, string? IdToken);
+
+/// <summary>An access token and its lifetime in seconds.</summary>
+public sealed record IssuedToken(string AccessToken, int ExpiresIn);
+
+public sealed record EnrollRequest(string Name, string PublicKey);
+
+public sealed record EnrollResponse(Guid DeviceId, string Status, string Fingerprint);
+
+public sealed record DeviceInfo(string Status, string? Name, string? Fingerprint, DateTimeOffset? LastSeenAt);
+
+public sealed record AgentInfo(
+    Guid ParticipantId,
+    string Handle,
+    string? Name,
+    string? App,
+    string? Model,
+    IReadOnlyList<string>? Roles,
+    bool Paused,
+    bool Retired,
+    DateTimeOffset? LimitUntil);
+
+public sealed record ClaimRequest(Guid SessionId, int Max, string Mode = "prompt");
+
+public sealed record ClaimedMessage(
+    long Number,
+    Guid Id,
+    string Priority,
+    string? From,
+    string? Title,
+    string? Body,
+    string? Card,
+    bool StillOpen);
+
+public sealed record CurrentCard(string Key, string? Title, string? Status, string? Prompt);
+
+public sealed record ClaimResponse(
+    IReadOnlyList<ClaimedMessage> Messages,
+    string? Notices,
+    string? UnreadFingerprint,
+    CurrentCard? CurrentCard,
+    bool Paused);
+
+public sealed record SessionStart(Guid SessionId, string? CardKey, string? HandoverNote);
+
+public sealed record RunReport(
+    Guid SessionId,
+    DateTimeOffset StartedAt,
+    DateTimeOffset EndedAt,
+    string Result,
+    int? ExitCode,
+    bool FreshSession,
+    long? ContextTokens,
+    long? TokensIn,
+    long? TokensOut,
+    IReadOnlyList<long> MessageNumbers,
+    string? UnreadFingerprint,
+    string? Error,
+    bool LoopDetected);
+
+public sealed record LimitReport(DateTimeOffset Until, string Window);
+
+/// <summary>One server-sent event from the device push stream (§8).</summary>
+public sealed record PushEvent(string Event, JsonElement Data)
+{
+    public Guid? ParticipantId =>
+        Data.ValueKind == JsonValueKind.Object && Data.TryGetProperty("participantId", out var p) && p.TryGetGuid(out var g) ? g : null;
+
+    public string? Kind =>
+        Data.ValueKind == JsonValueKind.Object && Data.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null;
+}
+
+public static class RunResults
+{
+    public const string Ok = "ok";
+    public const string Error = "error";
+    public const string Killed = "killed";
+    public const string Loop = "loop";
+    public const string Timeout = "timeout";
+    public const string Stuck = "stuck";
+}
+
+/// <summary>The server refused the call (status code + problem text).</summary>
+public sealed class ServerApiException(int status, string message) : Exception(message)
+{
+    public int Status { get; } = status;
+
+    public bool IsUnauthorized => Status is 401;
+
+    public bool IsForbidden => Status is 403;
+}

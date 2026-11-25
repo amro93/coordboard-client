@@ -1,0 +1,140 @@
+using Coordboard.Client.Agents;
+using Coordboard.Client.Auth;
+using Coordboard.Client.Config;
+using Microsoft.Extensions.Hosting;
+
+namespace Coordboard.Client.Hosting;
+
+/// <summary>
+/// The client's main loop: checks the device status, syncs the agents homed here, keeps the push
+/// stream open while the device is approved, and wakes agents once at start (work queued while
+/// the client was off).
+/// </summary>
+public sealed class ClientWorker(
+    DeviceService device,
+    PushListener push,
+    AgentHost host,
+    Server.IServerApi api,
+    IDeviceTokenSource deviceTokens,
+    ConfigStore config,
+    ActivityLog log) : BackgroundService
+{
+    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
+    private readonly SemaphoreSlim _kick = new(0, 1);
+    private CancellationTokenSource? _pushCts;
+    private Task? _pushTask;
+
+    /// <summary>Re-check now (after sign-in, enrolment, settings change).</summary>
+    public void Kick()
+    {
+        if (_kick.CurrentCount == 0)
+        {
+            try
+            {
+                _kick.Release();
+            }
+            catch (SemaphoreFullException)
+            {
+                // already kicked
+            }
+        }
+    }
+
+    public override void Dispose()
+    {
+        _kick.Dispose();
+        _pushCts?.Dispose();
+        base.Dispose();
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        push.DeviceRevoked += () =>
+        {
+            log.Write(LogKinds.Error, null, "device revoked by the board");
+            Kick();
+        };
+        config.Changed += _ => Kick();
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await TickAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception e)
+            {
+                log.Write(LogKinds.Error, null, $"client: {e.Message}");
+            }
+
+            try
+            {
+                await _kick.WaitAsync(Interval, stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+
+        await StopPushAsync();
+    }
+
+    private async Task TickAsync(CancellationToken ct)
+    {
+        var status = await device.RefreshStatusAsync(ct);
+        if (status == DeviceStatuses.Revoked)
+        {
+            await StopPushAsync();
+            host.StopAll("device revoked");
+            host.SyncAgents([]);
+            return;
+        }
+
+        if (status != DeviceStatuses.Approved)
+        {
+            await StopPushAsync();
+            return;
+        }
+
+        var cfg = config.Current;
+        var token = await deviceTokens.GetAsync(ct);
+        var agents = await api.GetAgentsAsync(token, cfg.Project!, cfg.DeviceId!.Value, ct);
+        foreach (var added in host.SyncAgents(agents))
+        {
+            log.Write(LogKinds.Info, added, "agent homed on this device");
+            _ = host.WakeAsync(added, "client start", ct);
+        }
+
+        if (_pushTask is null || _pushTask.IsCompleted)
+        {
+            _pushCts?.Dispose();
+            _pushCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _pushTask = Task.Run(() => push.RunAsync(_pushCts.Token), ct);
+        }
+    }
+
+    private async Task StopPushAsync()
+    {
+        if (_pushCts is null || _pushTask is null)
+        {
+            return;
+        }
+
+        await _pushCts.CancelAsync();
+        try
+        {
+            await _pushTask;
+        }
+        catch (OperationCanceledException)
+        {
+            // stopping
+        }
+
+        _pushTask = null;
+    }
+}

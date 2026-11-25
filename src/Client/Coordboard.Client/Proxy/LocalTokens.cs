@@ -1,0 +1,64 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using Coordboard.Client.Security;
+
+namespace Coordboard.Client.Proxy;
+
+/// <summary>What a local agent token stands for: one run of one agent session in one project.</summary>
+public sealed record AgentBinding(string Project, string Handle, Guid SessionId, Guid RunId);
+
+/// <summary>
+/// Random local tokens handed to agent processes through <c>COORDBOARD_AGENT_TOKEN</c>. They are
+/// only meaningful to this client (the proxy maps them to an agent session) and die with the run.
+/// Stored by SHA-256 so the table never holds the token itself.
+/// </summary>
+public sealed class LocalTokenRegistry
+{
+    private const string Prefix = "cbl_";
+    private readonly ConcurrentDictionary<string, AgentBinding> _byHash = new(StringComparer.Ordinal);
+
+    public string Issue(AgentBinding binding)
+    {
+        var token = Prefix + Base64Url.Encode(RandomNumberGenerator.GetBytes(32));
+        _byHash[Hash(token)] = binding;
+        return token;
+    }
+
+    public bool TryResolve(string? token, out AgentBinding binding)
+    {
+        binding = default!;
+        if (string.IsNullOrEmpty(token) || !token.StartsWith(Prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (_byHash.TryGetValue(Hash(token), out var found))
+        {
+            binding = found;
+            return true;
+        }
+
+        return false;
+    }
+
+    public void Revoke(string token) => _byHash.TryRemove(Hash(token), out _);
+
+    public int RevokeAgent(string handle)
+    {
+        var n = 0;
+        foreach (var kv in _byHash.Where(kv => string.Equals(kv.Value.Handle, handle, StringComparison.Ordinal)).ToList())
+        {
+            if (_byHash.TryRemove(kv.Key, out _))
+            {
+                n++;
+            }
+        }
+
+        return n;
+    }
+
+    public void RevokeAll() => _byHash.Clear();
+
+    private static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+}
