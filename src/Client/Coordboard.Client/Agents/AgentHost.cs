@@ -1,0 +1,855 @@
+using System.Collections.Concurrent;
+using Coordboard.Client.Auth;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Proxy;
+using Coordboard.Client.Server;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>
+/// Starts agent runs and enforces the waking guards of SOP 12:
+/// one run at a time per agent; never restart on the same unread set (3 repeats → <c>stuck</c>);
+/// exponential back-off after fast failures; fresh session per card or past the context limit, with a
+/// hand-over note; maximum run time; loop stop; pause/resume/revoke; usage-limit reports.
+/// </summary>
+public sealed class AgentHost : IDisposable
+{
+    public const int StuckAfterRepeats = 3;
+    public static readonly TimeSpan FastFailure = TimeSpan.FromSeconds(60);
+    public static readonly TimeSpan MaxBackoff = TimeSpan.FromMinutes(30);
+
+    private readonly IServerApi _api;
+    private readonly IDeviceTokenSource _deviceTokens;
+    private readonly IAgentTokenSource _agentTokens;
+    private readonly IAdapterFactory _adapters;
+    private readonly IProcessRunner _runner;
+    private readonly LocalTokenRegistry _localTokens;
+    private readonly LoopDetector _loops;
+    private readonly ConfigStore _config;
+    private readonly TimeProvider _clock;
+    private readonly ActivityLog _log;
+    private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Guid, (RunRecord Run, string Token, IDisposable LoopReg)> _attached = new();
+
+    public AgentHost(
+        IServerApi api,
+        IDeviceTokenSource deviceTokens,
+        IAgentTokenSource agentTokens,
+        IAdapterFactory adapters,
+        IProcessRunner runner,
+        LocalTokenRegistry localTokens,
+        LoopDetector loops,
+        ConfigStore config,
+        TimeProvider clock,
+        ActivityLog log)
+    {
+        _api = api;
+        _deviceTokens = deviceTokens;
+        _agentTokens = agentTokens;
+        _adapters = adapters;
+        _runner = runner;
+        _localTokens = localTokens;
+        _loops = loops;
+        _config = config;
+        _clock = clock;
+        _log = log;
+    }
+
+    public string McpUrl => $"http://127.0.0.1:{_config.Current.Port}/mcp?project={Uri.EscapeDataString(_config.Current.Project ?? "")}";
+
+    public IReadOnlyCollection<AgentState> Agents => _agents.Values.ToList();
+
+    public AgentState? Find(string handle) => _agents.GetValueOrDefault(handle);
+
+    public AgentState? FindByParticipant(Guid participantId) => _agents.Values.FirstOrDefault(a => a.ParticipantId == participantId);
+
+    // ───────────────────────── agents list (§5) ─────────────────────────
+
+    /// <summary>Upserts the agents homed on this device. Returns the handles that are new.</summary>
+    public IReadOnlyList<string> SyncAgents(IReadOnlyList<AgentInfo> agents)
+    {
+        var added = new List<string>();
+        foreach (var info in agents)
+        {
+            var a = _agents.GetOrAdd(info.Handle, h =>
+            {
+                added.Add(h);
+                return new AgentState(h);
+            });
+            lock (a.Gate)
+            {
+                a.ParticipantId = info.ParticipantId;
+                a.Name = info.Name;
+                a.App = info.App;
+                a.Model = info.Model;
+                a.Roles = info.Roles ?? [];
+                a.ServerPaused = info.Paused;
+                a.Retired = info.Retired;
+                if (info.LimitUntil is { } until)
+                {
+                    a.LimitUntil = until;
+                }
+            }
+        }
+
+        foreach (var gone in _agents.Keys.Except(agents.Select(a => a.Handle), StringComparer.Ordinal).ToList())
+        {
+            if (_agents.TryRemove(gone, out var removed))
+            {
+                Stop(removed, RunResults.Killed, "agent no longer homed on this device");
+                _localTokens.RevokeAgent(gone);
+                _agentTokens.Revoke(gone);
+                removed.WakeTimer?.Dispose();
+            }
+        }
+
+        return added;
+    }
+
+    // ───────────────────────── wake ─────────────────────────
+
+    public Task<WakeResult> WakeByParticipantAsync(Guid participantId, string reason, CancellationToken ct = default) =>
+        FindByParticipant(participantId) is { } a ? WakeAsync(a.Handle, reason, ct) : Task.FromResult(new WakeResult(WakeOutcome.Unknown));
+
+    public async Task<WakeResult> WakeAsync(string handle, string reason, CancellationToken ct = default)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return new WakeResult(WakeOutcome.Unknown);
+        }
+
+        var now = _clock.GetUtcNow();
+        lock (a.Gate)
+        {
+            if (a.Retired)
+            {
+                return new WakeResult(WakeOutcome.Retired);
+            }
+
+            if (a.Paused)
+            {
+                return new WakeResult(WakeOutcome.Paused);
+            }
+
+            if (a.LimitUntil is { } limit && limit > now)
+            {
+                ScheduleWake(a, limit, "usage limit reset");
+                return new WakeResult(WakeOutcome.AtLimit);
+            }
+
+            if (a.Running || a.Waking)
+            {
+                a.PendingWake = true; // handled when the run ends
+                return new WakeResult(WakeOutcome.Queued);
+            }
+
+            if (a.BackoffUntil is { } until && until > now)
+            {
+                ScheduleWake(a, until, "back-off over");
+                return new WakeResult(WakeOutcome.BackingOff);
+            }
+
+            a.Waking = true;
+        }
+
+        try
+        {
+            return await WakeCoreAsync(a, reason, ct);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"wake failed: {e.Message}");
+            if (e is ServerApiException { IsUnauthorized: true })
+            {
+                _deviceTokens.Invalidate();
+            }
+
+            return new WakeResult(WakeOutcome.Failed);
+        }
+        finally
+        {
+            lock (a.Gate)
+            {
+                a.Waking = false;
+            }
+        }
+    }
+
+    private async Task<WakeResult> WakeCoreAsync(AgentState a, string reason, CancellationToken ct)
+    {
+        var cfg = _config.Current;
+        var project = cfg.Project!;
+        var deviceToken = await _deviceTokens.GetAsync(ct);
+
+        bool preFresh;
+        string? freshReason;
+        Guid claimSession;
+        lock (a.Gate)
+        {
+            (preFresh, freshReason) = a switch
+            {
+                { SessionId: null } => (true, "first session"),
+                { ForceFresh: true } => (true, "fresh session requested"),
+                { LastStartFailed: true } => (true, "previous session failed to start"),
+                _ when a.LastContextTokens > cfg.ContextLimitTokens => (true, $"context {a.LastContextTokens} > {cfg.ContextLimitTokens} tokens"),
+                _ => (false, null),
+            };
+            claimSession = preFresh ? Guid.CreateVersion7() : a.SessionId!.Value;
+        }
+
+        var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize), ct);
+        var now = _clock.GetUtcNow();
+        _log.Write(LogKinds.Claim, a.Handle, $"claimed {claim.Messages.Count} message(s) ({reason})");
+
+        if (claim.Paused)
+        {
+            lock (a.Gate)
+            {
+                a.ServerPaused = true;
+            }
+
+            return new WakeResult(WakeOutcome.Paused);
+        }
+
+        var sameUnread = claim.UnreadFingerprint is not null && claim.UnreadFingerprint == a.LastRunFingerprint;
+        RecordQueue(a, claim, claimSession, now, sameUnread ? "read · not run (same unread)" : "delivered · read");
+
+        if (claim.Messages.Count == 0)
+        {
+            lock (a.Gate)
+            {
+                a.Card = claim.CurrentCard ?? a.Card;
+            }
+
+            return new WakeResult(WakeOutcome.NothingNew);
+        }
+
+        if (sameUnread)
+        {
+            int repeats;
+            bool report;
+            lock (a.Gate)
+            {
+                repeats = ++a.SameUnreadRepeats;
+                report = repeats >= StuckAfterRepeats && !a.StuckReported;
+                if (report)
+                {
+                    a.StuckReported = true;
+                    a.StuckReason = $"same unread {repeats}×";
+                }
+            }
+
+            _log.Write(LogKinds.Wake, a.Handle, $"not restarted: unread set unchanged since the last run ({repeats}×)");
+            if (!report)
+            {
+                return new WakeResult(WakeOutcome.SameUnread);
+            }
+
+            _log.Write(LogKinds.Stuck, a.Handle, $"stuck: same unread {repeats}× — reported to the board for escalation");
+            await TryReportAsync(a.Handle, new RunReport(
+                a.SessionId ?? claimSession, now, now, RunResults.Stuck, null, false, null, null, null,
+                claim.Messages.Select(m => m.Number).ToList(), claim.UnreadFingerprint, $"same unread {repeats} times", false), ct);
+            return new WakeResult(WakeOutcome.Stuck);
+        }
+
+        // Fresh or continue (SOP 12).
+        Guid? previousSession;
+        string? previousCard;
+        RunRecord? lastRun;
+        lock (a.Gate)
+        {
+            previousSession = a.SessionId;
+            previousCard = a.SessionCard;
+            lastRun = a.Runs.LastOrDefault(r => !r.HandStarted);
+        }
+
+        var cardChanged = claim.CurrentCard?.Key is { } key && previousCard is not null && !string.Equals(key, previousCard, StringComparison.Ordinal);
+        var fresh = preFresh || cardChanged;
+        if (!preFresh && cardChanged)
+        {
+            freshReason = $"card changed {previousCard} → {claim.CurrentCard!.Key}";
+        }
+
+        var sessionId = fresh ? (preFresh ? claimSession : Guid.CreateVersion7()) : claimSession;
+        string? handover = null;
+        string? roleBrief = null;
+        if (fresh)
+        {
+            if (previousSession is not null)
+            {
+                handover = HandoverNote.Build(freshReason!, previousSession, previousCard, claim.CurrentCard, lastRun, a.LastProgressNote);
+            }
+
+            await _api.StartSessionAsync(deviceToken, project, a.Handle, new SessionStart(sessionId, claim.CurrentCard?.Key, handover), ct);
+            _log.Write(LogKinds.Wake, a.Handle, $"fresh session {sessionId} ({freshReason})");
+            roleBrief = await TryRoleBriefAsync(a.Handle, project, sessionId, ct);
+        }
+
+        var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim);
+        string? workDir = cfg.Agents.TryGetValue(a.Handle, out var local) ? local.WorkDir : null;
+        var app = local?.App ?? a.App ?? "generic";
+
+        RunRecord run;
+        lock (a.Gate)
+        {
+            if (fresh)
+            {
+                a.SessionId = sessionId;
+                a.SessionStartedAt = now;
+                a.SessionCard = claim.CurrentCard?.Key;
+                a.ForceFresh = false;
+                a.LastStartFailed = false;
+                a.LastContextTokens = null;
+            }
+            else if (a.SessionCard is null)
+            {
+                a.SessionCard = claim.CurrentCard?.Key;
+            }
+
+            a.Card = claim.CurrentCard;
+            a.LastRunFingerprint = claim.UnreadFingerprint;
+            a.SameUnreadRepeats = 0;
+            a.StuckReported = false;
+            a.StuckReason = null;
+            a.LastWakeAt = now;
+            a.RunStarts.Add(now);
+            a.RunStarts.RemoveAll(t => now - t > TimeSpan.FromDays(2));
+            a.Running = true;
+            a.StopResult = null;
+            a.StopReason = null;
+            run = new RunRecord
+            {
+                RunId = Guid.CreateVersion7(),
+                Handle = a.Handle,
+                SessionId = sessionId,
+                StartedAt = now,
+                FreshSession = fresh,
+                Card = claim.CurrentCard?.Key,
+                MessageNumbers = claim.Messages.Select(m => m.Number).ToList(),
+                UnreadFingerprint = claim.UnreadFingerprint,
+            };
+            a.RunId = run.RunId;
+            a.Runs.Add(run);
+            if (a.Runs.Count > 200)
+            {
+                a.Runs.RemoveAt(0);
+            }
+        }
+
+        _log.Write(LogKinds.Wake, a.Handle, $"run started ({(fresh ? "fresh" : "continued")} session, {claim.Messages.Count} message(s))");
+        var task = RunAsync(a, run, app, workDir, prompt, project);
+        return new WakeResult(WakeOutcome.Started, task);
+    }
+
+    private async Task<RunRecord> RunAsync(AgentState a, RunRecord run, string app, string? workDir, string prompt, string project)
+    {
+        await Task.Yield();
+        var cfg = _config.Current;
+        var usage = new RunUsage();
+        var localToken = _localTokens.Issue(new AgentBinding(project, a.Handle, run.SessionId, run.RunId));
+        using var loopReg = _loops.Register(run.RunId, tool => StopRun(a, run.RunId, RunResults.Loop, $"loop: {tool} called {LoopDetector.Threshold}× with the same arguments"));
+        IAgentProcess? process = null;
+        try
+        {
+            var adapter = _adapters.For(app);
+            var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, localToken, McpUrl));
+            try
+            {
+                process = _runner.Start(spec);
+            }
+            catch (Exception e)
+            {
+                run.Error = $"failed to start {spec.FileName}: {e.Message}";
+                lock (a.Gate)
+                {
+                    a.LastStartFailed = true;
+                }
+
+                throw;
+            }
+
+            lock (a.Gate)
+            {
+                a.Process = process;
+                if (a.StopResult is not null)
+                {
+                    process.Kill(); // stopped while starting
+                }
+            }
+
+            var reader = Task.Run(async () =>
+            {
+                await foreach (var line in process.Output.ReadAllAsync())
+                {
+                    adapter.ParseLine(line, usage, _clock.GetUtcNow());
+                }
+            });
+
+            using var timeoutCts = new CancellationTokenSource();
+            var timeout = Task.Delay(TimeSpan.FromMinutes(cfg.MaxRunMinutes), _clock, timeoutCts.Token);
+            var first = await Task.WhenAny(process.Exit, timeout);
+            if (first == timeout)
+            {
+                StopRun(a, run.RunId, RunResults.Timeout, $"run exceeded {cfg.MaxRunMinutes} min");
+            }
+
+            await timeoutCts.CancelAsync();
+            run.ExitCode = await process.Exit;
+            try
+            {
+                await reader;
+            }
+            catch (Exception e)
+            {
+                _log.Write(LogKinds.Error, a.Handle, $"output reader: {e.Message}");
+            }
+        }
+        catch (Exception e)
+        {
+            run.Error ??= e.Message;
+            run.Result = RunResults.Error;
+        }
+        finally
+        {
+            _localTokens.Revoke(localToken);
+            process?.Dispose();
+        }
+
+        await FinishRunAsync(a, run, usage);
+        return run;
+    }
+
+    private async Task FinishRunAsync(AgentState a, RunRecord run, RunUsage usage)
+    {
+        var end = _clock.GetUtcNow();
+        string? stopResult;
+        string? stopReason;
+        lock (a.Gate)
+        {
+            stopResult = a.StopResult;
+            stopReason = a.StopReason;
+        }
+
+        run.EndedAt = end;
+        run.ContextTokens = usage.ContextTokens;
+        run.TokensIn = usage.TokensIn;
+        run.TokensOut = usage.TokensOut;
+        run.LoopDetected = stopResult == RunResults.Loop;
+        run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
+        if (stopReason is not null)
+        {
+            run.Error = stopReason;
+        }
+        else if (run.Result == RunResults.Error && run.Error is null)
+        {
+            run.Error = usage.LimitHit ? "usage limit reached" : $"exit code {run.ExitCode}";
+        }
+
+        var duration = end - run.StartedAt;
+        var fastFailure = run.Result is RunResults.Error or RunResults.Loop && duration < FastFailure && !usage.LimitHit;
+        DateTimeOffset? backoffUntil = null;
+        bool pending;
+        lock (a.Gate)
+        {
+            if (usage.ContextTokens is not null)
+            {
+                a.LastContextTokens = usage.ContextTokens;
+            }
+
+            if (!string.IsNullOrWhiteSpace(usage.LastText))
+            {
+                a.LastProgressNote = usage.LastText.Length > 1200 ? usage.LastText[^1200..] : usage.LastText;
+            }
+
+            if (run.Result == RunResults.Ok)
+            {
+                a.BackoffLevel = 0;
+                a.BackoffUntil = null;
+            }
+            else if (fastFailure)
+            {
+                a.BackoffLevel++;
+                var minutes = Math.Min(Math.Pow(2, a.BackoffLevel - 1), MaxBackoff.TotalMinutes);
+                a.BackoffUntil = backoffUntil = end.AddMinutes(minutes);
+            }
+
+            if (run.Result is RunResults.Loop or RunResults.Timeout)
+            {
+                a.StuckReason = run.Result == RunResults.Loop ? "loop detected" : "run over the time limit";
+            }
+
+            if (usage.LimitHit)
+            {
+                a.LimitUntil = usage.LimitUntil;
+            }
+
+            a.Running = false;
+            a.Process = null;
+            a.RunId = null;
+            a.StopResult = null;
+            a.StopReason = null;
+            pending = a.PendingWake;
+            a.PendingWake = false;
+        }
+
+        _log.Write(
+            run.Result == RunResults.Ok ? LogKinds.Run : run.Result is RunResults.Loop ? LogKinds.Loop : run.Result is RunResults.Timeout ? LogKinds.Timeout : LogKinds.Error,
+            a.Handle,
+            $"run ended: {run.Result} after {duration.TotalSeconds:0}s" + (run.Error is null ? "" : $" — {run.Error}"));
+        if (backoffUntil is not null)
+        {
+            _log.Write(LogKinds.Backoff, a.Handle, $"fast failure: next try not before {backoffUntil:HH:mm:ss} UTC (level {a.BackoffLevel})");
+        }
+
+        await TryReportAsync(a.Handle, ToReport(run), CancellationToken.None);
+        if (usage.LimitHit)
+        {
+            _log.Write(LogKinds.Limit, a.Handle, $"usage limit until {usage.LimitUntil:u} ({usage.LimitWindow})");
+            try
+            {
+                var token = await _deviceTokens.GetAsync(CancellationToken.None);
+                await _api.ReportLimitAsync(token, _config.Current.Project!, a.Handle, new LimitReport(usage.LimitUntil!.Value, usage.LimitWindow), CancellationToken.None);
+            }
+            catch (Exception e)
+            {
+                _log.Write(LogKinds.Error, a.Handle, $"limit report failed: {e.Message}");
+            }
+        }
+
+        if (pending)
+        {
+            _ = WakeAsync(a.Handle, "push during run");
+        }
+    }
+
+    // ───────────────────────── controls ─────────────────────────
+
+    public bool Pause(string handle) => Update(handle, a => a.LocalPaused = true, "paused");
+
+    public bool Resume(string handle)
+    {
+        var ok = Update(handle, a =>
+        {
+            a.LocalPaused = false;
+            a.ServerPaused = false;
+        }, "resumed");
+        if (ok)
+        {
+            _ = WakeAsync(handle, "resumed");
+        }
+
+        return ok;
+    }
+
+    public bool RequestFreshSession(string handle) => Update(handle, a => a.ForceFresh = true, "next wake starts a fresh session");
+
+    /// <summary>Cuts the agent's current session off now: local tokens and cached agent JWTs are dropped, the run is killed.</summary>
+    public bool RevokeToken(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return false;
+        }
+
+        var n = _localTokens.RevokeAgent(handle);
+        _agentTokens.Revoke(handle);
+        lock (a.Gate)
+        {
+            a.ForceFresh = true;
+        }
+
+        Stop(a, RunResults.Killed, "agent token revoked");
+        _log.Write(LogKinds.Info, handle, $"agent token revoked ({n} local token(s))");
+        return true;
+    }
+
+    public void HandleControl(PushEvent e)
+    {
+        var kind = e.Kind;
+        var target = e.ParticipantId is { } pid ? FindByParticipant(pid) : null;
+        switch (kind)
+        {
+            case "pause" when target is not null:
+                lock (target.Gate)
+                {
+                    target.ServerPaused = true;
+                }
+
+                _log.Write(LogKinds.Push, target.Handle, "paused by the board");
+                break;
+            case "resume" when target is not null:
+                lock (target.Gate)
+                {
+                    target.ServerPaused = false;
+                }
+
+                _log.Write(LogKinds.Push, target.Handle, "resumed by the board");
+                _ = WakeAsync(target.Handle, "resumed by the board");
+                break;
+            case "revoke-agent" when target is not null:
+                RevokeToken(target.Handle);
+                break;
+            case "revoke-device":
+                StopAll("device revoked");
+                break;
+            default:
+                _log.Write(LogKinds.Push, target?.Handle, $"control {kind}");
+                break;
+        }
+    }
+
+    public void StopAll(string reason)
+    {
+        foreach (var a in _agents.Values)
+        {
+            Stop(a, RunResults.Killed, reason);
+            a.WakeTimer?.Dispose();
+        }
+
+        _localTokens.RevokeAll();
+        foreach (var a in _agents.Keys)
+        {
+            _agentTokens.Revoke(a);
+        }
+
+        _log.Write(LogKinds.Error, null, $"all agents stopped: {reason}");
+    }
+
+    // ───────────────────────── hand-started agents ─────────────────────────
+
+    /// <summary><c>coordboard-client run &lt;handle&gt; -- cmd</c>: a local token for a hand-started agent.</summary>
+    public (string Token, Guid SessionId, Guid RunId) Attach(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            throw new KeyNotFoundException($"Agent '{handle}' is not homed on this device.");
+        }
+
+        var now = _clock.GetUtcNow();
+        RunRecord run;
+        lock (a.Gate)
+        {
+            if (a.Running)
+            {
+                throw new InvalidOperationException($"Agent '{handle}' is already running.");
+            }
+
+            var fresh = a.SessionId is null || a.ForceFresh;
+            if (fresh)
+            {
+                a.SessionId = Guid.CreateVersion7();
+                a.SessionStartedAt = now;
+                a.ForceFresh = false;
+            }
+
+            a.Running = true;
+            run = new RunRecord { RunId = Guid.CreateVersion7(), Handle = handle, SessionId = a.SessionId!.Value, StartedAt = now, FreshSession = fresh, HandStarted = true };
+            a.RunId = run.RunId;
+            a.Runs.Add(run);
+        }
+
+        var token = _localTokens.Issue(new AgentBinding(_config.Current.Project!, handle, run.SessionId, run.RunId));
+        var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
+        _attached[run.RunId] = (run, token, reg);
+        _log.Write(LogKinds.Wake, handle, "hand-started run attached");
+        return (token, run.SessionId, run.RunId);
+    }
+
+    public async Task<bool> DetachAsync(Guid runId, int exitCode)
+    {
+        if (!_attached.TryRemove(runId, out var entry))
+        {
+            return false;
+        }
+
+        _localTokens.Revoke(entry.Token);
+        var run = entry.Run;
+        run.ExitCode = exitCode;
+        run.EndedAt = _clock.GetUtcNow();
+        run.LoopDetected = _loops.IsLooping(runId);
+        run.Result = run.LoopDetected ? RunResults.Loop : exitCode == 0 ? RunResults.Ok : RunResults.Error;
+        entry.LoopReg.Dispose();
+        if (_agents.TryGetValue(run.Handle, out var a))
+        {
+            lock (a.Gate)
+            {
+                a.Running = false;
+                a.RunId = null;
+            }
+        }
+
+        await TryReportAsync(run.Handle, ToReport(run), CancellationToken.None);
+        return true;
+    }
+
+    // ───────────────────────── views ─────────────────────────
+
+    public AgentView View(AgentState a)
+    {
+        var now = _clock.GetUtcNow();
+        lock (a.Gate)
+        {
+            var (status, detail) = a switch
+            {
+                { Paused: true } => ("paused", a.LocalPaused ? "paused on this device" : "paused by the board"),
+                _ when a.LimitUntil > now => ("at limit", $"until {a.LimitUntil:u}"),
+                { Running: true } => ("working", a.Card?.Key),
+                _ when a.StuckReason is not null => ("stuck", a.StuckReason),
+                _ when a.BackoffUntil > now => ("waiting", $"back-off until {a.BackoffUntil:HH:mm:ss}"),
+                { Retired: true } => ("idle", "retired"),
+                _ => ("idle", null),
+            };
+            var today = now.UtcDateTime.Date;
+            return new AgentView(
+                a.Handle, a.ParticipantId, a.Name, a.App, a.Model, a.Roles, status, detail, a.Card?.Key ?? a.SessionCard,
+                a.SessionId, a.SessionStartedAt, a.LastWakeAt, a.RunStarts.Count(t => t.UtcDateTime.Date == today),
+                a.LastContextTokens, a.BackoffUntil > now ? a.BackoffUntil : null, a.LimitUntil > now ? a.LimitUntil : null,
+                a.SameUnreadRepeats, a.LocalPaused, a.ForceFresh, a.RunId);
+        }
+    }
+
+    public IReadOnlyList<RunRecord> Runs(string? handle = null) =>
+        _agents.Values
+            .Where(a => handle is null || a.Handle == handle)
+            .SelectMany(a =>
+            {
+                lock (a.Gate)
+                {
+                    return a.Runs.ToList();
+                }
+            })
+            .OrderByDescending(r => r.StartedAt)
+            .ToList();
+
+    public IReadOnlyList<QueueItem> Queue(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return [];
+        }
+
+        lock (a.Gate)
+        {
+            return a.Queue.AsEnumerable().Reverse().ToList();
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (var a in _agents.Values)
+        {
+            a.WakeTimer?.Dispose();
+        }
+    }
+
+    // ───────────────────────── helpers ─────────────────────────
+
+    private bool Update(string handle, Action<AgentState> change, string message)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return false;
+        }
+
+        lock (a.Gate)
+        {
+            change(a);
+        }
+
+        _log.Write(LogKinds.Info, handle, message);
+        return true;
+    }
+
+    private void Stop(AgentState a, string result, string reason)
+    {
+        Guid? runId;
+        lock (a.Gate)
+        {
+            runId = a.RunId;
+        }
+
+        if (runId is { } id)
+        {
+            StopRun(a, id, result, reason);
+        }
+    }
+
+    private void StopRun(AgentState a, Guid runId, string result, string reason)
+    {
+        IAgentProcess? process;
+        lock (a.Gate)
+        {
+            if (a.RunId != runId || a.StopResult is not null)
+            {
+                return;
+            }
+
+            a.StopResult = result;
+            a.StopReason = reason;
+            process = a.Process;
+        }
+
+        _log.Write(result == RunResults.Loop ? LogKinds.Loop : result == RunResults.Timeout ? LogKinds.Timeout : LogKinds.Info, a.Handle, $"stopping run: {reason}");
+        process?.Kill();
+    }
+
+    private void ScheduleWake(AgentState a, DateTimeOffset at, string reason)
+    {
+        a.WakeTimer?.Dispose();
+        var due = at - _clock.GetUtcNow();
+        if (due < TimeSpan.Zero)
+        {
+            due = TimeSpan.Zero;
+        }
+
+        a.WakeTimer = _clock.CreateTimer(_ => _ = WakeAsync(a.Handle, reason), null, due, Timeout.InfiniteTimeSpan);
+    }
+
+    private static void RecordQueue(AgentState a, ClaimResponse claim, Guid session, DateTimeOffset now, string state)
+    {
+        lock (a.Gate)
+        {
+            foreach (var m in claim.Messages)
+            {
+                a.Queue.Add(new QueueItem(m.Number, m.Priority, m.From, m.Title, m.Card, m.StillOpen, now, session, state));
+            }
+
+            if (a.Queue.Count > 200)
+            {
+                a.Queue.RemoveRange(0, a.Queue.Count - 200);
+            }
+        }
+    }
+
+    private async Task<string?> TryRoleBriefAsync(string handle, string project, Guid sessionId, CancellationToken ct)
+    {
+        try
+        {
+            var token = await _agentTokens.GetAsync(handle, sessionId, ct);
+            return await _api.GetRoleBriefAsync(token, project, handle, ct);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"role brief unavailable: {e.Message}");
+            return null;
+        }
+    }
+
+    private async Task TryReportAsync(string handle, RunReport report, CancellationToken ct)
+    {
+        try
+        {
+            var token = await _deviceTokens.GetAsync(ct);
+            await _api.ReportRunAsync(token, _config.Current.Project!, handle, report, ct);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"run report failed: {e.Message}");
+        }
+    }
+
+    private static RunReport ToReport(RunRecord r) => new(
+        r.SessionId, r.StartedAt, r.EndedAt ?? r.StartedAt, r.Result ?? RunResults.Error, r.ExitCode, r.FreshSession,
+        r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected);
+}

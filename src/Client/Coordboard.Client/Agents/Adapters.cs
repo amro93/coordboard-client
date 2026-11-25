@@ -1,0 +1,300 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Coordboard.Client.Config;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>Everything an adapter needs to start one run.</summary>
+public sealed record RunContext(
+    string Handle,
+    string Project,
+    string? Model,
+    Guid SessionId,
+    bool FreshSession,
+    string Prompt,
+    string? WorkDir,
+    string LocalToken,
+    string McpUrl);
+
+/// <summary>A process to start. Secrets travel only in <see cref="Env"/>, never in files.</summary>
+public sealed record ProcessSpec(
+    string FileName,
+    IReadOnlyList<string> Args,
+    string? WorkDir,
+    IReadOnlyDictionary<string, string> Env,
+    string? StdIn);
+
+/// <summary>What the adapter read from the agent app's output during a run.</summary>
+public sealed class RunUsage
+{
+    public long? ContextTokens { get; set; }
+
+    public long? TokensIn { get; set; }
+
+    public long? TokensOut { get; set; }
+
+    public bool LimitHit { get; set; }
+
+    public DateTimeOffset? LimitUntil { get; set; }
+
+    public string LimitWindow { get; set; } = "5h";
+
+    /// <summary>The agent's last message text (used as its progress note in the next hand-over).</summary>
+    public string? LastText { get; set; }
+}
+
+public interface IAgentAdapter
+{
+    string App { get; }
+
+    ProcessSpec Build(RunContext ctx);
+
+    void ParseLine(string line, RunUsage usage, DateTimeOffset now);
+}
+
+public interface IAdapterFactory
+{
+    IAgentAdapter For(string app);
+}
+
+public sealed class AdapterFactory(ConfigStore config) : IAdapterFactory
+{
+    public IAgentAdapter For(string app) =>
+        new TemplateAdapter(DefaultAdapters.NormalizeApp(app), DefaultAdapters.Resolve(config.Current, app));
+}
+
+/// <summary>
+/// Adapter driven by a command template from <c>client.json</c> (or the built-in defaults). The
+/// local token and MCP URL are passed as <c>COORDBOARD_AGENT_TOKEN</c> / <c>COORDBOARD_MCP_URL</c>.
+/// </summary>
+public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgentAdapter
+{
+    public string App { get; } = app;
+
+    public ProcessSpec Build(RunContext ctx)
+    {
+        if (string.IsNullOrWhiteSpace(template.Command))
+        {
+            throw new InvalidOperationException($"No command is configured for agent app '{App}'. Set adapters.{App}.command in client.json.");
+        }
+
+        var values = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["{sessionId}"] = ctx.SessionId.ToString(),
+            ["{prompt}"] = ctx.Prompt,
+            ["{model}"] = ctx.Model ?? "",
+            ["{handle}"] = ctx.Handle,
+            ["{project}"] = ctx.Project,
+            ["{mcpUrl}"] = ctx.McpUrl,
+            ["{workDir}"] = ctx.WorkDir ?? "",
+        };
+        var argTemplate = ctx.FreshSession || template.ResumeArgs.Count == 0 ? template.FreshArgs : template.ResumeArgs;
+        var args = argTemplate.Select(a => Fill(a, values)).ToList();
+        if (!string.IsNullOrWhiteSpace(ctx.Model))
+        {
+            args.AddRange(template.ModelArgs.Select(a => Fill(a, values)));
+        }
+
+        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (k, v) in template.Env)
+        {
+            env[k] = Fill(v, values);
+        }
+
+        env["COORDBOARD_AGENT_TOKEN"] = ctx.LocalToken;
+        env["COORDBOARD_MCP_URL"] = ctx.McpUrl;
+        env["COORDBOARD_PROJECT"] = ctx.Project;
+        env["COORDBOARD_AGENT"] = ctx.Handle;
+        env["COORDBOARD_SESSION_ID"] = ctx.SessionId.ToString();
+
+        var stdin = string.Equals(template.PromptVia, "stdin", StringComparison.OrdinalIgnoreCase) ? ctx.Prompt : null;
+        return new ProcessSpec(template.Command, args, ctx.WorkDir, env, stdin);
+    }
+
+    public void ParseLine(string line, RunUsage usage, DateTimeOffset now)
+    {
+        switch (template.Parser.ToLowerInvariant())
+        {
+            case "claude-stream-json":
+                OutputParsers.ParseClaudeStreamJson(line, usage);
+                break;
+            case "codex-json":
+                OutputParsers.ParseCodexJson(line, usage);
+                break;
+            default:
+                if (!string.IsNullOrWhiteSpace(line))
+                {
+                    usage.LastText = line.Trim();
+                }
+
+                break;
+        }
+
+        // JSON-speaking apps: only their error lines (and non-JSON stderr) can announce a usage limit,
+        // so an agent writing about "limits" in its own text is never mistaken for one.
+        if (template.Parser is "text" || OutputParsers.IsErrorOrPlainLine(line))
+        {
+            OutputParsers.DetectLimit(line, usage, now);
+        }
+    }
+
+    private static string Fill(string template, Dictionary<string, string> values)
+    {
+        var s = template;
+        foreach (var (k, v) in values)
+        {
+            s = s.Replace(k, v, StringComparison.Ordinal);
+        }
+
+        return s;
+    }
+}
+
+public static partial class OutputParsers
+{
+    /// <summary>
+    /// Claude Code <c>--output-format stream-json</c>: <c>assistant</c> lines carry per-turn usage (the
+    /// context size = input + cache read + cache creation); the final <c>result</c> line carries totals.
+    /// </summary>
+    public static void ParseClaudeStreamJson(string line, RunUsage usage)
+    {
+        if (!TryParse(line, out var root))
+        {
+            return;
+        }
+
+        var type = Str(root, "type");
+        if (type == "assistant" && root.TryGetProperty("message", out var msg) && msg.TryGetProperty("usage", out var u))
+        {
+            usage.ContextTokens = Num(u, "input_tokens") + Num(u, "cache_read_input_tokens") + Num(u, "cache_creation_input_tokens") + Num(u, "output_tokens");
+            if (msg.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var c in content.EnumerateArray())
+                {
+                    if (Str(c, "type") == "text" && Str(c, "text") is { Length: > 0 } text)
+                    {
+                        usage.LastText = text;
+                    }
+                }
+            }
+        }
+        else if (type == "result")
+        {
+            if (root.TryGetProperty("usage", out var total))
+            {
+                usage.TokensIn = Num(total, "input_tokens") + Num(total, "cache_read_input_tokens") + Num(total, "cache_creation_input_tokens");
+                usage.TokensOut = Num(total, "output_tokens");
+            }
+
+            if (Str(root, "result") is { Length: > 0 } text)
+            {
+                usage.LastText = text;
+            }
+        }
+    }
+
+    /// <summary>Codex <c>exec --json</c>: <c>turn.completed</c> carries usage; <c>agent_message</c> items carry text.</summary>
+    public static void ParseCodexJson(string line, RunUsage usage)
+    {
+        if (!TryParse(line, out var root))
+        {
+            return;
+        }
+
+        var type = Str(root, "type");
+        if (type == "turn.completed" && root.TryGetProperty("usage", out var u))
+        {
+            var input = Num(u, "input_tokens");
+            usage.TokensIn = (usage.TokensIn ?? 0) + input;
+            usage.TokensOut = (usage.TokensOut ?? 0) + Num(u, "output_tokens");
+            usage.ContextTokens = input + Num(u, "output_tokens");
+        }
+        else if (type == "item.completed" && root.TryGetProperty("item", out var item)
+                 && Str(item, "type") is "agent_message" or "assistant_message" && Str(item, "text") is { Length: > 0 } text)
+        {
+            usage.LastText = text;
+        }
+    }
+
+    /// <summary>
+    /// Recognises "usage limit reached" style messages from any agent app and when the limit resets
+    /// (epoch after a '|', an ISO time, or "try again in N minutes/hours"); unknown reset = 1 hour.
+    /// </summary>
+    public static void DetectLimit(string line, RunUsage usage, DateTimeOffset now)
+    {
+        if (!LimitPhrase().IsMatch(line))
+        {
+            return;
+        }
+
+        usage.LimitHit = true;
+        usage.LimitWindow = line.Contains("week", StringComparison.OrdinalIgnoreCase) ? "weekly" : "5h";
+        DateTimeOffset? until = null;
+        if (EpochPattern().Match(line) is { Success: true } epoch && long.TryParse(epoch.Groups[1].Value, CultureInfo.InvariantCulture, out var secs))
+        {
+            until = DateTimeOffset.FromUnixTimeSeconds(secs);
+        }
+        else if (IsoPattern().Match(line) is { Success: true } iso && DateTimeOffset.TryParse(iso.Groups[1].Value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at))
+        {
+            until = at;
+        }
+        else if (RelativePattern().Match(line) is { Success: true } rel && int.TryParse(rel.Groups[1].Value, CultureInfo.InvariantCulture, out var n))
+        {
+            until = rel.Groups[2].Value.StartsWith('h') ? now.AddHours(n) : now.AddMinutes(n);
+        }
+
+        usage.LimitUntil = until is { } u && u > now ? u : now.AddHours(1);
+    }
+
+    public static bool IsErrorOrPlainLine(string line)
+    {
+        if (!TryParse(line, out var root))
+        {
+            return true;
+        }
+
+        var type = Str(root, "type");
+        return type is "error" or "turn.failed"
+               || (type == "result" && root.TryGetProperty("is_error", out var e) && e.ValueKind == JsonValueKind.True);
+    }
+
+    private static bool TryParse(string line, out JsonElement root)
+    {
+        root = default;
+        var t = line.AsSpan().Trim();
+        if (t.Length == 0 || t[0] != '{')
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            root = doc.RootElement.Clone();
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static string? Str(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static long Num(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+
+    [GeneratedRegex(@"usage limit|weekly limit|quota exceeded|out of (credits|quota)", RegexOptions.IgnoreCase)]
+    private static partial Regex LimitPhrase();
+
+    [GeneratedRegex(@"limit reached\|(\d{9,11})", RegexOptions.IgnoreCase)]
+    private static partial Regex EpochPattern();
+
+    [GeneratedRegex(@"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})?)")]
+    private static partial Regex IsoPattern();
+
+    [GeneratedRegex(@"in (\d+) ?(hours?|h|minutes?|mins?|m)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex RelativePattern();
+}

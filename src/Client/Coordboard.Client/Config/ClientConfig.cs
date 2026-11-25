@@ -1,0 +1,144 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Coordboard.Client.Config;
+
+/// <summary>
+/// The local <c>client.json</c>: where the server is, which project and device this client is,
+/// and how each agent app is started. It never holds secrets (tokens and keys live in the OS
+/// credential store) and never holds board switches (those are rows on the server).
+/// </summary>
+public sealed class ClientConfig
+{
+    public string? Server { get; set; }
+    public string? Tenant { get; set; }
+    public string? Project { get; set; }
+    public Guid? DeviceId { get; set; }
+    public string? DeviceName { get; set; }
+    public string? Fingerprint { get; set; }
+    public int Port { get; set; } = 7788;
+
+    /// <summary>A run whose context passed this many tokens makes the next wake start a fresh session.</summary>
+    public int ContextLimitTokens { get; set; } = 150_000;
+
+    /// <summary>A run longer than this is killed and reported as <c>timeout</c>.</summary>
+    public int MaxRunMinutes { get; set; } = 60;
+
+    /// <summary>Messages per claimed batch (SOP 12: at most 5).</summary>
+    public int BatchSize { get; set; } = 5;
+
+    /// <summary>Command templates per agent app (<c>claude-code</c>, <c>codex</c>, …). Missing apps get the built-in defaults.</summary>
+    public Dictionary<string, AdapterConfig> Adapters { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Per-agent local settings (working folder, app override), keyed by handle.</summary>
+    public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public bool IsConfigured => !string.IsNullOrWhiteSpace(Server) && !string.IsNullOrWhiteSpace(Project);
+
+    [JsonIgnore]
+    public Uri? ServerUri => Uri.TryCreate(Server?.TrimEnd('/'), UriKind.Absolute, out var u) ? u : null;
+
+    public ClientConfig Clone() =>
+        JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(this, ConfigStore.Json), ConfigStore.Json)!;
+}
+
+/// <summary>How to start one agent app. Placeholders: {sessionId} {prompt} {model} {handle} {project} {mcpUrl} {workDir}.</summary>
+public sealed class AdapterConfig
+{
+    public string Command { get; set; } = "";
+
+    /// <summary>Arguments for a fresh session.</summary>
+    public List<string> FreshArgs { get; set; } = [];
+
+    /// <summary>Arguments to continue a session; empty = same as <see cref="FreshArgs"/>.</summary>
+    public List<string> ResumeArgs { get; set; } = [];
+
+    /// <summary>Appended when the agent has a model set.</summary>
+    public List<string> ModelArgs { get; set; } = [];
+
+    /// <summary><c>stdin</c> (default) or <c>arg</c> (the prompt is only passed through a {prompt} placeholder).</summary>
+    public string PromptVia { get; set; } = "stdin";
+
+    /// <summary>Output parser: <c>claude-stream-json</c>, <c>codex-json</c> or <c>text</c>.</summary>
+    public string Parser { get; set; } = "text";
+
+    public Dictionary<string, string> Env { get; set; } = new(StringComparer.Ordinal);
+}
+
+public sealed class AgentLocalConfig
+{
+    public string? WorkDir { get; set; }
+    public string? App { get; set; }
+}
+
+public static class DefaultAdapters
+{
+    public static IReadOnlyDictionary<string, AdapterConfig> All { get; } = new Dictionary<string, AdapterConfig>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["claude-code"] = new()
+        {
+            Command = "claude",
+            FreshArgs = ["-p", "--output-format", "stream-json", "--verbose", "--session-id", "{sessionId}"],
+            ResumeArgs = ["-p", "--output-format", "stream-json", "--verbose", "--resume", "{sessionId}"],
+            ModelArgs = ["--model", "{model}"],
+            PromptVia = "stdin",
+            Parser = "claude-stream-json",
+        },
+        ["kilo-code"] = new()
+        {
+            Command = "kilocode",
+            FreshArgs = ["--auto", "{prompt}"],
+            PromptVia = "arg",
+            Parser = "text",
+        },
+        ["codex"] = new()
+        {
+            Command = "codex",
+            FreshArgs = ["exec", "--json", "-"],
+            ModelArgs = ["--model", "{model}"],
+            PromptVia = "stdin",
+            Parser = "codex-json",
+        },
+        ["gemini-cli"] = new()
+        {
+            Command = "gemini",
+            FreshArgs = ["--yolo"],
+            ModelArgs = ["--model", "{model}"],
+            PromptVia = "stdin",
+            Parser = "text",
+        },
+        // Antigravity and anything else: the command must be set in client.json.
+        ["generic"] = new() { Command = "", FreshArgs = ["{prompt}"], PromptVia = "arg", Parser = "text" },
+    };
+
+    public static AdapterConfig Resolve(ClientConfig config, string app)
+    {
+        if (config.Adapters.TryGetValue(app, out var configured))
+        {
+            return configured;
+        }
+
+        var key = NormalizeApp(app);
+        if (config.Adapters.TryGetValue(key, out configured))
+        {
+            return configured;
+        }
+
+        return All.TryGetValue(key, out var builtIn) ? builtIn : All["generic"];
+    }
+
+    /// <summary>Maps the server's app names ("Claude Code", "claude", "kilo") to adapter keys.</summary>
+    public static string NormalizeApp(string app)
+    {
+        var a = app.Trim().ToLowerInvariant().Replace(' ', '-').Replace('_', '-');
+        return a switch
+        {
+            "claude" or "claude-code" or "claudecode" => "claude-code",
+            "kilo" or "kilo-code" or "kilocode" => "kilo-code",
+            "codex" or "codex-cli" or "openai-codex" => "codex",
+            "gemini" or "gemini-cli" => "gemini-cli",
+            _ => a,
+        };
+    }
+}

@@ -1,0 +1,164 @@
+using System.Net;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Auth;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Local;
+using Coordboard.Client.Proxy;
+using Coordboard.Client.Security;
+using Coordboard.Client.Server;
+using Microsoft.AspNetCore.Hosting;
+
+namespace Coordboard.Client;
+
+/// <summary>Replacements for tests (fake server, in-memory credential store, fake clock, fake processes).</summary>
+public sealed class ClientOverrides
+{
+    public ConfigStore? Config { get; init; }
+
+    public ICredentialStore? CredentialStore { get; init; }
+
+    public IServerApi? ServerApi { get; init; }
+
+    public HttpMessageHandler? ServerHandler { get; init; }
+
+    public TimeProvider? Clock { get; init; }
+
+    public IProcessRunner? ProcessRunner { get; init; }
+
+    public IBrowserLauncher? Browser { get; init; }
+
+    public LocalAdmin? Admin { get; init; }
+
+    public bool RunWorker { get; init; } = true;
+
+    public Action<IWebHostBuilder>? ConfigureWebHost { get; init; }
+}
+
+public static class ClientApp
+{
+    public static WebApplication Build(string[] args, ClientOverrides? o = null)
+    {
+        o ??= new ClientOverrides();
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
+        {
+            Args = args,
+            ContentRootPath = AppContext.BaseDirectory,
+            WebRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot"),
+        });
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+
+        var config = o.Config ?? new ConfigStore(ConfigStore.DefaultPath());
+        var port = config.Current.Port;
+        if (o.ConfigureWebHost is not null)
+        {
+            o.ConfigureWebHost(builder.WebHost);
+        }
+        else
+        {
+            // Loopback only: the client is never reachable from the network.
+            builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, port));
+        }
+
+        var s = builder.Services;
+        s.AddSingleton(config);
+        s.AddSingleton(o.Clock ?? TimeProvider.System);
+        s.AddSingleton(o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs());
+        s.AddSingleton(o.Admin ?? new LocalAdmin());
+        s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
+        s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
+        s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        });
+        if (o.ServerApi is not null)
+        {
+            s.AddSingleton(o.ServerApi);
+        }
+        else
+        {
+            s.AddSingleton<IServerApi, HttpServerApi>();
+        }
+
+        s.AddSingleton<ActivityLog>();
+        s.AddSingleton<DeviceKeys>();
+        s.AddSingleton<SignInService>();
+        s.AddSingleton<DeviceTokenSource>();
+        s.AddSingleton<IDeviceTokenSource>(sp => sp.GetRequiredService<DeviceTokenSource>());
+        s.AddSingleton<IAgentTokenSource, AgentTokenSource>();
+        s.AddSingleton<LocalTokenRegistry>();
+        s.AddSingleton<LoopDetector>();
+        s.AddSingleton<IAdapterFactory, AdapterFactory>();
+        s.AddSingleton<AgentHost>();
+        s.AddSingleton<McpProxy>();
+        s.AddSingleton<DeviceService>();
+        s.AddSingleton<PushListener>();
+        s.AddSingleton<ClientWorker>();
+        if (o.RunWorker)
+        {
+            s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
+        }
+
+        s.ConfigureHttpJsonOptions(j => j.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase);
+
+        var app = builder.Build();
+        Configure(app);
+        return app;
+    }
+
+    private static void Configure(WebApplication app)
+    {
+        var config = app.Services.GetRequiredService<ConfigStore>();
+        var admin = app.Services.GetRequiredService<LocalAdmin>();
+
+        app.Use(async (ctx, next) =>
+        {
+            if (!LocalAdmin.IsLocalRequest(ctx, config, out var reason))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await ctx.Response.WriteAsync(reason ?? "forbidden");
+                return;
+            }
+
+            var path = ctx.Request.Path;
+            if (path.StartsWithSegments("/api/local"))
+            {
+                var cliPath = path.StartsWithSegments("/api/local/attach");
+                var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request));
+                if (!ok)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    await ctx.Response.WriteAsJsonAsync(new { status = 401, detail = "Open the sign-in link the client printed on start." });
+                    return;
+                }
+
+                ctx.Response.Headers.CacheControl = "no-store";
+            }
+
+            ctx.Response.Headers.XContentTypeOptions = "nosniff";
+            ctx.Response.Headers["X-Frame-Options"] = "DENY";
+            ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+            await next();
+        });
+
+        app.MapPost("/mcp", (HttpContext ctx, McpProxy proxy) => proxy.HandleAsync(ctx));
+        app.MapMethods("/mcp", ["GET", "DELETE"], () => Results.StatusCode(StatusCodes.Status405MethodNotAllowed));
+        LocalApi.Map(app);
+
+        app.UseDefaultFiles();
+        app.UseStaticFiles();
+        app.MapFallback(async ctx =>
+        {
+            var index = Path.Combine(app.Environment.WebRootPath ?? "", "index.html");
+            if (File.Exists(index))
+            {
+                ctx.Response.ContentType = "text/html; charset=utf-8";
+                await ctx.Response.SendFileAsync(index);
+                return;
+            }
+
+            ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+            await ctx.Response.WriteAsync("The local UI is not built. Run `npm run build` in clients/local.");
+        });
+    }
+}

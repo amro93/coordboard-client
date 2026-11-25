@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:is(.dark *));
+
+/* coordboard local client — tokens.
+   1. primitives (oklch) → 2. semantics → 3. @theme inline utilities. Components use semantics only. */
+:root {
+  --neutral-0: oklch(1 0 0);
+  --neutral-50: oklch(0.985 0 0);
+  --neutral-100: oklch(0.96 0 0);
+  --neutral-200: oklch(0.92 0 0);
+  --neutral-400: oklch(0.735 0 0);
+  --neutral-500: oklch(0.575 0 0);
+  --neutral-800: oklch(0.245 0 0);
+  --neutral-900: oklch(0.155 0 0);
+  --neutral-950: oklch(0.11 0 0);
+  --brand-500: oklch(0.64 0.225 13);
+  --brand-600: oklch(0.575 0.232 13);
+  --green-500: oklch(0.7 0.17 150);
+  --amber-500: oklch(0.78 0.16 75);
+  --red-500: oklch(0.63 0.22 25);
+  --sky-500: oklch(0.68 0.14 235);
+  --violet-500: oklch(0.6 0.2 295);
+
+  --background: var(--neutral-50);
+  --foreground: var(--neutral-900);
+  --card: var(--neutral-0);
+  --muted: var(--neutral-100);
+  --muted-foreground: var(--neutral-500);
+  --border: var(--neutral-200);
+  --primary: var(--brand-600);
+  --primary-foreground: var(--neutral-0);
+  --status-working: var(--sky-500);
+  --status-idle: var(--neutral-400);
+  --status-waiting: var(--amber-500);
+  --status-stuck: var(--red-500);
+  --status-paused: var(--violet-500);
+  --status-limit: var(--amber-500);
+  --status-ok: var(--green-500);
+}
+
+.dark {
+  --background: var(--neutral-950);
+  --foreground: var(--neutral-50);
+  --card: var(--neutral-900);
+  --muted: var(--neutral-800);
+  --muted-foreground: var(--neutral-400);
+  --border: var(--neutral-800);
+  --primary: var(--brand-500);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-status-working: var(--status-working);
+  --color-status-idle: var(--status-idle);
+  --color-status-waiting: var(--status-waiting);
+  --color-status-stuck: var(--status-stuck);
+  --color-status-paused: var(--status-paused);
+  --color-status-limit: var(--status-limit);
+  --color-status-ok: var(--status-ok);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SF Mono", Menlo, monospace;
+}
+
+* {
+  border-color: var(--border);
+}

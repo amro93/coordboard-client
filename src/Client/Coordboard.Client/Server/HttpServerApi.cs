@@ -1,0 +1,210 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+using Coordboard.Client.Config;
+
+namespace Coordboard.Client.Server;
+
+/// <summary>HTTP implementation of <see cref="IServerApi"/> against the configured server.</summary>
+public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServerApi
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public async Task<OidcDiscovery> DiscoverAsync(CancellationToken ct)
+    {
+        using var req = Request(HttpMethod.Get, "/.well-known/openid-configuration", null);
+        using var resp = await SendAsync(req, ct);
+        var doc = await resp.Content.ReadFromJsonAsync<JsonElement>(Json, ct);
+        return new OidcDiscovery(
+            new Uri(doc.GetProperty("authorization_endpoint").GetString()!),
+            new Uri(doc.GetProperty("token_endpoint").GetString()!),
+            doc.TryGetProperty("end_session_endpoint", out var e) && e.GetString() is { } s ? new Uri(s) : null);
+    }
+
+    public async Task<OidcTokenResponse> RequestTokenAsync(Uri tokenEndpoint, IReadOnlyDictionary<string, string> form, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, tokenEndpoint) { Content = new FormUrlEncodedContent(form) };
+        AddTenant(req);
+        using var resp = await SendAsync(req, ct);
+        var doc = await resp.Content.ReadFromJsonAsync<JsonElement>(Json, ct);
+        return new OidcTokenResponse(
+            doc.GetProperty("access_token").GetString()!,
+            doc.TryGetProperty("expires_in", out var exp) ? exp.GetInt32() : 300,
+            doc.TryGetProperty("refresh_token", out var rt) ? rt.GetString() : null,
+            doc.TryGetProperty("id_token", out var it) ? it.GetString() : null);
+    }
+
+    public Task<EnrollResponse> EnrollDeviceAsync(string userToken, string project, EnrollRequest request, CancellationToken ct) =>
+        PostAsync<EnrollResponse>($"/api/v1/coord/projects/{Esc(project)}/devices/enroll", userToken, request, ct);
+
+    public Task<DeviceInfo> GetDeviceAsync(string bearer, string project, Guid deviceId, CancellationToken ct) =>
+        GetAsync<DeviceInfo>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}", bearer, ct);
+
+    public Task<IssuedToken> GetDeviceTokenAsync(Guid deviceId, string assertion, CancellationToken ct) =>
+        PostAsync<IssuedToken>("/api/v1/coord/devices/token", null, new { deviceId, assertion }, ct);
+
+    public async Task<string> RotateKeyAsync(string deviceToken, Guid deviceId, string newPublicKey, string proof, CancellationToken ct)
+    {
+        var r = await PostAsync<JsonElement>($"/api/v1/coord/devices/{deviceId}/rotate", deviceToken, new { newPublicKey, proof }, ct);
+        return r.GetProperty("fingerprint").GetString()!;
+    }
+
+    public async Task<IReadOnlyList<AgentInfo>> GetAgentsAsync(string deviceToken, string project, Guid deviceId, CancellationToken ct) =>
+        await GetAsync<List<AgentInfo>>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/agents", deviceToken, ct);
+
+    public Task<IssuedToken> GetAgentTokenAsync(string deviceToken, string project, string handle, Guid sessionId, IReadOnlyList<string> scopes, CancellationToken ct) =>
+        PostAsync<IssuedToken>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/token", deviceToken, new { sessionId, scopes }, ct);
+
+    public async IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, [EnumeratorCancellation] CancellationToken ct)
+    {
+        using var req = Request(HttpMethod.Get, $"/api/v1/coord/projects/{Esc(project)}/push", deviceToken);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        using var resp = await SendAsync(req, ct, HttpCompletionOption.ResponseHeadersRead);
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        await foreach (var (name, data) in SseReader.ReadAsync(stream, ct))
+        {
+            JsonElement payload;
+            try
+            {
+                payload = JsonDocument.Parse(data).RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+                continue;
+            }
+
+            yield return new PushEvent(name, payload);
+        }
+    }
+
+    public Task<ClaimResponse> ClaimAsync(string deviceToken, string project, string handle, ClaimRequest request, CancellationToken ct) =>
+        PostAsync<ClaimResponse>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/claim", deviceToken, request, ct);
+
+    public Task StartSessionAsync(string deviceToken, string project, string handle, SessionStart request, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/sessions", deviceToken, request, ct);
+
+    public Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/runs", deviceToken, report, ct);
+
+    public Task ReportLimitAsync(string deviceToken, string project, string handle, LimitReport report, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/limit", deviceToken, report, ct);
+
+    public async Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct)
+    {
+        var rpc = new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            method = "tools/call",
+            @params = new { name = "role_brief", arguments = new { handle } },
+        };
+        using var req = Request(HttpMethod.Post, $"/mcp?project={Esc(project)}", agentToken);
+        req.Content = JsonContent.Create(rpc, options: Json);
+        req.Headers.Accept.ParseAdd("application/json");
+        req.Headers.Accept.ParseAdd("text/event-stream");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(60));
+        using var resp = await http.SendAsync(req, timeout.Token);
+        if (!resp.IsSuccessStatusCode
+            || resp.Content.Headers.ContentType?.MediaType != "application/json")
+        {
+            return null;
+        }
+
+        var doc = await resp.Content.ReadFromJsonAsync<JsonElement>(Json, timeout.Token);
+        if (!doc.TryGetProperty("result", out var result) || !result.TryGetProperty("content", out var content))
+        {
+            return null;
+        }
+
+        var text = new StringBuilder();
+        foreach (var item in content.EnumerateArray())
+        {
+            if (item.TryGetProperty("text", out var t))
+            {
+                text.AppendLine(t.GetString());
+            }
+        }
+
+        return text.Length == 0 ? null : text.ToString().Trim();
+    }
+
+    private async Task<T> GetAsync<T>(string path, string? bearer, CancellationToken ct)
+    {
+        using var req = Request(HttpMethod.Get, path, bearer);
+        using var resp = await SendAsync(req, ct);
+        return (await resp.Content.ReadFromJsonAsync<T>(Json, ct))!;
+    }
+
+    private async Task<T> PostAsync<T>(string path, string? bearer, object body, CancellationToken ct)
+    {
+        using var req = Request(HttpMethod.Post, path, bearer);
+        req.Content = JsonContent.Create(body, body.GetType(), options: Json);
+        using var resp = await SendAsync(req, ct);
+        if (resp.Content.Headers.ContentLength is 0 || resp.StatusCode == System.Net.HttpStatusCode.NoContent)
+        {
+            return default!;
+        }
+
+        return (await resp.Content.ReadFromJsonAsync<T>(Json, ct))!;
+    }
+
+    private HttpRequestMessage Request(HttpMethod method, string path, string? bearer)
+    {
+        var server = config.Current.ServerUri ?? throw new InvalidOperationException("No server is configured.");
+        var req = new HttpRequestMessage(method, new Uri(server, path));
+        if (bearer is not null)
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+        }
+
+        AddTenant(req);
+        return req;
+    }
+
+    private void AddTenant(HttpRequestMessage req)
+    {
+        var tenant = config.Current.Tenant;
+        if (!string.IsNullOrWhiteSpace(tenant))
+        {
+            req.Headers.TryAddWithoutValidation("tenant", tenant);
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct, HttpCompletionOption option = HttpCompletionOption.ResponseContentRead)
+    {
+        // The shared HttpClient has no timeout (push streams stay open); plain calls get 60 s.
+        using var timeout = option == HttpCompletionOption.ResponseContentRead ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+        timeout?.CancelAfter(TimeSpan.FromSeconds(60));
+        var resp = await http.SendAsync(req, option, timeout?.Token ?? ct);
+        if (resp.IsSuccessStatusCode)
+        {
+            return resp;
+        }
+
+        string detail;
+        try
+        {
+            detail = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(detail);
+            detail = doc.RootElement.TryGetProperty("detail", out var d) ? d.GetString() ?? detail
+                : doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() ?? detail
+                : doc.RootElement.TryGetProperty("error_description", out var ed) ? ed.GetString() ?? detail
+                : detail;
+        }
+        catch (JsonException)
+        {
+            detail = resp.ReasonPhrase ?? "error";
+        }
+
+        var status = (int)resp.StatusCode;
+        resp.Dispose();
+        throw new ServerApiException(status, $"{req.Method} {req.RequestUri?.AbsolutePath} → {status}: {Truncate(detail, 300)}");
+    }
+
+    private static string Esc(string s) => Uri.EscapeDataString(s);
+
+    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "…";
+}

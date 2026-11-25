@@ -1,0 +1,43 @@
+namespace Coordboard.Client.Server;
+
+/// <summary>
+/// Everything the client asks of the coordboard server (docs/dev/CLIENT-API.md). The MCP proxy is
+/// not here: it forwards raw bytes through its own HTTP client.
+/// </summary>
+public interface IServerApi
+{
+    // §1 sign-in
+    Task<OidcDiscovery> DiscoverAsync(CancellationToken ct);
+
+    Task<OidcTokenResponse> RequestTokenAsync(Uri tokenEndpoint, IReadOnlyDictionary<string, string> form, CancellationToken ct);
+
+    // §2 enrolment
+    Task<EnrollResponse> EnrollDeviceAsync(string userToken, string project, EnrollRequest request, CancellationToken ct);
+
+    Task<DeviceInfo> GetDeviceAsync(string bearer, string project, Guid deviceId, CancellationToken ct);
+
+    // §3 device token, §4 rotation
+    Task<IssuedToken> GetDeviceTokenAsync(Guid deviceId, string assertion, CancellationToken ct);
+
+    Task<string> RotateKeyAsync(string deviceToken, Guid deviceId, string newPublicKey, string proof, CancellationToken ct);
+
+    // §5 agents, §6 agent token
+    Task<IReadOnlyList<AgentInfo>> GetAgentsAsync(string deviceToken, string project, Guid deviceId, CancellationToken ct);
+
+    Task<IssuedToken> GetAgentTokenAsync(string deviceToken, string project, string handle, Guid sessionId, IReadOnlyList<string> scopes, CancellationToken ct);
+
+    // §8 push
+    IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, CancellationToken ct);
+
+    // §9 claim, §10 sessions/runs/limit
+    Task<ClaimResponse> ClaimAsync(string deviceToken, string project, string handle, ClaimRequest request, CancellationToken ct);
+
+    Task StartSessionAsync(string deviceToken, string project, string handle, SessionStart request, CancellationToken ct);
+
+    Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct);
+
+    Task ReportLimitAsync(string deviceToken, string project, string handle, LimitReport report, CancellationToken ct);
+
+    /// <summary>The agent's role brief, read through MCP (<c>tools/call role_brief</c>) with the agent token. Null when unavailable.</summary>
+    Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct);
+}
