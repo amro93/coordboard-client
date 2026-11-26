@@ -90,6 +90,7 @@ public static class DefaultAdapters
             // Kilo CLI (kilo.exe, e.g. bundled with Kilo Desktop): `kilo run <message>` runs one turn headless.
             Command = "kilo",
             FreshArgs = ["run", "{prompt}"],
+            ModelArgs = ["-m", "{model}"],
             PromptVia = "arg",
             Parser = "text",
         },
