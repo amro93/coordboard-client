@@ -42,6 +42,11 @@ public static class PromptBuilder
         }
 
         sb.AppendLine().Append("## New messages (").Append(claim.Messages.Count).AppendLine(")");
+        if (claim.Messages.Count == 0)
+        {
+            sb.AppendLine("None: a person woke you by hand. Continue your work: your current card, else setup_current / task_claim for the next one.");
+        }
+
         foreach (var m in claim.Messages)
         {
             sb.Append('#').Append(m.Number);

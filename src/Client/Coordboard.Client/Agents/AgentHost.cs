@@ -238,7 +238,8 @@ public sealed class AgentHost : IDisposable
         var sameUnread = !forced && claim.UnreadFingerprint is not null && claim.UnreadFingerprint == a.LastRunFingerprint;
         RecordQueue(a, claim, claimSession, now, sameUnread ? "read · not run (same unread)" : "delivered · read");
 
-        if (claim.Messages.Count == 0)
+        // Nothing new: an automatic wake has nothing to do; a wake by hand still runs ("continue your work").
+        if (claim.Messages.Count == 0 && !forced)
         {
             lock (a.Gate)
             {
