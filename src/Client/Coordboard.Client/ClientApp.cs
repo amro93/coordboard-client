@@ -65,8 +65,10 @@ public static class ClientApp
         var s = builder.Services;
         s.AddSingleton(config);
         s.AddSingleton(o.Clock ?? TimeProvider.System);
-        s.AddSingleton(o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs());
-        s.AddSingleton(o.Admin ?? new LocalAdmin());
+        var credentials = o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs();
+        s.AddSingleton(credentials);
+        // The page secret survives restarts, so the printed link and an open page keep working.
+        s.AddSingleton(o.Admin ?? LocalAdmin.LoadOrCreateAsync(credentials).GetAwaiter().GetResult());
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
         s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
         s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })

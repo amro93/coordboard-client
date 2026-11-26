@@ -7,9 +7,10 @@ using Coordboard.Client.Security;
 namespace Coordboard.Client.Local;
 
 /// <summary>
-/// Per-boot local admin secret. The console prints <c>http://127.0.0.1:7788/auth?t=…</c>; opening it
-/// sets an HttpOnly, SameSite=Strict cookie that the local API requires. A second per-boot secret
-/// (kept in the OS credential store, never a file) lets <c>coordboard-client run</c> attach.
+/// Local admin secret. The console prints <c>http://127.0.0.1:7788/auth?t=…</c>; opening it sets an HttpOnly,
+/// SameSite=Strict cookie that the local API requires. The secret is kept in the OS credential store (never a file),
+/// so the link and an open page keep working across restarts. A second, per-boot secret lets
+/// <c>coordboard-client run</c> attach.
 /// </summary>
 public sealed class LocalAdmin
 {
@@ -23,6 +24,24 @@ public sealed class LocalAdmin
     }
 
     public string Secret { get; }
+
+    /// <summary>Credential-store key of the persistent page secret.</summary>
+    public const string SecretKey = "local-admin-secret";
+
+    /// <summary>The page secret from the credential store, created and stored on first use.</summary>
+    public static async Task<LocalAdmin> LoadOrCreateAsync(ICredentialStore store, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        var saved = await store.GetAsync(SecretKey, ct).ConfigureAwait(false);
+        if (saved is { Length: > 0 })
+        {
+            return new LocalAdmin(Encoding.UTF8.GetString(saved));
+        }
+
+        var admin = new LocalAdmin();
+        await store.SetAsync(SecretKey, Encoding.UTF8.GetBytes(admin.Secret), ct).ConfigureAwait(false);
+        return admin;
+    }
 
     public string CliSecret { get; }
 
