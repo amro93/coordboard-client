@@ -54,6 +54,9 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public async Task<IReadOnlyList<AgentInfo>> GetAgentsAsync(string deviceToken, string project, Guid deviceId, CancellationToken ct) =>
         await GetAsync<List<AgentInfo>>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/agents", deviceToken, ct);
 
+    public Task<RegisteredAgent> RegisterAgentAsync(string userToken, string project, RegisterAgentRequest request, CancellationToken ct) =>
+        PostAsync<RegisteredAgent>($"/api/v1/coord/projects/{Esc(project)}/agents", userToken, request, ct);
+
     public Task<IssuedToken> GetAgentTokenAsync(string deviceToken, string project, string handle, Guid sessionId, IReadOnlyList<string> scopes, CancellationToken ct) =>
         PostAsync<IssuedToken>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/token", deviceToken, new { sessionId, scopes }, ct);
 
@@ -192,6 +195,7 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
             detail = doc.RootElement.TryGetProperty("detail", out var d) ? d.GetString() ?? detail
                 : doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() ?? detail
                 : doc.RootElement.TryGetProperty("error_description", out var ed) ? ed.GetString() ?? detail
+                : doc.RootElement.TryGetProperty("error", out var er) && er.ValueKind == JsonValueKind.String ? er.GetString() ?? detail
                 : detail;
         }
         catch (JsonException)

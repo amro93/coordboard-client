@@ -5,6 +5,7 @@ using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Security;
 using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Local;
 
@@ -13,6 +14,8 @@ public sealed record SettingsDto(string? Server, string? Tenant, string? Project
 public sealed record AttachRequest(string Handle);
 
 public sealed record DetachRequest(int ExitCode);
+
+public sealed record TestRequest(string Handle);
 
 /// <summary>The local UI API (<c>/api/local/*</c>, SOP 25), the OIDC callback and the admin-cookie link.</summary>
 public static class LocalApi
@@ -28,18 +31,11 @@ public static class LocalApi
                 return Results.Text("This link is not valid any more. Use the link the client printed on start.", "text/plain", statusCode: 403);
             }
 
-            ctx.Response.Cookies.Append(LocalAdmin.CookieName, admin.Secret, new CookieOptions
-            {
-                HttpOnly = true,
-                SameSite = SameSiteMode.Strict,
-                Secure = false, // plain http on loopback
-                Path = "/",
-                IsEssential = true,
-            });
+            SetAdminCookie(ctx, admin);
             return Results.Redirect("/");
         });
 
-        app.MapGet("/callback", async (HttpContext ctx, SignInService signIn, DeviceService device, ClientWorker worker, ActivityLog log) =>
+        app.MapGet("/callback", async (HttpContext ctx, SignInService signIn, DeviceService device, ClientWorker worker, ActivityLog log, LocalAdmin admin) =>
         {
             var q = ctx.Request.Query;
             if (q.TryGetValue("error", out var error))
@@ -58,7 +54,11 @@ public static class LocalApi
                 }
 
                 worker.Kick();
-                return Results.Redirect("/");
+
+                // The browser that finished the sign-in (it held the PKCE state) is the person at this machine:
+                // let it into the local UI, where the setup continues (choose the agent app and folder).
+                SetAdminCookie(ctx, admin);
+                return Results.Redirect("/?setup=1");
             }
             catch (Exception e) when (e is InvalidOperationException or ServerApiException or HttpRequestException)
             {
@@ -225,9 +225,41 @@ public static class LocalApi
             }
         });
 
+        // SOP 30 step 3: the installed agent apps, then app + folder -> registered agent, MCP setting, connection test.
+        api.MapGet("/setup", (AgentSetupService setup, ConfigStore config, DeviceService device) => Results.Json(new
+        {
+            server = config.Current.Server,
+            project = config.Current.Project,
+            deviceStatus = device.Status,
+            defaultFolder = setup.DefaultFolder(),
+            apps = setup.Apps(),
+            agents = config.Current.Agents.Select(kv => new { handle = kv.Key, app = kv.Value.App, workDir = kv.Value.WorkDir }),
+        }, Json));
+
+        api.MapPost("/setup/agent", async (AgentSetupRequest req, AgentSetupService setup, ClientWorker worker, CancellationToken ct) =>
+            await Try(async () =>
+            {
+                var result = await setup.SetupAsync(req, ct);
+                worker.Kick();
+                return Results.Json(result, Json);
+            }));
+
+        api.MapPost("/setup/test", async (TestRequest req, AgentSetupService setup, CancellationToken ct) =>
+            await Try(async () => Results.Json(await setup.TestAsync(req.Handle, ct), Json)));
+
         api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host) =>
             await host.DetachAsync(runId, req.ExitCode) ? Results.NoContent() : Results.NotFound());
     }
+
+    private static void SetAdminCookie(HttpContext ctx, LocalAdmin admin) =>
+        ctx.Response.Cookies.Append(LocalAdmin.CookieName, admin.Secret, new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Strict,
+            Secure = false, // plain http on loopback
+            Path = "/",
+            IsEssential = true,
+        });
 
     private static async Task<IResult> Try(Func<Task<IResult>> action)
     {
@@ -239,7 +271,7 @@ public static class LocalApi
         {
             return Results.Problem(detail: e.Message, statusCode: 502);
         }
-        catch (Exception e) when (e is InvalidOperationException or NotSignedInException or HttpRequestException)
+        catch (Exception e) when (e is InvalidOperationException or NotSignedInException or HttpRequestException or IOException or UnauthorizedAccessException)
         {
             return Results.Problem(detail: e.Message, statusCode: 409);
         }

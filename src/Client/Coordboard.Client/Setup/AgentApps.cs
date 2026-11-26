@@ -1,0 +1,143 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Coordboard.Client.Agents;
+
+namespace Coordboard.Client.Setup;
+
+/// <summary>An agent app the client knows how to wire (SOP 30 step 3).</summary>
+public sealed record AgentApp(string Key, string Name, string HandlePrefix, IReadOnlyList<string> Commands, string ConfigFile);
+
+/// <summary>A known agent app and where it was found on PATH (null = not installed).</summary>
+public sealed record DetectedApp(string Key, string Name, string ConfigFile, string? Command, string? Path)
+{
+    public bool Found => Path is not null;
+}
+
+/// <summary>Finds commands on PATH (tests replace it).</summary>
+public interface IAppLocator
+{
+    string? Find(string command);
+}
+
+public sealed class PathAppLocator : IAppLocator
+{
+    public string? Find(string command) => CommandResolver.TryFind(command);
+}
+
+/// <summary>The agent apps of the wizard and their project-level MCP settings.</summary>
+public static class AgentApps
+{
+    public static readonly IReadOnlyList<AgentApp> Known =
+    [
+        new("claude-code", "Claude Code", "claude", ["claude"], ".mcp.json"),
+        new("gemini-cli", "Gemini CLI", "gemini", ["gemini"], ".gemini/settings.json"),
+        new("codex", "Codex CLI", "codex", ["codex"], ".codex/config.toml"),
+        new("kilo-code", "Kilo Code", "kilo", ["kilocode", "kilo"], ".kilocode/mcp.json"),
+    ];
+
+    public static AgentApp? Find(string key) =>
+        Known.FirstOrDefault(a => a.Key == Config.DefaultAdapters.NormalizeApp(key ?? ""));
+
+    /// <summary>Every known app with the first of its commands found on PATH.</summary>
+    public static IReadOnlyList<DetectedApp> Detect(IAppLocator locator) =>
+        Known.Select(a =>
+        {
+            foreach (var c in a.Commands)
+            {
+                if (locator.Find(c) is { } path) return new DetectedApp(a.Key, a.Name, a.ConfigFile, c, path);
+            }
+
+            return new DetectedApp(a.Key, a.Name, a.ConfigFile, null, null);
+        }).ToList();
+}
+
+/// <summary>
+/// Writes the app's project-level MCP setting into the repository folder. The file references the environment
+/// variables the client sets when it starts the agent (<c>COORDBOARD_MCP_URL</c>, <c>COORDBOARD_AGENT_TOKEN</c>):
+/// no token or secret is ever written. Existing settings of other MCP servers are kept.
+/// </summary>
+public static class McpConfigWriter
+{
+    public const string ServerName = "coordboard";
+
+    private static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true };
+
+    /// <summary>Writes (or updates) the setting and returns its path relative to the folder.</summary>
+    public static string Write(AgentApp app, string folder, string localMcpUrl)
+    {
+        var path = System.IO.Path.Combine(folder, app.ConfigFile.Replace('/', System.IO.Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
+        var text = app.Key == "codex" ? CodexToml(File.Exists(path) ? File.ReadAllText(path) : "", localMcpUrl) : Json(app.Key, File.Exists(path) ? File.ReadAllText(path) : null);
+        File.WriteAllText(path, text, new UTF8Encoding(false));
+        return app.ConfigFile;
+    }
+
+    /// <summary>The JSON settings (Claude Code, Gemini CLI, Kilo Code) with the coordboard server merged in.</summary>
+    public static string Json(string appKey, string? existing)
+    {
+        JsonObject root;
+        try
+        {
+            root = string.IsNullOrWhiteSpace(existing) ? [] : JsonNode.Parse(existing) as JsonObject ?? [];
+        }
+        catch (JsonException)
+        {
+            throw new InvalidOperationException("The existing MCP settings file is not valid JSON: fix or remove it, then run the setup again.");
+        }
+
+        var servers = root["mcpServers"] as JsonObject ?? [];
+        root["mcpServers"] = servers;
+        servers[ServerName] = appKey switch
+        {
+            // Claude Code expands ${VAR} in .mcp.json.
+            "claude-code" => new JsonObject
+            {
+                ["type"] = "http",
+                ["url"] = "${COORDBOARD_MCP_URL}",
+                ["headers"] = new JsonObject { ["Authorization"] = "Bearer ${COORDBOARD_AGENT_TOKEN}" },
+            },
+            // Gemini CLI expands $VAR / ${VAR} in settings.json.
+            "gemini-cli" => new JsonObject
+            {
+                ["httpUrl"] = "${COORDBOARD_MCP_URL}",
+                ["headers"] = new JsonObject { ["Authorization"] = "Bearer ${COORDBOARD_AGENT_TOKEN}" },
+            },
+            // Kilo Code (VS Code style) expands ${env:VAR}.
+            "kilo-code" => new JsonObject
+            {
+                ["type"] = "streamable-http",
+                ["url"] = "${env:COORDBOARD_MCP_URL}",
+                ["headers"] = new JsonObject { ["Authorization"] = "Bearer ${env:COORDBOARD_AGENT_TOKEN}" },
+            },
+            _ => throw new InvalidOperationException($"No MCP settings format for {appKey}."),
+        };
+        return root.ToJsonString(Pretty) + "\n";
+    }
+
+    /// <summary>
+    /// Codex reads TOML and takes the bearer token from an environment variable by name; it does not expand variables
+    /// in the URL, so the (secret-free) local proxy URL is written as is.
+    /// </summary>
+    public static string CodexToml(string existing, string localMcpUrl)
+    {
+        var section = $"[mcp_servers.{ServerName}]\nurl = \"{localMcpUrl}\"\nbearer_token_env_var = \"COORDBOARD_AGENT_TOKEN\"\n";
+        var lines = existing.Replace("\r\n", "\n").Split('\n').ToList();
+        var start = lines.FindIndex(l => l.Trim() == $"[mcp_servers.{ServerName}]");
+        if (start < 0)
+        {
+            var body = existing.TrimEnd();
+            return (body.Length == 0 ? "" : body + "\n\n") + section;
+        }
+
+        var end = lines.FindIndex(start + 1, l => l.TrimStart().StartsWith('['));
+        if (end < 0)
+        {
+            end = lines.Count;
+        }
+
+        lines.RemoveRange(start, end - start);
+        lines.InsertRange(start, section.TrimEnd('\n').Split('\n').Append(""));
+        return string.Join('\n', lines).TrimEnd() + "\n";
+    }
+}

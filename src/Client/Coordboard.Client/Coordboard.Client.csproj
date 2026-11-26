@@ -4,6 +4,12 @@
 		<RootNamespace>Coordboard.Client</RootNamespace>
 		<AssemblyName>coordboard-client</AssemblyName>
 		<IsPublishable>true</IsPublishable>
+		<!-- A .NET tool (dotnet tool install -g coordboard-client). Not on a package feed yet: deploy/client/install.ps1|.sh pack it from source. -->
+		<IsPackable>true</IsPackable>
+		<PackAsTool>true</PackAsTool>
+		<ToolCommandName>coordboard-client</ToolCommandName>
+		<PackageId>coordboard-client</PackageId>
+		<Description>coordboard local client: MCP proxy, agent host and local UI for the coordboard project board.</Description>
 		<InvariantGlobalization>true</InvariantGlobalization>
 		<!-- Same analyzer set as Modules.Coord: default rules, no Sonar; warnings still fail the build. -->
 		<AnalysisMode>Default</AnalysisMode>

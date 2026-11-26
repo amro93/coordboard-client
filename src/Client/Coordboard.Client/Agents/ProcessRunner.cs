@@ -106,11 +106,14 @@ public sealed class SystemProcessRunner : IProcessRunner
 /// <summary>Finds a bare command on PATH (on Windows also trying PATHEXT, so npm's <c>claude.cmd</c> is found).</summary>
 public static class CommandResolver
 {
-    public static string Resolve(string command)
+    public static string Resolve(string command) => TryFind(command) ?? command;
+
+    /// <summary>The full path of a command on PATH, or null when it is not installed.</summary>
+    public static string? TryFind(string command)
     {
         if (Path.IsPathRooted(command) || command.Contains(Path.DirectorySeparatorChar) || command.Contains(Path.AltDirectorySeparatorChar))
         {
-            return command;
+            return File.Exists(command) ? command : null;
         }
 
         var exts = OperatingSystem.IsWindows() && !Path.HasExtension(command)
@@ -128,6 +131,6 @@ public static class CommandResolver
             }
         }
 
-        return command;
+        return null;
     }
 }

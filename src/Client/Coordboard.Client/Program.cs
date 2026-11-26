@@ -14,8 +14,11 @@ switch (command)
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard-client                      run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
-            coordboard-client enroll --server URL --project KEY [--tenant T] [--name "Office PC"]
-                                                   set server/project, then sign in in the browser and enrol this device
+            coordboard-client connect --server URL --project KEY [--tenant T] [--name "Office PC"]
+                                                   set server/project, sign in in the browser (SSO), enrol this device
+                                                   (a project admin's device is approved at once), then choose the agent
+                                                   app and the repository folder in the local page that opens
+            coordboard-client enroll ...           the same as connect
             coordboard-client run <handle> -- <command> [args]
                                                    start an agent by hand with COORDBOARD_AGENT_TOKEN / COORDBOARD_MCP_URL set
             Options: --config <path to client.json> (default: per-user app data folder)
@@ -25,13 +28,19 @@ switch (command)
 
 var store = new ConfigStore(configPath);
 var autoSignIn = false;
-if (command == "enroll")
+if (command is "connect" or "enroll")
 {
     var server = Option(rest, "--server");
     var project = Option(rest, "--project");
     if (server is null || project is null)
     {
-        Console.Error.WriteLine("enroll needs --server URL and --project KEY.");
+        Console.Error.WriteLine($"{command} needs --server URL and --project KEY.");
+        return 2;
+    }
+
+    if (!Uri.TryCreate(server, UriKind.Absolute, out var serverUri) || serverUri.Scheme is not ("http" or "https"))
+    {
+        Console.Error.WriteLine("--server must be the board's http(s) address, e.g. https://board.example.com.");
         return 2;
     }
 
@@ -67,7 +76,7 @@ app.Lifetime.ApplicationStarted.Register(() =>
         {
             var url = await app.Services.GetRequiredService<SignInService>().BeginAsync(CancellationToken.None);
             app.Services.GetRequiredService<IBrowserLauncher>().Open(url);
-            Console.WriteLine("Sign in in the browser window that just opened.");
+            Console.WriteLine("Sign in in the browser window that just opened. After the sign-in the local page asks for your agent app and repository folder.");
         });
     }
 });

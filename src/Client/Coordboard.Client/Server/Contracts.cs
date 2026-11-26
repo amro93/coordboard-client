@@ -68,6 +68,11 @@ public sealed record RunReport(
 
 public sealed record LimitReport(DateTimeOffset Until, string Window);
 
+/// <summary>§5 register an agent (user token, project admin).</summary>
+public sealed record RegisterAgentRequest(string Handle, string? Name, string? App, string? Model, IReadOnlyList<string> Roles, Guid? HomeDeviceId);
+
+public sealed record RegisteredAgent(Guid ParticipantId, string Handle, string? Name, string? App, string? Model, Guid? HomeDeviceId);
+
 /// <summary>One server-sent event from the device push stream (§8).</summary>
 public sealed record PushEvent(string Event, JsonElement Data)
 {

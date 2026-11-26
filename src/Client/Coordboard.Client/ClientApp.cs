@@ -30,6 +30,8 @@ public sealed class ClientOverrides
 
     public LocalAdmin? Admin { get; init; }
 
+    public Setup.IAppLocator? AppLocator { get; init; }
+
     public bool RunWorker { get; init; } = true;
 
     public Action<IWebHostBuilder>? ConfigureWebHost { get; init; }
@@ -94,6 +96,8 @@ public static class ClientApp
         s.AddSingleton<DeviceService>();
         s.AddSingleton<PushListener>();
         s.AddSingleton<ClientWorker>();
+        s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
+        s.AddSingleton<Setup.AgentSetupService>();
         if (o.RunWorker)
         {
             s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
