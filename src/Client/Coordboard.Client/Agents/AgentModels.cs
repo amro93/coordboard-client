@@ -154,6 +154,9 @@ public sealed class AgentState(string handle)
     // guards
     public string? LastRunFingerprint { get; set; }
 
+    /// <summary>Set by a wake a person asked for (local page): the next wake runs even if the unread set is unchanged.</summary>
+    public bool ForceRun { get; set; }
+
     public int SameUnreadRepeats { get; set; }
 
     public bool StuckReported { get; set; }

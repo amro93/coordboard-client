@@ -87,7 +87,21 @@ public static class McpConfigWriter
         return app.ConfigFile;
     }
 
-    /// <summary>.claude/settings.local.json with the coordboard server in enabledMcpjsonServers (other settings kept).</summary>
+    /// <summary>
+    /// The tools a headless builder needs: the board's MCP tools, the file tools and git. Headless Claude Code cannot
+    /// ask for permission, so without these every board call is refused and the agent ends its run doing nothing.
+    /// </summary>
+    public static readonly string[] ClaudeAllowedTools =
+    [
+        "mcp__" + ServerName, "Read", "Edit", "Write", "Glob", "Grep",
+        "Bash(git:*)", "Bash(mkdir:*)", "Bash(ls:*)",
+        "PowerShell(git:*)", "PowerShell(mkdir:*)", "PowerShell(New-Item:*)", "PowerShell(Get-ChildItem:*)",
+    ];
+
+    /// <summary>
+    /// .claude/settings.local.json with the coordboard server in enabledMcpjsonServers and the builder's tools in
+    /// permissions.allow (other settings and entries kept).
+    /// </summary>
     public static string ClaudeLocalSettings(string? existing)
     {
         JsonObject root;
@@ -106,12 +120,33 @@ public static class McpConfigWriter
             root["enabledMcpjsonServers"] = enabled;
         }
 
-        if (!enabled.Any(n => n?.GetValueKind() == JsonValueKind.String && n.GetValue<string>() == ServerName))
+        AddMissing(enabled, [ServerName]);
+
+        if (root["permissions"] is not JsonObject permissions)
         {
-            enabled.Add(ServerName);
+            permissions = [];
+            root["permissions"] = permissions;
         }
 
+        if (permissions["allow"] is not JsonArray allow)
+        {
+            allow = [];
+            permissions["allow"] = allow;
+        }
+
+        AddMissing(allow, ClaudeAllowedTools);
         return root.ToJsonString(Pretty) + "\n";
+    }
+
+    private static void AddMissing(JsonArray list, IEnumerable<string> values)
+    {
+        foreach (var v in values)
+        {
+            if (!list.Any(n => n?.GetValueKind() == JsonValueKind.String && n.GetValue<string>() == v))
+            {
+                list.Add(v);
+            }
+        }
     }
 
     /// <summary>The JSON settings (Claude Code, Gemini CLI, Kilo Code) with the coordboard server merged in.</summary>

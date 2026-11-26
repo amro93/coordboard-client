@@ -112,6 +112,21 @@ public sealed class AgentHost : IDisposable
     public Task<WakeResult> WakeByParticipantAsync(Guid participantId, string reason, CancellationToken ct = default) =>
         FindByParticipant(participantId) is { } a ? WakeAsync(a.Handle, reason, ct) : Task.FromResult(new WakeResult(WakeOutcome.Unknown));
 
+    /// <summary>
+    /// A wake a person asked for (the local page's Wake): it runs even when the agent's unread set has not changed
+    /// since its last run, which the automatic guard would skip (for example after its permissions were fixed).
+    /// </summary>
+    public Task<WakeResult> WakeByHandAsync(string handle, CancellationToken ct = default)
+    {
+        Update(handle, a =>
+        {
+            a.ForceRun = true;
+            a.SameUnreadRepeats = 0;
+            a.StuckReported = false;
+        }, "wake requested by hand");
+        return WakeAsync(handle, "woken from the local UI", ct);
+    }
+
     public async Task<WakeResult> WakeAsync(string handle, string reason, CancellationToken ct = default)
     {
         if (!_agents.TryGetValue(handle, out var a))
@@ -212,7 +227,15 @@ public sealed class AgentHost : IDisposable
             return new WakeResult(WakeOutcome.Paused);
         }
 
-        var sameUnread = claim.UnreadFingerprint is not null && claim.UnreadFingerprint == a.LastRunFingerprint;
+        bool forced;
+        lock (a.Gate)
+        {
+            // A wake by hand or a requested fresh session always runs; only automatic wakes are guarded.
+            forced = a.ForceRun || a.ForceFresh;
+            a.ForceRun = false;
+        }
+
+        var sameUnread = !forced && claim.UnreadFingerprint is not null && claim.UnreadFingerprint == a.LastRunFingerprint;
         RecordQueue(a, claim, claimSession, now, sameUnread ? "read · not run (same unread)" : "delivered · read");
 
         if (claim.Messages.Count == 0)

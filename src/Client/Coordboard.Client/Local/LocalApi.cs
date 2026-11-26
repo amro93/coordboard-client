@@ -136,7 +136,7 @@ public static class LocalApi
                 "resume" => host.Resume(handle),
                 "fresh" => host.RequestFreshSession(handle),
                 "revoke-token" => host.RevokeToken(handle),
-                "wake" => (await host.WakeAsync(handle, "woken from the local UI")).Outcome != WakeOutcome.Unknown,
+                "wake" => (await host.WakeByHandAsync(handle)).Outcome != WakeOutcome.Unknown,
                 _ => false,
             };
             return ok ? Results.NoContent() : Results.NotFound();
