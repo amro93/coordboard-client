@@ -6,8 +6,9 @@ namespace Coordboard.Client.Config;
 /// <summary>
 /// Loads and saves <c>client.json</c> in the per-user application data folder (never a project folder).
 /// Holds the live copy; readers take <see cref="Current"/>, writers go through <see cref="Update"/>.
+/// A hand edit of the file is picked up while the client runs (SOP 25), and a save never writes an older copy over it.
 /// </summary>
-public sealed class ConfigStore
+public sealed class ConfigStore : IDisposable
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -18,12 +19,64 @@ public sealed class ConfigStore
     private readonly Lock _gate = new();
     private readonly string? _path;
     private ClientConfig _current;
+    private string? _lastText;
+    private FileSystemWatcher? _watcher;
 
     public ConfigStore(string? path, ClientConfig? initial = null)
     {
         _path = path;
-        _current = initial ?? Load(path);
+        if (initial is not null)
+        {
+            _current = initial;
+        }
+        else
+        {
+            _lastText = ReadText(path);
+            _current = Parse(_lastText) ?? (string.IsNullOrWhiteSpace(_lastText)
+                ? new ClientConfig()
+                : throw new InvalidOperationException($"{path} is not valid JSON: fix or remove it (the client never overwrites it)."));
+        }
     }
+
+    /// <summary>Follows hand edits of the file while the client runs.</summary>
+    public void Watch()
+    {
+        if (_path is null || _watcher is not null)
+        {
+            return;
+        }
+
+        var dir = System.IO.Path.GetDirectoryName(_path)!;
+        Directory.CreateDirectory(dir);
+        _watcher = new FileSystemWatcher(dir, System.IO.Path.GetFileName(_path))
+        {
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+        };
+        _watcher.Changed += (_, _) => Reload();
+        _watcher.Created += (_, _) => Reload();
+        _watcher.Renamed += (_, _) => Reload();
+        _watcher.EnableRaisingEvents = true;
+    }
+
+    /// <summary>Reads the file again; a changed, valid file becomes the live copy and raises <see cref="Changed"/>.</summary>
+    public bool Reload()
+    {
+        ClientConfig? next;
+        lock (_gate)
+        {
+            next = SyncFromDisk();
+        }
+
+        if (next is null)
+        {
+            return false;
+        }
+
+        Changed?.Invoke(next);
+        return true;
+    }
+
+    public void Dispose() => _watcher?.Dispose();
 
     public event Action<ClientConfig>? Changed;
 
@@ -57,6 +110,7 @@ public sealed class ConfigStore
         ClientConfig next;
         lock (_gate)
         {
+            SyncFromDisk(); // a hand edit not seen yet is kept, not overwritten
             next = _current.Clone();
             change(next);
             _current = next;
@@ -67,15 +121,66 @@ public sealed class ConfigStore
         return next;
     }
 
-    private static ClientConfig Load(string? path)
+    /// <summary>Under the gate: takes the file when it changed since the last load or save. Null when unchanged or invalid.</summary>
+    private ClientConfig? SyncFromDisk()
     {
-        if (path is null || !File.Exists(path))
+        if (_path is null)
         {
-            return new ClientConfig();
+            return null;
         }
 
-        var text = File.ReadAllText(path);
-        return JsonSerializer.Deserialize<ClientConfig>(text, Json) ?? new ClientConfig();
+        var text = ReadText(_path);
+        if (text is null || text == _lastText)
+        {
+            return null;
+        }
+
+        var parsed = Parse(text);
+        if (parsed is null)
+        {
+            return null; // a half-written or broken edit: keep the live copy until the file is valid
+        }
+
+        _lastText = text;
+        _current = parsed;
+        return parsed;
+    }
+
+    private static string? ReadText(string? path)
+    {
+        if (path is null)
+        {
+            return null;
+        }
+
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return File.Exists(path) ? File.ReadAllText(path) : null;
+            }
+            catch (IOException) when (attempt < 5)
+            {
+                Thread.Sleep(50); // the editor is still writing
+            }
+        }
+    }
+
+    private static ClientConfig? Parse(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<ClientConfig>(text, Json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private void Save(ClientConfig config)
@@ -86,8 +191,10 @@ public sealed class ConfigStore
         }
 
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_path)!);
+        var text = JsonSerializer.Serialize(config, Json);
         var tmp = _path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(config, Json));
+        File.WriteAllText(tmp, text);
         File.Move(tmp, _path, overwrite: true);
+        _lastText = text;
     }
 }

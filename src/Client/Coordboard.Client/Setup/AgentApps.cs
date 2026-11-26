@@ -39,10 +39,19 @@ public static class AgentApps
     public static AgentApp? Find(string key) =>
         Known.FirstOrDefault(a => a.Key == Config.DefaultAdapters.NormalizeApp(key ?? ""));
 
-    /// <summary>Every known app with the first of its commands found on PATH.</summary>
-    public static IReadOnlyList<DetectedApp> Detect(IAppLocator locator) =>
+    /// <summary>
+    /// Every known app with where it was found: the command set in <c>client.json</c> first, then its commands on PATH,
+    /// then where the app really lives (the Claude desktop app's bundled Claude Code).
+    /// </summary>
+    public static IReadOnlyList<DetectedApp> Detect(IAppLocator locator, Config.ClientConfig? config = null) =>
         Known.Select(a =>
         {
+            if (config is not null && config.Adapters.TryGetValue(a.Key, out var adapter) && !string.IsNullOrWhiteSpace(adapter.Command)
+                && locator.Find(adapter.Command) is { } configured)
+            {
+                return new DetectedApp(a.Key, a.Name, a.ConfigFile, adapter.Command, configured);
+            }
+
             foreach (var c in a.Commands)
             {
                 if (locator.Find(c) is { } path) return new DetectedApp(a.Key, a.Name, a.ConfigFile, c, path);

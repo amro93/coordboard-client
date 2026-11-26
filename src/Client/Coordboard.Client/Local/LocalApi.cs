@@ -103,11 +103,13 @@ public static class LocalApi
 
         api.MapGet("/issues", (ActivityLog log) => Results.Json(log.Snapshot(e => LogKinds.IsIssue(e.Kind), 200).Reverse(), Json));
 
-        api.MapGet("/log", async (HttpContext ctx, ActivityLog log) =>
+        api.MapGet("/log", async (HttpContext ctx, ActivityLog log, IHostApplicationLifetime lifetime) =>
         {
             ctx.Response.Headers.ContentType = "text/event-stream";
             ctx.Response.Headers.CacheControl = "no-cache";
-            var ct = ctx.RequestAborted;
+            // Ends when the browser goes or the client stops (an open stream must not hold up the stop).
+            using var both = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, lifetime.ApplicationStopping);
+            var ct = both.Token;
             foreach (var e in log.Snapshot(max: 200))
             {
                 await WriteEvent(ctx, e, ct);

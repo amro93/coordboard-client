@@ -32,6 +32,8 @@ public sealed class ClientOverrides
 
     public Setup.IAppLocator? AppLocator { get; init; }
 
+    public AgentStateStore? StateStore { get; init; }
+
     public bool RunWorker { get; init; } = true;
 
     public Action<IWebHostBuilder>? ConfigureWebHost { get; init; }
@@ -93,7 +95,11 @@ public static class ClientApp
         s.AddSingleton<LocalTokenRegistry>();
         s.AddSingleton<LoopDetector>();
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
+        // The local database (coordboard.db next to client.json): agents' sessions, runs and queue survive restarts.
+        s.AddSingleton(o.StateStore ?? AgentStateStore.For(config));
         s.AddSingleton<AgentHost>();
+        // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
+        s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
         s.AddSingleton<PushListener>();

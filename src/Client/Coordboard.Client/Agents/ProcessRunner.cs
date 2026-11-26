@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
 
 namespace Coordboard.Client.Agents;
@@ -62,6 +63,7 @@ public sealed class SystemProcessRunner : IProcessRunner
                 _exit.TrySetResult(_process.ExitCode);
             };
             _process.Start();
+            ChildProcessJob.Add(_process);
             _process.BeginOutputReadLine();
             _process.BeginErrorReadLine();
             if (stdin is not null)
@@ -103,19 +105,199 @@ public sealed class SystemProcessRunner : IProcessRunner
     }
 }
 
-/// <summary>Finds a bare command on PATH (on Windows also trying PATHEXT, so npm's <c>claude.cmd</c> is found).</summary>
+/// <summary>
+/// Windows: every agent process the client starts is put in one job object that kills its processes when the client
+/// ends, even when the client is killed or its window is closed, so no agent keeps running unseen next to a new client
+/// (SOP 25). Other systems: the processes are stopped on a clean stop.
+/// </summary>
+internal static class ChildProcessJob
+{
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JobObjectLimitKillOnJobClose = 0x2000;
+    private static readonly Lazy<IntPtr> Job = new(Create);
+
+    public static void Add(Process process)
+    {
+        if (!OperatingSystem.IsWindows() || Job.Value == IntPtr.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            AssignProcessToJobObject(Job.Value, process.Handle);
+        }
+        catch (InvalidOperationException)
+        {
+            // already exited
+        }
+    }
+
+    private static IntPtr Create()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return IntPtr.Zero;
+        }
+
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero)
+        {
+            return IntPtr.Zero;
+        }
+
+        var info = new JobObjectExtendedLimit { Basic = new JobObjectBasicLimit { LimitFlags = JobObjectLimitKillOnJobClose } };
+        var size = Marshal.SizeOf<JobObjectExtendedLimit>();
+        var ptr = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(info, ptr, false);
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, ptr, (uint)size);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
+
+        return job; // held open for the client's lifetime; the OS closes it (and kills the agents) when the client ends
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr attributes, string? name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, uint length);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectBasicLimit
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectExtendedLimit
+    {
+        public JobObjectBasicLimit Basic;
+        public IoCounters Io;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+}
+
+/// <summary>
+/// Finds an agent app's command: an absolute path, else PATH (on Windows also trying PATHEXT, so npm's
+/// <c>claude.cmd</c> is found), else where the app really lives (the Claude desktop app's bundled Claude Code, newest
+/// version). Looked up again at every run, so app and desktop updates need no client restart.
+/// </summary>
 public static class CommandResolver
 {
     public static string Resolve(string command) => TryFind(command) ?? command;
 
-    /// <summary>The full path of a command on PATH, or null when it is not installed.</summary>
+    /// <summary>The full path of the command, or null when it is not installed.</summary>
     public static string? TryFind(string command)
     {
         if (Path.IsPathRooted(command) || command.Contains(Path.DirectorySeparatorChar) || command.Contains(Path.AltDirectorySeparatorChar))
         {
-            return File.Exists(command) ? command : null;
+            if (File.Exists(command))
+            {
+                return command;
+            }
+
+            // A pinned bundled path goes stale when the desktop app updates: take the newest bundled copy instead.
+            return IsBundledClaude(command) ? BundledClaude() : null;
         }
 
+        return OnPath(command) ?? (IsClaude(command) ? BundledClaude() : null);
+    }
+
+    /// <summary>
+    /// The Claude desktop app's own Claude Code CLI (newest version): on Windows
+    /// <c>%LOCALAPPDATA%\Claude-Data\*\claude-code\&lt;version&gt;\*\claude.exe</c>.
+    /// </summary>
+    public static string? BundledClaude(string? root = null)
+    {
+        var roots = root is not null
+            ? [root]
+            : new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Claude-Data"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Application Support", "Claude-Data"),
+            };
+        var exe = OperatingSystem.IsWindows() ? "claude.exe" : "claude";
+        var found = new List<(Version Version, string Path)>();
+        foreach (var r in roots.Where(Directory.Exists))
+        {
+            try
+            {
+                foreach (var account in Directory.EnumerateDirectories(r))
+                {
+                    var cc = Path.Combine(account, "claude-code");
+                    if (!Directory.Exists(cc))
+                    {
+                        continue;
+                    }
+
+                    foreach (var versionDir in Directory.EnumerateDirectories(cc))
+                    {
+                        if (!Version.TryParse(Path.GetFileName(versionDir), out var v))
+                        {
+                            continue;
+                        }
+
+                        foreach (var build in Directory.EnumerateDirectories(versionDir))
+                        {
+                            var candidate = Path.Combine(build, exe);
+                            if (File.Exists(candidate))
+                            {
+                                found.Add((v, candidate));
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // unreadable folder: skip
+            }
+        }
+
+        return found.OrderBy(f => f.Version).Select(f => f.Path).LastOrDefault();
+    }
+
+    private static bool IsClaude(string command) =>
+        Path.GetFileNameWithoutExtension(command).Equals("claude", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsBundledClaude(string path) =>
+        IsClaude(path) && path.Replace('\\', '/').Contains("/claude-code/", StringComparison.OrdinalIgnoreCase);
+
+    private static string? OnPath(string command)
+    {
         var exts = OperatingSystem.IsWindows() && !Path.HasExtension(command)
             ? (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").Split(';', StringSplitOptions.RemoveEmptyEntries)
             : [""];

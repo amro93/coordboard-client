@@ -59,7 +59,22 @@ else if (command != "serve")
     return 2;
 }
 
+// One client per port: a second start prints the running client's page link (the page secret is stable) and exits.
+if (!LocalPortIsFree(store.Current.Port))
+{
+    var running = await LocalAdmin.LoadOrCreateAsync(CredentialStoreFactory.CreateForCurrentOs());
+    Console.WriteLine($"coordboard-client is already running on http://127.0.0.1:{store.Current.Port}.");
+    Console.WriteLine($"Open the local UI: {running.SignInLink(store.Current.Port)}");
+    if (command is "connect" or "enroll")
+    {
+        Console.WriteLine("The new server and project are saved in client.json; the running client picks them up.");
+    }
+
+    return 0;
+}
+
 var app = ClientApp.Build([], new ClientOverrides { Config = store });
+store.Watch();
 var admin = app.Services.GetRequiredService<LocalAdmin>();
 var credentials = app.Services.GetRequiredService<ICredentialStore>();
 var port = store.Current.Port;
@@ -91,6 +106,21 @@ finally
 }
 
 return 0;
+
+static bool LocalPortIsFree(int port)
+{
+    try
+    {
+        var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, port);
+        l.Start();
+        l.Stop();
+        return true;
+    }
+    catch (System.Net.Sockets.SocketException)
+    {
+        return false;
+    }
+}
 
 static string? Option(string[] a, string name)
 {

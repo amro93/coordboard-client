@@ -151,6 +151,15 @@ public sealed class AgentState(string handle)
 
     public string? LastProgressNote { get; set; }
 
+    /// <summary>The last run was cut off by a client stop or restart: the next wake resumes it in the same session.</summary>
+    public bool ResumeInterrupted { get; set; }
+
+    public string? InterruptedCard { get; set; }
+
+    public List<long> InterruptedMessages { get; set; } = [];
+
+    public Task<RunRecord>? RunTask { get; set; }
+
     // guards
     public string? LastRunFingerprint { get; set; }
 

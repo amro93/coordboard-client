@@ -34,7 +34,7 @@ public sealed class AgentSetupService(
 {
     public const string Role = "universal_agent";
 
-    public IReadOnlyList<DetectedApp> Apps() => AgentApps.Detect(locator);
+    public IReadOnlyList<DetectedApp> Apps() => AgentApps.Detect(locator, config.Current);
 
     /// <summary>Where a new repository goes by default: ~/source/&lt;project&gt;.</summary>
     public string DefaultFolder() =>

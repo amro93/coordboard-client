@@ -40,6 +40,17 @@ public sealed class ClientWorker(
         }
     }
 
+    /// <summary>
+    /// Ctrl-C, closing or a service stop: running agent runs are stopped and recorded as interrupted (resumed in the same
+    /// session after the start, SOP 25), the state is saved, then the loop ends.
+    /// </summary>
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        log.Write(LogKinds.Info, null, "client stopping: saving the agents' state");
+        await host.ShutdownAsync(TimeSpan.FromSeconds(10));
+        await base.StopAsync(cancellationToken);
+    }
+
     public override void Dispose()
     {
         _kick.Dispose();

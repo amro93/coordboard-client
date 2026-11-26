@@ -3,10 +3,13 @@ using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Agents;
 
+/// <summary>A run cut off by a client stop or restart: the card and the messages it was handling.</summary>
+public sealed record InterruptedRun(string? Card, IReadOnlyList<long> Messages);
+
 /// <summary>Builds the run prompt: role brief (fresh session) + hand-over note + claimed batch + current card.</summary>
 public static class PromptBuilder
 {
-    public static string Build(string handle, string project, string? roleBrief, string? handover, ClaimResponse claim)
+    public static string Build(string handle, string project, string? roleBrief, string? handover, ClaimResponse claim, InterruptedRun? interrupted = null)
     {
         var sb = new StringBuilder();
         sb.Append("You are ").Append(handle).Append(" on the coordboard project ").Append(project).AppendLine(".");
@@ -41,8 +44,30 @@ public static class PromptBuilder
             }
         }
 
+        if (interrupted is not null)
+        {
+            sb.AppendLine().AppendLine("## Your last run was interrupted");
+            sb.Append("The coord client stopped (a restart or an update) while you were working");
+            if (!string.IsNullOrWhiteSpace(interrupted.Card))
+            {
+                sb.Append(" on ").Append(interrupted.Card);
+            }
+
+            sb.AppendLine(". Continue where you left off: check what you already did (git status, the card) before redoing anything.");
+            if (interrupted.Messages.Count > 0)
+            {
+                sb.Append("You had read these messages and not settled them yet: ")
+                    .Append(string.Join(", ", interrupted.Messages.Select(n => "#" + n)))
+                    .AppendLine(". Settle each one (board_done, board_blocked or board_wait), see board_inbox.");
+            }
+        }
+
         sb.AppendLine().Append("## New messages (").Append(claim.Messages.Count).AppendLine(")");
-        if (claim.Messages.Count == 0)
+        if (claim.Messages.Count == 0 && interrupted is not null)
+        {
+            sb.AppendLine("None.");
+        }
+        else if (claim.Messages.Count == 0)
         {
             sb.AppendLine("None: a person woke you by hand. Continue your work: your current card, else setup_current / task_claim for the next one.");
         }
