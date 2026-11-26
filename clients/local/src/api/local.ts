@@ -93,6 +93,30 @@ export type Settings = {
 
 export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake";
 
+/** Setup wizard step 3 (SOP 30): an agent app the client knows, found on PATH or not. */
+export type DetectedApp = { key: string; name: string; configFile: string; command: string | null; path: string | null; found: boolean };
+
+export type SetupInfo = {
+  server: string | null;
+  project: string | null;
+  deviceStatus: string;
+  defaultFolder: string;
+  apps: DetectedApp[];
+  agents: { handle: string; app: string | null; workDir: string | null }[];
+};
+
+export type ConnectionTest = { ok: boolean; detail: string };
+
+export type AgentSetupResult = {
+  handle: string;
+  app: string;
+  folder: string;
+  created: boolean;
+  gitInit: boolean;
+  configFile: string;
+  test: ConnectionTest;
+};
+
 export class ApiRequestError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -135,4 +159,9 @@ export const signIn = () => apiFetch<{ authorizeUrl: string }>(`${BASE}/signin`,
 export const signOut = () => apiFetch<void>(`${BASE}/signout`, { method: "POST" });
 export const getSettings = () => apiFetch<Settings>(`${BASE}/settings`);
 export const saveSettings = (s: Settings) => apiFetch<void>(`${BASE}/settings`, { method: "PUT", body: JSON.stringify(s) });
+export const getSetup = () => apiFetch<SetupInfo>(`${BASE}/setup`);
+export const setupAgent = (req: { app: string; folder: string; handle?: string }) =>
+  apiFetch<AgentSetupResult>(`${BASE}/setup/agent`, { method: "POST", body: JSON.stringify(req) });
+export const testAgent = (handle: string) =>
+  apiFetch<ConnectionTest>(`${BASE}/setup/test`, { method: "POST", body: JSON.stringify({ handle }) });
 export const LOG_STREAM = `${BASE}/log`;

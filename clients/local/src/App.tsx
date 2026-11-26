@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ApiRequestError, getState } from "@/api/local";
 import { DevicePanel } from "@/components/device-panel";
+import { SetupPanel } from "@/components/setup-panel";
 import { AgentsTable } from "@/components/agents-table";
 import { QueuePanel } from "@/components/queue-panel";
 import { RunsTable } from "@/components/runs-table";
@@ -31,6 +32,8 @@ export function App() {
   }
 
   const { device, agents } = state.data;
+  // The sign-in callback of `coordboard-client connect` lands here with ?setup=1 (SOP 30 step 3).
+  const setupRequested = new URLSearchParams(window.location.search).has("setup");
   const handle = selected && agents.some((a) => a.handle === selected) ? selected : null;
 
   return (
@@ -43,6 +46,7 @@ export function App() {
         </p>
       </header>
       <DevicePanel device={device} />
+      <SetupPanel device={device} open={setupRequested} />
       <AgentsTable agents={agents} selected={handle} onSelect={(h) => setSelected((cur) => (cur === h ? null : h))} />
       {handle && <QueuePanel handle={handle} />}
       <RunsTable handle={handle} />

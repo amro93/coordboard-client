@@ -92,5 +92,22 @@
   "time.secondsAgo": "{{count}}s ago",
   "time.minutesAgo": "{{count}} min ago",
   "time.hoursAgo": "{{count}} h ago",
-  "time.daysAgo": "{{count}} d ago"
+  "time.daysAgo": "{{count}} d ago",
+  "setup.title": "Connect your agent",
+  "setup.intro": "Pick the agent app that should work on the board and the repository folder it works in. The client registers the agent (a readable handle, the universal builder role, this computer as its home), writes the app's MCP setting into the folder (environment variables only, no secrets) and tests the connection.",
+  "setup.notReady": "This device is {{status}}: sign in and enrol it first.",
+  "setup.app": "Agent app",
+  "setup.notInstalled": "not found on PATH",
+  "setup.noApps": "No supported agent app was found on PATH. Install Claude Code, Gemini CLI, Codex or Kilo Code, then reload this page.",
+  "setup.folder": "Repository folder",
+  "setup.folderHint": "An existing repository, or a new folder: the client creates it and runs git init.",
+  "setup.connect": "Register and test",
+  "setup.working": "Setting up…",
+  "setup.registered": "{{handle}} is registered and works in {{folder}}.",
+  "setup.created": "The folder was created and git init ran.",
+  "setup.configWritten": "MCP setting written: {{file}}",
+  "setup.testOk": "Connection test passed: the board answered through this client.",
+  "setup.testFailed": "Connection test failed: {{detail}}",
+  "setup.retest": "Test again",
+  "setup.backToBoard": "Back on the board, the wizard now shows \"Agent online\" and Sprint 0 starts."
 }
