@@ -70,7 +70,42 @@ public static class McpConfigWriter
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
         var text = app.Key == "codex" ? CodexToml(File.Exists(path) ? File.ReadAllText(path) : "", localMcpUrl) : Json(app.Key, File.Exists(path) ? File.ReadAllText(path) : null);
         File.WriteAllText(path, text, new UTF8Encoding(false));
+        if (app.Key == "claude-code")
+        {
+            // Claude Code asks before it uses a project's .mcp.json server; headless runs cannot answer, so approve it locally.
+            var local = System.IO.Path.Combine(folder, ".claude", "settings.local.json");
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(local)!);
+            File.WriteAllText(local, ClaudeLocalSettings(File.Exists(local) ? File.ReadAllText(local) : null), new UTF8Encoding(false));
+        }
+
         return app.ConfigFile;
+    }
+
+    /// <summary>.claude/settings.local.json with the coordboard server in enabledMcpjsonServers (other settings kept).</summary>
+    public static string ClaudeLocalSettings(string? existing)
+    {
+        JsonObject root;
+        try
+        {
+            root = string.IsNullOrWhiteSpace(existing) ? [] : JsonNode.Parse(existing) as JsonObject ?? [];
+        }
+        catch (JsonException)
+        {
+            throw new InvalidOperationException("The existing .claude/settings.local.json is not valid JSON: fix or remove it, then run the setup again.");
+        }
+
+        if (root["enabledMcpjsonServers"] is not JsonArray enabled)
+        {
+            enabled = [];
+            root["enabledMcpjsonServers"] = enabled;
+        }
+
+        if (!enabled.Any(n => n?.GetValueKind() == JsonValueKind.String && n.GetValue<string>() == ServerName))
+        {
+            enabled.Add(ServerName);
+        }
+
+        return root.ToJsonString(Pretty) + "\n";
     }
 
     /// <summary>The JSON settings (Claude Code, Gemini CLI, Kilo Code) with the coordboard server merged in.</summary>
