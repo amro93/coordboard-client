@@ -378,11 +378,21 @@ public sealed class AgentHost : IDisposable
                 }
             }
 
+            var tail = new Queue<string>();
             var reader = Task.Run(async () =>
             {
                 await foreach (var line in process.Output.ReadAllAsync())
                 {
                     adapter.ParseLine(line, usage, _clock.GetUtcNow());
+                    if (!string.IsNullOrWhiteSpace(line))
+                    {
+                        // Keep the last lines so a failed run says why (not just "exit code 1").
+                        lock (tail)
+                        {
+                            tail.Enqueue(line.Length > 300 ? line[..300] : line);
+                            if (tail.Count > 5) tail.Dequeue();
+                        }
+                    }
                 }
             });
 
@@ -403,6 +413,14 @@ public sealed class AgentHost : IDisposable
             catch (Exception e)
             {
                 _log.Write(LogKinds.Error, a.Handle, $"output reader: {e.Message}");
+            }
+
+            if (run.ExitCode != 0)
+            {
+                lock (tail)
+                {
+                    if (tail.Count > 0) run.Error ??= $"exit code {run.ExitCode}: {string.Join(" | ", tail)}";
+                }
             }
         }
         catch (Exception e)
