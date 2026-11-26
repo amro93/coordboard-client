@@ -61,10 +61,11 @@ public sealed class ConfigStore : IDisposable
     /// <summary>Reads the file again; a changed, valid file becomes the live copy and raises <see cref="Changed"/>.</summary>
     public bool Reload()
     {
+        var text = ReadText(_path); // outside the lock: readers of Current never wait on the file
         ClientConfig? next;
         lock (_gate)
         {
-            next = SyncFromDisk();
+            next = SyncFromDisk(text);
         }
 
         if (next is null)
@@ -107,10 +108,11 @@ public sealed class ConfigStore : IDisposable
 
     public ClientConfig Update(Action<ClientConfig> change)
     {
+        var text = ReadText(_path);
         ClientConfig next;
         lock (_gate)
         {
-            SyncFromDisk(); // a hand edit not seen yet is kept, not overwritten
+            SyncFromDisk(text); // a hand edit not seen yet is kept, not overwritten
             next = _current.Clone();
             change(next);
             _current = next;
@@ -122,15 +124,9 @@ public sealed class ConfigStore : IDisposable
     }
 
     /// <summary>Under the gate: takes the file when it changed since the last load or save. Null when unchanged or invalid.</summary>
-    private ClientConfig? SyncFromDisk()
+    private ClientConfig? SyncFromDisk(string? text)
     {
-        if (_path is null)
-        {
-            return null;
-        }
-
-        var text = ReadText(_path);
-        if (text is null || text == _lastText)
+        if (_path is null || text is null || text == _lastText)
         {
             return null;
         }

@@ -96,7 +96,7 @@ public static class ClientApp
         s.AddSingleton<LoopDetector>();
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
         // The local database (coordboard.db next to client.json): agents' sessions, runs and queue survive restarts.
-        s.AddSingleton(o.StateStore ?? AgentStateStore.For(config));
+        s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
         s.AddSingleton<AgentHost>();
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));

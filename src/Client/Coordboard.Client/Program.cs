@@ -62,6 +62,12 @@ else if (command != "serve")
 // One client per port: a second start prints the running client's page link (the page secret is stable) and exits.
 if (!LocalPortIsFree(store.Current.Port))
 {
+    if (!await IsCoordboardClientAsync(store.Current.Port))
+    {
+        Console.Error.WriteLine($"Port {store.Current.Port} on 127.0.0.1 is used by another program. Stop it, or set \"port\" in {configPath}.");
+        return 2;
+    }
+
     var running = await LocalAdmin.LoadOrCreateAsync(CredentialStoreFactory.CreateForCurrentOs());
     Console.WriteLine($"coordboard-client is already running on http://127.0.0.1:{store.Current.Port}.");
     Console.WriteLine($"Open the local UI: {running.SignInLink(store.Current.Port)}");
@@ -106,6 +112,22 @@ finally
 }
 
 return 0;
+
+// The running client answers its local API without a cookie with a 401 that names its sign-in link.
+static async Task<bool> IsCoordboardClientAsync(int port)
+{
+    try
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+        using var r = await http.GetAsync(new Uri($"http://127.0.0.1:{port}/api/local/state"));
+        return r.StatusCode == System.Net.HttpStatusCode.Unauthorized
+               && (await r.Content.ReadAsStringAsync()).Contains("sign-in link the client printed", StringComparison.Ordinal);
+    }
+    catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
+    {
+        return false;
+    }
+}
 
 static bool LocalPortIsFree(int port)
 {

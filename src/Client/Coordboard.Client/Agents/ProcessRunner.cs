@@ -125,7 +125,10 @@ internal static class ChildProcessJob
 
         try
         {
-            AssignProcessToJobObject(Job.Value, process.Handle);
+            if (!AssignProcessToJobObject(Job.Value, process.Handle))
+            {
+                Console.Error.WriteLine($"coordboard-client: agent process {process.Id} could not join the client's job (error {Marshal.GetLastWin32Error()}); it is still stopped on a clean stop.");
+            }
         }
         catch (InvalidOperationException)
         {
@@ -152,7 +155,10 @@ internal static class ChildProcessJob
         try
         {
             Marshal.StructureToPtr(info, ptr, false);
-            SetInformationJobObject(job, JobObjectExtendedLimitInformation, ptr, (uint)size);
+            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ptr, (uint)size))
+            {
+                Console.Error.WriteLine($"coordboard-client: the agent job could not be set to end with the client (error {Marshal.GetLastWin32Error()}).");
+            }
         }
         finally
         {

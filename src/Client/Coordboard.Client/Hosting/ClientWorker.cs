@@ -47,7 +47,7 @@ public sealed class ClientWorker(
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         log.Write(LogKinds.Info, null, "client stopping: saving the agents' state");
-        await host.ShutdownAsync(TimeSpan.FromSeconds(10));
+        await host.ShutdownAsync(TimeSpan.FromSeconds(10), cancellationToken);
         await base.StopAsync(cancellationToken);
     }
 

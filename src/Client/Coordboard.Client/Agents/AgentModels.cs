@@ -34,6 +34,9 @@ public sealed class RunRecord
 
     public bool HandStarted { get; init; }
 
+    /// <summary>The board accepted this run's report (a restart re-sends only unreported runs).</summary>
+    public bool Reported { get; set; }
+
     public string? Card { get; init; }
 
     public IReadOnlyList<long> MessageNumbers { get; init; } = [];

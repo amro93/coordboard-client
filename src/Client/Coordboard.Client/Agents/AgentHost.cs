@@ -35,7 +35,14 @@ public sealed class AgentHost : IDisposable
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, (RunRecord Run, string Token, IDisposable LoopReg)> _attached = new();
     private readonly AgentStateStore _store;
-    private readonly ConcurrentDictionary<string, SavedAgent> _saved;
+    private readonly Lock _saveGate = new();
+    private ConcurrentDictionary<string, SavedAgent> _saved;
+
+    /// <summary>Agents no longer homed here: kept (not dropped) until they come back or the project changes.</summary>
+    private readonly ConcurrentDictionary<string, AgentState> _detached = new(StringComparer.Ordinal);
+
+    /// <summary>The project the agents and the saved state belong to.</summary>
+    private string? _project;
     private volatile bool _stopping;
 
     public AgentHost(
@@ -62,7 +69,8 @@ public sealed class AgentHost : IDisposable
         _clock = clock;
         _log = log;
         _store = store ?? AgentStateStore.InMemory();
-        _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load().Agents, StringComparer.Ordinal);
+        _project = config.Current.Project;
+        _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
     }
 
     public string McpUrl => $"http://127.0.0.1:{_config.Current.Port}/mcp?project={Uri.EscapeDataString(_config.Current.Project ?? "")}";
@@ -78,17 +86,23 @@ public sealed class AgentHost : IDisposable
     /// <summary>Upserts the agents homed on this device. Returns the handles that are new.</summary>
     public IReadOnlyList<string> SyncAgents(IReadOnlyList<AgentInfo> agents)
     {
+        SwitchProjectIfChanged();
         var added = new List<string>();
-        var interrupted = new List<RunRecord>();
+        var unreported = new List<RunRecord>();
         foreach (var info in agents)
         {
             var a = _agents.GetOrAdd(info.Handle, h =>
             {
                 added.Add(h);
-                var state = new AgentState(h);
-                if (_saved.TryRemove(h, out var saved) && Restore(state, saved) is { } cut)
+                if (_detached.TryRemove(h, out var back))
                 {
-                    interrupted.Add(cut);
+                    return back; // homed here again in the same run of the client: its session is kept
+                }
+
+                var state = new AgentState(h);
+                if (_saved.TryRemove(h, out var saved))
+                {
+                    unreported.AddRange(Restore(state, saved));
                 }
 
                 return state;
@@ -113,6 +127,8 @@ public sealed class AgentHost : IDisposable
         {
             if (_agents.TryRemove(gone, out var removed))
             {
+                // Kept, not dropped: its run's end and its session are still saved, and it comes back with them.
+                _detached[gone] = removed;
                 Stop(removed, RunResults.Killed, "agent no longer homed on this device");
                 _localTokens.RevokeAgent(gone);
                 _agentTokens.Revoke(gone);
@@ -120,14 +136,58 @@ public sealed class AgentHost : IDisposable
             }
         }
 
-        foreach (var run in interrupted)
+        foreach (var run in unreported)
         {
-            _log.Write(LogKinds.Run, run.Handle, "the last run was cut off by a client stop: it is resumed in the same session");
-            _ = TryReportAsync(run.Handle, ToReport(run), CancellationToken.None);
+            if (run.Error == InterruptedReason)
+            {
+                _log.Write(LogKinds.Run, run.Handle, "the last run was cut off by a client stop: it is resumed in the same session");
+            }
+
+            _ = ReportAsync(run);
         }
 
         Save();
         return added;
+    }
+
+    /// <summary>
+    /// The client was pointed at another project: the agents are saved under the old project, then the new project's
+    /// saved state is loaded. Handles repeat across projects, so one project's session never reaches another.
+    /// </summary>
+    private void SwitchProjectIfChanged()
+    {
+        var now = _config.Current.Project;
+        if (string.Equals(now, _project, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        lock (_saveGate)
+        {
+            if (string.Equals(now, _project, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            foreach (var a in _agents.Values.Concat(_detached.Values))
+            {
+                Stop(a, RunResults.Killed, "the client was pointed at another project");
+                a.WakeTimer?.Dispose();
+            }
+
+            SaveCore();
+            _localTokens.RevokeAll();
+            foreach (var h in _agents.Keys.Concat(_detached.Keys))
+            {
+                _agentTokens.Revoke(h);
+            }
+
+            _agents.Clear();
+            _detached.Clear();
+            _log.Write(LogKinds.Info, null, $"project changed {_project ?? "(none)"} → {now ?? "(none)"}: agents saved, the new project's state loaded");
+            _project = now;
+            _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
+        }
     }
 
     // ───────────────────────── wake ─────────────────────────
@@ -345,6 +405,16 @@ public sealed class AgentHost : IDisposable
         RunRecord run;
         lock (a.Gate)
         {
+            if (_stopping)
+            {
+                // Ctrl-C came while this wake was claiming: no run starts; the claimed messages stay read and are
+                // put in the first prompt after the start (an interrupted run resumes them).
+                a.ResumeInterrupted = true;
+                a.InterruptedCard = claim.CurrentCard?.Key ?? a.InterruptedCard;
+                a.InterruptedMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
+                return new WakeResult(WakeOutcome.Unknown);
+            }
+
             if (fresh)
             {
                 a.SessionId = sessionId;
@@ -503,33 +573,33 @@ public sealed class AgentHost : IDisposable
         var end = _clock.GetUtcNow();
         string? stopResult;
         string? stopReason;
+        TimeSpan duration;
+        bool fastFailure;
+        DateTimeOffset? backoffUntil = null;
+        bool pending;
+        // One locked step: a save in between sees either the running run or the ended run with its resume flags.
         lock (a.Gate)
         {
             stopResult = a.StopResult;
             stopReason = a.StopReason;
-        }
+            run.EndedAt = end;
+            run.ContextTokens = usage.ContextTokens;
+            run.TokensIn = usage.TokensIn;
+            run.TokensOut = usage.TokensOut;
+            run.LoopDetected = stopResult == RunResults.Loop;
+            run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
+            if (stopReason is not null)
+            {
+                run.Error = stopReason;
+            }
+            else if (run.Result == RunResults.Error && run.Error is null)
+            {
+                run.Error = usage.LimitHit ? "usage limit reached" : $"exit code {run.ExitCode}";
+            }
 
-        run.EndedAt = end;
-        run.ContextTokens = usage.ContextTokens;
-        run.TokensIn = usage.TokensIn;
-        run.TokensOut = usage.TokensOut;
-        run.LoopDetected = stopResult == RunResults.Loop;
-        run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
-        if (stopReason is not null)
-        {
-            run.Error = stopReason;
-        }
-        else if (run.Result == RunResults.Error && run.Error is null)
-        {
-            run.Error = usage.LimitHit ? "usage limit reached" : $"exit code {run.ExitCode}";
-        }
+            duration = end - run.StartedAt;
+            fastFailure = run.Result is RunResults.Error or RunResults.Loop && duration < FastFailure && !usage.LimitHit;
 
-        var duration = end - run.StartedAt;
-        var fastFailure = run.Result is RunResults.Error or RunResults.Loop && duration < FastFailure && !usage.LimitHit;
-        DateTimeOffset? backoffUntil = null;
-        bool pending;
-        lock (a.Gate)
-        {
             if (usage.ContextTokens is not null)
             {
                 a.LastContextTokens = usage.ContextTokens;
@@ -588,7 +658,8 @@ public sealed class AgentHost : IDisposable
             _log.Write(LogKinds.Backoff, a.Handle, $"fast failure: next try not before {backoffUntil:HH:mm:ss} UTC (level {a.BackoffLevel})");
         }
 
-        await TryReportAsync(a.Handle, ToReport(run), CancellationToken.None);
+        Save(); // the run's end is on disk before it is reported
+        await ReportAsync(run);
         if (usage.LimitHit)
         {
             _log.Write(LogKinds.Limit, a.Handle, $"usage limit until {usage.LimitUntil:u} ({usage.LimitWindow})");
@@ -603,7 +674,6 @@ public sealed class AgentHost : IDisposable
             }
         }
 
-        Save();
         if (pending && !_stopping)
         {
             _ = WakeAsync(a.Handle, "push during run");
@@ -768,7 +838,7 @@ public sealed class AgentHost : IDisposable
         }
 
         Save();
-        await TryReportAsync(run.Handle, ToReport(run), CancellationToken.None);
+        await ReportAsync(run);
         return true;
     }
 
@@ -830,44 +900,71 @@ public sealed class AgentHost : IDisposable
     /// The client is stopping: no new wakes, running runs are stopped and recorded as interrupted (resumed in the same
     /// session after the start), the board gets their reports, and the state is saved.
     /// </summary>
-    public async Task ShutdownAsync(TimeSpan wait)
+    public async Task ShutdownAsync(TimeSpan wait, CancellationToken ct = default)
     {
         _stopping = true;
-        var runs = new List<Task<RunRecord>>();
         foreach (var a in _agents.Values)
         {
             a.WakeTimer?.Dispose();
-            Task<RunRecord>? task;
+            bool running;
             lock (a.Gate)
             {
-                task = a.RunTask;
+                running = a.Running;
             }
 
-            if (task is not null)
+            if (running)
             {
-                runs.Add(task);
+                // Stop marks the run; a process still starting is killed as soon as it starts (RunAsync checks).
                 Stop(a, RunResults.Killed, InterruptedReason);
             }
         }
 
-        try
+        // Wait for runs to end and for wakes that were claiming to give up.
+        var until = DateTime.UtcNow + wait;
+        while (_agents.Values.Any(Busy) && DateTime.UtcNow < until && !ct.IsCancellationRequested)
         {
-            await Task.WhenAll(runs).WaitAsync(wait);
+            foreach (var a in _agents.Values.Where(Busy))
+            {
+                Stop(a, RunResults.Killed, InterruptedReason);
+            }
+
+            try
+            {
+                await Task.Delay(50, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
-        catch (TimeoutException)
+
+        if (_agents.Values.Any(Busy))
         {
             _log.Write(LogKinds.Error, null, "stop: a run did not end in time; it is resumed after the start");
         }
-        catch (Exception e)
-        {
-            _log.Write(LogKinds.Error, null, $"stop: {e.Message}");
-        }
 
         Save();
+
+        static bool Busy(AgentState a)
+        {
+            lock (a.Gate)
+            {
+                return a.Running || a.Waking;
+            }
+        }
     }
 
-    /// <summary>Writes every agent's state (and the saved state of agents not synced yet) to the state file.</summary>
+    /// <summary>Writes every agent's state (and the saved state of agents not synced yet) to the local database, in order.</summary>
     public void Save()
+    {
+        lock (_saveGate)
+        {
+            SaveCore();
+        }
+    }
+
+    /// <summary>Under <see cref="_saveGate"/>: snapshots and commits, so saves land in the order they were taken.</summary>
+    private void SaveCore()
     {
         var state = new SavedAgents();
         foreach (var (h, saved) in _saved)
@@ -875,42 +972,14 @@ public sealed class AgentHost : IDisposable
             state.Agents[h] = saved;
         }
 
-        foreach (var a in _agents.Values)
+        foreach (var a in _detached.Values.Concat(_agents.Values))
         {
-            lock (a.Gate)
-            {
-                state.Agents[a.Handle] = new SavedAgent
-                {
-                    SessionId = a.SessionId,
-                    SessionStartedAt = a.SessionStartedAt,
-                    SessionCard = a.SessionCard,
-                    LastContextTokens = a.LastContextTokens,
-                    ForceFresh = a.ForceFresh,
-                    LastStartFailed = a.LastStartFailed,
-                    LastProgressNote = a.LastProgressNote,
-                    LastRunFingerprint = a.LastRunFingerprint,
-                    SameUnreadRepeats = a.SameUnreadRepeats,
-                    StuckReported = a.StuckReported,
-                    StuckReason = a.StuckReason,
-                    BackoffLevel = a.BackoffLevel,
-                    BackoffUntil = a.BackoffUntil,
-                    LocalPaused = a.LocalPaused,
-                    LimitUntil = a.LimitUntil,
-                    LastWakeAt = a.LastWakeAt,
-                    RunId = a.RunId,
-                    ResumeInterrupted = a.ResumeInterrupted,
-                    InterruptedCard = a.InterruptedCard,
-                    InterruptedMessages = [.. a.InterruptedMessages],
-                    RunStarts = [.. a.RunStarts],
-                    Runs = [.. a.Runs.TakeLast(AgentStateStore.KeepRuns)],
-                    Queue = [.. a.Queue.TakeLast(AgentStateStore.KeepQueue)],
-                };
-            }
+            state.Agents[a.Handle] = Snapshot(a);
         }
 
         try
         {
-            _store.Save(state);
+            _store.Save(_project, state);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
         {
@@ -918,8 +987,66 @@ public sealed class AgentHost : IDisposable
         }
     }
 
-    /// <summary>Copies the saved state in. Returns the run that was going when the client stopped, now marked interrupted.</summary>
-    private RunRecord? Restore(AgentState a, SavedAgent s)
+    private static SavedAgent Snapshot(AgentState a)
+    {
+        lock (a.Gate)
+        {
+            return new SavedAgent
+            {
+                SessionId = a.SessionId,
+                SessionStartedAt = a.SessionStartedAt,
+                SessionCard = a.SessionCard,
+                LastContextTokens = a.LastContextTokens,
+                ForceFresh = a.ForceFresh,
+                LastStartFailed = a.LastStartFailed,
+                LastProgressNote = a.LastProgressNote,
+                LastRunFingerprint = a.LastRunFingerprint,
+                SameUnreadRepeats = a.SameUnreadRepeats,
+                StuckReported = a.StuckReported,
+                StuckReason = a.StuckReason,
+                BackoffLevel = a.BackoffLevel,
+                BackoffUntil = a.BackoffUntil,
+                LocalPaused = a.LocalPaused,
+                LimitUntil = a.LimitUntil,
+                LastWakeAt = a.LastWakeAt,
+                RunId = a.RunId,
+                ResumeInterrupted = a.ResumeInterrupted,
+                InterruptedCard = a.InterruptedCard,
+                InterruptedMessages = [.. a.InterruptedMessages],
+                RunStarts = [.. a.RunStarts],
+                Runs = [.. a.Runs.TakeLast(AgentStateStore.KeepRuns)],
+                Queue = [.. a.Queue.TakeLast(AgentStateStore.KeepQueue)],
+            };
+        }
+    }
+
+    /// <summary>Reports a run once: marked reported (and saved) only when the board accepted it.</summary>
+    private async Task ReportAsync(RunRecord run)
+    {
+        if (await TryReportAsync(run.Handle, ToReport(run), CancellationToken.None))
+        {
+            var a = Find(run.Handle) ?? _detached.GetValueOrDefault(run.Handle);
+            if (a is not null)
+            {
+                lock (a.Gate)
+                {
+                    run.Reported = true;
+                }
+            }
+            else
+            {
+                run.Reported = true;
+            }
+
+            Save();
+        }
+    }
+
+    /// <summary>
+    /// Copies the saved state in. The run that was going when the client stopped is marked interrupted (and resumed).
+    /// Returns the runs the board has not accepted yet: that one, and recent ones whose report did not get through.
+    /// </summary>
+    private List<RunRecord> Restore(AgentState a, SavedAgent s)
     {
         a.SessionId = s.SessionId;
         a.SessionStartedAt = s.SessionStartedAt;
@@ -944,23 +1071,29 @@ public sealed class AgentHost : IDisposable
         a.Runs.AddRange(s.Runs ?? []);
         a.Queue.AddRange(s.Queue ?? []);
 
+        var now = _clock.GetUtcNow();
         var cut = a.Runs.LastOrDefault(r => r.EndedAt is null && (s.RunId is null || r.RunId == s.RunId));
-        if (cut is null)
+        if (cut is not null)
         {
-            return null;
+            cut.EndedAt = now;
+            cut.Result = RunResults.Killed;
+            cut.Error = InterruptedReason;
+            if (!cut.HandStarted)
+            {
+                a.ResumeInterrupted = true;
+                a.InterruptedCard = cut.Card;
+                a.InterruptedMessages = [.. cut.MessageNumbers];
+            }
         }
 
-        cut.EndedAt = _clock.GetUtcNow();
-        cut.Result = RunResults.Killed;
-        cut.Error = InterruptedReason;
-        if (!cut.HandStarted)
+        foreach (var r in a.Runs.Where(r => r.EndedAt is null && r != cut))
         {
-            a.ResumeInterrupted = true;
-            a.InterruptedCard = cut.Card;
-            a.InterruptedMessages = [.. cut.MessageNumbers];
+            r.EndedAt = now; // an older run never closed: closed now, reported below
+            r.Result = RunResults.Killed;
+            r.Error ??= InterruptedReason;
         }
 
-        return cut;
+        return [.. a.Runs.Where(r => !r.Reported && r.EndedAt is { } e && now - e < TimeSpan.FromDays(1))];
     }
 
     public void Dispose()
@@ -1065,16 +1198,18 @@ public sealed class AgentHost : IDisposable
         }
     }
 
-    private async Task TryReportAsync(string handle, RunReport report, CancellationToken ct)
+    private async Task<bool> TryReportAsync(string handle, RunReport report, CancellationToken ct)
     {
         try
         {
             var token = await _deviceTokens.GetAsync(ct);
             await _api.ReportRunAsync(token, _config.Current.Project!, handle, report, ct);
+            return true;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.Write(LogKinds.Error, handle, $"run report failed: {e.Message}");
+            return false;
         }
     }
 

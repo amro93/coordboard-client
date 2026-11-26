@@ -57,32 +57,39 @@ public sealed class AgentStateStore : IDisposable
     public const int KeepQueue = 100;
     public const string FileName = "coordboard.db";
 
-    private readonly Func<(string Db, string Project)?> _target;
+    private readonly string? _path;
     private readonly Lock _gate = new();
     private SqliteConnection? _db;
-    private string? _dbPath;
+    private bool _disposed;
 
-    public AgentStateStore(Func<(string Db, string Project)?> target) => _target = target;
+    /// <param name="path">The database file; null keeps nothing (tests).</param>
+    public AgentStateStore(string? path) => _path = path;
 
-    public static AgentStateStore For(ConfigStore config) => new(() =>
-        config.Path is { } p && config.Current.Project is { Length: > 0 } project
-            ? (System.IO.Path.Combine(System.IO.Path.GetDirectoryName(p)!, FileName), project)
-            : null);
+    public static AgentStateStore For(ConfigStore config) =>
+        new(config.Path is { } p ? System.IO.Path.Combine(System.IO.Path.GetDirectoryName(p)!, FileName) : null);
 
-    public static AgentStateStore InMemory() => new(() => null);
+    public static AgentStateStore InMemory() => new(null);
 
-    public string? Path => _target()?.Db;
+    public string? Path => _path;
 
-    public SavedAgents Load()
+    /// <summary>The saved agents of one project (each project's agents are kept apart: handles repeat across projects).</summary>
+    public SavedAgents Load(string? project)
     {
         var state = new SavedAgents();
-        if (_target() is not { } t)
+        if (_path is null || string.IsNullOrEmpty(project))
         {
             return state;
         }
 
+        var t = (Db: _path, Project: project);
+
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return state;
+            }
+
             var db = Db(t.Db);
             using (var cmd = db.CreateCommand())
             {
@@ -108,15 +115,21 @@ public sealed class AgentStateStore : IDisposable
         return state;
     }
 
-    public void Save(SavedAgents state)
+    public void Save(string? project, SavedAgents state)
     {
-        if (_target() is not { } t)
+        if (_path is null || string.IsNullOrEmpty(project))
         {
             return;
         }
 
+        var t = (Db: _path, Project: project);
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return; // the client is gone; a late save must not reopen the file
+            }
+
             var db = Db(t.Db);
             using var tx = db.BeginTransaction();
             foreach (var (handle, a) in state.Agents)
@@ -157,6 +170,7 @@ public sealed class AgentStateStore : IDisposable
     {
         lock (_gate)
         {
+            _disposed = true;
             _db?.Dispose();
             _db = null;
         }
@@ -164,16 +178,14 @@ public sealed class AgentStateStore : IDisposable
 
     private SqliteConnection Db(string path)
     {
-        if (_db is not null && _dbPath == path)
+        if (_db is not null)
         {
             return _db;
         }
 
-        _db?.Dispose();
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
         _db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
         _db.Open();
-        _dbPath = path;
         Exec(_db, null, """
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
