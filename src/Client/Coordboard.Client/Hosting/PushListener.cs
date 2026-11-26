@@ -28,6 +28,14 @@ public sealed class PushListener(
     /// <summary>Raised when the server says the device is revoked (the worker then stops everything).</summary>
     public event Action? DeviceRevoked;
 
+    private void CatchUp(CancellationToken ct)
+    {
+        foreach (var a in host.Agents)
+        {
+            _ = host.WakeAsync(a.Handle, "push reconnected: catching up", ct);
+        }
+    }
+
     public static TimeSpan ReconnectDelay(int attempt) =>
         TimeSpan.FromSeconds(Math.Min(Math.Pow(2, Math.Max(0, attempt)), MaxReconnectDelay.TotalSeconds));
 
@@ -47,6 +55,12 @@ public sealed class PushListener(
                         State = "live";
                         ConnectedAt = clock.GetUtcNow();
                         log.Write(LogKinds.Push, null, "push connected");
+                        if (Reconnects > 0)
+                        {
+                            // Events sent while the stream was down (the board restarting, a network blip) were not
+                            // pushed: wake every agent once to catch up. A wake with nothing new does nothing.
+                            CatchUp(ct);
+                        }
                     }
 
                     attempt = 0;
