@@ -33,7 +33,7 @@ public static class AgentApps
         new("claude-code", "Claude Code", "claude", ["claude"], ".mcp.json"),
         new("gemini-cli", "Gemini CLI", "gemini", ["gemini"], ".gemini/settings.json"),
         new("codex", "Codex CLI", "codex", ["codex"], ".codex/config.toml"),
-        new("kilo-code", "Kilo Code", "kilo", ["kilocode", "kilo"], ".kilocode/mcp.json"),
+        new("kilo-code", "Kilo Code", "kilo", ["kilo", "kilocode"], "kilo.json"),
     ];
 
     public static AgentApp? Find(string key) =>
@@ -68,7 +68,13 @@ public static class McpConfigWriter
     {
         var path = System.IO.Path.Combine(folder, app.ConfigFile.Replace('/', System.IO.Path.DirectorySeparatorChar));
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-        var text = app.Key == "codex" ? CodexToml(File.Exists(path) ? File.ReadAllText(path) : "", localMcpUrl) : Json(app.Key, File.Exists(path) ? File.ReadAllText(path) : null);
+        var existing = File.Exists(path) ? File.ReadAllText(path) : null;
+        var text = app.Key switch
+        {
+            "codex" => CodexToml(existing ?? "", localMcpUrl),
+            "kilo-code" => KiloJson(existing),
+            _ => Json(app.Key, existing),
+        };
         File.WriteAllText(path, text, new UTF8Encoding(false));
         if (app.Key == "claude-code")
         {
@@ -138,15 +144,40 @@ public static class McpConfigWriter
                 ["httpUrl"] = "${COORDBOARD_MCP_URL}",
                 ["headers"] = new JsonObject { ["Authorization"] = "Bearer ${COORDBOARD_AGENT_TOKEN}" },
             },
-            // Kilo Code (VS Code style) expands ${env:VAR}.
-            "kilo-code" => new JsonObject
-            {
-                ["type"] = "streamable-http",
-                ["url"] = "${env:COORDBOARD_MCP_URL}",
-                ["headers"] = new JsonObject { ["Authorization"] = "Bearer ${env:COORDBOARD_AGENT_TOKEN}" },
-            },
             _ => throw new InvalidOperationException($"No MCP settings format for {appKey}."),
         };
+        return root.ToJsonString(Pretty) + "\n";
+    }
+
+    /// <summary>
+    /// kilo.json for the Kilo CLI (`kilo run`): a remote MCP server under "mcp", values from the environment via
+    /// {env:VAR}, and a permission entry that allows the coordboard tools (headless runs cannot answer prompts).
+    /// Other settings in the file are kept.
+    /// </summary>
+    public static string KiloJson(string? existing)
+    {
+        JsonObject root;
+        try
+        {
+            root = string.IsNullOrWhiteSpace(existing) ? [] : JsonNode.Parse(existing) as JsonObject ?? [];
+        }
+        catch (JsonException)
+        {
+            throw new InvalidOperationException("The existing kilo.json is not valid JSON: fix or remove it, then run the setup again.");
+        }
+
+        var mcp = root["mcp"] as JsonObject ?? [];
+        root["mcp"] = mcp;
+        mcp[ServerName] = new JsonObject
+        {
+            ["type"] = "remote",
+            ["url"] = "{env:COORDBOARD_MCP_URL}",
+            ["headers"] = new JsonObject { ["Authorization"] = "Bearer {env:COORDBOARD_AGENT_TOKEN}" },
+            ["enabled"] = true,
+        };
+        var permission = root["permission"] as JsonObject ?? [];
+        root["permission"] = permission;
+        permission[ServerName + "_*"] = "allow";
         return root.ToJsonString(Pretty) + "\n";
     }
 

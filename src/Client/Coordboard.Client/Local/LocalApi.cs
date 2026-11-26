@@ -212,10 +212,20 @@ public static class LocalApi
         });
 
         // coordboard-client run <handle> -- <command>
-        api.MapPost("/attach", (AttachRequest req, AgentHost host) =>
+        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, CancellationToken ct) =>
         {
             try
             {
+                if (host.Find(req.Handle) is null)
+                {
+                    // An agent added on the board since the last sync (every 30 s): sync now, then retry.
+                    worker.Kick();
+                    for (var i = 0; i < 20 && host.Find(req.Handle) is null; i++)
+                    {
+                        await Task.Delay(250, ct);
+                    }
+                }
+
                 var (token, sessionId, runId) = host.Attach(req.Handle);
                 return Results.Json(new { token, sessionId, runId, mcpUrl = host.McpUrl }, Json);
             }
@@ -298,6 +308,14 @@ public sealed class SystemBrowserLauncher : IBrowserLauncher
         if (url.Scheme is not ("http" or "https"))
         {
             throw new ArgumentException("Only http(s) URLs are opened.", nameof(url));
+        }
+
+        // Always print the link: on a remote or headless machine (or when no browser opens) the user
+        // opens it on any browser that can reach this machine's loopback callback.
+        Console.WriteLine($"Sign-in page: {url.AbsoluteUri}");
+        if (Environment.GetEnvironmentVariable("COORDBOARD_NO_BROWSER") is "1" or "true")
+        {
+            return;
         }
 
         var psi = OperatingSystem.IsWindows()

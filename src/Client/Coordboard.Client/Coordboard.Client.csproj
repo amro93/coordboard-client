@@ -21,4 +21,8 @@
 	<ItemGroup>
 		<InternalsVisibleTo Include="Coord.Client.Tests" />
 	</ItemGroup>
+  <ItemGroup>
+    <!-- The local UI (clients/local builds into wwwroot) is served from the output folder. -->
+    <None Include="wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" LinkBase="wwwroot" />
+  </ItemGroup>
 </Project>

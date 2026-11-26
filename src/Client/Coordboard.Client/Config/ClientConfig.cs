@@ -87,8 +87,9 @@ public static class DefaultAdapters
         },
         ["kilo-code"] = new()
         {
-            Command = "kilocode",
-            FreshArgs = ["--auto", "{prompt}"],
+            // Kilo CLI (kilo.exe, e.g. bundled with Kilo Desktop): `kilo run <message>` runs one turn headless.
+            Command = "kilo",
+            FreshArgs = ["run", "{prompt}"],
             PromptVia = "arg",
             Parser = "text",
         },
