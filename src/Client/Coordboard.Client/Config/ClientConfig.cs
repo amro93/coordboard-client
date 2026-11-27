@@ -73,6 +73,19 @@ public sealed class AgentLocalConfig
 
     /// <summary>CB-63 (SOP 12): a wake of a free agent also claims its next card, so the agent starts on it at once. False: the agent claims for itself.</summary>
     public bool AutoClaim { get; set; } = true;
+
+    /// <summary>
+    /// CB-330: the agent only works in sessions a person starts and attaches (<c>run</c> or <c>mcp</c>); the client never
+    /// starts it. A wake then never claims messages or a card for it (nobody would read them): the wake waits for a
+    /// session, and the attached session reads its inbox itself. Also true for the app <see cref="AttachedSessionApp"/>.
+    /// </summary>
+    public bool AttachedOnly { get; set; }
+
+    /// <summary>The adapter name used for agents that only run in hand-attached sessions (a no-op command).</summary>
+    public const string AttachedSessionApp = "attached-session";
+
+    /// <summary>True when the client must never start or claim for this agent itself.</summary>
+    public bool IsAttachedOnly => AttachedOnly || string.Equals(App, AttachedSessionApp, StringComparison.OrdinalIgnoreCase);
 }
 
 public static class DefaultAdapters

@@ -246,6 +246,19 @@ public sealed class AgentHost : IDisposable
                 return new WakeResult(WakeOutcome.AtLimit);
             }
 
+            // CB-330: an agent that only works in hand-attached sessions is never started by the client. Claiming for it
+            // without a session marks messages delivered that nobody reads and makes the agent look active.
+            if (!a.Running && !a.Waking && IsAttachedOnly(handle))
+            {
+                if (a.WaitingForSessionSince is null)
+                {
+                    a.WaitingForSessionSince = now;
+                    _log.Write(LogKinds.Wake, handle, $"no session attached: nothing claimed, messages stay unread until a session attaches ({reason})");
+                }
+
+                return new WakeResult(WakeOutcome.WaitingForSession);
+            }
+
             if (a.Running || a.Waking)
             {
                 a.PendingWake = true; // handled when the run ends
@@ -838,6 +851,10 @@ public sealed class AgentHost : IDisposable
     /// </summary>
     public Func<int, DateTimeOffset, bool> IsOwnerAlive { get; set; } = OwnerProcess.IsAlive;
 
+    /// <summary>CB-330: the client never starts or claims for this agent; only hand-attached sessions work it.</summary>
+    public bool IsAttachedOnly(string handle) =>
+        _config.Current.Agents.TryGetValue(handle, out var local) && local.IsAttachedOnly;
+
     /// <summary><c>coordboard-client run &lt;handle&gt; -- cmd</c>: a local token for a hand-started agent.</summary>
     /// <param name="handle">The agent homed on this device.</param>
     /// <param name="ownerPid">The wrapper's pid: when it dies without ending the run (killed), the run is released.</param>
@@ -869,6 +886,7 @@ public sealed class AgentHost : IDisposable
             }
 
             a.Running = true;
+            a.WaitingForSessionSince = null;
             run = new RunRecord { RunId = Guid.CreateVersion7(), Handle = handle, SessionId = a.SessionId!.Value, StartedAt = now, FreshSession = fresh, HandStarted = true };
             a.RunId = run.RunId;
             a.Runs.Add(run);
@@ -968,6 +986,7 @@ public sealed class AgentHost : IDisposable
                 _ when a.StuckReason is not null => ("stuck", a.StuckReason),
                 _ when a.BackoffUntil > now => ("waiting", $"back-off until {a.BackoffUntil:HH:mm:ss}"),
                 { Retired: true } => ("idle", "retired"),
+                { WaitingForSessionSince: { } since } => ("no session", $"messages waiting since {since:HH:mm:ss}: attach a session"),
                 _ => ("idle", null),
             };
             var today = now.UtcDateTime.Date;

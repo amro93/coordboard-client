@@ -15,6 +15,9 @@ public enum WakeOutcome
     SameUnread,
     Stuck,
     Failed,
+
+    /// <summary>CB-330: an attached-only agent with no session attached: nothing claimed, the wake waits for a session.</summary>
+    WaitingForSession,
 }
 
 public sealed record WakeResult(WakeOutcome Outcome, Task<RunRecord>? Run = null);
@@ -130,6 +133,9 @@ public sealed class AgentState(string handle)
     public bool Running { get; set; }
 
     public bool PendingWake { get; set; }
+
+    /// <summary>CB-330: since when an attached-only agent has had wakes waiting for a session (null while one is attached).</summary>
+    public DateTimeOffset? WaitingForSessionSince { get; set; }
 
     public IAgentProcess? Process { get; set; }
 
