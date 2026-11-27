@@ -160,7 +160,8 @@ public static class AgentLink
             {
                 using var s = asm.GetManifestResourceStream(n)!;
                 using var r = new StreamReader(s, Encoding.UTF8);
-                return r.ReadToEnd();
+                // LF whatever the checkout did (a Windows clone may have CRLF): skills are installed as written.
+                return r.ReadToEnd().Replace("\r\n", "\n", StringComparison.Ordinal);
             }, StringComparer.Ordinal);
     }
 
