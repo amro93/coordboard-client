@@ -8,6 +8,7 @@ import { AgentsTable } from "@/components/agents-table";
 import { QueuePanel } from "@/components/queue-panel";
 import { RunsTable } from "@/components/runs-table";
 import { IssuesPanel, LiveLog } from "@/components/log-panels";
+import { DoctorPanel } from "@/components/doctor-panel";
 
 export function App() {
   const { t } = useTranslation();
@@ -47,6 +48,7 @@ export function App() {
       </header>
       <DevicePanel device={device} />
       <SetupPanel device={device} open={setupRequested} />
+      <DoctorPanel />
       <AgentsTable agents={agents} selected={handle} onSelect={(h) => setSelected((cur) => (cur === h ? null : h))} />
       {handle && <QueuePanel handle={handle} />}
       <RunsTable handle={handle} />

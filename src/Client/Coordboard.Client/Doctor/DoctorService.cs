@@ -1,0 +1,83 @@
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+
+namespace Coordboard.Client.Doctor;
+
+/// <summary>
+/// CB-368: runs every doctor check against one snapshot of this device and keeps the last report. Read-only: it changes
+/// nothing (the fixes come with CB-369, the watchdog with CB-371).
+/// </summary>
+public sealed class DoctorService(
+    ConfigStore config,
+    AgentHost host,
+    DeviceService device,
+    PushListener push,
+    ISystemProbe probe,
+    TimeProvider clock)
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
+    public DoctorReport? Last { get; private set; }
+
+    public IReadOnlyList<IDoctorCheck> Checks { get; init; } = DoctorChecks.All;
+
+    public async Task<DoctorReport> RunAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var snapshot = await probe.SnapshotAsync(ct).ConfigureAwait(false);
+            var context = new DoctorContext(
+                clock.GetUtcNow(),
+                config.Current,
+                config.Path,
+                [.. host.Agents.Where(a => !a.Retired).Select(a => a.Handle)],
+                [.. host.Agents],
+                host.AttachedRuns(),
+                device.Status,
+                push.State,
+                snapshot,
+                CommandResolver.TryFind,
+                ReadFile);
+            var findings = Checks
+                .SelectMany(check => Safe(check, context))
+                .OrderBy(f => Severities.Rank(f.Severity))
+                .ThenBy(f => f.Agent, StringComparer.Ordinal)
+                .ThenBy(f => f.Id, StringComparer.Ordinal)
+                .ToList();
+            Last = new DoctorReport(context.Now, snapshot.Processes.Count, findings);
+            return Last;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>A check that throws becomes a finding of its own instead of hiding the others.</summary>
+    private static IEnumerable<DoctorFinding> Safe(IDoctorCheck check, DoctorContext context)
+    {
+        try
+        {
+            return [.. check.Run(context)];
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return [new DoctorFinding($"check-failed:{check.Name}", check.Name, null, Severities.Low,
+                $"The {check.Name} check failed", e.Message, "Report it on the board.", FixKinds.Manual)];
+        }
+    }
+
+    private static string? ReadFile(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? File.ReadAllText(path) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+}

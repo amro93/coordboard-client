@@ -37,6 +37,9 @@ public sealed class ClientOverrides
 
     public AgentStateStore? StateStore { get; init; }
 
+    /// <summary>Processes and ports for the doctor (CB-368); tests replace it.</summary>
+    public Doctor.ISystemProbe? SystemProbe { get; init; }
+
     public bool RunWorker { get; init; } = true;
 
     public Action<IWebHostBuilder>? ConfigureWebHost { get; init; }
@@ -113,6 +116,8 @@ public static class ClientApp
         s.AddSingleton<ClientWorker>();
         s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
         s.AddSingleton<Setup.AgentSetupService>();
+        s.AddSingleton(o.SystemProbe ?? new Doctor.SystemProbe());
+        s.AddSingleton<Doctor.DoctorService>();
         if (o.RunWorker)
         {
             s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
@@ -142,7 +147,8 @@ public static class ClientApp
             var path = ctx.Request.Path;
             if (path.StartsWithSegments("/api/local"))
             {
-                var cliPath = path.StartsWithSegments("/api/local/attach");
+                // The CLI secret opens attach (run, mcp) and the read-only doctor report (coordboard-client doctor, CB-368).
+                var cliPath = path.StartsWithSegments("/api/local/attach") || (path.StartsWithSegments("/api/local/doctor") && HttpMethods.IsGet(ctx.Request.Method));
                 var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request));
                 if (!ok)
                 {

@@ -2,7 +2,7 @@
 
 const BASE = "/api/local";
 
-export type AgentStatus = "working" | "idle" | "waiting" | "stuck" | "paused" | "at limit";
+export type AgentStatus = "working" | "idle" | "waiting" | "stuck" | "paused" | "at limit" | "no session";
 
 export type DeviceState = {
   server: string | null;
@@ -165,3 +165,18 @@ export const setupAgent = (req: { app: string; folder: string; handle?: string }
 export const testAgent = (handle: string) =>
   apiFetch<ConnectionTest>(`${BASE}/setup/test`, { method: "POST", body: JSON.stringify({ handle }) });
 export const LOG_STREAM = `${BASE}/log`;
+
+/** CB-368: one problem the doctor found on this device. */
+export type DoctorFinding = {
+  id: string;
+  check: string;
+  agent: string | null;
+  severity: "critical" | "high" | "medium" | "low";
+  title: string;
+  evidence: string;
+  fix: string;
+  fixKind: "auto" | "confirm" | "manual";
+  card: string | null;
+};
+export type DoctorReport = { at: string; processes: number; findings: DoctorFinding[]; healthy: boolean };
+export const getDoctor = () => apiFetch<DoctorReport>(`${BASE}/doctor`);

@@ -214,6 +214,10 @@ public static class LocalApi
             return Results.NoContent();
         });
 
+        // CB-368: the doctor (read-only checks of this device's agents, launchers, bridges and connection).
+        api.MapGet("/doctor", async (Coordboard.Client.Doctor.DoctorService doctor, CancellationToken ct) =>
+            Results.Json(await doctor.RunAsync(ct), Json));
+
         // coordboard-client run <handle> -- <command>
         api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, CancellationToken ct) =>
         {

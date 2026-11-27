@@ -851,6 +851,11 @@ public sealed class AgentHost : IDisposable
     /// </summary>
     public Func<int, DateTimeOffset, bool> IsOwnerAlive { get; set; } = OwnerProcess.IsAlive;
 
+    /// <summary>CB-368: the hand-started runs attached right now (for the doctor).</summary>
+    public IReadOnlyList<Doctor.AttachedRunInfo> AttachedRuns() =>
+        [.. _attached.Values.Select(e => new Doctor.AttachedRunInfo(e.Run.RunId, e.Run.Handle, e.OwnerPid, e.Run.StartedAt, _loops.IsLooping(e.Run.RunId)))
+            .OrderBy(r => r.Handle, StringComparer.Ordinal)];
+
     /// <summary>CB-330: the client never starts or claims for this agent; only hand-attached sessions work it.</summary>
     public bool IsAttachedOnly(string handle) =>
         _config.Current.Agents.TryGetValue(handle, out var local) && local.IsAttachedOnly;

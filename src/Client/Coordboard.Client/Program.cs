@@ -16,6 +16,9 @@ switch (command)
         return await McpStdioCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.In, Console.Out, Console.Error);
     case "link":
         return Coordboard.Client.Setup.LinkCommand.Execute(rest, configPath, Option(rest, "--config") is not null);
+    case "doctor":
+        // CB-368: check this device's agents, launchers, bridges and connection (the running client does the work).
+        return await Coordboard.Client.Doctor.DoctorCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "skills":
         return Coordboard.Client.Setup.LinkCommand.InstallSkills(rest);
     case "help" or "--help" or "-h":
@@ -32,6 +35,7 @@ switch (command)
                                                    connect an app you run to the board as that agent (board-connect):
                                                    writes its MCP setting to run `coordboard-client mcp <handle>`
             coordboard-client mcp <handle>         the stdio MCP server those settings start (attaches through the client)
+            coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection
             coordboard-client skills install       install the board-connect skill for Claude Code, Kilo Code, Antigravity
             Options: --config <path to client.json> (default: per-user app data folder)
             """);
