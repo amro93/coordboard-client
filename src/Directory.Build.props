@@ -65,6 +65,14 @@
 	</PropertyGroup>
 
 	<!-- Reproducible, debuggable packages for the projects that DO ship (CLI). -->
+	<!-- Enterprise edition (license plan section 1, decision D3): src/Enterprise is optional. CoordEnterprise is true only
+	     when that folder exists (pass /p:CoordEnterprise=false to build without it while it is there); the API host
+	     then references Enterprise.Core and defines ENTERPRISE. See src/Enterprise/README.md. -->
+	<PropertyGroup>
+		<CoordEnterprise Condition="'$(CoordEnterprise)' == '' and Exists('$(MSBuildThisFileDirectory)Enterprise/Enterprise.Core/Enterprise.Core.csproj')">true</CoordEnterprise>
+		<CoordEnterprise Condition="'$(CoordEnterprise)' == ''">false</CoordEnterprise>
+	</PropertyGroup>
+
 	<PropertyGroup Condition="'$(IsPackable)' == 'true'">
 		<Deterministic>true</Deterministic>
 		<ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
