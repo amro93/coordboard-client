@@ -11,6 +11,13 @@ switch (command)
 {
     case "run":
         return await RunCommand.ExecuteAsync(rest, new ConfigStore(configPath));
+    case "mcp":
+        // SOP 05 step 5: a stdio MCP server for an app the PO runs (stdout is the protocol; logs go to stderr).
+        return await McpStdioCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.In, Console.Out, Console.Error);
+    case "link":
+        return Coordboard.Client.Setup.LinkCommand.Execute(rest, configPath, Option(rest, "--config") is not null);
+    case "skills":
+        return Coordboard.Client.Setup.LinkCommand.InstallSkills(rest);
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard-client                      run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
@@ -21,6 +28,11 @@ switch (command)
             coordboard-client enroll ...           the same as connect
             coordboard-client run <handle> -- <command> [args]
                                                    start an agent by hand with COORDBOARD_AGENT_TOKEN / COORDBOARD_MCP_URL set
+            coordboard-client link <handle> --app claude|kilo|antigravity [--folder DIR]
+                                                   connect an app you run to the board as that agent (board-connect):
+                                                   writes its MCP setting to run `coordboard-client mcp <handle>`
+            coordboard-client mcp <handle>         the stdio MCP server those settings start (attaches through the client)
+            coordboard-client skills install       install the board-connect skill for Claude Code, Kilo Code, Antigravity
             Options: --config <path to client.json> (default: per-user app data folder)
             """);
         return 0;

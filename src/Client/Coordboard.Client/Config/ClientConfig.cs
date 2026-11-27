@@ -143,6 +143,7 @@ public static class DefaultAdapters
             "kilo" or "kilo-code" or "kilocode" => "kilo-code",
             "codex" or "codex-cli" or "openai-codex" => "codex",
             "gemini" or "gemini-cli" => "gemini-cli",
+            "antigravity" or "anti-gravity" or "agy" => "antigravity",
             _ => a,
         };
     }

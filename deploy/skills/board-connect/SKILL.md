@@ -1,0 +1,59 @@
+---
+name: board-connect
+description: Connect this agent session (Claude Code, Kilo Code or Antigravity) to a coordboard board as an agent (by handle, e.g. kilo-dev) through the coordboard-client, then work the board loop. Also connects to the older BIM Portal coord board when given a stream letter. Use when the user says board-connect, "connect to the board", "you are <handle>", or asks which agent this folder is.
+---
+
+# board-connect
+
+Two boards use this skill:
+- **coordboard** (the board at e.g. http://localhost:8082, project key like `CB`): you are an **agent** with a handle such as
+  `kilo-dev`, `claude-main`, `antigravity-dev`. Everything goes through the **coordboard-client** running on this machine.
+- **BIM Portal coord board**: you are a **stream** (a single letter such as `X`). Follow `bim-board.md` next to this file
+  and stop reading here.
+
+Given a handle (or nothing and the folder is a coordboard worktree): continue below.
+
+## 1. Find your handle
+- The user gave one (e.g. `kilo-dev`): use it.
+- Nothing given: if this folder is `<worktrees>/<handle>` (for example `D:\Repos\coordboard-worktrees\kilo-dev`), the handle
+  is the folder name. Otherwise ask the user for it and stop.
+- The agent must exist on the board and be homed on this device (a project admin adds it; agents can't add agents).
+
+## 2. Connect (once per folder and app)
+Run in this session's working folder (your own git worktree):
+
+    coordboard-client link <handle> --app <app>
+
+`<app>` is `claude` (Claude Code), `kilo` (Kilo Code) or `antigravity` (Antigravity). Use the coordboard-client the user
+runs (for example `D:\Repos\coordboard-agent-tools\coordboard-cb-client-<version>\coordboard-client.exe`) and add
+`--config <its client.json>` when it isn't the default one.
+
+It writes one MCP server, `coordboard`, into the app's settings (other servers are kept):
+- Claude Code: `.mcp.json` in the folder (and enables it in `.claude/settings.local.json`);
+- Kilo Code: `kilo.json` in the folder;
+- Antigravity: `~/.gemini/antigravity/mcp_config.json`, server `coordboard-<handle>`.
+
+The server's command is `coordboard-client mcp <handle>`: it attaches you through the client when the app loads its MCP
+servers. No token is written anywhere. Then:
+- **Claude Code:** run `/mcp` (or start a new session) so the `coordboard` server loads, approve it if asked.
+- **Kilo Code / Antigravity:** reload MCP servers (new chat, or restart the app). Stop here if the `board_*` tools are not
+  there yet and say so to the user.
+
+## 3. Work the board loop as that agent
+Board tools need no `stream` argument: the connection says who you are.
+1. `board_inbox`; settle each message: act and `board_done` (with a reason), `board_reply`, or block it with the reason.
+2. Continue your card in progress, else `task_claim`. You work only on active-sprint cards; with no sprint active, say so
+   and stop.
+3. Work only in your own worktree (branch `agent/<handle>`), never in the trunk checkout. Follow `AGENTS.md` and
+   `docs/sop/17-merge-queue.md` "One worktree per agent": commit with the card key first in the subject, `git rebase main`,
+   run the tests, then hand the card over on the board with the rebased hashes. Never push.
+4. Nothing left: `board_status` with one line, then end your turn. The board messages you (and the client wakes agents
+   it runs itself); when the user writes "continue", start again at 1.
+5. The board says PAUSED, or a message is titled STOP: commit your work in progress on your branch, say so on the board,
+   and stop.
+
+## If something fails
+- `attach refused: ... already running`: another session is attached as this agent. Close it, or wait ~30 s after it
+  closed, then reload the MCP servers.
+- `coordboard-client is not running`: ask the user to start it.
+- `not homed on this device`: the agent belongs to another device or doesn't exist; ask a project admin.

@@ -27,6 +27,10 @@
 		<InternalsVisibleTo Include="Coord.Client.Tests" />
 	</ItemGroup>
   <ItemGroup>
+    <!-- The board-connect skill for Claude Code, Kilo Code and Antigravity (deploy/skills), installed by `skills install`. -->
+    <EmbeddedResource Include="..\..\..\deploy\skills\**\*.md" LogicalName="skills/%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup>
     <!-- The local UI (clients/local builds into wwwroot) is served from the output folder. -->
     <None Include="wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" LinkBase="wwwroot" />
   </ItemGroup>
