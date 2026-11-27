@@ -858,7 +858,12 @@ public sealed class AgentHost : IDisposable
     /// <summary><c>coordboard-client run &lt;handle&gt; -- cmd</c>: a local token for a hand-started agent.</summary>
     /// <param name="handle">The agent homed on this device.</param>
     /// <param name="ownerPid">The wrapper's pid: when it dies without ending the run (killed), the run is released.</param>
-    public async Task<(string Token, Guid SessionId, Guid RunId)> AttachAsync(string handle, int? ownerPid = null)
+    /// <param name="takeover">
+    /// CB-331: a new session of this agent on this device takes over a hand-started run that is still attached (the
+    /// old run ends as killed and its local token stops working). Without it a second attach is refused.
+    /// A run the client started itself is never taken over: pause the agent first.
+    /// </param>
+    public async Task<(string Token, Guid SessionId, Guid RunId)> AttachAsync(string handle, int? ownerPid = null, bool takeover = false)
     {
         if (!_agents.TryGetValue(handle, out var a))
         {
@@ -867,6 +872,40 @@ public sealed class AgentHost : IDisposable
 
         // A wrapper that was killed never ends its run: release such runs before refusing a second one.
         await ReleaseLostRunsAsync().ConfigureAwait(false);
+
+        // CB-331: take over the attached run of an earlier session (at most twice, in case another attach races us).
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            Guid? previous = null;
+            int? previousPid = null;
+            lock (a.Gate)
+            {
+                if (!a.Running)
+                {
+                    break;
+                }
+
+                if (a.RunId is not { } id || !_attached.TryGetValue(id, out var entry))
+                {
+                    throw new InvalidOperationException($"Agent '{handle}' is already running: the client started it itself. Pause it on this device first.");
+                }
+
+                if (!takeover)
+                {
+                    throw new InvalidOperationException(
+                        $"Agent '{handle}' is already running: attached by process {entry.OwnerPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"} since {entry.Run.StartedAt:u}. Attach with takeover to replace that session.");
+                }
+
+                previous = id;
+                previousPid = entry.OwnerPid;
+                a.PendingWake = false; // the new session reads the inbox itself; no wake between the two sessions
+            }
+
+            if (await DetachAsync(previous.Value, TakenOverExitCode).ConfigureAwait(false))
+            {
+                _log.Write(LogKinds.Wake, handle, $"hand-started run taken over by a new session (process {ownerPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"}; previous process {previousPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"})");
+            }
+        }
 
         var now = _clock.GetUtcNow();
         RunRecord run;
@@ -931,6 +970,9 @@ public sealed class AgentHost : IDisposable
     /// <summary>The exit code recorded for a hand-started run whose wrapper died without ending it.</summary>
     public const int LostExitCode = -1;
 
+    /// <summary>CB-331: the exit code recorded for a hand-started run that a newer session of the agent took over.</summary>
+    public const int TakenOverExitCode = -2;
+
     public async Task<bool> DetachAsync(Guid runId, int exitCode)
     {
         if (!_attached.TryRemove(runId, out var entry))
@@ -944,7 +986,10 @@ public sealed class AgentHost : IDisposable
         run.ExitCode = exitCode;
         run.EndedAt = _clock.GetUtcNow();
         run.LoopDetected = _loops.IsLooping(runId);
-        run.Result = run.LoopDetected ? RunResults.Loop : exitCode == 0 ? RunResults.Ok : RunResults.Error;
+        run.Result = run.LoopDetected ? RunResults.Loop
+            : exitCode == 0 ? RunResults.Ok
+            : exitCode == TakenOverExitCode ? RunResults.Killed
+            : RunResults.Error;
         entry.LoopReg.Dispose();
         var pending = false;
         if (_agents.TryGetValue(run.Handle, out var a))

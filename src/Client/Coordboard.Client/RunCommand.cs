@@ -21,7 +21,7 @@ public static class RunCommand
         var handle = args.FirstOrDefault(a => !a.StartsWith('-'));
         if (handle is null || sep < 0 || sep == args.Length - 1 || Array.IndexOf(args, handle) > sep)
         {
-            Console.Error.WriteLine("usage: coordboard-client run <handle> -- <command> [args]");
+            Console.Error.WriteLine("usage: coordboard-client run <handle> [--takeover] -- <command> [args]");
             return 2;
         }
 
@@ -36,7 +36,7 @@ public static class RunCommand
 
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, cliSecret);
-        using var attach = await http.PostAsJsonAsync("/api/local/attach", new AttachRequest(handle, Environment.ProcessId));
+        using var attach = await http.PostAsJsonAsync("/api/local/attach", new AttachRequest(handle, Environment.ProcessId, Takeover: Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep));
         if (!attach.IsSuccessStatusCode)
         {
             Console.Error.WriteLine($"attach refused: {await attach.Content.ReadAsStringAsync()}");

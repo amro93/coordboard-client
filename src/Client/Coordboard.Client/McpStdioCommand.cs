@@ -26,34 +26,17 @@ public static class McpStdioCommand
             return 2;
         }
 
-        var port = config.Current.Port;
-        var cliSecret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
-        if (cliSecret is null)
-        {
-            await log.WriteLineAsync($"coordboard-client is not running on port {port}. Start it first.").ConfigureAwait(false);
-            return 3;
-        }
-
-        using var local = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-        local.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, cliSecret);
-        using var attach = await local.PostAsJsonAsync("/api/local/attach", new AttachRequest(handle, Environment.ProcessId), ct).ConfigureAwait(false);
-        if (!attach.IsSuccessStatusCode)
-        {
-            await log.WriteLineAsync($"attach refused: {await attach.Content.ReadAsStringAsync(ct).ConfigureAwait(false)}").ConfigureAwait(false);
-            return 4;
-        }
-
-        var info = await attach.Content.ReadFromJsonAsync<JsonElement>(ct).ConfigureAwait(false);
-        var runId = info.GetProperty("runId").GetGuid();
-        var token = info.GetProperty("token").GetString()!;
-        var mcpUrl = info.GetProperty("mcpUrl").GetString()!;
-        await log.WriteLineAsync($"{handle} attached; board tools through {mcpUrl}").ConfigureAwait(false);
+        // CB-331: the stdio server stays up whatever happens to the attach. It takes over an earlier session of the
+        // agent on this device once, at start; later it re-attaches (never taking over) when the client restarted or
+        // was not running yet, and answers each call with the reason while it can't.
+        await using var attacher = new LocalAttacher(config.Current.Port, handle, log);
+        await attacher.TryAttachAsync(takeover: true, wait: TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
 
         var exit = 0;
         try
         {
             using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-            await PumpAsync(proxy, mcpUrl, token, input, output, log, ct).ConfigureAwait(false);
+            await PumpAsync(proxy, attacher.ConnectionAsync, input, output, log, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -61,17 +44,24 @@ public static class McpStdioCommand
         }
         finally
         {
-            using var _ = await local.PostAsJsonAsync($"/api/local/attach/{runId}/end", new DetachRequest(exit), CancellationToken.None).ConfigureAwait(false);
+            attacher.ExitCode = exit;
         }
 
         return exit;
     }
 
+    /// <summary>The local token and MCP URL of the current attach, or null with the reason (CB-331).</summary>
+    public delegate Task<(string Url, string Token)?> Connection(bool renew, CancellationToken ct);
+
+    /// <summary>Forwards with a fixed token (no re-attach). Public for tests.</summary>
+    public static Task PumpAsync(HttpClient http, string mcpUrl, string token, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default) =>
+        PumpAsync(http, (renew, _) => Task.FromResult<(string, string)?>(renew ? null : (mcpUrl, token)), input, output, log, ct);
+
     /// <summary>
     /// Forwards newline-delimited JSON-RPC messages (MCP stdio transport) to the streamable HTTP endpoint and writes each
     /// answer as one line. Keeps the MCP session id the server hands out. Public for tests.
     /// </summary>
-    public static async Task PumpAsync(HttpClient http, string mcpUrl, string token, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default)
+    public static async Task PumpAsync(HttpClient http, Connection connection, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default)
     {
         string? session = null;
         while (await input.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
@@ -81,24 +71,56 @@ public static class McpStdioCommand
                 continue;
             }
 
-            using var request = new HttpRequestMessage(HttpMethod.Post, mcpUrl) { Content = new StringContent(line, Encoding.UTF8, "application/json") };
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            request.Headers.Accept.ParseAdd("application/json");
-            request.Headers.Accept.ParseAdd("text/event-stream");
-            if (session is not null)
+            HttpResponseMessage? response = null;
+            string? failure = null;
+            string? refused = null;
+            for (var attempt = 0; attempt < 2 && response is null; attempt++)
             {
-                request.Headers.Add("Mcp-Session-Id", session);
+                // attempt 1: our local token was refused (the client restarted, or another session took the agent over).
+                var conn = await connection(attempt > 0, ct).ConfigureAwait(false);
+                if (conn is not { } c)
+                {
+                    failure = attempt == 0
+                        ? "This agent is not attached to the coordboard client yet (is it running? is the agent homed on this device?). Try again shortly."
+                        : $"The board refused the call (401): {Trim(refused ?? "")}. This session's board connection ended: another session of this agent took it over, or the coordboard client restarted and this agent is attached elsewhere. Restart this app to take it back.";
+                    break;
+                }
+
+                using var request = new HttpRequestMessage(HttpMethod.Post, c.Url) { Content = new StringContent(line, Encoding.UTF8, "application/json") };
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", c.Token);
+                request.Headers.Accept.ParseAdd("application/json");
+                request.Headers.Accept.ParseAdd("text/event-stream");
+                if (session is not null)
+                {
+                    request.Headers.Add("Mcp-Session-Id", session);
+                }
+
+                HttpResponseMessage sent;
+                try
+                {
+                    sent = await http.SendAsync(request, ct).ConfigureAwait(false);
+                }
+                catch (HttpRequestException e)
+                {
+                    await log.WriteLineAsync($"board unreachable: {e.Message}").ConfigureAwait(false);
+                    failure = "The coordboard client is not reachable right now. Try again shortly.";
+                    break;
+                }
+
+                if (sent.StatusCode == System.Net.HttpStatusCode.Unauthorized && attempt == 0)
+                {
+                    await log.WriteLineAsync("local token refused: re-attaching").ConfigureAwait(false);
+                    refused = await sent.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    sent.Dispose();
+                    continue;
+                }
+
+                response = sent;
             }
 
-            HttpResponseMessage response;
-            try
+            if (response is null)
             {
-                response = await http.SendAsync(request, ct).ConfigureAwait(false);
-            }
-            catch (HttpRequestException e)
-            {
-                await log.WriteLineAsync($"board unreachable: {e.Message}").ConfigureAwait(false);
-                await WriteErrorAsync(output, line, "The coordboard client is not reachable right now. Try again shortly.").ConfigureAwait(false);
+                await WriteErrorAsync(output, line, failure ?? "The board call failed.").ConfigureAwait(false);
                 continue;
             }
 
