@@ -277,12 +277,22 @@ public sealed class AgentHost : IDisposable
         }
         finally
         {
+            var pending = false;
             lock (a.Gate)
             {
                 a.Waking = false;
+                if (!a.Running && a.PendingWake && !_stopping)
+                {
+                    pending = true;
+                    a.PendingWake = false;
+                }
             }
 
             Save();
+            if (pending)
+            {
+                _ = WakeAsync(a.Handle, "queued wake");
+            }
         }
     }
 
@@ -315,6 +325,31 @@ public sealed class AgentHost : IDisposable
         _log.Write(LogKinds.Claim, a.Handle, claim.CardClaimed
             ? $"claimed {claim.Messages.Count} message(s) and card {claim.CurrentCard?.Key} ({reason})"
             : $"claimed {claim.Messages.Count} message(s) ({reason})");
+
+        try
+        {
+            return await StartFromClaimAsync(a, reason, cfg, project, deviceToken, preFresh, freshReason, claimSession, claim, now, ct);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            if (claim.CardClaimed || claim.Messages.Count > 0)
+            {
+                lock (a.Gate)
+                {
+                    a.ResumeInterrupted = true;
+                    a.InterruptedCard = claim.CurrentCard?.Key ?? a.InterruptedCard;
+                    a.InterruptedMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
+                }
+            }
+
+            throw;
+        }
+    }
+
+    private async Task<WakeResult> StartFromClaimAsync(
+        AgentState a, string reason, Config.ClientConfig cfg, string project, string deviceToken,
+        bool preFresh, string? freshReason, Guid claimSession, ClaimResponse claim, DateTimeOffset now, CancellationToken ct)
+    {
 
         if (claim.Paused)
         {
@@ -448,7 +483,6 @@ public sealed class AgentHost : IDisposable
             a.ResumeInterrupted = false;
             a.InterruptedCard = null;
             a.InterruptedMessages = [];
-            a.LastRunFingerprint = claim.UnreadFingerprint;
             a.SameUnreadRepeats = 0;
             a.StuckReported = false;
             a.StuckReason = null;
@@ -627,6 +661,7 @@ public sealed class AgentHost : IDisposable
 
             if (run.Result == RunResults.Ok)
             {
+                a.LastRunFingerprint = run.UnreadFingerprint;
                 a.BackoffLevel = 0;
                 a.BackoffUntil = null;
             }
@@ -671,6 +706,10 @@ public sealed class AgentHost : IDisposable
         if (backoffUntil is not null)
         {
             _log.Write(LogKinds.Backoff, a.Handle, $"fast failure: next try not before {backoffUntil:HH:mm:ss} UTC (level {a.BackoffLevel})");
+            if (!_stopping)
+            {
+                ScheduleWake(a, backoffUntil.Value, "back-off over");
+            }
         }
 
         Save(); // the run's end is on disk before it is reported
@@ -889,17 +928,28 @@ public sealed class AgentHost : IDisposable
         run.LoopDetected = _loops.IsLooping(runId);
         run.Result = run.LoopDetected ? RunResults.Loop : exitCode == 0 ? RunResults.Ok : RunResults.Error;
         entry.LoopReg.Dispose();
+        var pending = false;
         if (_agents.TryGetValue(run.Handle, out var a))
         {
             lock (a.Gate)
             {
                 a.Running = false;
                 a.RunId = null;
+                if (!a.Waking && a.PendingWake && !_stopping)
+                {
+                    pending = true;
+                    a.PendingWake = false;
+                }
             }
         }
 
         Save();
         await ReportAsync(run);
+        if (pending)
+        {
+            _ = WakeAsync(run.Handle, "push during attached run");
+        }
+
         return true;
     }
 
