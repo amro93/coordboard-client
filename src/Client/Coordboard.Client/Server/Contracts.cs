@@ -28,7 +28,8 @@ public sealed record AgentInfo(
     bool Retired,
     DateTimeOffset? LimitUntil);
 
-public sealed record ClaimRequest(Guid SessionId, int Max, string Mode = "prompt");
+/// <summary>ClaimCard (CB-63): the board also claims the next card for a free agent with the task_claim rules.</summary>
+public sealed record ClaimRequest(Guid SessionId, int Max, string Mode = "prompt", bool ClaimCard = false);
 
 public sealed record ClaimedMessage(
     long Number,
@@ -47,7 +48,8 @@ public sealed record ClaimResponse(
     string? Notices,
     string? UnreadFingerprint,
     CurrentCard? CurrentCard,
-    bool Paused);
+    bool Paused,
+    bool CardClaimed = false);
 
 public sealed record SessionStart(Guid SessionId, string? CardKey, string? HandoverNote);
 

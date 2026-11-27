@@ -70,6 +70,9 @@ public sealed class AgentLocalConfig
 {
     public string? WorkDir { get; set; }
     public string? App { get; set; }
+
+    /// <summary>CB-63 (SOP 12): a wake of a free agent also claims its next card, so the agent starts on it at once. False: the agent claims for itself.</summary>
+    public bool AutoClaim { get; set; } = true;
 }
 
 public static class DefaultAdapters

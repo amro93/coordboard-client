@@ -298,9 +298,13 @@ public sealed class AgentHost : IDisposable
             claimSession = preFresh ? Guid.CreateVersion7() : a.SessionId!.Value;
         }
 
-        var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize), ct);
+        // CB-63: the board claims the next card for a free agent in the same call (unless autoClaim is off for it).
+        var autoClaim = !cfg.Agents.TryGetValue(a.Handle, out var agentConfig) || agentConfig.AutoClaim;
+        var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim), ct);
         var now = _clock.GetUtcNow();
-        _log.Write(LogKinds.Claim, a.Handle, $"claimed {claim.Messages.Count} message(s) ({reason})");
+        _log.Write(LogKinds.Claim, a.Handle, claim.CardClaimed
+            ? $"claimed {claim.Messages.Count} message(s) and card {claim.CurrentCard?.Key} ({reason})"
+            : $"claimed {claim.Messages.Count} message(s) ({reason})");
 
         if (claim.Paused)
         {
@@ -318,7 +322,8 @@ public sealed class AgentHost : IDisposable
         {
             // A wake by hand or a requested fresh session always runs; only automatic wakes are guarded.
             // A run cut off by a client stop is resumed even when nothing is new.
-            forced = a.ForceRun || a.ForceFresh || a.ResumeInterrupted;
+            // A card the board just claimed for the agent is new work too.
+            forced = a.ForceRun || a.ForceFresh || a.ResumeInterrupted || claim.CardClaimed;
             a.ForceRun = false;
             resumed = a.ResumeInterrupted ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages]) : null;
         }

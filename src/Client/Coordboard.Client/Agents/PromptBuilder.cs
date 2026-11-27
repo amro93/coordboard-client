@@ -38,6 +38,11 @@ public static class PromptBuilder
             }
 
             sb.AppendLine();
+            if (claim.CardClaimed)
+            {
+                sb.AppendLine("The board claimed this card for you: start on it now (no task_claim needed). Read it with task_get first.");
+            }
+
             if (!string.IsNullOrWhiteSpace(card.Prompt))
             {
                 sb.AppendLine(card.Prompt.Trim());
@@ -63,7 +68,7 @@ public static class PromptBuilder
         }
 
         sb.AppendLine().Append("## New messages (").Append(claim.Messages.Count).AppendLine(")");
-        if (claim.Messages.Count == 0 && interrupted is not null)
+        if (claim.Messages.Count == 0 && (interrupted is not null || claim.CardClaimed))
         {
             sb.AppendLine("None.");
         }
