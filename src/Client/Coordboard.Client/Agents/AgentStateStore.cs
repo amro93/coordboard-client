@@ -40,6 +40,12 @@ public sealed class SavedAgent
     public List<QueueItem> Queue { get; set; } = [];
 }
 
+/// <summary>
+/// A hand-started run kept across a client restart (SOP 25 "Hand-started runs"): the wrapper's process and the
+/// SHA-256 hash of its local token, never the token.
+/// </summary>
+public sealed record AttachedRunRow(Guid RunId, string Project, string Handle, Guid SessionId, string TokenHash, int? OwnerPid, DateTimeOffset StartedAt);
+
 public sealed class SavedAgents
 {
     public Dictionary<string, SavedAgent> Agents { get; set; } = new(StringComparer.Ordinal);
@@ -166,6 +172,82 @@ public sealed class AgentStateStore : IDisposable
         }
     }
 
+    /// <summary>Keeps a hand-started run so its token survives a restart.</summary>
+    public void SaveAttached(AttachedRunRow row)
+    {
+        WithDb(db => Exec(db, null, """
+            INSERT INTO attached_runs(run_id, project, handle, session_id, token_hash, owner_pid, started_at) VALUES ($id, $p, $h, $s, $t, $o, $at)
+            ON CONFLICT(run_id) DO UPDATE SET token_hash = excluded.token_hash, owner_pid = excluded.owner_pid
+            """, ("$id", row.RunId.ToString()), ("$p", row.Project), ("$h", row.Handle), ("$s", row.SessionId.ToString()),
+            ("$t", row.TokenHash), ("$o", row.OwnerPid is { } pid ? pid : DBNull.Value), ("$at", row.StartedAt.UtcDateTime.ToString("O"))));
+    }
+
+    /// <summary>The hand-started runs saved for a project.</summary>
+    public List<AttachedRunRow> LoadAttached(string? project)
+    {
+        var rows = new List<AttachedRunRow>();
+        if (string.IsNullOrEmpty(project))
+        {
+            return rows;
+        }
+
+        WithDb(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT run_id, handle, session_id, token_hash, owner_pid, started_at FROM attached_runs WHERE project = $p";
+            cmd.Parameters.AddWithValue("$p", project);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (Guid.TryParse(r.GetString(0), out var runId) && Guid.TryParse(r.GetString(2), out var session)
+                    && DateTimeOffset.TryParse(r.GetString(5), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var at))
+                {
+                    rows.Add(new AttachedRunRow(runId, project, r.GetString(1), session, r.GetString(3), r.IsDBNull(4) ? null : r.GetInt32(4), at));
+                }
+            }
+        });
+        return rows;
+    }
+
+    /// <summary>Forgets saved hand-started runs: one run, every run of one agent in a project, or (both null) all of them.</summary>
+    public void DeleteAttached(Guid? runId = null, string? project = null, string? handle = null)
+    {
+        WithDb(db =>
+        {
+            if (runId is { } id)
+            {
+                Exec(db, null, "DELETE FROM attached_runs WHERE run_id = $id", ("$id", id.ToString()));
+            }
+            else if (project is not null && handle is not null)
+            {
+                Exec(db, null, "DELETE FROM attached_runs WHERE project = $p AND handle = $h", ("$p", project), ("$h", handle));
+            }
+            else
+            {
+                Exec(db, null, "DELETE FROM attached_runs");
+            }
+        });
+    }
+
+    private void WithDb(Action<SqliteConnection> work)
+    {
+        if (_path is null)
+        {
+            return;
+        }
+
+        var path = _path;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            work(Db(path));
+        }
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -195,6 +277,8 @@ public sealed class AgentStateStore : IDisposable
             CREATE INDEX IF NOT EXISTS runs_agent ON runs(project, handle, started_at);
             CREATE TABLE IF NOT EXISTS queue(project TEXT NOT NULL, handle TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL,
                 PRIMARY KEY(project, handle, seq));
+            CREATE TABLE IF NOT EXISTS attached_runs(run_id TEXT PRIMARY KEY, project TEXT NOT NULL, handle TEXT NOT NULL, session_id TEXT NOT NULL,
+                token_hash TEXT NOT NULL, owner_pid INTEGER NULL, started_at TEXT NOT NULL);
             """);
         return _db;
     }

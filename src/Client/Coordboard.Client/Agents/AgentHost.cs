@@ -33,7 +33,10 @@ public sealed class AgentHost : IDisposable
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<Guid, (RunRecord Run, string Token, IDisposable LoopReg, int? OwnerPid)> _attached = new();
+    private readonly ConcurrentDictionary<Guid, (RunRecord Run, string TokenHash, IDisposable LoopReg, int? OwnerPid)> _attached = new();
+
+    /// <summary>Hand-started runs saved before the start, by run id, until their agent is restored (SOP 25).</summary>
+    private ConcurrentDictionary<Guid, AttachedRunRow> _savedAttached;
     private readonly AgentStateStore _store;
     private readonly Lock _saveGate = new();
     private ConcurrentDictionary<string, SavedAgent> _saved;
@@ -71,7 +74,11 @@ public sealed class AgentHost : IDisposable
         _store = store ?? AgentStateStore.InMemory();
         _project = config.Current.Project;
         _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
+        _savedAttached = LoadAttached(_store, _project);
     }
+
+    private static ConcurrentDictionary<Guid, AttachedRunRow> LoadAttached(AgentStateStore store, string? project) =>
+        new(store.LoadAttached(project).Select(r => KeyValuePair.Create(r.RunId, r)));
 
     public string McpUrl => $"http://127.0.0.1:{_config.Current.Port}/mcp?project={Uri.EscapeDataString(_config.Current.Project ?? "")}";
 
@@ -132,6 +139,7 @@ public sealed class AgentHost : IDisposable
                 Stop(removed, RunResults.Killed, "agent no longer homed on this device");
                 _localTokens.RevokeAgent(gone);
                 _agentTokens.Revoke(gone);
+                ForgetAttached(gone);
                 removed.WakeTimer?.Dispose();
             }
         }
@@ -177,6 +185,7 @@ public sealed class AgentHost : IDisposable
 
             SaveCore();
             _localTokens.RevokeAll();
+            ForgetAttached(null);
             foreach (var h in _agents.Keys.Concat(_detached.Keys))
             {
                 _agentTokens.Revoke(h);
@@ -187,6 +196,7 @@ public sealed class AgentHost : IDisposable
             _log.Write(LogKinds.Info, null, $"project changed {_project ?? "(none)"} → {now ?? "(none)"}: agents saved, the new project's state loaded");
             _project = now;
             _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
+            _savedAttached = LoadAttached(_store, _project);
         }
     }
 
@@ -716,6 +726,7 @@ public sealed class AgentHost : IDisposable
 
         var n = _localTokens.RevokeAgent(handle);
         _agentTokens.Revoke(handle);
+        ForgetAttached(handle);
         lock (a.Gate)
         {
             a.ForceFresh = true;
@@ -771,6 +782,7 @@ public sealed class AgentHost : IDisposable
         }
 
         _localTokens.RevokeAll();
+        ForgetAttached(null);
         foreach (var a in _agents.Keys)
         {
             _agentTokens.Revoke(a);
@@ -823,9 +835,13 @@ public sealed class AgentHost : IDisposable
             a.Runs.Add(run);
         }
 
-        var token = _localTokens.Issue(new AgentBinding(_config.Current.Project!, handle, run.SessionId, run.RunId));
+        var project = _config.Current.Project!;
+        var token = _localTokens.Issue(new AgentBinding(project, handle, run.SessionId, run.RunId));
+        var hash = LocalTokenRegistry.HashOf(token);
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
-        _attached[run.RunId] = (run, token, reg, ownerPid);
+        _attached[run.RunId] = (run, hash, reg, ownerPid);
+        _store.SaveAttached(new AttachedRunRow(run.RunId, project, handle, run.SessionId, hash, ownerPid, run.StartedAt));
+        Save();
         _log.Write(LogKinds.Wake, handle, "hand-started run attached");
         return (token, run.SessionId, run.RunId);
     }
@@ -865,7 +881,8 @@ public sealed class AgentHost : IDisposable
             return false;
         }
 
-        _localTokens.Revoke(entry.Token);
+        _localTokens.RevokeHash(entry.TokenHash);
+        _store.DeleteAttached(runId: runId);
         var run = entry.Run;
         run.ExitCode = exitCode;
         run.EndedAt = _clock.GetUtcNow();
@@ -956,7 +973,7 @@ public sealed class AgentHost : IDisposable
                 running = a.Running;
             }
 
-            if (running)
+            if (running && !HandStarted(a))
             {
                 // Stop marks the run; a process still starting is killed as soon as it starts (RunAsync checks).
                 Stop(a, RunResults.Killed, InterruptedReason);
@@ -989,12 +1006,46 @@ public sealed class AgentHost : IDisposable
 
         Save();
 
-        static bool Busy(AgentState a)
+        // A hand-started run lives outside the client: it is kept for the next start, not waited for (SOP 25).
+        bool Busy(AgentState a)
         {
             lock (a.Gate)
             {
-                return a.Running || a.Waking;
+                return (a.Running && !HandStartedLocked(a)) || a.Waking;
             }
+        }
+    }
+
+    private bool HandStarted(AgentState a)
+    {
+        lock (a.Gate)
+        {
+            return HandStartedLocked(a);
+        }
+    }
+
+    private bool HandStartedLocked(AgentState a) => a.RunId is { } id && _attached.ContainsKey(id);
+
+    /// <summary>Deletes saved hand-started runs (one agent's, or all when null) so a revoked token never comes back after a restart.</summary>
+    private void ForgetAttached(string? handle)
+    {
+        foreach (var row in _savedAttached.Values.Where(r => handle is null || string.Equals(r.Handle, handle, StringComparison.Ordinal)).ToList())
+        {
+            _savedAttached.TryRemove(row.RunId, out _);
+        }
+
+        foreach (var entry in _attached.Values.Where(e => handle is null || string.Equals(e.Run.Handle, handle, StringComparison.Ordinal)).ToList())
+        {
+            _localTokens.RevokeHash(entry.TokenHash);
+        }
+
+        if (handle is null)
+        {
+            _store.DeleteAttached();
+        }
+        else if (_project is not null)
+        {
+            _store.DeleteAttached(project: _project, handle: handle);
         }
     }
 
@@ -1116,7 +1167,8 @@ public sealed class AgentHost : IDisposable
         a.Queue.AddRange(s.Queue ?? []);
 
         var now = _clock.GetUtcNow();
-        var cut = a.Runs.LastOrDefault(r => r.EndedAt is null && (s.RunId is null || r.RunId == s.RunId));
+        var kept = KeepAttachedRun(a, s);
+        var cut = a.Runs.LastOrDefault(r => r.EndedAt is null && r != kept && (s.RunId is null || r.RunId == s.RunId));
         if (cut is not null)
         {
             cut.EndedAt = now;
@@ -1130,7 +1182,7 @@ public sealed class AgentHost : IDisposable
             }
         }
 
-        foreach (var r in a.Runs.Where(r => r.EndedAt is null && r != cut))
+        foreach (var r in a.Runs.Where(r => r.EndedAt is null && r != cut && r != kept))
         {
             r.EndedAt = now; // an older run never closed: closed now, reported below
             r.Result = RunResults.Killed;
@@ -1138,6 +1190,35 @@ public sealed class AgentHost : IDisposable
         }
 
         return [.. a.Runs.Where(r => !r.Reported && r.EndedAt is { } e && now - e < TimeSpan.FromDays(1))];
+    }
+
+    /// <summary>
+    /// A hand-started run open when the client stopped, whose wrapper process is still alive, is kept (SOP 25
+    /// "Hand-started runs"): its saved token hash is put back, so the process's local token keeps working with the
+    /// same session and run. A saved run whose wrapper is gone is forgotten and closed like any cut-off run.
+    /// </summary>
+    private RunRecord? KeepAttachedRun(AgentState a, SavedAgent s)
+    {
+        var open = a.Runs.LastOrDefault(r => r.EndedAt is null && r.HandStarted && (s.RunId is null || r.RunId == s.RunId));
+        if (open is null || !_savedAttached.TryRemove(open.RunId, out var row) || !string.Equals(row.Handle, a.Handle, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (row.OwnerPid is not { } pid || !IsOwnerAlive(pid, open.StartedAt))
+        {
+            _store.DeleteAttached(runId: row.RunId);
+            return null;
+        }
+
+        a.Running = true;
+        a.RunId = open.RunId;
+        _localTokens.Restore(row.TokenHash, new AgentBinding(row.Project, a.Handle, row.SessionId, row.RunId));
+        var handle = a.Handle;
+        var reg = _loops.Register(open.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
+        _attached[open.RunId] = (open, row.TokenHash, reg, pid);
+        _log.Write(LogKinds.Wake, handle, $"hand-started run kept across the restart (process {pid} still runs)");
+        return open;
     }
 
     public void Dispose()

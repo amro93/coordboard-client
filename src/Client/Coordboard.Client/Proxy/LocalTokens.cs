@@ -25,6 +25,17 @@ public sealed class LocalTokenRegistry
         return token;
     }
 
+    /// <summary>
+    /// Puts back a token issued before a client restart, by its hash (SOP 25 "Hand-started runs"): the process
+    /// that holds the token keeps working without attaching again. Only the hash is ever saved.
+    /// </summary>
+    public void Restore(string tokenHash, AgentBinding binding) => _byHash[tokenHash] = binding;
+
+    /// <summary>The SHA-256 hash a token is kept under (the only form that is saved).</summary>
+    public static string HashOf(string token) => Hash(token);
+
+    public void RevokeHash(string tokenHash) => _byHash.TryRemove(tokenHash, out _);
+
     public bool TryResolve(string? token, out AgentBinding binding)
     {
         binding = default!;
