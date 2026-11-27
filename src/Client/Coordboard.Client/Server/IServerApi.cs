@@ -40,6 +40,12 @@ public interface IServerApi
     /// <summary>GET /agents/{handle}/merge-commits: the commits a merge of the card (default: the merge turn's card) needs.</summary>
     Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct);
 
+    /// <summary>GET /agents/{handle}/trunk-candidates: cards to check against the trunk (CB-99).</summary>
+    Task<IReadOnlyList<TrunkCandidate>> GetTrunkCandidatesAsync(string deviceToken, string project, string handle, CancellationToken ct);
+
+    /// <summary>POST /agents/{handle}/on-trunk: every commit of the card is on the trunk; the board answers what it recorded.</summary>
+    Task<string> ReportOnTrunkAsync(string deviceToken, string project, string handle, OnTrunkReport report, CancellationToken ct);
+
     Task StartSessionAsync(string deviceToken, string project, string handle, SessionStart request, CancellationToken ct);
 
     Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct);

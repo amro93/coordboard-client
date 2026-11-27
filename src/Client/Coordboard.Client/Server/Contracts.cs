@@ -59,6 +59,12 @@ public sealed record WorkspaceReport(bool Repo, string? Remote, string? Head);
 /// <summary>The commits a merge of the card needs (CB-97 merge preflight).</summary>
 public sealed record MergeCommits(string? Card, IReadOnlyList<string> Commits);
 
+/// <summary>A card the board wants checked against the trunk, with its commits (CB-99).</summary>
+public sealed record TrunkCandidate(string Card, IReadOnlyList<string> Commits);
+
+/// <summary>Every commit of the card is on the trunk in the agent's workspace (CB-99).</summary>
+public sealed record OnTrunkReport(string Card, string Trunk, string? Head, string? Repo, IReadOnlyList<string> Commits);
+
 public sealed record RunReport(
     Guid SessionId,
     DateTimeOffset StartedAt,

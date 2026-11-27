@@ -104,6 +104,7 @@ public static class ClientApp
         s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
+        s.AddSingleton<TrunkVerifier>();
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         s.AddSingleton<McpProxy>();

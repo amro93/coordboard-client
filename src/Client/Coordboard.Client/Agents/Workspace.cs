@@ -17,6 +17,12 @@ public interface IWorkspaceProbe
 
     /// <summary>True when the commit exists in the repository at <paramref name="dir"/>.</summary>
     bool HasCommit(string dir, string hash);
+
+    /// <summary>The trunk: its branch name (main), the ref to test against and its head; null when none.</summary>
+    (string Branch, string Ref, string Head)? Trunk(string dir);
+
+    /// <summary>True when the commit is on <paramref name="trunkRef"/> (git merge-base --is-ancestor).</summary>
+    bool IsOnTrunk(string dir, string hash, string trunkRef);
 }
 
 public sealed class GitWorkspaceProbe : IWorkspaceProbe
@@ -32,6 +38,27 @@ public sealed class GitWorkspaceProbe : IWorkspaceProbe
 
     public bool HasCommit(string dir, string hash) =>
         Directory.Exists(dir) && Git(dir, "cat-file", "-e", hash + "^{commit}") is not null;
+
+    /// <summary>Local main, else master, else the remote's default branch: this team commits to the local trunk.</summary>
+    public (string Branch, string Ref, string Head)? Trunk(string dir)
+    {
+        if (!Directory.Exists(dir)) return null;
+        foreach (var (branch, rf) in new[] { ("main", "refs/heads/main"), ("master", "refs/heads/master") })
+        {
+            if (Git(dir, "rev-parse", "--verify", "--quiet", rf) is { } head) return (branch, rf, head);
+        }
+
+        if (Git(dir, "rev-parse", "--abbrev-ref", "origin/HEAD") is { } remote && Git(dir, "rev-parse", "--verify", "--quiet", remote) is { } rh)
+        {
+            var name = remote.StartsWith("origin/", StringComparison.Ordinal) ? remote["origin/".Length..] : remote;
+            return (name, remote, rh);
+        }
+
+        return null;
+    }
+
+    public bool IsOnTrunk(string dir, string hash, string trunkRef) =>
+        Directory.Exists(dir) && Git(dir, "merge-base", "--is-ancestor", hash, trunkRef) is not null;
 
     /// <summary>Runs git in <paramref name="dir"/>; the trimmed output on success, null on any failure.</summary>
     private static string? Git(string dir, params string[] args)
@@ -137,5 +164,65 @@ public sealed class MergePreflight(IServerApi api, IDeviceTokenSource deviceToke
         log.Write(LogKinds.Info, handle, $"merge preflight refused {commits.Card}: missing {string.Join(", ", missing)}");
         return $"{handle}'s folder {local.WorkDir} doesn't have {string.Join(", ", missing)}, which merging {commits.Card} needs. " +
                "Fetch them first (git fetch), or leave the merge to an integrator whose folder has them. merge_claim was not sent.";
+    }
+}
+
+/// <summary>
+/// Already on the trunk (SOP 17, CB-99): on each sync the client takes a homed agent whose workspace holds the repository, asks
+/// the board which cards to check (merge queue, merging, or past the merge with no merge recorded) and reports every card whose
+/// commits are all on the trunk. The board then records the merge itself: code already on main needs no integrator.
+/// </summary>
+public sealed class TrunkVerifier(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, IWorkspaceProbe probe, ActivityLog log)
+{
+    // Cards already reported with the same commits are not reported again.
+    private readonly ConcurrentDictionary<string, string> _reported = new(StringComparer.Ordinal);
+
+    public async Task VerifyAsync(IEnumerable<string> handles, CancellationToken ct)
+    {
+        var cfg = config.Current;
+        if (cfg.Project is null) return;
+        // The first homed agent whose folder is a repository with a trunk does the check.
+        foreach (var handle in handles)
+        {
+            if (!cfg.Agents.TryGetValue(handle, out var local) || string.IsNullOrWhiteSpace(local.WorkDir)) continue;
+            if (!probe.Probe(local.WorkDir).Repo || probe.Trunk(local.WorkDir) is not { } trunk) continue;
+            await CheckAsync(cfg.Project, handle, local.WorkDir, trunk, ct);
+            return;
+        }
+    }
+
+    private async Task CheckAsync(string project, string handle, string dir, (string Branch, string Ref, string Head) trunk, CancellationToken ct)
+    {
+        IReadOnlyList<TrunkCandidate> candidates;
+        string token;
+        try
+        {
+            token = await deviceTokens.GetAsync(ct);
+            candidates = await api.GetTrunkCandidatesAsync(token, project, handle, ct);
+        }
+        catch (Exception e) when (e is ServerApiException or HttpRequestException)
+        {
+            log.Write(LogKinds.Error, handle, $"trunk check: could not read the cards: {e.Message}");
+            return;
+        }
+
+        var repo = Path.GetFileName(dir.TrimEnd('/', Path.DirectorySeparatorChar));
+        foreach (var c in candidates)
+        {
+            if (c.Commits.Count == 0) continue;
+            var key = string.Join(",", c.Commits.Order(StringComparer.Ordinal));
+            if (_reported.TryGetValue(c.Card, out var done) && done == key) continue;
+            if (!c.Commits.All(h => probe.HasCommit(dir, h) && probe.IsOnTrunk(dir, h, trunk.Ref))) continue;
+            try
+            {
+                var result = await api.ReportOnTrunkAsync(token, project, handle, new OnTrunkReport(c.Card, trunk.Branch, trunk.Head, repo, c.Commits), ct);
+                _reported[c.Card] = key;
+                log.Write(LogKinds.Info, handle, $"trunk check: {result}");
+            }
+            catch (Exception e) when (e is ServerApiException or HttpRequestException)
+            {
+                log.Write(LogKinds.Error, handle, $"trunk check: {c.Card} not recorded: {e.Message}");
+            }
+        }
     }
 }

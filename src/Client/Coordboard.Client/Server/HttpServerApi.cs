@@ -91,6 +91,15 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct) =>
         GetAsync<MergeCommits>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/merge-commits{(string.IsNullOrWhiteSpace(card) ? "" : "?card=" + Esc(card))}", deviceToken, ct);
 
+    public async Task<IReadOnlyList<TrunkCandidate>> GetTrunkCandidatesAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
+        await GetAsync<List<TrunkCandidate>>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/trunk-candidates", deviceToken, ct);
+
+    public async Task<string> ReportOnTrunkAsync(string deviceToken, string project, string handle, OnTrunkReport report, CancellationToken ct)
+    {
+        var answer = await PostAsync<JsonElement>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/on-trunk", deviceToken, report, ct);
+        return answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("result", out var r) ? r.GetString() ?? "" : "";
+    }
+
     public Task StartSessionAsync(string deviceToken, string project, string handle, SessionStart request, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/sessions", deviceToken, request, ct);
 

@@ -18,7 +18,8 @@ public sealed class ClientWorker(
     IDeviceTokenSource deviceTokens,
     ConfigStore config,
     ActivityLog log,
-    WorkspaceReporter workspaces) : BackgroundService
+    WorkspaceReporter workspaces,
+    TrunkVerifier trunk) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -123,7 +124,10 @@ public sealed class ClientWorker(
         }
 
         // The agents' workspaces, so the board offers merges only to agents that can merge (SOP 17, CB-97).
-        await workspaces.ReportAsync(host.Agents.Select(a => a.Handle).ToList(), ct);
+        var handles = host.Agents.Select(a => a.Handle).ToList();
+        await workspaces.ReportAsync(handles, ct);
+        // Cards already on the trunk: the board records their merge without an integrator (SOP 17, CB-99).
+        await trunk.VerifyAsync(handles, ct);
 
         // Hand-started runs whose wrapper was killed (never ended): release them so the agent can attach and wake again.
         await host.ReleaseLostRunsAsync();
