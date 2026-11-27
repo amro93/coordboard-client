@@ -245,7 +245,9 @@ public static class DoctorChecks
                 continue;
             }
 
-            foreach (var app in c.System.ChildrenOf(wrapper.Process.Pid))
+            // CB-396: the wrapper's child can be the board bridge itself (`run <agent> -- python bridge.py <port>`): that is
+            // the board connection, not an agent app, and never has an mcp child.
+            foreach (var app in c.System.ChildrenOf(wrapper.Process.Pid).Where(p => !IsBoardHelper(p)))
             {
                 var hasServer = c.System.DescendantsOf(app.Pid).Select(ClientProcess.From)
                     .Any(p => p is { Mode: "mcp" } && string.Equals(p.Handle, handle, StringComparison.OrdinalIgnoreCase));
@@ -261,6 +263,12 @@ public static class DoctorChecks
             }
         }
     }
+
+    /// <summary>A process that is part of the board connection (bridge, cbagent helper, another coordboard-client), not an agent app.</summary>
+    public static bool IsBoardHelper(ProcessInfo p) =>
+        ClientProcess.From(p) is not null
+        || CommandLine.Split(p.CommandLine ?? "").Any(a =>
+            a.EndsWith("bridge.py", StringComparison.OrdinalIgnoreCase) || a.EndsWith("cbagent.py", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>True when an MCP setting in the folder starts <c>coordboard-client mcp &lt;handle&gt;</c>.</summary>
     public static bool UsesMcpServer(DoctorContext c, string dir, string handle)
