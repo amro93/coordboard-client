@@ -85,6 +85,12 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public Task<ClaimResponse> ClaimAsync(string deviceToken, string project, string handle, ClaimRequest request, CancellationToken ct) =>
         PostAsync<ClaimResponse>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/claim", deviceToken, request, ct);
 
+    public Task ReportWorkspaceAsync(string deviceToken, string project, string handle, WorkspaceReport report, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/workspace", deviceToken, report, ct);
+
+    public Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct) =>
+        GetAsync<MergeCommits>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/merge-commits{(string.IsNullOrWhiteSpace(card) ? "" : "?card=" + Esc(card))}", deviceToken, ct);
+
     public Task StartSessionAsync(string deviceToken, string project, string handle, SessionStart request, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/sessions", deviceToken, request, ct);
 

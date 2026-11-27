@@ -53,6 +53,12 @@ public sealed record ClaimResponse(
 
 public sealed record SessionStart(Guid SessionId, string? CardKey, string? HandoverNote);
 
+/// <summary>An agent's workspace as the client found it (CB-97).</summary>
+public sealed record WorkspaceReport(bool Repo, string? Remote, string? Head);
+
+/// <summary>The commits a merge of the card needs (CB-97 merge preflight).</summary>
+public sealed record MergeCommits(string? Card, IReadOnlyList<string> Commits);
+
 public sealed record RunReport(
     Guid SessionId,
     DateTimeOffset StartedAt,

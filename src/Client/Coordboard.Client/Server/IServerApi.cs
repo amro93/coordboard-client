@@ -34,6 +34,12 @@ public interface IServerApi
     // §9 claim, §10 sessions/runs/limit
     Task<ClaimResponse> ClaimAsync(string deviceToken, string project, string handle, ClaimRequest request, CancellationToken ct);
 
+    /// <summary>POST /agents/{handle}/workspace: the agent's workspace (CB-97, SOP 17 "Who can merge").</summary>
+    Task ReportWorkspaceAsync(string deviceToken, string project, string handle, WorkspaceReport report, CancellationToken ct);
+
+    /// <summary>GET /agents/{handle}/merge-commits: the commits a merge of the card (default: the merge turn's card) needs.</summary>
+    Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct);
+
     Task StartSessionAsync(string deviceToken, string project, string handle, SessionStart request, CancellationToken ct);
 
     Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct);

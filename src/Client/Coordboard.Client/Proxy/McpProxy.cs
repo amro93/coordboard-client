@@ -19,7 +19,8 @@ public sealed class McpProxy(
     LocalTokenRegistry localTokens,
     IAgentTokenSource agentTokens,
     LoopDetector loops,
-    ActivityLog log)
+    ActivityLog log,
+    Agents.MergePreflight? preflight = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
     public const int MaxBodyBytes = 16 * 1024 * 1024;
@@ -83,6 +84,22 @@ public sealed class McpProxy(
             return;
         }
 
+        // CB-97 (SOP 17): a merge_claim only goes through when the agent's folder holds the card's commits.
+        if (preflight is not null && MergeClaimOf(body) is { } claim
+            && await preflight.CheckAsync(binding.Handle, claim.Card, ct) is { } refusal)
+        {
+            log.Write(LogKinds.Proxy, binding.Handle, "merge_claim refused locally (merge preflight)");
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.WriteAsync(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = claim.Id,
+                result = new { content = new[] { new { type = "text", text = refusal } }, isError = true },
+            }), ct);
+            return;
+        }
+
         var server = config.Current.ServerUri;
         if (server is null)
         {
@@ -138,6 +155,36 @@ public sealed class McpProxy(
 
         var header = request.Headers[AgentHeader].ToString();
         return string.IsNullOrWhiteSpace(header) ? null : header.Trim();
+    }
+
+    /// <summary>A single tools/call of merge_claim: its id and the card argument (card or key), else null.</summary>
+    private static (JsonElement? Id, string? Card)? MergeClaimOf(byte[] body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var call = doc.RootElement;
+            if (call.ValueKind != JsonValueKind.Object
+                || !call.TryGetProperty("method", out var m) || m.GetString() != "tools/call"
+                || !call.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object
+                || !p.TryGetProperty("name", out var n) || n.GetString() != "merge_claim")
+            {
+                return null;
+            }
+
+            string? card = null;
+            if (p.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object)
+            {
+                card = (a.TryGetProperty("card", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null)
+                       ?? (a.TryGetProperty("key", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null);
+            }
+
+            return (call.TryGetProperty("id", out var id) ? id.Clone() : null, card);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private (JsonElement? Id, string Tool)? Observe(AgentBinding binding, byte[] body)

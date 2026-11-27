@@ -26,6 +26,9 @@ public sealed class ClientOverrides
 
     public IProcessRunner? ProcessRunner { get; init; }
 
+    /// <summary>Reads agents' workspaces (CB-97); tests replace it.</summary>
+    public IWorkspaceProbe? WorkspaceProbe { get; init; }
+
     public IBrowserLauncher? Browser { get; init; }
 
     public LocalAdmin? Admin { get; init; }
@@ -98,6 +101,9 @@ public static class ClientApp
         // The local database (coordboard.db next to client.json): agents' sessions, runs and queue survive restarts.
         s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
         s.AddSingleton<AgentHost>();
+        s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
+        s.AddSingleton<WorkspaceReporter>();
+        s.AddSingleton<MergePreflight>();
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         s.AddSingleton<McpProxy>();

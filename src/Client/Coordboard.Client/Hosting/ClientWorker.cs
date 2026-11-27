@@ -17,7 +17,8 @@ public sealed class ClientWorker(
     Server.IServerApi api,
     IDeviceTokenSource deviceTokens,
     ConfigStore config,
-    ActivityLog log) : BackgroundService
+    ActivityLog log,
+    WorkspaceReporter workspaces) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -120,6 +121,9 @@ public sealed class ClientWorker(
             log.Write(LogKinds.Info, added, "agent homed on this device");
             _ = host.WakeAsync(added, "client start", ct);
         }
+
+        // The agents' workspaces, so the board offers merges only to agents that can merge (SOP 17, CB-97).
+        await workspaces.ReportAsync(host.Agents.Select(a => a.Handle).ToList(), ct);
 
         // Hand-started runs whose wrapper was killed (never ended): release them so the agent can attach and wake again.
         await host.ReleaseLostRunsAsync();
