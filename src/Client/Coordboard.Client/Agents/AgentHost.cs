@@ -33,7 +33,7 @@ public sealed class AgentHost : IDisposable
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<Guid, (RunRecord Run, string Token, IDisposable LoopReg)> _attached = new();
+    private readonly ConcurrentDictionary<Guid, (RunRecord Run, string Token, IDisposable LoopReg, int? OwnerPid)> _attached = new();
     private readonly AgentStateStore _store;
     private readonly Lock _saveGate = new();
     private ConcurrentDictionary<string, SavedAgent> _saved;
@@ -776,13 +776,24 @@ public sealed class AgentHost : IDisposable
 
     // ───────────────────────── hand-started agents ─────────────────────────
 
+    /// <summary>
+    /// Whether the process that attached a hand-started run (the <c>coordboard-client run</c> wrapper) is still
+    /// alive: its pid and when the run was attached. Replaceable for tests.
+    /// </summary>
+    public Func<int, DateTimeOffset, bool> IsOwnerAlive { get; set; } = OwnerProcess.IsAlive;
+
     /// <summary><c>coordboard-client run &lt;handle&gt; -- cmd</c>: a local token for a hand-started agent.</summary>
-    public (string Token, Guid SessionId, Guid RunId) Attach(string handle)
+    /// <param name="handle">The agent homed on this device.</param>
+    /// <param name="ownerPid">The wrapper's pid: when it dies without ending the run (killed), the run is released.</param>
+    public async Task<(string Token, Guid SessionId, Guid RunId)> AttachAsync(string handle, int? ownerPid = null)
     {
         if (!_agents.TryGetValue(handle, out var a))
         {
             throw new KeyNotFoundException($"Agent '{handle}' is not homed on this device.");
         }
+
+        // A wrapper that was killed never ends its run: release such runs before refusing a second one.
+        await ReleaseLostRunsAsync().ConfigureAwait(false);
 
         var now = _clock.GetUtcNow();
         RunRecord run;
@@ -809,10 +820,38 @@ public sealed class AgentHost : IDisposable
 
         var token = _localTokens.Issue(new AgentBinding(_config.Current.Project!, handle, run.SessionId, run.RunId));
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
-        _attached[run.RunId] = (run, token, reg);
+        _attached[run.RunId] = (run, token, reg, ownerPid);
         _log.Write(LogKinds.Wake, handle, "hand-started run attached");
         return (token, run.SessionId, run.RunId);
     }
+
+    /// <summary>
+    /// Ends hand-started runs whose wrapper process is gone (it was killed, so its own "end" never came);
+    /// without this the agent stays "running" until the client restarts and every new attach is refused.
+    /// Runs attached without a pid (older wrappers) are left alone. Returns how many were released.
+    /// </summary>
+    public async Task<int> ReleaseLostRunsAsync()
+    {
+        var released = 0;
+        foreach (var (runId, entry) in _attached)
+        {
+            if (entry.OwnerPid is not { } pid || IsOwnerAlive(pid, entry.Run.StartedAt))
+            {
+                continue;
+            }
+
+            if (await DetachAsync(runId, LostExitCode).ConfigureAwait(false))
+            {
+                released++;
+                _log.Write(LogKinds.Error, entry.Run.Handle, $"hand-started run ended without detaching (process {pid} is gone): released");
+            }
+        }
+
+        return released;
+    }
+
+    /// <summary>The exit code recorded for a hand-started run whose wrapper died without ending it.</summary>
+    public const int LostExitCode = -1;
 
     public async Task<bool> DetachAsync(Guid runId, int exitCode)
     {

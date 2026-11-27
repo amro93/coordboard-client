@@ -121,6 +121,9 @@ public sealed class ClientWorker(
             _ = host.WakeAsync(added, "client start", ct);
         }
 
+        // Hand-started runs whose wrapper was killed (never ended): release them so the agent can attach and wake again.
+        await host.ReleaseLostRunsAsync();
+
         if (_pushTask is null || _pushTask.IsCompleted)
         {
             _pushCts?.Dispose();

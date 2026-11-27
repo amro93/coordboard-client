@@ -11,7 +11,8 @@ namespace Coordboard.Client.Local;
 
 public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes);
 
-public sealed record AttachRequest(string Handle);
+/// <summary><c>run</c> attach: the agent and the wrapper's pid (a run whose wrapper dies is released).</summary>
+public sealed record AttachRequest(string Handle, int? Pid = null);
 
 public sealed record DetachRequest(int ExitCode);
 
@@ -228,7 +229,7 @@ public static class LocalApi
                     }
                 }
 
-                var (token, sessionId, runId) = host.Attach(req.Handle);
+                var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid);
                 return Results.Json(new { token, sessionId, runId, mcpUrl = host.McpUrl }, Json);
             }
             catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException)

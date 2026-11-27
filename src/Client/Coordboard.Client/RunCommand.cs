@@ -36,7 +36,7 @@ public static class RunCommand
 
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, cliSecret);
-        using var attach = await http.PostAsJsonAsync("/api/local/attach", new AttachRequest(handle));
+        using var attach = await http.PostAsJsonAsync("/api/local/attach", new AttachRequest(handle, Environment.ProcessId));
         if (!attach.IsSuccessStatusCode)
         {
             Console.Error.WriteLine($"attach refused: {await attach.Content.ReadAsStringAsync()}");
