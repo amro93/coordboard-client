@@ -95,8 +95,12 @@ public static class DefaultAdapters
         ["claude-code"] = new()
         {
             Command = "claude",
-            FreshArgs = ["-p", "--output-format", "stream-json", "--verbose", "--session-id", "{sessionId}"],
-            ResumeArgs = ["-p", "--output-format", "stream-json", "--verbose", "--resume", "{sessionId}"],
+            FreshArgs = ["-p", "--output-format", "stream-json", "--verbose", "--session-id", "{sessionId}",
+                // A permission the run lacks becomes a board approval the PO decides (SOP 05, CB-358).
+                "--permission-prompt-tool", "mcp__coordboard__approval_request"],
+            ResumeArgs = ["-p", "--output-format", "stream-json", "--verbose", "--resume", "{sessionId}",
+                // A permission the run lacks becomes a board approval the PO decides (SOP 05, CB-358).
+                "--permission-prompt-tool", "mcp__coordboard__approval_request"],
             ModelArgs = ["--model", "{model}"],
             PromptVia = "stdin",
             Parser = "claude-stream-json",
