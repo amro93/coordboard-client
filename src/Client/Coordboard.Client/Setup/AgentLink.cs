@@ -19,8 +19,21 @@ public static class AgentLink
     private static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true };
 
     /// <summary>The command and arguments the app runs to start the board server for this agent.</summary>
-    public static (string Command, string[] Args) StdioCommand(string exe, string handle, string? configPath) =>
-        (exe, configPath is null ? ["mcp", handle] : ["mcp", handle, "--config", configPath]);
+    public static (string Command, string[] Args) StdioCommand(string exe, string handle, string? configPath, string? workspace = null)
+    {
+        List<string> args = ["mcp", handle];
+        if (configPath is not null)
+        {
+            args.AddRange(["--config", configPath]);
+        }
+
+        if (workspace is not null)
+        {
+            args.AddRange(["--workspace", workspace]); // CB-412: global MCP config, attach only in this window
+        }
+
+        return (exe, [.. args]);
+    }
 
     /// <summary>Claude Code's project <c>.mcp.json</c> with the stdio server under mcpServers.coordboard.</summary>
     public static string ClaudeMcpJson(string? existing, string exe, string handle, string? configPath)
@@ -62,12 +75,12 @@ public static class AgentLink
     }
 
     /// <summary>Antigravity's user-level <c>mcp_config.json</c>: server <c>coordboard-&lt;handle&gt;</c>.</summary>
-    public static string AntigravityMcpConfig(string? existing, string exe, string handle, string? configPath)
+    public static string AntigravityMcpConfig(string? existing, string exe, string handle, string? configPath, string? workspace = null)
     {
         var root = Parse(existing, "mcp_config.json");
         var servers = root["mcpServers"] as JsonObject ?? [];
         root["mcpServers"] = servers;
-        var (command, args) = StdioCommand(exe, handle, configPath);
+        var (command, args) = StdioCommand(exe, handle, configPath, workspace);
         servers[$"{ServerName}-{handle}"] = new JsonObject { ["command"] = command, ["args"] = Array(args) };
         return root.ToJsonString(Pretty) + "\n";
     }
@@ -99,7 +112,7 @@ public static class AgentLink
                 ExcludeFromGit(folder, "/kilo.json");
                 break;
             case "antigravity":
-                Write(Path.Combine(AntigravityHome(), "mcp_config.json"), e => AntigravityMcpConfig(e, exe, handle, configPath));
+                Write(Path.Combine(AntigravityHome(), "mcp_config.json"), e => AntigravityMcpConfig(e, exe, handle, configPath, folder));
                 break;
             default:
                 throw new ArgumentException($"--app is claude, kilo or antigravity, not '{app}'");

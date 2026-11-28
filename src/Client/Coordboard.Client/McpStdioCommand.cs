@@ -19,10 +19,10 @@ public static class McpStdioCommand
 {
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default)
     {
-        var handle = args.FirstOrDefault(a => !a.StartsWith('-') && a != Option(args, "--config"));
+        var handle = args.FirstOrDefault(a => !a.StartsWith('-') && a != Option(args, "--config") && a != Option(args, "--workspace"));
         if (handle is null)
         {
-            await log.WriteLineAsync("usage: coordboard-client mcp <handle> [--config <client.json>]").ConfigureAwait(false);
+            await log.WriteLineAsync("usage: coordboard-client mcp <handle> [--config <client.json>] [--workspace <folder>]").ConfigureAwait(false);
             return 2;
         }
 
@@ -30,6 +30,14 @@ public static class McpStdioCommand
         // agent on this device once, at start; later it re-attaches (never taking over) when the client restarted or
         // was not running yet, and answers each call with the reason while it can't.
         await using var attacher = new LocalAttacher(config.Current.Port, handle, log);
+
+        // CB-412: an app with a global MCP config (Antigravity) starts this server in every window: attach only in the
+        // window whose workspace is the agent's worktree.
+        if (Option(args, "--workspace") is { } workspace)
+        {
+            return await GatedAsync(handle, workspace, attacher, input, output, log, ct).ConfigureAwait(false);
+        }
+
         await attacher.TryAttachAsync(takeover: true, wait: TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
 
         var exit = 0;
@@ -37,6 +45,38 @@ public static class McpStdioCommand
         {
             using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
             await PumpAsync(proxy, attacher.ConnectionAsync, input, output, log, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or OperationCanceledException)
+        {
+            exit = 1;
+        }
+        finally
+        {
+            attacher.ExitCode = exit;
+        }
+
+        return exit;
+    }
+
+    private static async Task<int> GatedAsync(string handle, string workspace, LocalAttacher attacher, TextReader input, TextWriter output, TextWriter log, CancellationToken ct)
+    {
+        using var writer = new FilteringWriter(output);
+        // The decision is also kept in a small per-agent log, so a window that shows no board tools can be explained.
+        var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
+        Directory.CreateDirectory(logDir);
+        await using var file = new StreamWriter(Path.Combine(logDir, $"mcp-{handle}.log"), append: true) { AutoFlush = true };
+        await file.WriteLineAsync($"{DateTimeOffset.UtcNow:u} pid {Environment.ProcessId} cwd {Environment.CurrentDirectory} workspace {workspace}").ConfigureAwait(false);
+        using var both = new TeeWriter(log, file);
+        log = both;
+        var gate = new WorkspaceGate(handle, workspace, writer, log,
+            (takeover, token) => attacher.TryAttachAsync(takeover, TimeSpan.FromSeconds(20), token));
+        var exit = 0;
+        try
+        {
+            using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            var pump = PumpAsync(proxy, attacher.ConnectionAsync, gate.Forwarded, writer, log, ct);
+            await gate.RunAsync(input, ct).ConfigureAwait(false);
+            await pump.ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -216,5 +256,23 @@ public static class McpStdioCommand
     {
         var i = Array.IndexOf(a, name);
         return i >= 0 && i + 1 < a.Length ? a[i + 1] : null;
+    }
+}
+
+/// <summary>Writes each line to two writers (stderr and the per-agent log).</summary>
+internal sealed class TeeWriter(TextWriter a, TextWriter b) : TextWriter
+{
+    public override System.Text.Encoding Encoding => a.Encoding;
+
+    public override void WriteLine(string? value)
+    {
+        a.WriteLine(value);
+        b.WriteLine($"{DateTimeOffset.UtcNow:u} {value}");
+    }
+
+    public override async Task WriteLineAsync(string? value)
+    {
+        await a.WriteLineAsync(value).ConfigureAwait(false);
+        await b.WriteLineAsync($"{DateTimeOffset.UtcNow:u} {value}").ConfigureAwait(false);
     }
 }
