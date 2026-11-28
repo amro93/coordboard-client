@@ -1,5 +1,8 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -9,10 +12,10 @@ using Microsoft.Extensions.Primitives;
 namespace Coordboard.Client.Proxy;
 
 /// <summary>
-/// The transparent MCP proxy (<c>POST /mcp</c>). It checks the agent's local token, appends the
-/// agent JWT, forwards the body byte-for-byte to <c>&lt;server&gt;/mcp?project=KEY</c> and streams the
-/// server's response back unchanged. There is no per-tool code: it only looks at <c>tools/call</c>
-/// names and arguments to detect loops.
+/// The MCP proxy (<c>POST /mcp</c>). It checks the agent's local token, appends the agent JWT,
+/// forwards non-<c>tools/call</c> bodies byte-for-byte to <c>&lt;server&gt;/mcp?project=KEY</c>, and
+/// for <c>tools/call</c> injects W3C <c>_meta.traceparent</c> (re-serializing the JSON body) and
+/// checks loop rules before streaming the server's response back unchanged.
 /// </summary>
 public sealed class McpProxy(
     HttpClient http,
@@ -235,6 +238,7 @@ public sealed class McpProxy(
             return null;
         }
 
+        var (tracedBody, traceparent) = EnsureTraceParent(ctx.Request, body);
         var server = config.Current.ServerUri;
         if (server is null)
         {
@@ -249,7 +253,7 @@ public sealed class McpProxy(
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 var agentJwt = await agentTokens.GetAsync(binding.Handle, binding.SessionId, ct);
-                using var forward = BuildForward(ctx.Request, target, body, agentJwt);
+                using var forward = BuildForward(ctx.Request, target, tracedBody, agentJwt, traceparent);
                 response = await http.SendAsync(forward, HttpCompletionOption.ResponseHeadersRead, ct);
                 if (response.StatusCode != System.Net.HttpStatusCode.Unauthorized || attempt == 1)
                 {
@@ -372,7 +376,7 @@ public sealed class McpProxy(
         return null;
     }
 
-    private static HttpRequestMessage BuildForward(HttpRequest request, Uri target, byte[] body, string agentJwt)
+    private static HttpRequestMessage BuildForward(HttpRequest request, Uri target, byte[] body, string agentJwt, string? traceparent = null)
     {
         var msg = new HttpRequestMessage(HttpMethod.Post, target) { Content = new ByteArrayContent(body) };
         if (!string.IsNullOrEmpty(request.ContentType))
@@ -388,9 +392,76 @@ public sealed class McpProxy(
             }
         }
 
+        if (!string.IsNullOrEmpty(traceparent))
+        {
+            msg.Headers.TryAddWithoutValidation("traceparent", traceparent);
+        }
+
         msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agentJwt);
         return msg;
     }
+
+    /// <summary>
+    /// CB-407: ensures each <c>tools/call</c> carries a W3C <c>traceparent</c> in <c>params._meta.traceparent</c>
+    /// (reusing the host's when valid, or minting a new one). Non-tool-call bodies are returned untouched.
+    /// </summary>
+    internal static (byte[] Body, string? TraceParent) EnsureTraceParent(HttpRequest request, byte[] body)
+    {
+        JsonNode? root;
+        try
+        {
+            root = JsonNode.Parse(body);
+        }
+        catch (JsonException)
+        {
+            return (body, null);
+        }
+
+        var headerTrace = request.Headers["traceparent"].ToString();
+        var validHeaderTrace = ActivityContext.TryParse(headerTrace, null, out _) ? headerTrace.Trim() : null;
+        string? effectiveTrace = null;
+        var modified = false;
+
+        IEnumerable<JsonNode?> nodes = root is JsonArray arr ? arr : [root];
+        foreach (var node in nodes)
+        {
+            if (node is not JsonObject call
+                || call["method"] is not JsonValue methodVal || !methodVal.TryGetValue<string>(out var method) || method != "tools/call")
+            {
+                continue;
+            }
+
+            var p = call["params"] as JsonObject;
+            if (p is null)
+            {
+                continue;
+            }
+
+            var meta = p["_meta"] as JsonObject;
+            var existing = meta?["traceparent"] is JsonValue tpVal && tpVal.TryGetValue<string>(out var tpStr) ? tpStr : null;
+            if (!string.IsNullOrEmpty(existing) && ActivityContext.TryParse(existing, null, out _))
+            {
+                effectiveTrace ??= existing;
+                continue;
+            }
+
+            effectiveTrace ??= validHeaderTrace ?? NewTraceParent();
+            meta ??= new JsonObject();
+            meta["traceparent"] = effectiveTrace;
+            p["_meta"] = meta;
+            modified = true;
+        }
+
+        if (!modified)
+        {
+            return (body, effectiveTrace);
+        }
+
+        return (Encoding.UTF8.GetBytes(root!.ToJsonString()), effectiveTrace);
+    }
+
+    private static string NewTraceParent() =>
+        $"00-{ActivityTraceId.CreateRandom().ToHexString()}-{ActivitySpanId.CreateRandom().ToHexString()}-01";
 
     private static async Task CopyResponseAsync(HttpResponseMessage response, HttpContext ctx, CancellationToken ct)
     {
