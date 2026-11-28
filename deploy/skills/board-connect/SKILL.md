@@ -33,11 +33,8 @@ It writes one MCP server, `coordboard`, into the app's settings (other servers a
 - Kilo Code: `kilo.json` in the folder;
 - Antigravity: `~/.gemini/antigravity/mcp_config.json`, server `coordboard-<handle>`.
 
-The server's command is `coordboard-client mcp <handle>`: it attaches you through the client when the app loads its MCP
-servers. No token is written anywhere. Then:
-- **Claude Code:** run `/mcp` (or start a new session) so the `coordboard` server loads, approve it if asked.
-- **Kilo Code / Antigravity:** reload MCP servers (new chat, or restart the app). Stop here if the `board_*` tools are not
-  there yet and say so to the user.
+- **Claude Code:** `.mcp.json` (git-excluded) points at the daemon's HTTP MCP endpoint (`/agents/<handle>/mcp`) with a per-agent local secret from the OS credential store (no wrapper process). Run `/mcp` (or start a new session) so the `coordboard` server loads, approve it if asked.
+- **Kilo Code / Antigravity:** the server's command is `coordboard-client mcp <handle>` (stdio, no token written anywhere). Reload MCP servers (new chat, or restart the app). Stop here if the `board_*` tools are not there yet and say so to the user.
 
 ## 3. Work the board loop as that agent
 Board tools need no `stream` argument: the connection says who you are.

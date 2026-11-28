@@ -979,9 +979,29 @@ public sealed class AgentHost : IDisposable
             throw new KeyNotFoundException($"Agent '{handle}' is not homed on this device.");
         }
 
-        await ReleaseLostRunsAsync().ConfigureAwait(false);
-
         var project = _config.Current.Project!;
+        lock (a.Gate)
+        {
+            if (a.Running && a.RunId is { } existingId && _attached.TryGetValue(existingId, out var active)
+                && !isInitialize
+                && (mcpSessionId is null || active.McpSessionId is null || string.Equals(active.McpSessionId, mcpSessionId, StringComparison.Ordinal)))
+            {
+                active.IsMcpSession = true;
+                if (mcpSessionId is not null && active.McpSessionId is null)
+                {
+                    active.McpSessionId = mcpSessionId;
+                }
+
+                active.LastHeartbeat = _clock.GetUtcNow();
+                return new Proxy.AgentBinding(project, handle, active.Run.SessionId, active.Run.RunId);
+            }
+        }
+
+        if (a.Running)
+        {
+            await ReleaseLostRunsAsync().ConfigureAwait(false);
+        }
+
         for (var attempt = 0; attempt < 2; attempt++)
         {
             Guid? previous = null;
@@ -1063,11 +1083,17 @@ public sealed class AgentHost : IDisposable
             return;
         }
 
-        entry.IsMcpSession = true;
-        entry.LastHeartbeat = _clock.GetUtcNow();
-        if (!string.IsNullOrEmpty(mcpSessionId))
+        if (_agents.TryGetValue(entry.Run.Handle, out var a))
         {
-            entry.McpSessionId = mcpSessionId;
+            lock (a.Gate)
+            {
+                entry.IsMcpSession = true;
+                entry.LastHeartbeat = _clock.GetUtcNow();
+                if (!string.IsNullOrEmpty(mcpSessionId))
+                {
+                    entry.McpSessionId = mcpSessionId;
+                }
+            }
         }
     }
 
