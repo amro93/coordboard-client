@@ -72,6 +72,12 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
 {
     public string App { get; } = app;
 
+    // CB-435: the app's own limit patterns, when configured, replace the built-in phrases.
+    private readonly Regex[] _limitPatterns = template.LimitPatterns
+        .Where(p => !string.IsNullOrWhiteSpace(p))
+        .Select(p => new Regex(p, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)))
+        .ToArray();
+
     public ProcessSpec Build(RunContext ctx)
     {
         if (string.IsNullOrWhiteSpace(template.Command))
@@ -133,7 +139,19 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
 
         // JSON-speaking apps: only their error lines (and non-JSON stderr) can announce a usage limit,
         // so an agent writing about "limits" in its own text is never mistaken for one.
-        if (template.Parser is "text" || OutputParsers.IsErrorOrPlainLine(line))
+        if (string.Equals(template.LimitDetection, "off", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (_limitPatterns.Length > 0)
+        {
+            if (_limitPatterns.Any(r => r.IsMatch(line)))
+            {
+                OutputParsers.DetectLimit(line, usage, now, anyPhrase: true);
+            }
+        }
+        else if (template.Parser is "text" || OutputParsers.IsErrorOrPlainLine(line))
         {
             OutputParsers.DetectLimit(line, usage, now);
         }
@@ -221,9 +239,10 @@ public static partial class OutputParsers
     /// Recognises "usage limit reached" style messages from any agent app and when the limit resets
     /// (epoch after a '|', an ISO time, or "try again in N minutes/hours"); unknown reset = 1 hour.
     /// </summary>
-    public static void DetectLimit(string line, RunUsage usage, DateTimeOffset now)
+    public static void DetectLimit(string line, RunUsage usage, DateTimeOffset now, bool anyPhrase = false)
     {
-        if (!LimitPhrase().IsMatch(line))
+        // anyPhrase: the caller already matched the line against the app's own limit patterns (CB-435).
+        if (!anyPhrase && !LimitPhrase().IsMatch(line))
         {
             return;
         }

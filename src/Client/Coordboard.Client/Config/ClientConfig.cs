@@ -63,6 +63,19 @@ public sealed class AdapterConfig
     /// <summary>Output parser: <c>claude-stream-json</c>, <c>codex-json</c> or <c>text</c>.</summary>
     public string Parser { get; set; } = "text";
 
+    /// <summary>
+    /// CB-435: how a usage limit is read from this app's output. <c>auto</c> (default): the built-in phrases, on every
+    /// line for the <c>text</c> parser and on error lines for JSON parsers. <c>off</c>: never from output (an app whose
+    /// own text often talks about limits); limits then come only from the board.
+    /// </summary>
+    public string LimitDetection { get; set; } = "auto";
+
+    /// <summary>
+    /// CB-435: regular expressions (case-insensitive) that replace the built-in limit phrases for this app, e.g. only
+    /// its real error line (<c>^error:.*quota</c>), so prose in the agent's answer is never read as a limit.
+    /// </summary>
+    public List<string> LimitPatterns { get; set; } = [];
+
     public Dictionary<string, string> Env { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -90,6 +103,10 @@ public sealed class AgentLocalConfig
 
 public static class DefaultAdapters
 {
+    /// <summary>CB-435: a Kilo error line (provider or gateway) that says the usage limit, quota or credits ran out.</summary>
+    public const string KiloLimitPattern =
+        @"^\s*(\[?error\]?:?|✗)\s.*(usage limit|rate limit|quota|insufficient (credits|balance)|out of credits|limit reached)";
+
     public static IReadOnlyDictionary<string, AdapterConfig> All { get; } = new Dictionary<string, AdapterConfig>(StringComparer.OrdinalIgnoreCase)
     {
         ["claude-code"] = new()
@@ -113,6 +130,8 @@ public static class DefaultAdapters
             ModelArgs = ["-m", "{model}"],
             PromptVia = "arg",
             Parser = "text",
+            // CB-435: Kilo prints the agent's answer as plain text, so only its own error lines count as a limit.
+            LimitPatterns = [KiloLimitPattern],
         },
         ["codex"] = new()
         {
