@@ -5,19 +5,41 @@ using System.Text.Json;
 namespace Coordboard.Client.Proxy;
 
 /// <summary>
-/// Counts identical <c>tools/call</c> requests (same name, same arguments) per run. The fifth
-/// identical call is a loop (SOP 12): the run's handler is told once, and the call is refused.
-/// <c>board_wait</c> is never counted: it is the bounded long-poll (CB-403) an app that can't be woken calls again and
-/// again, and each call sleeps on the board until new work or its timeout.
+/// Counts identical <c>tools/call</c> requests (same name, same arguments) per run within a sliding time window (SOP 12).
+/// <para>
+/// CB-365: a hand-attached session lives for hours, and an agent that checks <c>board_inbox</c> or tries <c>task_claim</c>
+/// every few minutes is working, not looping. So a loop is <see cref="Threshold"/> identical calls within
+/// <see cref="Window"/> (read-only and polling tools: <see cref="ReadThreshold"/>), and the loop state clears once the
+/// window is quiet again; before, five identical calls over a whole session stopped it for good.
+/// </para>
+/// <para><c>board_wait</c> is never counted: it is the bounded long-poll (CB-403) an app that can't be woken calls again
+/// and again, and each call sleeps on the board until new work or its timeout.</para>
 /// </summary>
-public sealed class LoopDetector
+public sealed class LoopDetector(TimeProvider? clock = null)
 {
     public const int Threshold = 5;
 
-    /// <summary>Tools whose repeats are the protocol, not a loop.</summary>
+    /// <summary>Read-only and polling tools: an agent's loop checks them often by design.</summary>
+    public const int ReadThreshold = 12;
+
+    public static readonly TimeSpan Window = TimeSpan.FromMinutes(2);
+
+    /// <summary>Tools whose repeats are the protocol, not a loop (CB-403).</summary>
     public static readonly IReadOnlySet<string> NotCounted = new HashSet<string>(StringComparer.Ordinal) { "board_wait" };
 
+    /// <summary>Tools that read, or poll the board, without changing anything when repeated.</summary>
+    public static readonly IReadOnlySet<string> ReadTools = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "agent_connect", "agents", "agents_connected", "board_inbox", "board_overview", "board_standup", "board_thread",
+        "board_metrics", "commit_list", "decision_list", "doc_get", "doc_list", "merge_queue", "milestone_list",
+        "review_status", "role_brief", "role_get", "role_list", "sprint_get", "sprint_list", "sprint_plans", "sprint_status",
+        "status_get", "status_list", "task_claim", "task_get", "task_list", "task_search", "task_tree",
+    };
+
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly ConcurrentDictionary<Guid, RunCounters> _runs = new();
+
+    public static int ThresholdFor(string toolName) => ReadTools.Contains(toolName) ? ReadThreshold : Threshold;
 
     /// <summary>Registers the run's loop handler; disposing forgets the run's counters.</summary>
     public IDisposable Register(Guid runId, Action<string> onLoop)
@@ -29,16 +51,28 @@ public sealed class LoopDetector
     /// <summary>Records one call; true when this call makes (or continues) a loop.</summary>
     public bool Observe(Guid runId, string toolName, JsonElement? arguments)
     {
-        if (NotCounted.Contains(toolName)) return false;
+        if (NotCounted.Contains(toolName))
+        {
+            return false;
+        }
+
         var counters = _runs.GetOrAdd(runId, _ => new RunCounters(null));
         var key = toolName + "\u0000" + (arguments is { } a ? Canonical(a) : "");
+        var now = _clock.GetUtcNow();
+        var threshold = ThresholdFor(toolName);
         bool fire;
-        int count;
+        bool looping;
         lock (counters)
         {
-            count = counters.Counts.TryGetValue(key, out var c) ? c + 1 : 1;
-            counters.Counts[key] = count;
-            fire = count >= Threshold && !counters.Fired;
+            Prune(counters, now);
+            if (!counters.Calls.TryGetValue(key, out var times))
+            {
+                counters.Calls[key] = times = new Queue<DateTimeOffset>();
+            }
+
+            times.Enqueue(now);
+            looping = times.Count >= threshold;
+            fire = looping && !counters.Fired;
             if (fire)
             {
                 counters.Fired = true;
@@ -50,10 +84,45 @@ public sealed class LoopDetector
             counters.OnLoop?.Invoke(toolName);
         }
 
-        return count >= Threshold;
+        return looping;
     }
 
-    public bool IsLooping(Guid runId) => _runs.TryGetValue(runId, out var c) && c.Fired;
+    /// <summary>Drops calls older than the window; the loop state clears when no key is at its threshold any more.</summary>
+    private void Prune(RunCounters counters, DateTimeOffset now)
+    {
+        foreach (var (key, times) in counters.Calls.ToList())
+        {
+            while (times.Count > 0 && now - times.Peek() > Window)
+            {
+                times.Dequeue();
+            }
+
+            if (times.Count == 0)
+            {
+                counters.Calls.Remove(key);
+            }
+        }
+
+        if (counters.Fired && !counters.Calls.Any(kv => kv.Value.Count >= ThresholdFor(kv.Key[..kv.Key.IndexOf('\u0000', StringComparison.Ordinal)])))
+        {
+            counters.Fired = false;
+        }
+    }
+
+    /// <summary>True while the run's last loop is within the window (it clears once the window is quiet).</summary>
+    public bool IsLooping(Guid runId)
+    {
+        if (!_runs.TryGetValue(runId, out var c))
+        {
+            return false;
+        }
+
+        lock (c)
+        {
+            Prune(c, _clock.GetUtcNow());
+            return c.Fired;
+        }
+    }
 
     /// <summary>JSON with object keys sorted, so argument order does not hide a loop.</summary>
     public static string Canonical(JsonElement e)
@@ -107,7 +176,7 @@ public sealed class LoopDetector
 
     private sealed class RunCounters(Action<string>? onLoop)
     {
-        public Dictionary<string, int> Counts { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Queue<DateTimeOffset>> Calls { get; } = new(StringComparer.Ordinal);
 
         public bool Fired { get; set; }
 
