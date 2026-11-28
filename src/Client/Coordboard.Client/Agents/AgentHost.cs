@@ -143,10 +143,9 @@ public sealed class AgentHost : IDisposable
                 a.Roles = info.Roles ?? [];
                 a.ServerPaused = info.Paused;
                 a.Retired = info.Retired;
-                if (info.LimitUntil is { } until)
-                {
-                    a.LimitUntil = until;
-                }
+                // CB-434: the board is the source of truth for limits: a limit the board cleared (wrongly reported, or
+                // lifted by a project admin) is cleared here too, so the agent is woken again.
+                a.LimitUntil = info.LimitUntil;
             }
         }
 
