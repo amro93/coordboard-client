@@ -670,6 +670,16 @@ public sealed class AgentHost : IDisposable
             run.TokensOut = usage.TokensOut;
             run.LoopDetected = stopResult == RunResults.Loop;
             run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
+
+            // CB-434: a run that ended well was not stopped by a usage limit, whatever its text said (a text-parser app's
+            // own prose can mention "usage limit"); only a failed run can report one.
+            if (usage.LimitHit && run.Result == RunResults.Ok)
+            {
+                usage.LimitHit = false;
+                usage.LimitUntil = null;
+                _log.Write(LogKinds.Info, a.Handle, "a usage-limit phrase in the output of a successful run was ignored");
+            }
+
             if (stopReason is not null)
             {
                 run.Error = stopReason;
