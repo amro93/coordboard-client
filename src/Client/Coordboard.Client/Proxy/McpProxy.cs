@@ -26,10 +26,16 @@ public sealed class McpProxy(
     ActivityLog log,
     Agents.MergePreflight? preflight = null,
     Agents.AgentHost? host = null,
-    Security.ICredentialStore? credentials = null)
+    Security.ICredentialStore? credentials = null,
+    McpSessionStore? sessions = null,
+    TimeProvider? clock = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
+    public const string IdempotencyHeader = "Idempotency-Key";
     public const int MaxBodyBytes = 16 * 1024 * 1024;
+
+    /// <summary>CB-404: SSE heartbeat comment interval on <c>GET /agents/{handle}/mcp</c>.</summary>
+    public TimeSpan SseHeartbeatInterval { get; set; } = TimeSpan.FromSeconds(15);
 
     private static readonly string[] ForwardedRequestHeaders = ["Accept", "Mcp-Session-Id", "Mcp-Protocol-Version", "Last-Event-ID"];
 
@@ -116,10 +122,19 @@ public sealed class McpProxy(
             mcpSessionId = null;
         }
 
+        var isInitialize = IsInitialize(body);
+        if (mcpSessionId is not null && !isInitialize && sessions is not null
+            && sessions.FindBySessionId(handle, mcpSessionId) is null
+            && host.Find(handle) is { Running: true })
+        {
+            await WriteProblem(ctx, StatusCodes.Status404NotFound, "MCP session not found or ended.");
+            return;
+        }
+
         AgentBinding binding;
         try
         {
-            binding = await host.EnsureMcpSessionAsync(handle, mcpSessionId, IsInitialize(body), ct);
+            binding = await host.EnsureMcpSessionAsync(handle, mcpSessionId, isInitialize, ct);
         }
         catch (KeyNotFoundException e)
         {
@@ -129,6 +144,59 @@ public sealed class McpProxy(
         catch (InvalidOperationException e)
         {
             await WriteProblem(ctx, StatusCodes.Status409Conflict, e.Message);
+            return;
+        }
+
+        var session = sessions?.GetOrCreate(binding.RunId, handle, mcpSessionId);
+        var requestIdKey = session is not null ? McpSession.ExtractToolCallId(body) : null;
+        if (session is not null && requestIdKey is not null)
+        {
+            var (call, isOwner) = session.GetOrAddCall(requestIdKey);
+            if (!isOwner)
+            {
+                try
+                {
+                    var cached = await call.Completion.Task.WaitAsync(ct);
+                    await WriteCachedResponseAsync(ctx, cached, session.SessionId, ct);
+                    host.UpdateMcpSession(binding.RunId, session.SessionId);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // client disconnected while waiting
+                }
+                catch (Exception e) when (e is HttpRequestException or Server.ServerApiException)
+                {
+                    await WriteProblem(ctx, StatusCodes.Status502BadGateway, e.Message);
+                }
+
+                return;
+            }
+
+            try
+            {
+                var idempotencyKey = $"{binding.RunId:N}:{requestIdKey}";
+                var cached = await ExecuteSessionForwardAsync(ctx, binding, session, body, idempotencyKey, ct);
+                if (cached is null)
+                {
+                    session.RemoveCall(requestIdKey, call);
+                    call.Completion.TrySetCanceled(CancellationToken.None);
+                    return;
+                }
+
+                call.Completion.TrySetResult(cached);
+                return;
+            }
+            catch (Exception e)
+            {
+                session.RemoveCall(requestIdKey, call);
+                call.Completion.TrySetException(e);
+                throw;
+            }
+        }
+
+        if (session is not null)
+        {
+            await ExecuteSessionForwardAsync(ctx, binding, session, body, idempotencyKey: null, ct);
             return;
         }
 
@@ -159,6 +227,311 @@ public sealed class McpProxy(
 
         var ended = await host.EndMcpSessionAsync(handle, mcpSessionId);
         ctx.Response.StatusCode = ended ? StatusCodes.Status204NoContent : StatusCodes.Status404NotFound;
+    }
+
+    /// <summary>
+    /// CB-404: SSE stream (<c>GET /agents/{handle}/mcp</c>) with <c>Last-Event-ID</c> replay and 15 s heartbeat comments.
+    /// </summary>
+    public async Task HandleAgentStreamAsync(string handle, HttpContext ctx)
+    {
+        var ct = ctx.RequestAborted;
+        if (!await AuthorizeAgentSecretAsync(handle, ctx, ct))
+        {
+            return;
+        }
+
+        if (host is null || sessions is null)
+        {
+            await WriteProblem(ctx, StatusCodes.Status503ServiceUnavailable, "MCP session store is not available.");
+            return;
+        }
+
+        var mcpSessionId = ctx.Request.Headers["Mcp-Session-Id"].ToString();
+        McpSession? session = null;
+        if (!string.IsNullOrWhiteSpace(mcpSessionId))
+        {
+            session = sessions.FindBySessionId(handle, mcpSessionId);
+        }
+        else if (host.Find(handle)?.RunId is { } activeRunId)
+        {
+            session = sessions.GetOrCreate(activeRunId, handle, null);
+        }
+
+        if (session is null || session.Lifetime.IsCancellationRequested)
+        {
+            await WriteProblem(ctx, StatusCodes.Status404NotFound, "MCP session not found or ended.");
+            return;
+        }
+
+        long? lastEventId = long.TryParse(ctx.Request.Headers["Last-Event-ID"].ToString(), out var parsedId) ? parsedId : null;
+
+        ctx.Response.StatusCode = StatusCodes.Status200OK;
+        ctx.Response.Headers.ContentType = "text/event-stream";
+        ctx.Response.Headers.CacheControl = "no-cache";
+        ctx.Response.Headers["Mcp-Session-Id"] = session.SessionId;
+
+        var (replay, live, sub) = session.Subscribe(lastEventId);
+        using (sub)
+        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, session.Lifetime.Token))
+        {
+            var streamCt = linked.Token;
+            try
+            {
+                foreach (var evt in replay)
+                {
+                    await ctx.Response.WriteAsync(McpSession.FormatSseEvent(evt), streamCt);
+                }
+
+                await ctx.Response.Body.FlushAsync(streamCt);
+
+                var timeProvider = clock ?? TimeProvider.System;
+                while (!streamCt.IsCancellationRequested)
+                {
+                    var waitRead = live.WaitToReadAsync(streamCt).AsTask();
+                    var heartbeat = Task.Delay(SseHeartbeatInterval, timeProvider, streamCt);
+                    var completed = await Task.WhenAny(waitRead, heartbeat);
+                    if (completed == waitRead)
+                    {
+                        if (!await waitRead)
+                        {
+                            break;
+                        }
+
+                        while (live.TryRead(out var evt))
+                        {
+                            await ctx.Response.WriteAsync(McpSession.FormatSseEvent(evt), streamCt);
+                        }
+
+                        await ctx.Response.Body.FlushAsync(streamCt);
+                    }
+                    else
+                    {
+                        await ctx.Response.WriteAsync(": heartbeat\n\n", streamCt);
+                        await ctx.Response.Body.FlushAsync(streamCt);
+                        host.UpdateMcpSession(session.RunId, session.SessionId);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // client disconnected or session ended
+            }
+        }
+    }
+
+    private async Task<CachedMcpResponse?> ExecuteSessionForwardAsync(
+        HttpContext ctx,
+        AgentBinding binding,
+        McpSession session,
+        byte[] body,
+        string? idempotencyKey,
+        CancellationToken ct)
+    {
+        var loopCall = Observe(binding, body);
+        if (loopCall is not null)
+        {
+            var loopBytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = loopCall.Value.Id,
+                error = new { code = -32000, message = $"Loop detected: {loopCall.Value.Tool} was called {LoopDetector.Threshold} times with the same arguments in this run. The run is stopped; end your turn." },
+            }));
+            var loopCached = new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], loopBytes);
+            await WriteCachedResponseAsync(ctx, loopCached, session.SessionId, ct);
+            return loopCached;
+        }
+
+        if (preflight is not null && MergeClaimOf(body) is { } claim
+            && await preflight.CheckAsync(binding.Handle, claim.Card, ct) is { } refusal)
+        {
+            log.Write(LogKinds.Proxy, binding.Handle, "merge_claim refused locally (merge preflight)");
+            var refusalBytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = claim.Id,
+                result = new { content = new[] { new { type = "text", text = refusal } }, isError = true },
+            }));
+            var refusalCached = new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], refusalBytes);
+            await WriteCachedResponseAsync(ctx, refusalCached, session.SessionId, ct);
+            return refusalCached;
+        }
+
+        var server = config.Current.ServerUri;
+        if (server is null)
+        {
+            await WriteProblem(ctx, StatusCodes.Status503ServiceUnavailable, "No server is configured.");
+            return null;
+        }
+
+        var target = new Uri(server, $"/mcp?project={Uri.EscapeDataString(binding.Project)}");
+        using var upstreamCts = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime.Token);
+        upstreamCts.CancelAfter(TimeSpan.FromMinutes(10));
+        var upstreamCt = upstreamCts.Token;
+
+        HttpResponseMessage? response = null;
+        try
+        {
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var agentJwt = await agentTokens.GetAsync(binding.Handle, binding.SessionId, upstreamCt);
+                using var forward = BuildForward(ctx.Request, target, body, agentJwt);
+                if (idempotencyKey is not null)
+                {
+                    forward.Headers.TryAddWithoutValidation(IdempotencyHeader, idempotencyKey);
+                }
+
+                response = await http.SendAsync(forward, HttpCompletionOption.ResponseHeadersRead, upstreamCt);
+                if (response.StatusCode != System.Net.HttpStatusCode.Unauthorized || attempt == 1)
+                {
+                    break;
+                }
+
+                response.Dispose();
+                response = null;
+                agentTokens.Invalidate(binding.Handle, binding.SessionId);
+            }
+
+            string? serverSessionId = null;
+            if (response!.Headers.TryGetValues("Mcp-Session-Id", out var ids))
+            {
+                serverSessionId = ids.FirstOrDefault();
+                sessions?.UpdateSessionId(session, serverSessionId);
+            }
+
+            var effectiveSessionId = serverSessionId ?? session.SessionId;
+            host?.UpdateMcpSession(binding.RunId, effectiveSessionId);
+            var headers = response.Headers.Concat(response.Content.Headers)
+                .Where(h => !HopByHop.Contains(h.Key) && !string.Equals(h.Key, "Mcp-Session-Id", StringComparison.OrdinalIgnoreCase) && !string.Equals(h.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                .Select(h => (h.Key, h.Value.ToArray()))
+                .ToList();
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+
+            if (string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!ct.IsCancellationRequested)
+                {
+                    ctx.Response.StatusCode = (int)response.StatusCode;
+                    foreach (var (name, values) in headers)
+                    {
+                        ctx.Response.Headers[name] = values;
+                    }
+
+                    ctx.Response.Headers["Mcp-Session-Id"] = effectiveSessionId;
+                }
+
+                var bufferedSse = new MemoryStream();
+                await using var stream = await response.Content.ReadAsStreamAsync(upstreamCt);
+                using var reader = new StreamReader(stream, System.Text.Encoding.UTF8);
+                string? currentEvent = null;
+                var currentData = new System.Text.StringBuilder();
+
+                async Task FlushEventAsync()
+                {
+                    if (currentData.Length == 0)
+                    {
+                        currentEvent = null;
+                        return;
+                    }
+
+                    var data = currentData.ToString().TrimEnd('\n');
+                    currentData.Clear();
+                    var evt = session.RecordEvent(currentEvent, data);
+                    currentEvent = null;
+                    var formatted = McpSession.FormatSseEvent(evt);
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(formatted);
+                    bufferedSse.Write(bytes);
+
+                    if (!ct.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            await ctx.Response.Body.WriteAsync(bytes, ct);
+                            await ctx.Response.Body.FlushAsync(ct);
+                        }
+                        catch (Exception ex) when (ex is OperationCanceledException or IOException)
+                        {
+                            // client dropped mid-stream; keep reading upstream so remaining events are buffered for replay
+                        }
+                    }
+                }
+
+                while (await reader.ReadLineAsync(upstreamCt) is { } line)
+                {
+                    if (line.Length == 0)
+                    {
+                        await FlushEventAsync();
+                    }
+                    else if (line.StartsWith("event:", StringComparison.Ordinal))
+                    {
+                        currentEvent = line[6..].Trim();
+                    }
+                    else if (line.StartsWith("data:", StringComparison.Ordinal))
+                    {
+                        currentData.Append(line[5..].TrimStart()).Append('\n');
+                    }
+                }
+
+                await FlushEventAsync();
+                return new CachedMcpResponse((int)response.StatusCode, response.Content.Headers.ContentType?.ToString(), headers, bufferedSse.ToArray());
+            }
+
+            var rawBytes = await response.Content.ReadAsByteArrayAsync(upstreamCt);
+            if (response.IsSuccessStatusCode && rawBytes.Length > 0)
+            {
+                session.RecordEvent("message", System.Text.Encoding.UTF8.GetString(rawBytes));
+            }
+
+            var cached = new CachedMcpResponse((int)response.StatusCode, response.Content.Headers.ContentType?.ToString(), headers, rawBytes);
+            await WriteCachedResponseAsync(ctx, cached, effectiveSessionId, ct);
+            return response.IsSuccessStatusCode ? cached : null;
+        }
+        catch (Server.ServerApiException e)
+        {
+            log.Write(LogKinds.Error, binding.Handle, $"proxy: agent token refused: {e.Message}");
+            if (!ct.IsCancellationRequested)
+            {
+                await WriteProblem(ctx, e.Status is 401 or 403 ? StatusCodes.Status403Forbidden : StatusCodes.Status502BadGateway, e.Message);
+            }
+
+            return null;
+        }
+        catch (HttpRequestException e)
+        {
+            log.Write(LogKinds.Error, binding.Handle, $"proxy: server unreachable: {e.Message}");
+            if (!ct.IsCancellationRequested)
+            {
+                await WriteProblem(ctx, StatusCodes.Status502BadGateway, "The coordboard server is unreachable.");
+            }
+
+            return null;
+        }
+        finally
+        {
+            response?.Dispose();
+        }
+    }
+
+    private static async Task WriteCachedResponseAsync(HttpContext ctx, CachedMcpResponse cached, string sessionId, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        ctx.Response.StatusCode = cached.StatusCode;
+        foreach (var (name, values) in cached.Headers)
+        {
+            ctx.Response.Headers[name] = values;
+        }
+
+        if (!string.IsNullOrEmpty(cached.ContentType))
+        {
+            ctx.Response.ContentType = cached.ContentType;
+        }
+
+        ctx.Response.Headers["Mcp-Session-Id"] = sessionId;
+        await ctx.Response.Body.WriteAsync(cached.Body, ct);
+        await ctx.Response.Body.FlushAsync(ct);
     }
 
     private async Task<bool> AuthorizeAgentSecretAsync(string handle, HttpContext ctx, CancellationToken ct)

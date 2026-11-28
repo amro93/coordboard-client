@@ -1,0 +1,233 @@
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+
+namespace Coordboard.Client.Proxy;
+
+public sealed record McpSseEvent(long Id, string? EventType, string Data);
+
+public sealed record CachedMcpResponse(int StatusCode, string? ContentType, IReadOnlyList<(string Name, string[] Values)> Headers, byte[] Body);
+
+/// <summary>
+/// CB-404: per-session state for daemon-hosted Streamable HTTP MCP (<c>/agents/{handle}/mcp</c>):
+/// <c>Mcp-Session-Id</c>, sequential SSE event ids with <c>Last-Event-ID</c> replay, live SSE subscribers,
+/// and single-flight idempotent <c>tools/call</c> caching keyed by JSON-RPC request <c>id</c>.
+/// </summary>
+public sealed class McpSession : IDisposable
+{
+    private const int MaxBufferedEvents = 1000;
+    private const int MaxCachedCalls = 2000;
+
+    private readonly Lock _eventGate = new();
+    private readonly List<McpSseEvent> _events = [];
+    private readonly List<Channel<McpSseEvent>> _subscribers = [];
+    private readonly ConcurrentDictionary<string, InFlightCall> _calls = new(StringComparer.Ordinal);
+    private readonly ConcurrentQueue<string> _callOrder = new();
+    private long _nextEventId;
+
+    public sealed class InFlightCall
+    {
+        public TaskCompletionSource<CachedMcpResponse> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    public McpSession(Guid runId, string handle, string sessionId)
+    {
+        RunId = runId;
+        Handle = handle;
+        SessionId = sessionId;
+    }
+
+    public Guid RunId { get; }
+
+    public string Handle { get; }
+
+    public string SessionId { get; internal set; }
+
+    public CancellationTokenSource Lifetime { get; } = new();
+
+    public McpSseEvent RecordEvent(string? eventType, string data)
+    {
+        McpSseEvent evt;
+        List<Channel<McpSseEvent>> subs;
+        lock (_eventGate)
+        {
+            evt = new McpSseEvent(++_nextEventId, eventType, data);
+            _events.Add(evt);
+            if (_events.Count > MaxBufferedEvents)
+            {
+                _events.RemoveAt(0);
+            }
+
+            subs = [.. _subscribers];
+        }
+
+        foreach (var sub in subs)
+        {
+            sub.Writer.TryWrite(evt);
+        }
+
+        return evt;
+    }
+
+    public (IReadOnlyList<McpSseEvent> Replay, ChannelReader<McpSseEvent> Live, IDisposable Subscription) Subscribe(long? lastEventId)
+    {
+        var ch = Channel.CreateUnbounded<McpSseEvent>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        List<McpSseEvent> replay;
+        lock (_eventGate)
+        {
+            replay = lastEventId is { } after
+                ? _events.Where(e => e.Id > after).ToList()
+                : [];
+            _subscribers.Add(ch);
+        }
+
+        return (replay, ch.Reader, new Unsubscriber(this, ch));
+    }
+
+    public (InFlightCall Call, bool IsOwner) GetOrAddCall(string requestIdKey)
+    {
+        var created = new InFlightCall();
+        var actual = _calls.GetOrAdd(requestIdKey, created);
+        if (ReferenceEquals(actual, created))
+        {
+            _callOrder.Enqueue(requestIdKey);
+            while (_calls.Count > MaxCachedCalls && _callOrder.TryDequeue(out var oldest))
+            {
+                if (!string.Equals(oldest, requestIdKey, StringComparison.Ordinal))
+                {
+                    _calls.TryRemove(oldest, out _);
+                }
+            }
+
+            return (created, true);
+        }
+
+        return (actual, false);
+    }
+
+    public void RemoveCall(string requestIdKey, InFlightCall call)
+    {
+        _calls.TryRemove(KeyValuePair.Create(requestIdKey, call));
+    }
+
+    public void Dispose()
+    {
+        Lifetime.Cancel();
+        lock (_eventGate)
+        {
+            foreach (var sub in _subscribers)
+            {
+                sub.Writer.TryComplete();
+            }
+
+            _subscribers.Clear();
+        }
+
+        Lifetime.Dispose();
+    }
+
+    private sealed class Unsubscriber(McpSession owner, Channel<McpSseEvent> channel) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (owner._eventGate)
+            {
+                owner._subscribers.Remove(channel);
+            }
+
+            channel.Writer.TryComplete();
+        }
+    }
+
+    public static string? ExtractToolCallId(byte[] body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("method", out var m) || m.ValueKind != JsonValueKind.String || m.GetString() != "tools/call"
+                || !root.TryGetProperty("id", out var id) || id.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+            {
+                return null;
+            }
+
+            return id.GetRawText();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public static string FormatSseEvent(McpSseEvent evt)
+    {
+        var sb = new StringBuilder();
+        sb.Append("id: ").Append(evt.Id).Append('\n');
+        if (!string.IsNullOrEmpty(evt.EventType))
+        {
+            sb.Append("event: ").Append(evt.EventType).Append('\n');
+        }
+
+        foreach (var line in evt.Data.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            sb.Append("data: ").Append(line).Append('\n');
+        }
+
+        sb.Append('\n');
+        return sb.ToString();
+    }
+}
+
+public sealed class McpSessionStore
+{
+    private readonly ConcurrentDictionary<Guid, McpSession> _byRunId = new();
+    private readonly ConcurrentDictionary<(string Handle, string SessionId), McpSession> _bySessionId = new();
+
+    public McpSession GetOrCreate(Guid runId, string handle, string? requestedSessionId)
+    {
+        if (_byRunId.TryGetValue(runId, out var existing))
+        {
+            return existing;
+        }
+
+        var sid = string.IsNullOrWhiteSpace(requestedSessionId) ? Guid.NewGuid().ToString("N") : requestedSessionId;
+        var session = new McpSession(runId, handle, sid);
+        if (_byRunId.TryAdd(runId, session))
+        {
+            _bySessionId[(handle, sid)] = session;
+            return session;
+        }
+
+        session.Dispose();
+        return _byRunId[runId];
+    }
+
+    public McpSession? FindBySessionId(string handle, string sessionId) =>
+        _bySessionId.TryGetValue((handle, sessionId), out var session) ? session : null;
+
+    public void UpdateSessionId(McpSession session, string? serverSessionId)
+    {
+        if (string.IsNullOrWhiteSpace(serverSessionId) || string.Equals(session.SessionId, serverSessionId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        session.SessionId = serverSessionId;
+        _bySessionId[(session.Handle, serverSessionId)] = session;
+    }
+
+    public void End(Guid runId)
+    {
+        if (_byRunId.TryRemove(runId, out var session))
+        {
+            foreach (var kv in _bySessionId.Where(kv => ReferenceEquals(kv.Value, session)).ToList())
+            {
+                _bySessionId.TryRemove(kv.Key, out _);
+            }
+
+            session.Dispose();
+        }
+    }
+}

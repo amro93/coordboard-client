@@ -147,6 +147,7 @@ public static class McpStdioCommand
     public static async Task PumpAsync(HttpClient http, Connection connection, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default)
     {
         string? session = null;
+        string? lastEventId = null;
         while (await input.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
         {
             if (string.IsNullOrWhiteSpace(line))
@@ -157,13 +158,14 @@ public static class McpStdioCommand
             HttpResponseMessage? response = null;
             string? failure = null;
             string? refused = null;
-            for (var attempt = 0; attempt < 2 && response is null; attempt++)
+            var reattached = false;
+            for (var attempt = 0; attempt < 4 && response is null; attempt++)
             {
-                // attempt 1: our local token was refused (the client restarted, or another session took the agent over).
-                var conn = await connection(attempt > 0, ct).ConfigureAwait(false);
+                // attempt > 0 after 401: re-attach; after transient network/502/503: retry with backoff and Last-Event-ID.
+                var conn = await connection(reattached, ct).ConfigureAwait(false);
                 if (conn is not { } c)
                 {
-                    failure = attempt == 0
+                    failure = !reattached
                         ? "This agent is not attached to the coordboard client yet (is it running? is the agent homed on this device?). Try again shortly."
                         : $"The board refused the call (401): {Trim(refused ?? "")}. This session's board connection ended: another session of this agent took it over, or the coordboard client restarted and this agent is attached elsewhere. Restart this app to take it back.";
                     break;
@@ -178,6 +180,11 @@ public static class McpStdioCommand
                     request.Headers.Add("Mcp-Session-Id", session);
                 }
 
+                if (lastEventId is not null)
+                {
+                    request.Headers.Add("Last-Event-ID", lastEventId);
+                }
+
                 HttpResponseMessage sent;
                 try
                 {
@@ -187,14 +194,29 @@ public static class McpStdioCommand
                 {
                     await log.WriteLineAsync($"board unreachable: {e.Message}").ConfigureAwait(false);
                     failure = "The coordboard client is not reachable right now. Try again shortly.";
+                    if (attempt < 3)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(100 * (attempt + 1)), ct).ConfigureAwait(false);
+                        continue;
+                    }
+
                     break;
                 }
 
-                if (sent.StatusCode == System.Net.HttpStatusCode.Unauthorized && attempt == 0)
+                if (sent.StatusCode == System.Net.HttpStatusCode.Unauthorized && !reattached)
                 {
                     await log.WriteLineAsync("local token refused: re-attaching").ConfigureAwait(false);
                     refused = await sent.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                     sent.Dispose();
+                    reattached = true;
+                    continue;
+                }
+
+                if (sent.StatusCode is System.Net.HttpStatusCode.BadGateway or System.Net.HttpStatusCode.ServiceUnavailable && attempt < 3)
+                {
+                    await log.WriteLineAsync($"board transient {(int)sent.StatusCode}: retrying").ConfigureAwait(false);
+                    sent.Dispose();
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * (attempt + 1)), ct).ConfigureAwait(false);
                     continue;
                 }
 
@@ -222,6 +244,7 @@ public static class McpStdioCommand
                     continue;
                 }
 
+                lastEventId = ExtractLastEventId(body) ?? lastEventId;
                 foreach (var message in Messages(body, response.Content.Headers.ContentType?.MediaType))
                 {
                     await output.WriteLineAsync(message).ConfigureAwait(false);
@@ -291,6 +314,20 @@ public static class McpStdioCommand
         var error = new { jsonrpc = "2.0", id, error = new { code = -32000, message } };
         await output.WriteLineAsync(JsonSerializer.Serialize(error)).ConfigureAwait(false);
         await output.FlushAsync().ConfigureAwait(false);
+    }
+
+    private static string? ExtractLastEventId(string body)
+    {
+        string? last = null;
+        foreach (var raw in body.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            if (raw.StartsWith("id:", StringComparison.Ordinal))
+            {
+                last = raw[3..].Trim();
+            }
+        }
+
+        return string.IsNullOrEmpty(last) ? null : last;
     }
 
     private static string Trim(string body) => body.Length <= 300 ? body : body[..300];

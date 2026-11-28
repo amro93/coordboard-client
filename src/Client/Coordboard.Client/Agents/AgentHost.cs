@@ -68,6 +68,7 @@ public sealed class AgentHost : IDisposable
     /// <summary>The project the agents and the saved state belong to.</summary>
     private string? _project;
     private volatile bool _stopping;
+    private readonly Proxy.McpSessionStore? _mcpSessions;
 
     public AgentHost(
         IServerApi api,
@@ -81,10 +82,12 @@ public sealed class AgentHost : IDisposable
         TimeProvider clock,
         ActivityLog log,
         AgentStateStore? store = null,
-        WorktreeLeftovers? leftovers = null)
+        WorktreeLeftovers? leftovers = null,
+        Proxy.McpSessionStore? mcpSessions = null)
     {
         _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
         _api = api;
+        _mcpSessions = mcpSessions;
         _deviceTokens = deviceTokens;
         _agentTokens = agentTokens;
         _adapters = adapters;
@@ -1296,6 +1299,7 @@ public sealed class AgentHost : IDisposable
         }
 
         _localTokens.RevokeHash(entry.TokenHash);
+        _mcpSessions?.End(runId);
         _store.DeleteAttached(runId: runId);
         var run = entry.Run;
         run.ExitCode = exitCode;

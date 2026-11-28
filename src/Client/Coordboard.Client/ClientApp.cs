@@ -99,6 +99,7 @@ public static class ClientApp
         s.AddSingleton<IDeviceTokenSource>(sp => sp.GetRequiredService<DeviceTokenSource>());
         s.AddSingleton<IAgentTokenSource, AgentTokenSource>();
         s.AddSingleton<LocalTokenRegistry>();
+        s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
         // The local database (coordboard.db next to client.json): agents' sessions, runs and queue survive restarts.
@@ -170,7 +171,7 @@ public static class ClientApp
         app.MapMethods("/mcp", ["GET", "DELETE"], () => Results.StatusCode(StatusCodes.Status405MethodNotAllowed));
         app.MapPost("/agents/{handle}/mcp", (string handle, HttpContext ctx, McpProxy proxy) => proxy.HandleAgentAsync(handle, ctx));
         app.MapMethods("/agents/{handle}/mcp", ["DELETE"], (string handle, HttpContext ctx, McpProxy proxy) => proxy.HandleAgentDeleteAsync(handle, ctx));
-        app.MapMethods("/agents/{handle}/mcp", ["GET"], () => Results.StatusCode(StatusCodes.Status405MethodNotAllowed));
+        app.MapMethods("/agents/{handle}/mcp", ["GET"], (string handle, HttpContext ctx, McpProxy proxy) => proxy.HandleAgentStreamAsync(handle, ctx));
         LocalApi.Map(app);
 
         app.UseDefaultFiles();
