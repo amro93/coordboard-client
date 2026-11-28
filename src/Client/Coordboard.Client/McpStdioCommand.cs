@@ -26,6 +26,23 @@ public static class McpStdioCommand
             return 2;
         }
 
+        // CB-426: inside a run the client started itself (headless agent), the app's MCP server is a child of that run and
+        // inherits its local token: use it, no attach (the client already holds the run, so an attach would be refused).
+        if (RunToken(handle, Environment.GetEnvironmentVariable) is { } run)
+        {
+            await log.WriteLineAsync($"{handle}: inside a client-started run, board tools through {run.Url}").ConfigureAwait(false);
+            using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            try
+            {
+                await PumpAsync(proxy, run.Url, run.Token, input, output, log, ct).ConfigureAwait(false);
+                return 0;
+            }
+            catch (Exception e) when (e is IOException or OperationCanceledException)
+            {
+                return 1;
+            }
+        }
+
         // CB-331: the stdio server stays up whatever happens to the attach. It takes over an earlier session of the
         // agent on this device once, at start; later it re-attaches (never taking over) when the client restarted or
         // was not running yet, and answers each call with the reason while it can't.
@@ -100,6 +117,20 @@ public static class McpStdioCommand
         }
 
         return exit;
+    }
+
+    /// <summary>
+    /// CB-426: the local token and MCP URL of a client-started run of <paramref name="handle"/> (set by the adapter in
+    /// COORDBOARD_AGENT_TOKEN / COORDBOARD_MCP_URL / COORDBOARD_AGENT), or null outside such a run or for another agent.
+    /// </summary>
+    public static (string Url, string Token)? RunToken(string handle, Func<string, string?> env)
+    {
+        var token = env("COORDBOARD_AGENT_TOKEN");
+        var url = env("COORDBOARD_MCP_URL");
+        var agent = env("COORDBOARD_AGENT");
+        return !string.IsNullOrWhiteSpace(token) && !string.IsNullOrWhiteSpace(url) && string.Equals(agent, handle, StringComparison.OrdinalIgnoreCase)
+            ? (url, token)
+            : null;
     }
 
     /// <summary>The local token and MCP URL of the current attach, or null with the reason (CB-331).</summary>
