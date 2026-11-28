@@ -170,6 +170,19 @@ public sealed class WorkspaceGate
             return; // other notifications: nothing to do before attaching
         }
 
+        if (State == Decision.Pending && _initializeLine is null)
+        {
+            // Before initialize (Antigravity 2.36's hub opens with server/discover): "method not found" makes the host
+            // fall back to initialize, as the board's own server would answer.
+            await WriteAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = id.DeepClone(),
+                ["error"] = new JsonObject { ["code"] = -32601, ["message"] = $"Method not found: {method}" },
+            }.ToJsonString()).ConfigureAwait(false);
+            return;
+        }
+
         if (State == Decision.Pending)
         {
             _held.Add(line); // answered once the gate decides
