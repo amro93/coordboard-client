@@ -5,7 +5,8 @@ using System.Threading.Channels;
 
 namespace Coordboard.Client.Proxy;
 
-public sealed record McpSseEvent(long Id, string? EventType, string Data);
+/// <summary>One SSE event. <paramref name="StreamId"/> is the stream it was sent on: ids are a cursor within that stream.</summary>
+public sealed record McpSseEvent(long Id, string? EventType, string Data, string StreamId = McpSession.StandaloneStream);
 
 public sealed record CachedMcpResponse(int StatusCode, string? ContentType, IReadOnlyList<(string Name, string[] Values)> Headers, byte[] Body);
 
@@ -19,9 +20,15 @@ public sealed class McpSession : IDisposable
     private const int MaxBufferedEvents = 1000;
     private const int MaxCachedCalls = 2000;
 
+    /// <summary>The standalone GET stream (server-initiated messages); each POST answer streamed as SSE has its own id.</summary>
+    public const string StandaloneStream = "get";
+
+    /// <summary>How long a tool call's answer is kept for a retry (a retry comes within seconds or minutes).</summary>
+    public static readonly TimeSpan CallCacheLifetime = TimeSpan.FromMinutes(10);
+
     private readonly Lock _eventGate = new();
     private readonly List<McpSseEvent> _events = [];
-    private readonly List<Channel<McpSseEvent>> _subscribers = [];
+    private readonly List<(string StreamId, Channel<McpSseEvent> Channel)> _subscribers = [];
     private readonly ConcurrentDictionary<string, InFlightCall> _calls = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<string> _callOrder = new();
     private long _nextEventId;
@@ -29,6 +36,8 @@ public sealed class McpSession : IDisposable
     public sealed class InFlightCall
     {
         public TaskCompletionSource<CachedMcpResponse> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public DateTimeOffset CreatedAt { get; } = DateTimeOffset.UtcNow;
     }
 
     public McpSession(Guid runId, string handle, string sessionId)
@@ -46,20 +55,24 @@ public sealed class McpSession : IDisposable
 
     public CancellationTokenSource Lifetime { get; } = new();
 
-    public McpSseEvent RecordEvent(string? eventType, string data)
+    /// <summary>A new stream id for one POST answer streamed as SSE.</summary>
+    public static string NewStreamId() => Guid.NewGuid().ToString("N");
+
+    /// <summary>Records an event on <paramref name="streamId"/> and sends it to that stream's live subscribers only.</summary>
+    public McpSseEvent RecordEvent(string streamId, string? eventType, string data)
     {
         McpSseEvent evt;
         List<Channel<McpSseEvent>> subs;
         lock (_eventGate)
         {
-            evt = new McpSseEvent(++_nextEventId, eventType, data);
+            evt = new McpSseEvent(++_nextEventId, eventType, data, streamId);
             _events.Add(evt);
             if (_events.Count > MaxBufferedEvents)
             {
                 _events.RemoveAt(0);
             }
 
-            subs = [.. _subscribers];
+            subs = [.. _subscribers.Where(s => string.Equals(s.StreamId, streamId, StringComparison.Ordinal)).Select(s => s.Channel)];
         }
 
         foreach (var sub in subs)
@@ -70,24 +83,39 @@ public sealed class McpSession : IDisposable
         return evt;
     }
 
+    /// <summary>
+    /// A GET on the session (MCP Streamable HTTP). Without <paramref name="lastEventId"/>: the standalone stream, live only.
+    /// With it: resumes the stream that event was sent on, replaying only that stream's later events and then its live ones;
+    /// messages delivered on other streams are never sent again. An id no longer buffered resumes nothing (live standalone).
+    /// </summary>
     public (IReadOnlyList<McpSseEvent> Replay, ChannelReader<McpSseEvent> Live, IDisposable Subscription) Subscribe(long? lastEventId)
     {
         var ch = Channel.CreateUnbounded<McpSseEvent>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
-        List<McpSseEvent> replay;
+        List<McpSseEvent> replay = [];
+        var stream = StandaloneStream;
         lock (_eventGate)
         {
-            replay = lastEventId is { } after
-                ? _events.Where(e => e.Id > after).ToList()
-                : [];
-            _subscribers.Add(ch);
+            if (lastEventId is { } after && _events.Find(e => e.Id == after) is { } last)
+            {
+                stream = last.StreamId;
+                replay = _events.Where(e => e.Id > after && string.Equals(e.StreamId, stream, StringComparison.Ordinal)).ToList();
+            }
+
+            _subscribers.Add((stream, ch));
         }
 
-        return (replay, ch.Reader, new Unsubscriber(this, ch));
+        return (replay, ch.Reader, new Unsubscriber(this, stream, ch));
     }
 
     public (InFlightCall Call, bool IsOwner) GetOrAddCall(string requestIdKey)
     {
         var created = new InFlightCall();
+        var expired = created.CreatedAt - CallCacheLifetime;
+        foreach (var old in _calls.Where(kv => kv.Value.CreatedAt < expired && kv.Value.Completion.Task.IsCompleted).ToList())
+        {
+            _calls.TryRemove(old);
+        }
+
         var actual = _calls.GetOrAdd(requestIdKey, created);
         if (ReferenceEquals(actual, created))
         {
@@ -116,7 +144,7 @@ public sealed class McpSession : IDisposable
         Lifetime.Cancel();
         lock (_eventGate)
         {
-            foreach (var sub in _subscribers)
+            foreach (var (_, sub) in _subscribers)
             {
                 sub.Writer.TryComplete();
             }
@@ -127,13 +155,13 @@ public sealed class McpSession : IDisposable
         Lifetime.Dispose();
     }
 
-    private sealed class Unsubscriber(McpSession owner, Channel<McpSseEvent> channel) : IDisposable
+    private sealed class Unsubscriber(McpSession owner, string stream, Channel<McpSseEvent> channel) : IDisposable
     {
         public void Dispose()
         {
             lock (owner._eventGate)
             {
-                owner._subscribers.Remove(channel);
+                owner._subscribers.Remove((stream, channel));
             }
 
             channel.Writer.TryComplete();
@@ -153,7 +181,9 @@ public sealed class McpSession : IDisposable
                 return null;
             }
 
-            return id.GetRawText();
+            // The request id plus a hash of the body: a client that reuses an id for a different call gets a fresh run,
+            // never another call's cached answer.
+            return id.GetRawText() + ":" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(body), 0, 8);
         }
         catch (JsonException)
         {

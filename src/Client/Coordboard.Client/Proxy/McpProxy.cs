@@ -420,6 +420,8 @@ public sealed class McpProxy(
                 }
 
                 var bufferedSse = new MemoryStream();
+                // CB-404: this answer is its own stream; a resume with one of its event ids replays only this stream.
+                var streamId = McpSession.NewStreamId();
                 await using var stream = await response.Content.ReadAsStreamAsync(upstreamCt);
                 using var reader = new StreamReader(stream, System.Text.Encoding.UTF8);
                 string? currentEvent = null;
@@ -435,7 +437,7 @@ public sealed class McpProxy(
 
                     var data = currentData.ToString().TrimEnd('\n');
                     currentData.Clear();
-                    var evt = session.RecordEvent(currentEvent, data);
+                    var evt = session.RecordEvent(streamId, currentEvent, data);
                     currentEvent = null;
                     var formatted = McpSession.FormatSseEvent(evt);
                     var bytes = System.Text.Encoding.UTF8.GetBytes(formatted);
@@ -475,11 +477,8 @@ public sealed class McpProxy(
                 return new CachedMcpResponse((int)response.StatusCode, response.Content.Headers.ContentType?.ToString(), headers, bufferedSse.ToArray());
             }
 
+            // A JSON (non-SSE) answer belongs to no resumable stream: it is not recorded as an event (CB-404 review r1).
             var rawBytes = await response.Content.ReadAsByteArrayAsync(upstreamCt);
-            if (response.IsSuccessStatusCode && rawBytes.Length > 0)
-            {
-                session.RecordEvent("message", System.Text.Encoding.UTF8.GetString(rawBytes));
-            }
 
             var cached = new CachedMcpResponse((int)response.StatusCode, response.Content.Headers.ContentType?.ToString(), headers, rawBytes);
             await WriteCachedResponseAsync(ctx, cached, effectiveSessionId, ct);
