@@ -109,6 +109,9 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public Task ReportLimitAsync(string deviceToken, string project, string handle, LimitReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/limit", deviceToken, report, ct);
 
+    public Task ReportWipAsync(string deviceToken, string project, string handle, WipReport report, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/wip", deviceToken, report, ct);
+
     public async Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct)
     {
         var rpc = new

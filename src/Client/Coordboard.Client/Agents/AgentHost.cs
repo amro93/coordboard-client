@@ -29,6 +29,7 @@ public sealed class AgentHost : IDisposable
     private readonly IProcessRunner _runner;
     private readonly LocalTokenRegistry _localTokens;
     private readonly LoopDetector _loops;
+    private readonly WorktreeLeftovers _leftovers;
     private readonly ConfigStore _config;
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
@@ -79,8 +80,10 @@ public sealed class AgentHost : IDisposable
         ConfigStore config,
         TimeProvider clock,
         ActivityLog log,
-        AgentStateStore? store = null)
+        AgentStateStore? store = null,
+        WorktreeLeftovers? leftovers = null)
     {
+        _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
         _api = api;
         _deviceTokens = deviceTokens;
         _agentTokens = agentTokens;
@@ -482,6 +485,12 @@ public sealed class AgentHost : IDisposable
 
         var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed);
         string? workDir = cfg.Agents.TryGetValue(a.Handle, out var local) ? local.WorkDir : null;
+
+        // CB-363: a stopped run may have left uncommitted changes: keep them as a WIP commit and say so first.
+        if (await KeepLeftoversAsync(a, workDir, claim.CurrentCard?.Key ?? previousCard, lastRun, deviceToken, project, ct) is { } leftover)
+        {
+            prompt = leftover.PromptNote() + prompt;
+        }
         var app = local?.App ?? a.App ?? "generic";
 
         RunRecord run;
@@ -551,6 +560,38 @@ public sealed class AgentHost : IDisposable
         }
 
         return new WakeResult(WakeOutcome.Started, task);
+    }
+
+    private async Task<Leftovers?> KeepLeftoversAsync(AgentState a, string? workDir, string? card, RunRecord? lastRun, string deviceToken, string project, CancellationToken ct)
+    {
+        string? reason;
+        lock (a.Gate)
+        {
+            reason = a.StopReason ?? lastRun?.Error ?? lastRun?.Result;
+        }
+
+        var left = await Task.Run(() => _leftovers.Keep(workDir, card, lastRun?.RunId, reason), ct);
+        if (left is null) return null;
+        if (left.Commit is not null)
+        {
+            _log.Write(LogKinds.Info, a.Handle, $"kept a stopped run's changes as WIP commit {left.Commit[..Math.Min(12, left.Commit.Length)]} on {left.Branch} ({left.Files.Count} file(s))");
+            try
+            {
+                await _api.ReportWipAsync(deviceToken, project, a.Handle, new WipReport(card, left.Commit, left.Branch!, left.Files, reason), ct);
+            }
+#pragma warning disable CA1031 // the card note is best effort: the prompt already names the commit
+            catch (Exception e) when (e is not OperationCanceledException)
+#pragma warning restore CA1031
+            {
+                _log.Write(LogKinds.Info, a.Handle, $"could not note the WIP commit on the board: {e.Message}");
+            }
+        }
+        else
+        {
+            _log.Write(LogKinds.Info, a.Handle, $"a stopped run left {left.Files.Count} uncommitted file(s), not committed: {left.Why}");
+        }
+
+        return left;
     }
 
     private async Task<RunRecord> RunAsync(AgentState a, RunRecord run, string app, string? workDir, string prompt, string project)

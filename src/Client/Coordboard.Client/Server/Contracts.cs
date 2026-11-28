@@ -82,6 +82,9 @@ public sealed record RunReport(
 
 public sealed record LimitReport(DateTimeOffset Until, string Window);
 
+/// <summary>CB-363: a stopped run's leftovers kept as a WIP commit (the board notes it on the card).</summary>
+public sealed record WipReport(string? Card, string Commit, string Branch, IReadOnlyList<string> Files, string? Reason);
+
 /// <summary>§5 register an agent (user token, project admin).</summary>
 public sealed record RegisterAgentRequest(string Handle, string? Name, string? App, string? Model, IReadOnlyList<string> Roles, Guid? HomeDeviceId);
 

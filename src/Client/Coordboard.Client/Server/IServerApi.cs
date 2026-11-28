@@ -52,6 +52,9 @@ public interface IServerApi
 
     Task ReportLimitAsync(string deviceToken, string project, string handle, LimitReport report, CancellationToken ct);
 
+    /// <summary>CB-363: notes a WIP commit of a stopped run's leftovers on the agent's card.</summary>
+    Task ReportWipAsync(string deviceToken, string project, string handle, WipReport report, CancellationToken ct);
+
     /// <summary>The agent's role brief, read through MCP (<c>tools/call role_brief</c>) with the agent token. Null when unavailable.</summary>
     Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct);
 }
