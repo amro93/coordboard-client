@@ -7,10 +7,15 @@ namespace Coordboard.Client.Proxy;
 /// <summary>
 /// Counts identical <c>tools/call</c> requests (same name, same arguments) per run. The fifth
 /// identical call is a loop (SOP 12): the run's handler is told once, and the call is refused.
+/// <c>board_wait</c> is never counted: it is the bounded long-poll (CB-403) an app that can't be woken calls again and
+/// again, and each call sleeps on the board until new work or its timeout.
 /// </summary>
 public sealed class LoopDetector
 {
     public const int Threshold = 5;
+
+    /// <summary>Tools whose repeats are the protocol, not a loop.</summary>
+    public static readonly IReadOnlySet<string> NotCounted = new HashSet<string>(StringComparer.Ordinal) { "board_wait" };
 
     private readonly ConcurrentDictionary<Guid, RunCounters> _runs = new();
 
@@ -24,6 +29,7 @@ public sealed class LoopDetector
     /// <summary>Records one call; true when this call makes (or continues) a loop.</summary>
     public bool Observe(Guid runId, string toolName, JsonElement? arguments)
     {
+        if (NotCounted.Contains(toolName)) return false;
         var counters = _runs.GetOrAdd(runId, _ => new RunCounters(null));
         var key = toolName + "\u0000" + (arguments is { } a ? Canonical(a) : "");
         bool fire;
