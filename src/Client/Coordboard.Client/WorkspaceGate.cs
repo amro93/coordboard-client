@@ -132,6 +132,9 @@ public sealed class WorkspaceGate
                     ["serverInfo"] = new JsonObject { ["name"] = $"coordboard ({_handle})", ["version"] = "1" },
                     ["instructions"] = $"Board tools for agent {_handle}; available in the window whose workspace is {_workspace}.",
                 })).ConfigureAwait(false);
+                // Some hosts (Antigravity's agent hub) never send notifications/initialized: decide by the deadline anyway,
+                // so held calls are never stuck.
+                StartTimeout(ct);
                 return;
             case "notifications/initialized":
                 if (_clientHasRoots)
@@ -182,7 +185,8 @@ public sealed class WorkspaceGate
                 await Task.Delay(_rootsTimeout, token).ConfigureAwait(false);
                 if (State == Decision.Pending)
                 {
-                    await DecideAsync(null, token).ConfigureAwait(false);
+                    // ct, not token: deciding cancels this timer, which must not abort the forwarding it starts.
+                    await DecideAsync(null, ct).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
