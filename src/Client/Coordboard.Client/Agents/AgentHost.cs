@@ -564,6 +564,12 @@ public sealed class AgentHost : IDisposable
         try
         {
             var adapter = _adapters.For(app);
+            if (adapter is TemplateAdapter { InvalidLimitPatterns.Count: > 0 } t)
+            {
+                // CB-435 review: a bad limitPatterns entry is skipped, and said, instead of failing every run.
+                _log.Write(LogKinds.Error, a.Handle, $"adapters.{app}.limitPatterns: skipped invalid pattern(s): {string.Join(" | ", t.InvalidLimitPatterns)}");
+            }
+
             var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, localToken, McpUrl));
             try
             {

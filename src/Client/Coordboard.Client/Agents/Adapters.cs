@@ -72,11 +72,17 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
 {
     public string App { get; } = app;
 
-    // CB-435: the app's own limit patterns, when configured, replace the built-in phrases.
-    private readonly Regex[] _limitPatterns = template.LimitPatterns
-        .Where(p => !string.IsNullOrWhiteSpace(p))
-        .Select(p => new Regex(p, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)))
-        .ToArray();
+    // CB-435: the app's own limit patterns, when configured, replace the built-in phrases. A pattern that does not
+    // compile is skipped (named in InvalidLimitPatterns, which the host logs) so the adapter still runs.
+    private readonly (Regex[] Valid, List<string> Invalid) _limits = CompileLimits(template.LimitPatterns);
+
+    private Regex[] _limitPatterns => _limits.Valid;
+
+    /// <summary>CB-435 review: configured limit patterns that are not valid regular expressions (skipped).</summary>
+    public IReadOnlyList<string> InvalidLimitPatterns => _limits.Invalid;
+
+    private static (Regex[], List<string>) CompileLimits(IEnumerable<string>? patterns) =>
+        (OutputParsers.CompileLimitPatterns(patterns, out var invalid), invalid);
 
     public ProcessSpec Build(RunContext ctx)
     {
@@ -146,7 +152,7 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
 
         if (_limitPatterns.Length > 0)
         {
-            if (_limitPatterns.Any(r => r.IsMatch(line)))
+            if (_limitPatterns.Any(r => OutputParsers.SafeIsMatch(r, line)))
             {
                 OutputParsers.DetectLimit(line, usage, now, anyPhrase: true);
             }
@@ -264,6 +270,45 @@ public static partial class OutputParsers
         }
 
         usage.LimitUntil = until is { } u && u > now ? u : now.AddHours(1);
+    }
+
+    /// <summary>CB-435: compiles configured limit patterns (case-insensitive, 100 ms match timeout); invalid ones are returned in <paramref name="invalid"/>.</summary>
+    public static Regex[] CompileLimitPatterns(IEnumerable<string>? patterns, out List<string> invalid)
+    {
+        invalid = [];
+        var compiled = new List<Regex>();
+        foreach (var p in patterns ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(p))
+            {
+                continue;
+            }
+
+            try
+            {
+                compiled.Add(new Regex(p, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)));
+            }
+            catch (ArgumentException)
+            {
+                invalid.Add(p);
+            }
+        }
+
+        return [.. compiled];
+    }
+
+    /// <summary>CB-435: a pattern that times out on a line counts as no match, so reading a run's output never throws.</summary>
+    public static bool SafeIsMatch(Regex pattern, string line)
+    {
+        ArgumentNullException.ThrowIfNull(pattern);
+        try
+        {
+            return pattern.IsMatch(line);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
     }
 
     public static bool IsErrorOrPlainLine(string line)
