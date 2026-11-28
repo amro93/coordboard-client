@@ -961,7 +961,8 @@ public sealed class AgentHost : IDisposable
 
     /// <summary>CB-368: the hand-started runs attached right now (for the doctor).</summary>
     public IReadOnlyList<Doctor.AttachedRunInfo> AttachedRuns() =>
-        [.. _attached.Values.Select(e => new Doctor.AttachedRunInfo(e.Run.RunId, e.Run.Handle, e.OwnerPid, e.Run.StartedAt, _loops.IsLooping(e.Run.RunId)))
+        [.. _attached.Values.Select(e => new Doctor.AttachedRunInfo(e.Run.RunId, e.Run.Handle, e.OwnerPid, e.Run.StartedAt, _loops.IsLooping(e.Run.RunId),
+                _loops.LastCallAt(e.Run.RunId)))
             .OrderBy(r => r.Handle, StringComparer.Ordinal)];
 
     /// <summary>

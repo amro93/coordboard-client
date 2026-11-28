@@ -40,6 +40,10 @@ public sealed class LoopDetector(TimeProvider? clock = null)
 
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly ConcurrentDictionary<Guid, RunCounters> _runs = new();
+    private readonly ConcurrentDictionary<Guid, DateTimeOffset> _lastCall = new();
+
+    /// <summary>CB-397: when the run last made a board call (null when it never did).</summary>
+    public DateTimeOffset? LastCallAt(Guid runId) => _lastCall.TryGetValue(runId, out var at) ? at : null;
 
     public static int ThresholdFor(string toolName) => ReadTools.Contains(toolName) ? ReadThreshold : Threshold;
 
@@ -53,6 +57,8 @@ public sealed class LoopDetector(TimeProvider? clock = null)
     /// <summary>Records one call; true when this call makes (or continues) a loop.</summary>
     public bool Observe(Guid runId, string toolName, JsonElement? arguments)
     {
+        // CB-397: every board call counts as activity (board_wait too), so the doctor can say how long a session is idle.
+        _lastCall[runId] = _clock.GetUtcNow();
         if (NotCounted.Contains(toolName))
         {
             return false;
@@ -187,6 +193,10 @@ public sealed class LoopDetector(TimeProvider? clock = null)
 
     private sealed class Registration(LoopDetector owner, Guid runId) : IDisposable
     {
-        public void Dispose() => owner._runs.TryRemove(runId, out _);
+        public void Dispose()
+        {
+            owner._runs.TryRemove(runId, out _);
+            owner._lastCall.TryRemove(runId, out _);
+        }
     }
 }

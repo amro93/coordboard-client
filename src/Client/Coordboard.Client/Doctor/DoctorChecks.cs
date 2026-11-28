@@ -101,6 +101,7 @@ public static class DoctorChecks
         new Check("waiting-for-session", WaitingForSession),
         new Check("mixed-installs", MixedInstalls),
         new Check("adapter-missing", AdapterMissing),
+        new Check("app-sessions", AppSessions),
     ];
 
     private sealed class Check(string name, Func<DoctorContext, IEnumerable<DoctorFinding>> run) : IDoctorCheck
@@ -263,6 +264,77 @@ public static class DoctorChecks
             }
         }
     }
+
+    /// <summary>
+    /// CB-397: one agent runs in several app sessions on this device, and only one of them holds the board connection
+    /// (claude-newcard 2026-11-27: the idle 'board loop' session held the attach through its mcp server, the 'retry'
+    /// session the PO typed in had no board tools). The finding names every session and the one that owns the connection.
+    /// </summary>
+    public static IEnumerable<DoctorFinding> AppSessions(DoctorContext c)
+    {
+        var clients = Clients(c).Where(p => p.Handle is not null).ToList();
+        foreach (var g in clients.GroupBy(p => p.Handle!, StringComparer.OrdinalIgnoreCase))
+        {
+            var handle = g.Key;
+            // Each launcher belongs to one app: an `mcp` server to the app that started it, a `run` wrapper to the app it runs.
+            var apps = new Dictionary<int, (ProcessInfo App, ClientProcess Launcher)>();
+            foreach (var launcher in g)
+            {
+                var app = launcher.Mode == "mcp"
+                    ? AppAbove(c, launcher.Process)
+                    : c.System.ChildrenOf(launcher.Process.Pid).FirstOrDefault(p => !IsBoardHelper(p));
+                if (app is not null)
+                {
+                    apps.TryAdd(app.Pid, (app, launcher));
+                }
+            }
+
+            if (apps.Count < 2)
+            {
+                continue;
+            }
+
+            var run = c.AttachedRuns.Where(r => string.Equals(r.Handle, handle, StringComparison.OrdinalIgnoreCase) && r.OwnerPid is not null)
+                .OrderByDescending(r => r.StartedAt).FirstOrDefault();
+            var owner = run is null ? null : apps.Values
+                .Where(a => a.Launcher.Process.Pid == run.OwnerPid || a.App.Pid == run.OwnerPid)
+                .Select(a => (int?)a.App.Pid).FirstOrDefault();
+            var newest = apps.Values.OrderByDescending(a => a.App.StartedAt ?? DateTimeOffset.MinValue).ThenByDescending(a => a.App.Pid).First().App;
+            var sessions = string.Join("; ", apps.Values.OrderBy(a => a.App.StartedAt ?? DateTimeOffset.MinValue).Select(a =>
+                $"{a.App.Name} pid {Pid(a.App.Pid)}{(a.App.StartedAt is { } s ? $" (started {s:u})" : "")} via `{a.Launcher.Mode} {handle}` pid {Pid(a.Launcher.Process.Pid)} ({a.Launcher.Install})"));
+            var holder = owner is { } o
+                ? $"the board connection belongs to {apps[o].App.Name} pid {Pid(o)}, attached {run!.StartedAt:u}, "
+                  + (run.LastCallAt is { } last ? $"idle since {last:u} ({(int)(c.Now - last).TotalMinutes} min)" : "no board call since it attached")
+                : "no session holds the board connection";
+            var fix = owner is { } held && held != newest.Pid
+                ? $"End the session you don't use (pid {Pid(held)} holds the connection), or move the connection to the newest one (pid {Pid(newest.Pid)}): "
+                  + "in that session reload its MCP servers (Claude Code: /mcp) and it takes the agent over (CB-331)."
+                : "Close the sessions you don't use; one app session per agent keeps its board tools in the session you type in.";
+            yield return new($"app-sessions:{handle}", "app-sessions", handle, Severities.Medium,
+                $"{handle} has {apps.Count} app sessions on this device",
+                $"{sessions}; {holder}", fix, FixKinds.Confirm, "CB-397");
+        }
+    }
+
+    /// <summary>The app above an <c>mcp</c> server: its nearest ancestor that is not a shell or a board helper.</summary>
+    private static ProcessInfo? AppAbove(DoctorContext c, ProcessInfo server)
+    {
+        var current = c.System.Find(server.ParentPid);
+        for (var depth = 0; current is not null && depth < 4; depth++)
+        {
+            if (!IsBoardHelper(current) && !Shells.Contains(current.Name))
+            {
+                return current;
+            }
+
+            current = current.ParentPid == current.Pid ? null : c.System.Find(current.ParentPid);
+        }
+
+        return null;
+    }
+
+    /// <summary>Shells an app may put between itself and its MCP server.</summary>
+    private static readonly HashSet<string> Shells = new(StringComparer.OrdinalIgnoreCase) { "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe" };
 
     /// <summary>Windows processes a console launch adds under any parent (not agent apps).</summary>
     private static readonly HashSet<string> OsHelpers = new(StringComparer.OrdinalIgnoreCase) { "conhost.exe", "OpenConsole.exe", "WerFault.exe" };
