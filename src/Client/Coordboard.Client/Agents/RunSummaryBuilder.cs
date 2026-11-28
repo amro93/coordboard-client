@@ -9,23 +9,16 @@ namespace Coordboard.Client.Agents;
 /// </summary>
 public static partial class RunSummaryBuilder
 {
-    private const decimal DefaultInputCostPerMillion = 3.00m;
-    private const decimal DefaultOutputCostPerMillion = 15.00m;
-
-    public static decimal? EstimateCost(long? tokensIn, long? tokensOut)
-    {
-        if (tokensIn is null && tokensOut is null) return null;
-        var inCost = (tokensIn ?? 0) * DefaultInputCostPerMillion / 1_000_000m;
-        var outCost = (tokensOut ?? 0) * DefaultOutputCostPerMillion / 1_000_000m;
-        return decimal.Round(inCost + outCost, 6, MidpointRounding.AwayFromZero);
-    }
-
-    public static string Build(Guid runId, string? result, Guid sessionId, RunUsage usage, string? transcriptPath = null)
+    /// <summary>
+    /// The card note. It never carries hex ids (run, session, commit hashes): the merge preflight reads hex runs in a
+    /// card's notes as handed-over commits. Those ids live on the run record.
+    /// </summary>
+    public static string Build(string? result, RunUsage usage)
     {
         ArgumentNullException.ThrowIfNull(usage);
         var parts = new List<string>
         {
-            $"run {runId.ToString("N", CultureInfo.InvariantCulture)[..8]}: {result ?? "ok"}",
+            $"run: {result ?? "ok"}",
         };
         if (usage.ToolsUsed.Count > 0)
             parts.Add($"tools: {string.Join(", ", usage.ToolsUsed.Order(StringComparer.Ordinal).Take(8))}");
@@ -34,17 +27,14 @@ public static partial class RunSummaryBuilder
         if (usage.CommandsRun.Count > 0 && usage.Commits.Count == 0 && usage.Tests.Count == 0)
             parts.Add($"cmds: {string.Join("; ", usage.CommandsRun.Take(4))}");
         if (usage.Commits.Count > 0)
-            parts.Add($"commits: {string.Join(", ", usage.Commits.Take(4))}");
+            parts.Add($"commits made: {usage.Commits.Count.ToString(CultureInfo.InvariantCulture)}");
         if (usage.Tests.Count > 0)
             parts.Add($"tests: {string.Join("; ", usage.Tests.Take(3))}");
         if (usage.TokensIn is not null || usage.TokensOut is not null)
             parts.Add($"tokens: {(usage.TokensIn ?? 0).ToString(CultureInfo.InvariantCulture)} in / {(usage.TokensOut ?? 0).ToString(CultureInfo.InvariantCulture)} out");
-        var cost = usage.CostUsd ?? EstimateCost(usage.TokensIn, usage.TokensOut);
-        if (cost is not null)
-            parts.Add($"cost: ${cost.Value.ToString("0.0000", CultureInfo.InvariantCulture)}");
-        parts.Add($"session: {sessionId}");
-        if (!string.IsNullOrWhiteSpace(transcriptPath))
-            parts.Add($"transcript: {transcriptPath}");
+        // Only the app's own reported figure; never an invented estimate (PO cost rule: real spend only).
+        if (usage.CostUsd is { } cost)
+            parts.Add($"reported cost (API price): ${cost.ToString("0.0000", CultureInfo.InvariantCulture)}");
 
         var line = string.Join(" | ", parts);
         return line.Length > 950 ? line[..947] + "..." : line;

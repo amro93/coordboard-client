@@ -714,11 +714,11 @@ public sealed class AgentHost : IDisposable
             run.ContextTokens = usage.ContextTokens;
             run.TokensIn = usage.TokensIn;
             run.TokensOut = usage.TokensOut;
-            run.CostUsd = usage.CostUsd ?? RunSummaryBuilder.EstimateCost(usage.TokensIn, usage.TokensOut);
+            run.CostUsd = usage.CostUsd;
             run.TranscriptPath = usage.TranscriptPath;
             run.LoopDetected = stopResult == RunResults.Loop;
             run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
-            run.Summary = RunSummaryBuilder.Build(run.RunId, run.Result, run.SessionId, usage, run.TranscriptPath);
+            run.Summary = RunSummaryBuilder.Build(run.Result, usage);
 
             // CB-434: a run that ended well was not stopped by a usage limit, whatever its text said (a text-parser app's
             // own prose can mention "usage limit"); only a failed run can report one.
