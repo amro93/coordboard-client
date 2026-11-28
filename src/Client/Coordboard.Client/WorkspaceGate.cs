@@ -87,6 +87,12 @@ public sealed class WorkspaceGate
 
     private async Task HandleCoreAsync(string line, CancellationToken ct)
     {
+        if (State == Decision.Pending)
+        {
+            // Trace the handshake until the decision (method and id only), so a host that never connects can be explained.
+            await _log.WriteLineAsync($"<- {Describe(line)}").ConfigureAwait(false);
+        }
+
         if (State is Decision.Match or Decision.Unknown)
         {
             await _forward.Writer.WriteAsync(line, ct).ConfigureAwait(false);
@@ -286,8 +292,29 @@ public sealed class WorkspaceGate
     private static string Result(JsonNode? id, JsonObject result) =>
         new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id?.DeepClone(), ["result"] = result }.ToJsonString();
 
+    private static string Describe(string line)
+    {
+        try
+        {
+            if (JsonNode.Parse(line) is JsonObject o)
+            {
+                return $"{o["method"]?.GetValue<string>() ?? "(response)"} id={o["id"]?.ToJsonString() ?? "-"}";
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return $"non-JSON line ({line.Length} chars): {(line.Length > 40 ? line[..40] : line)}";
+    }
+
     private async Task WriteAsync(string line)
     {
+        if (State == Decision.Pending)
+        {
+            await _log.WriteLineAsync($"-> {Describe(line)}").ConfigureAwait(false);
+        }
+
         await _output.WriteLineAsync(line).ConfigureAwait(false);
         await _output.FlushAsync().ConfigureAwait(false);
     }
