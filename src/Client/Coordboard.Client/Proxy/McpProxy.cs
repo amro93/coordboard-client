@@ -147,7 +147,11 @@ public sealed class McpProxy(
             return;
         }
 
-        var session = sessions?.GetOrCreate(binding.RunId, handle, mcpSessionId);
+        // CB-404 review r1: an initialize with no known session id is a new client: it gets a new session and an empty cache.
+        var knownSession = mcpSessionId is not null ? sessions?.FindBySessionId(handle, mcpSessionId) : null;
+        var session = sessions is null ? null
+            : isInitialize && knownSession is null ? sessions.StartNew(binding.RunId, handle)
+            : sessions.GetOrCreate(binding.RunId, handle, mcpSessionId);
         var requestIdKey = session is not null ? McpSession.ExtractToolCallId(body) : null;
         if (session is not null && requestIdKey is not null)
         {
@@ -174,7 +178,7 @@ public sealed class McpProxy(
 
             try
             {
-                var idempotencyKey = $"{binding.RunId:N}:{requestIdKey}";
+                var idempotencyKey = $"{binding.RunId:N}:{session.SessionId}:{requestIdKey}";
                 var cached = await ExecuteSessionForwardAsync(ctx, binding, session, body, idempotencyKey, ct);
                 if (cached is null)
                 {

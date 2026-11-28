@@ -234,6 +234,20 @@ public sealed class McpSessionStore
         return _byRunId[runId];
     }
 
+    /// <summary>
+    /// A new MCP client in the run (an initialize with no known Mcp-Session-Id: an app reload or a restarted server process):
+    /// the run's old session ends and a new one starts with a daemon-minted id and an empty call cache, so the new client's
+    /// request ids (which start again at 0/1) never get the old client's answers (CB-404 review r1, claude-main).
+    /// </summary>
+    public McpSession StartNew(Guid runId, string handle)
+    {
+        End(runId);
+        var session = new McpSession(runId, handle, Guid.NewGuid().ToString("N"));
+        _byRunId[runId] = session;
+        _bySessionId[(handle, session.SessionId)] = session;
+        return session;
+    }
+
     public McpSession? FindBySessionId(string handle, string sessionId) =>
         _bySessionId.TryGetValue((handle, sessionId), out var session) ? session : null;
 
