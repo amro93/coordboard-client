@@ -264,9 +264,13 @@ public static class DoctorChecks
         }
     }
 
+    /// <summary>Windows processes a console launch adds under any parent (not agent apps).</summary>
+    private static readonly HashSet<string> OsHelpers = new(StringComparer.OrdinalIgnoreCase) { "conhost.exe", "OpenConsole.exe", "WerFault.exe" };
+
     /// <summary>A process that is part of the board connection (bridge, cbagent helper, another coordboard-client), not an agent app.</summary>
     public static bool IsBoardHelper(ProcessInfo p) =>
         ClientProcess.From(p) is not null
+        || OsHelpers.Contains(p.Name)
         || CommandLine.Split(p.CommandLine ?? "").Any(a =>
             a.EndsWith("bridge.py", StringComparison.OrdinalIgnoreCase) || a.EndsWith("cbagent.py", StringComparison.OrdinalIgnoreCase));
 
