@@ -89,6 +89,18 @@ public static class AgentLink
     public static string AntigravityHome() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity");
 
+    /// <summary>
+    /// CB-412: every Antigravity settings folder the MCP setting must go to. Antigravity IDE 2.x reads
+    /// <c>~/.gemini/antigravity-ide/mcp_config.json</c>, older builds <c>~/.gemini/antigravity/</c>: write each one that
+    /// exists, and the classic one when none does.
+    /// </summary>
+    public static IReadOnlyList<string> AntigravityHomes(string? userProfile = null)
+    {
+        var gemini = Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini");
+        var homes = new[] { "antigravity", "antigravity-ide" }.Select(n => Path.Combine(gemini, n)).Where(Directory.Exists).ToList();
+        return homes.Count > 0 ? homes : [Path.Combine(gemini, "antigravity")];
+    }
+
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>
     public static List<string> Link(string app, string handle, string folder, string exe, string? configPath)
     {
@@ -112,7 +124,11 @@ public static class AgentLink
                 ExcludeFromGit(folder, "/kilo.json");
                 break;
             case "antigravity":
-                Write(Path.Combine(AntigravityHome(), "mcp_config.json"), e => AntigravityMcpConfig(e, exe, handle, configPath, folder));
+                foreach (var home in AntigravityHomes())
+                {
+                    Write(Path.Combine(home, "mcp_config.json"), e => AntigravityMcpConfig(e, exe, handle, configPath, folder));
+                }
+
                 break;
             default:
                 throw new ArgumentException($"--app is claude, kilo or antigravity, not '{app}'");
