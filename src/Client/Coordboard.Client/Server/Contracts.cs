@@ -78,7 +78,11 @@ public sealed record RunReport(
     IReadOnlyList<long> MessageNumbers,
     string? UnreadFingerprint,
     string? Error,
-    bool LoopDetected);
+    bool LoopDetected,
+    string? CardKey = null,
+    string? Summary = null,
+    decimal? CostUsd = null,
+    string? TranscriptPath = null);
 
 public sealed record LimitReport(DateTimeOffset Until, string Window);
 

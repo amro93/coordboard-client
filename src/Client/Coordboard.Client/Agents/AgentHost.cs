@@ -714,8 +714,11 @@ public sealed class AgentHost : IDisposable
             run.ContextTokens = usage.ContextTokens;
             run.TokensIn = usage.TokensIn;
             run.TokensOut = usage.TokensOut;
+            run.CostUsd = usage.CostUsd ?? RunSummaryBuilder.EstimateCost(usage.TokensIn, usage.TokensOut);
+            run.TranscriptPath = usage.TranscriptPath;
             run.LoopDetected = stopResult == RunResults.Loop;
             run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
+            run.Summary = RunSummaryBuilder.Build(run.RunId, run.Result, run.SessionId, usage, run.TranscriptPath);
 
             // CB-434: a run that ended well was not stopped by a usage limit, whatever its text said (a text-parser app's
             // own prose can mention "usage limit"); only a failed run can report one.
@@ -1710,5 +1713,6 @@ public sealed class AgentHost : IDisposable
 
     private static RunReport ToReport(RunRecord r) => new(
         r.SessionId, r.StartedAt, r.EndedAt ?? r.StartedAt, r.Result ?? RunResults.Error, r.ExitCode, r.FreshSession,
-        r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected);
+        r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected,
+        r.Card, r.Summary, r.CostUsd, r.TranscriptPath);
 }

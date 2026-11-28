@@ -42,6 +42,15 @@ public sealed class RunUsage
 
     /// <summary>The agent's last message text (used as its progress note in the next hand-over).</summary>
     public string? LastText { get; set; }
+
+    public HashSet<string> ToolsUsed { get; } = new(StringComparer.Ordinal);
+    public HashSet<string> FilesWritten { get; } = new(StringComparer.Ordinal);
+    public List<string> CommandsRun { get; } = [];
+    public List<string> Commits { get; } = [];
+    public List<string> Tests { get; } = [];
+    public HashSet<string> PendingBashToolIds { get; } = new(StringComparer.Ordinal);
+    public decimal? CostUsd { get; set; }
+    public string? TranscriptPath { get; set; }
 }
 
 public interface IAgentAdapter
@@ -189,16 +198,63 @@ public static partial class OutputParsers
         }
 
         var type = Str(root, "type");
-        if (type == "assistant" && root.TryGetProperty("message", out var msg) && msg.TryGetProperty("usage", out var u))
+        if (type == "assistant" && root.TryGetProperty("message", out var msg))
         {
-            usage.ContextTokens = Num(u, "input_tokens") + Num(u, "cache_read_input_tokens") + Num(u, "cache_creation_input_tokens") + Num(u, "output_tokens");
+            if (msg.TryGetProperty("usage", out var u))
+            {
+                usage.ContextTokens = Num(u, "input_tokens") + Num(u, "cache_read_input_tokens") + Num(u, "cache_creation_input_tokens") + Num(u, "output_tokens");
+            }
             if (msg.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
             {
                 foreach (var c in content.EnumerateArray())
                 {
-                    if (Str(c, "type") == "text" && Str(c, "text") is { Length: > 0 } text)
+                    var blockType = Str(c, "type");
+                    if (blockType == "text" && Str(c, "text") is { Length: > 0 } text)
                     {
                         usage.LastText = text;
+                    }
+                    else if (blockType == "tool_use" && Str(c, "name") is { Length: > 0 } toolName)
+                    {
+                        usage.ToolsUsed.Add(toolName);
+                        if (c.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
+                        {
+                            if (toolName is "Write" or "Edit" or "MultiEdit" or "NotebookEdit"
+                                && (Str(inp, "file_path") ?? Str(inp, "path")) is { Length: > 0 } filePath)
+                            {
+                                usage.FilesWritten.Add(Path.GetFileName(filePath));
+                            }
+                            else if (toolName == "Bash" && Str(inp, "command") is { Length: > 0 } cmd)
+                            {
+                                var sanitized = RunSummaryBuilder.SanitizeCommand(cmd);
+                                if (sanitized.Length > 0 && usage.CommandsRun.Count < 16)
+                                    usage.CommandsRun.Add(sanitized);
+                                if (Str(c, "id") is { Length: > 0 } toolId)
+                                    usage.PendingBashToolIds.Add(toolId);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else if (type == "user" && root.TryGetProperty("message", out var userMsg)
+                 && userMsg.TryGetProperty("content", out var userContent) && userContent.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var c in userContent.EnumerateArray())
+            {
+                if (Str(c, "type") != "tool_result") continue;
+                var toolUseId = Str(c, "tool_use_id");
+                if (toolUseId is not null && !usage.PendingBashToolIds.Remove(toolUseId)) continue;
+                if (c.TryGetProperty("content", out var rc))
+                {
+                    if (rc.ValueKind == JsonValueKind.String && rc.GetString() is { Length: > 0 } s)
+                        RunSummaryBuilder.ExtractBashSignals(s, usage);
+                    else if (rc.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in rc.EnumerateArray())
+                        {
+                            if (Str(item, "text") is { Length: > 0 } ts)
+                                RunSummaryBuilder.ExtractBashSignals(ts, usage);
+                        }
                     }
                 }
             }
@@ -209,6 +265,16 @@ public static partial class OutputParsers
             {
                 usage.TokensIn = Num(total, "input_tokens") + Num(total, "cache_read_input_tokens") + Num(total, "cache_creation_input_tokens");
                 usage.TokensOut = Num(total, "output_tokens");
+            }
+
+            if (root.TryGetProperty("total_cost_usd", out var cost) && cost.ValueKind == JsonValueKind.Number && cost.TryGetDecimal(out var d))
+            {
+                usage.CostUsd = d;
+            }
+
+            if (Str(root, "transcript_path") is { Length: > 0 } tp)
+            {
+                usage.TranscriptPath = tp;
             }
 
             if (Str(root, "result") is { Length: > 0 } text)

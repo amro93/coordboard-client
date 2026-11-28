@@ -50,6 +50,12 @@ public sealed class RunRecord
 
     public string? Result { get; set; }
 
+    public string? Summary { get; set; }
+
+    public decimal? CostUsd { get; set; }
+
+    public string? TranscriptPath { get; set; }
+
     public int? ExitCode { get; set; }
 
     public long? ContextTokens { get; set; }
