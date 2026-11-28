@@ -62,11 +62,23 @@ public static class McpStdioCommand
     {
         using var writer = new FilteringWriter(output);
         // The decision is also kept in a small per-agent log, so a window that shows no board tools can be explained.
-        var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
-        Directory.CreateDirectory(logDir);
-        await using var file = new StreamWriter(Path.Combine(logDir, $"mcp-{handle}.log"), append: true) { AutoFlush = true };
-        await file.WriteLineAsync($"{DateTimeOffset.UtcNow:u} pid {Environment.ProcessId} cwd {Environment.CurrentDirectory} workspace {workspace}").ConfigureAwait(false);
-        using var both = new TeeWriter(log, file);
+        // Shared access: several servers for one agent (one per window, or a probe) write the same log.
+        StreamWriter? file = null;
+        try
+        {
+            var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
+            Directory.CreateDirectory(logDir);
+            var stream = new FileStream(Path.Combine(logDir, $"mcp-{handle}.log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            file = new StreamWriter(stream) { AutoFlush = true };
+            await file.WriteLineAsync($"{DateTimeOffset.UtcNow:u} pid {Environment.ProcessId} cwd {Environment.CurrentDirectory} workspace {workspace}").ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            await log.WriteLineAsync($"decision log unavailable: {e.Message}").ConfigureAwait(false);
+        }
+
+        await using var fileOwner = file;
+        using var both = new TeeWriter(log, file ?? TextWriter.Null);
         log = both;
         var gate = new WorkspaceGate(handle, workspace, writer, log,
             (takeover, token) => attacher.TryAttachAsync(takeover, TimeSpan.FromSeconds(20), token));
