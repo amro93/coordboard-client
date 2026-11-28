@@ -127,7 +127,8 @@ public sealed class WorkspaceReporter(IServerApi api, IDeviceTokenSource deviceT
 
 /// <summary>
 /// The client's merge preflight (SOP 17, CB-97): before an agent's merge_claim reaches the board, the client checks that the
-/// card's commits exist in the agent's workspace. A missing commit refuses the call locally, naming what is missing.
+/// card's commits exist in the agent's workspace. When none of them is there the call is refused locally, naming what is
+/// missing; when only some are missing (stale hashes in older hand-over notes, CB-425) it goes through and the log names them.
 /// </summary>
 public sealed class MergePreflight(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, IWorkspaceProbe probe, ActivityLog log)
 {
@@ -161,6 +162,14 @@ public sealed class MergePreflight(IServerApi api, IDeviceTokenSource deviceToke
 
         var missing = commits.Commits.Where(h => !probe.HasCommit(local.WorkDir, h)).ToList();
         if (missing.Count == 0) return null;
+        if (missing.Count < commits.Commits.Count)
+        {
+            // CB-425: the card's work is here; the missing hashes come from older hand-over notes (a superseded or mistyped
+            // hash, which can't be edited away). The merge cherry-picks only the card-key commits it finds.
+            log.Write(LogKinds.Info, handle, $"merge preflight let {commits.Card} through: stale hashes in its notes not in the folder: {string.Join(", ", missing)}");
+            return null;
+        }
+
         log.Write(LogKinds.Info, handle, $"merge preflight refused {commits.Card}: missing {string.Join(", ", missing)}");
         return $"{handle}'s folder {local.WorkDir} doesn't have {string.Join(", ", missing)}, which merging {commits.Card} needs. " +
                "Fetch them first (git fetch), or leave the merge to an integrator whose folder has them. merge_claim was not sent.";
