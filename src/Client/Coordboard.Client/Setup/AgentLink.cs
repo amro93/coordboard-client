@@ -90,14 +90,14 @@ public static class AgentLink
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity");
 
     /// <summary>
-    /// CB-412: every Antigravity settings folder the MCP setting must go to. Antigravity IDE 2.x reads
-    /// <c>~/.gemini/antigravity-ide/mcp_config.json</c>, older builds <c>~/.gemini/antigravity/</c>: write each one that
-    /// exists, and the classic one when none does.
+    /// CB-412: every Antigravity settings folder the MCP setting must go to. The Antigravity agent hub (2.36) reads
+    /// <c>~/.gemini/config/mcp_config.json</c>, the IDE <c>~/.gemini/antigravity-ide/</c>, older builds
+    /// <c>~/.gemini/antigravity/</c>: write each one that exists, and the classic one when none does.
     /// </summary>
     public static IReadOnlyList<string> AntigravityHomes(string? userProfile = null)
     {
         var gemini = Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini");
-        var homes = new[] { "antigravity", "antigravity-ide" }.Select(n => Path.Combine(gemini, n)).Where(Directory.Exists).ToList();
+        var homes = new[] { "config", "antigravity", "antigravity-ide" }.Select(n => Path.Combine(gemini, n)).Where(Directory.Exists).ToList();
         return homes.Count > 0 ? homes : [Path.Combine(gemini, "antigravity")];
     }
 
