@@ -12,6 +12,8 @@ namespace Coordboard.Client.Proxy;
 /// <see cref="Window"/> (read-only and polling tools: <see cref="ReadThreshold"/>), and the loop state clears once the
 /// window is quiet again; before, five identical calls over a whole session stopped it for good.
 /// </para>
+/// <para><c>job_status</c> is not counted either: a long call that went on as a job is polled every 10 s or so with the same
+/// job id (CB-406), and the job itself ends within its time limit.</para>
 /// <para><c>board_wait</c> is never counted: it is the bounded long-poll (CB-403) an app that can't be woken calls again
 /// and again, and each call sleeps on the board until new work or its timeout.</para>
 /// </summary>
@@ -25,7 +27,7 @@ public sealed class LoopDetector(TimeProvider? clock = null)
     public static readonly TimeSpan Window = TimeSpan.FromMinutes(2);
 
     /// <summary>Tools whose repeats are the protocol, not a loop (CB-403).</summary>
-    public static readonly IReadOnlySet<string> NotCounted = new HashSet<string>(StringComparer.Ordinal) { "board_wait" };
+    public static readonly IReadOnlySet<string> NotCounted = new HashSet<string>(StringComparer.Ordinal) { "board_wait", "job_status" };
 
     /// <summary>Tools that read, or poll the board, without changing anything when repeated.</summary>
     public static readonly IReadOnlySet<string> ReadTools = new HashSet<string>(StringComparer.Ordinal)
