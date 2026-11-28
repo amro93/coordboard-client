@@ -33,7 +33,27 @@ public sealed class AgentHost : IDisposable
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<Guid, (RunRecord Run, string TokenHash, IDisposable LoopReg, int? OwnerPid)> _attached = new();
+    private sealed class AttachedEntry(RunRecord run, string tokenHash, IDisposable loopReg, int? ownerPid, bool isMcpSession, string? mcpSessionId, DateTimeOffset lastHeartbeat)
+    {
+        public RunRecord Run { get; } = run;
+
+        public string TokenHash { get; } = tokenHash;
+
+        public IDisposable LoopReg { get; } = loopReg;
+
+        public int? OwnerPid { get; } = ownerPid;
+
+        public bool IsMcpSession { get; set; } = isMcpSession;
+
+        public string? McpSessionId { get; set; } = mcpSessionId;
+
+        public DateTimeOffset LastHeartbeat { get; set; } = lastHeartbeat;
+    }
+
+    /// <summary>CB-334: how long an idle daemon-hosted MCP session stays attached without a request/heartbeat.</summary>
+    public static readonly TimeSpan McpSessionTimeout = TimeSpan.FromMinutes(15);
+
+    private readonly ConcurrentDictionary<Guid, AttachedEntry> _attached = new();
 
     /// <summary>Hand-started runs saved before the start, by run id, until their agent is restored (SOP 25).</summary>
     private ConcurrentDictionary<Guid, AttachedRunRow> _savedAttached;
@@ -940,7 +960,7 @@ public sealed class AgentHost : IDisposable
         var token = _localTokens.Issue(new AgentBinding(project, handle, run.SessionId, run.RunId));
         var hash = LocalTokenRegistry.HashOf(token);
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
-        _attached[run.RunId] = (run, hash, reg, ownerPid);
+        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now);
         _store.SaveAttached(new AttachedRunRow(run.RunId, project, handle, run.SessionId, hash, ownerPid, run.StartedAt));
         Save();
         _log.Write(LogKinds.Wake, handle, "hand-started run attached");
@@ -948,24 +968,161 @@ public sealed class AgentHost : IDisposable
     }
 
     /// <summary>
-    /// Ends hand-started runs whose wrapper process is gone (it was killed, so its own "end" never came);
-    /// without this the agent stays "running" until the client restarts and every new attach is refused.
-    /// Runs attached without a pid (older wrappers) are left alone. Returns how many were released.
+    /// CB-334: ensures an attached run for a daemon-hosted HTTP MCP session (<c>POST /agents/{handle}/mcp</c>).
+    /// Reuses the current MCP session attach and refreshes its heartbeat; starts a new attach (taking over any
+    /// previous attach) on <c>initialize</c> or a new <c>Mcp-Session-Id</c>.
     /// </summary>
-    public async Task<int> ReleaseLostRunsAsync()
+    public async Task<Proxy.AgentBinding> EnsureMcpSessionAsync(string handle, string? mcpSessionId, bool isInitialize, CancellationToken ct = default)
     {
-        var released = 0;
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            throw new KeyNotFoundException($"Agent '{handle}' is not homed on this device.");
+        }
+
+        await ReleaseLostRunsAsync().ConfigureAwait(false);
+
+        var project = _config.Current.Project!;
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            Guid? previous = null;
+            lock (a.Gate)
+            {
+                if (!a.Running)
+                {
+                    break;
+                }
+
+                if (a.RunId is not { } id || !_attached.TryGetValue(id, out var entry))
+                {
+                    throw new InvalidOperationException($"Agent '{handle}' is already running: the client started it itself. Pause it on this device first.");
+                }
+
+                if (!isInitialize
+                    && (mcpSessionId is null || entry.McpSessionId is null || string.Equals(entry.McpSessionId, mcpSessionId, StringComparison.Ordinal)))
+                {
+                    entry.IsMcpSession = true;
+                    if (mcpSessionId is not null && entry.McpSessionId is null)
+                    {
+                        entry.McpSessionId = mcpSessionId;
+                    }
+
+                    entry.LastHeartbeat = _clock.GetUtcNow();
+                    return new Proxy.AgentBinding(project, handle, entry.Run.SessionId, entry.Run.RunId);
+                }
+
+                previous = id;
+                a.PendingWake = false;
+            }
+
+            if (await DetachAsync(previous.Value, TakenOverExitCode).ConfigureAwait(false))
+            {
+                _log.Write(LogKinds.Wake, handle, "mcp session taken over by a new session");
+            }
+        }
+
+        var now = _clock.GetUtcNow();
+        RunRecord run;
+        lock (a.Gate)
+        {
+            if (a.Running)
+            {
+                throw new InvalidOperationException($"Agent '{handle}' is already running.");
+            }
+
+            var fresh = a.SessionId is null || a.ForceFresh;
+            if (fresh)
+            {
+                a.SessionId = Guid.CreateVersion7();
+                a.SessionStartedAt = now;
+                a.ForceFresh = false;
+            }
+
+            a.Running = true;
+            a.WaitingForSessionSince = null;
+            run = new RunRecord { RunId = Guid.CreateVersion7(), Handle = handle, SessionId = a.SessionId!.Value, StartedAt = now, FreshSession = fresh, HandStarted = true };
+            a.RunId = run.RunId;
+            a.Runs.Add(run);
+        }
+
+        var binding = new Proxy.AgentBinding(project, handle, run.SessionId, run.RunId);
+        var token = _localTokens.Issue(binding);
+        var hash = LocalTokenRegistry.HashOf(token);
+        var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in mcp session: {tool}"));
+        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid: null, isMcpSession: true, mcpSessionId, now);
+        _store.SaveAttached(new AttachedRunRow(run.RunId, project, handle, run.SessionId, hash, null, run.StartedAt));
+        Save();
+        _log.Write(LogKinds.Wake, handle, "mcp session attached");
+        return binding;
+    }
+
+    /// <summary>CB-334: refreshes the MCP session heartbeat and records any session id issued by the board.</summary>
+    public void UpdateMcpSession(Guid runId, string? mcpSessionId)
+    {
+        if (!_attached.TryGetValue(runId, out var entry))
+        {
+            return;
+        }
+
+        entry.IsMcpSession = true;
+        entry.LastHeartbeat = _clock.GetUtcNow();
+        if (!string.IsNullOrEmpty(mcpSessionId))
+        {
+            entry.McpSessionId = mcpSessionId;
+        }
+    }
+
+    /// <summary>CB-334: ends the active daemon-hosted MCP session for <paramref name="handle"/> (on HTTP DELETE).</summary>
+    public async Task<bool> EndMcpSessionAsync(string handle, string? mcpSessionId)
+    {
         foreach (var (runId, entry) in _attached)
         {
-            if (entry.OwnerPid is not { } pid || IsOwnerAlive(pid, entry.Run.StartedAt))
+            if (!entry.IsMcpSession || !string.Equals(entry.Run.Handle, handle, StringComparison.Ordinal))
             {
                 continue;
             }
 
-            if (await DetachAsync(runId, LostExitCode).ConfigureAwait(false))
+            if (mcpSessionId is not null && entry.McpSessionId is not null && !string.Equals(entry.McpSessionId, mcpSessionId, StringComparison.Ordinal))
             {
-                released++;
-                _log.Write(LogKinds.Error, entry.Run.Handle, $"hand-started run ended without detaching (process {pid} is gone): released");
+                continue;
+            }
+
+            return await DetachAsync(runId, 0).ConfigureAwait(false);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Ends hand-started runs whose wrapper process is gone (it was killed, so its own "end" never came),
+    /// or daemon-hosted MCP sessions whose heartbeat timed out; without this the agent stays "running" until
+    /// the client restarts and every new attach is refused. Returns how many were released.
+    /// </summary>
+    public async Task<int> ReleaseLostRunsAsync()
+    {
+        var now = _clock.GetUtcNow();
+        var released = 0;
+        foreach (var (runId, entry) in _attached)
+        {
+            if (entry.OwnerPid is { } pid)
+            {
+                if (IsOwnerAlive(pid, entry.Run.StartedAt))
+                {
+                    continue;
+                }
+
+                if (await DetachAsync(runId, LostExitCode).ConfigureAwait(false))
+                {
+                    released++;
+                    _log.Write(LogKinds.Error, entry.Run.Handle, $"hand-started run ended without detaching (process {pid} is gone): released");
+                }
+            }
+            else if (entry.IsMcpSession && now - entry.LastHeartbeat > McpSessionTimeout)
+            {
+                if (await DetachAsync(runId, LostExitCode).ConfigureAwait(false))
+                {
+                    released++;
+                    _log.Write(LogKinds.Wake, entry.Run.Handle, $"mcp session timed out (no heartbeat for {McpSessionTimeout.TotalMinutes:0}m): released");
+                }
             }
         }
 
@@ -1324,19 +1481,31 @@ public sealed class AgentHost : IDisposable
             return null;
         }
 
-        if (row.OwnerPid is not { } pid || !IsOwnerAlive(pid, open.StartedAt))
+        if (row.OwnerPid is { } pid)
         {
-            _store.DeleteAttached(runId: row.RunId);
-            return null;
+            if (!IsOwnerAlive(pid, open.StartedAt))
+            {
+                _store.DeleteAttached(runId: row.RunId);
+                return null;
+            }
+
+            a.Running = true;
+            a.RunId = open.RunId;
+            _localTokens.Restore(row.TokenHash, new AgentBinding(row.Project, a.Handle, row.SessionId, row.RunId));
+            var handle = a.Handle;
+            var reg = _loops.Register(open.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
+            _attached[open.RunId] = new AttachedEntry(open, row.TokenHash, reg, pid, isMcpSession: false, mcpSessionId: null, _clock.GetUtcNow());
+            _log.Write(LogKinds.Wake, handle, $"hand-started run kept across the restart (process {pid} still runs)");
+            return open;
         }
 
         a.Running = true;
         a.RunId = open.RunId;
         _localTokens.Restore(row.TokenHash, new AgentBinding(row.Project, a.Handle, row.SessionId, row.RunId));
-        var handle = a.Handle;
-        var reg = _loops.Register(open.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
-        _attached[open.RunId] = (open, row.TokenHash, reg, pid);
-        _log.Write(LogKinds.Wake, handle, $"hand-started run kept across the restart (process {pid} still runs)");
+        var mcpHandle = a.Handle;
+        var mcpReg = _loops.Register(open.RunId, tool => _log.Write(LogKinds.Loop, mcpHandle, $"loop in mcp session: {tool}"));
+        _attached[open.RunId] = new AttachedEntry(open, row.TokenHash, mcpReg, ownerPid: null, isMcpSession: true, mcpSessionId: null, _clock.GetUtcNow());
+        _log.Write(LogKinds.Wake, mcpHandle, "mcp session kept across the restart");
         return open;
     }
 

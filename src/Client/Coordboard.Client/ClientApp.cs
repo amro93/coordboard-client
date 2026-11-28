@@ -168,6 +168,9 @@ public static class ClientApp
 
         app.MapPost("/mcp", (HttpContext ctx, McpProxy proxy) => proxy.HandleAsync(ctx));
         app.MapMethods("/mcp", ["GET", "DELETE"], () => Results.StatusCode(StatusCodes.Status405MethodNotAllowed));
+        app.MapPost("/agents/{handle}/mcp", (string handle, HttpContext ctx, McpProxy proxy) => proxy.HandleAgentAsync(handle, ctx));
+        app.MapMethods("/agents/{handle}/mcp", ["DELETE"], (string handle, HttpContext ctx, McpProxy proxy) => proxy.HandleAgentDeleteAsync(handle, ctx));
+        app.MapMethods("/agents/{handle}/mcp", ["GET"], () => Results.StatusCode(StatusCodes.Status405MethodNotAllowed));
         LocalApi.Map(app);
 
         app.UseDefaultFiles();

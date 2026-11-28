@@ -1,9 +1,13 @@
+using Coordboard.Client.Config;
+using Coordboard.Client.Local;
+using Coordboard.Client.Security;
+
 namespace Coordboard.Client.Setup;
 
 /// <summary>The <c>link</c> and <c>skills install</c> commands (SOP 05 step 5): thin argument handling over <see cref="AgentLink"/>.</summary>
 public static class LinkCommand
 {
-    public static int Execute(string[] args, string configPath, bool configGiven)
+    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default)
     {
         var handle = args.FirstOrDefault(a => !a.StartsWith('-') && !IsValueOf(args, a));
         var app = Option(args, "--app");
@@ -15,10 +19,19 @@ public static class LinkCommand
 
         var folder = Path.GetFullPath(Option(args, "--folder") ?? Directory.GetCurrentDirectory());
         var exe = Environment.ProcessPath ?? "coordboard-client";
+        var normalizedApp = DefaultAdapters.NormalizeApp(app);
         try
         {
-            var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null);
-            Console.WriteLine($"{handle} linked for {app}: the board server `coordboard` runs `{exe} mcp {handle}` (no token is written).");
+            string? secret = null;
+            if (normalizedApp == "claude-code")
+            {
+                secret = await LocalAdmin.LoadOrCreateAgentMcpSecretAsync(CredentialStoreFactory.CreateForCurrentOs(), handle, ct).ConfigureAwait(false);
+            }
+
+            var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null, config.Current.Port, secret);
+            Console.WriteLine(normalizedApp == "claude-code"
+                ? $"{handle} linked for {app}: the board server `coordboard` points at http://127.0.0.1:{config.Current.Port}/agents/{handle}/mcp (per-agent secret stored in the OS credential store)."
+                : $"{handle} linked for {app}: the board server `coordboard` runs `{exe} mcp {handle}` (no token is written).");
             foreach (var f in written)
             {
                 Console.WriteLine($"  wrote {f}");

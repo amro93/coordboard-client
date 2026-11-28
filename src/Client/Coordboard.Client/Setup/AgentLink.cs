@@ -35,14 +35,21 @@ public static class AgentLink
         return (exe, [.. args]);
     }
 
-    /// <summary>Claude Code's project <c>.mcp.json</c> with the stdio server under mcpServers.coordboard.</summary>
-    public static string ClaudeMcpJson(string? existing, string exe, string handle, string? configPath)
+    /// <summary>Claude Code's project <c>.mcp.json</c> pointing at the daemon's HTTP MCP endpoint with a per-agent local secret (CB-334).</summary>
+    public static string ClaudeMcpJson(string? existing, int port, string handle, string secret)
     {
         var root = Parse(existing, ".mcp.json");
         var servers = root["mcpServers"] as JsonObject ?? [];
         root["mcpServers"] = servers;
-        var (command, args) = StdioCommand(exe, handle, configPath);
-        servers[ServerName] = new JsonObject { ["type"] = "stdio", ["command"] = command, ["args"] = Array(args) };
+        servers[ServerName] = new JsonObject
+        {
+            ["type"] = "http",
+            ["url"] = $"http://127.0.0.1:{port}/agents/{Uri.EscapeDataString(handle)}/mcp",
+            ["headers"] = new JsonObject
+            {
+                ["Authorization"] = $"Bearer {secret}",
+            },
+        };
         return root.ToJsonString(Pretty) + "\n";
     }
 
@@ -102,7 +109,7 @@ public static class AgentLink
     }
 
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>
-    public static List<string> Link(string app, string handle, string folder, string exe, string? configPath)
+    public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, int port = 7788, string? agentSecret = null)
     {
         var written = new List<string>();
         void Write(string path, Func<string?, string> make)
@@ -115,7 +122,12 @@ public static class AgentLink
         switch (DefaultAdapters.NormalizeApp(app))
         {
             case "claude-code":
-                Write(Path.Combine(folder, ".mcp.json"), e => ClaudeMcpJson(e, exe, handle, configPath));
+                if (string.IsNullOrEmpty(agentSecret))
+                {
+                    throw new InvalidOperationException("Claude Code HTTP MCP requires a per-agent local secret.");
+                }
+
+                Write(Path.Combine(folder, ".mcp.json"), e => ClaudeMcpJson(e, port, handle, agentSecret));
                 Write(Path.Combine(folder, ".claude", "settings.local.json"), ClaudeEnableServer);
                 ExcludeFromGit(folder, "/.mcp.json");
                 break;

@@ -39,6 +39,8 @@ public static class CredentialKeys
     public static string DeviceKey(Uri server, string project) => $"coordboard/{server.Authority}/{project}/device-key";
 
     public static string CliSecret(int port) => $"coordboard/local/{port}/cli-secret";
+
+    public static string AgentMcpSecret(string handle) => $"coordboard/local/agent-mcp-secret/{handle}";
 }
 
 /// <summary>Process-memory store for tests (and as a last resort when no OS store exists).</summary>

@@ -3,6 +3,7 @@ using System.Text.Json;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
+using Coordboard.Client.Security;
 using Microsoft.Extensions.Primitives;
 
 namespace Coordboard.Client.Proxy;
@@ -20,7 +21,9 @@ public sealed class McpProxy(
     IAgentTokenSource agentTokens,
     LoopDetector loops,
     ActivityLog log,
-    Agents.MergePreflight? preflight = null)
+    Agents.MergePreflight? preflight = null,
+    Agents.AgentHost? host = null,
+    Security.ICredentialStore? credentials = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
     public const int MaxBodyBytes = 16 * 1024 * 1024;
@@ -69,6 +72,138 @@ public sealed class McpProxy(
             body = buffer.ToArray();
         }
 
+        await ForwardToBoardAsync(ctx, binding, project, body, ct);
+    }
+
+    /// <summary>
+    /// CB-334: daemon-hosted HTTP MCP endpoint (<c>POST /agents/{handle}/mcp</c>). Authenticates with the per-agent
+    /// local secret from the OS credential store, binds attach lifetime to the MCP session + heartbeat, and forwards
+    /// to the board.
+    /// </summary>
+    public async Task HandleAgentAsync(string handle, HttpContext ctx)
+    {
+        var ct = ctx.RequestAborted;
+        if (!await AuthorizeAgentSecretAsync(handle, ctx, ct))
+        {
+            return;
+        }
+
+        if (host is null)
+        {
+            await WriteProblem(ctx, StatusCodes.Status503ServiceUnavailable, "Agent host is not available.");
+            return;
+        }
+
+        if (ctx.Request.ContentLength > MaxBodyBytes)
+        {
+            await WriteProblem(ctx, StatusCodes.Status413PayloadTooLarge, "MCP request too large.");
+            return;
+        }
+
+        byte[] body;
+        using (var buffer = new MemoryStream())
+        {
+            await ctx.Request.Body.CopyToAsync(buffer, ct);
+            body = buffer.ToArray();
+        }
+
+        var mcpSessionId = ctx.Request.Headers["Mcp-Session-Id"].ToString();
+        if (string.IsNullOrWhiteSpace(mcpSessionId))
+        {
+            mcpSessionId = null;
+        }
+
+        AgentBinding binding;
+        try
+        {
+            binding = await host.EnsureMcpSessionAsync(handle, mcpSessionId, IsInitialize(body), ct);
+        }
+        catch (KeyNotFoundException e)
+        {
+            await WriteProblem(ctx, StatusCodes.Status404NotFound, e.Message);
+            return;
+        }
+        catch (InvalidOperationException e)
+        {
+            await WriteProblem(ctx, StatusCodes.Status409Conflict, e.Message);
+            return;
+        }
+
+        var responseSessionId = await ForwardToBoardAsync(ctx, binding, binding.Project, body, ct);
+        host.UpdateMcpSession(binding.RunId, responseSessionId ?? mcpSessionId);
+    }
+
+    /// <summary>CB-334: ends the daemon-hosted HTTP MCP session (<c>DELETE /agents/{handle}/mcp</c>).</summary>
+    public async Task HandleAgentDeleteAsync(string handle, HttpContext ctx)
+    {
+        var ct = ctx.RequestAborted;
+        if (!await AuthorizeAgentSecretAsync(handle, ctx, ct))
+        {
+            return;
+        }
+
+        if (host is null)
+        {
+            await WriteProblem(ctx, StatusCodes.Status503ServiceUnavailable, "Agent host is not available.");
+            return;
+        }
+
+        var mcpSessionId = ctx.Request.Headers["Mcp-Session-Id"].ToString();
+        if (string.IsNullOrWhiteSpace(mcpSessionId))
+        {
+            mcpSessionId = null;
+        }
+
+        var ended = await host.EndMcpSessionAsync(handle, mcpSessionId);
+        ctx.Response.StatusCode = ended ? StatusCodes.Status204NoContent : StatusCodes.Status404NotFound;
+    }
+
+    private async Task<bool> AuthorizeAgentSecretAsync(string handle, HttpContext ctx, CancellationToken ct)
+    {
+        if (credentials is null)
+        {
+            await WriteProblem(ctx, StatusCodes.Status503ServiceUnavailable, "Credential store is not available.");
+            return false;
+        }
+
+        var provided = ReadLocalToken(ctx.Request);
+        var expected = await credentials.GetStringAsync(Security.CredentialKeys.AgentMcpSecret(handle), ct);
+        if (string.IsNullOrEmpty(expected) || !Local.LocalAdmin.Equal(provided, expected))
+        {
+            await WriteProblem(ctx, StatusCodes.Status401Unauthorized, $"Unknown or invalid local secret for agent '{handle}'.");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsInitialize(byte[] body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var calls = doc.RootElement.ValueKind == JsonValueKind.Array ? doc.RootElement.EnumerateArray() : (IEnumerable<JsonElement>)[doc.RootElement];
+            foreach (var call in calls)
+            {
+                if (call.ValueKind == JsonValueKind.Object
+                    && call.TryGetProperty("method", out var m)
+                    && m.ValueKind == JsonValueKind.String
+                    && m.GetString() == "initialize")
+                {
+                    return true;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // not JSON
+        }
+
+        return false;
+    }
+
+    private async Task<string?> ForwardToBoardAsync(HttpContext ctx, AgentBinding binding, string project, byte[] body, CancellationToken ct)
+    {
         // Observe only; the bytes we forward are `body`, untouched.
         var loopCall = Observe(binding, body);
         if (loopCall is not null)
@@ -81,7 +216,7 @@ public sealed class McpProxy(
                 id = loopCall.Value.Id,
                 error = new { code = -32000, message = $"Loop detected: {loopCall.Value.Tool} was called {LoopDetector.ThresholdFor(loopCall.Value.Tool)} times with the same arguments within {LoopDetector.Window.TotalMinutes:0} minutes. Stop repeating it: change what you do, or end your turn (the board wakes you when something new arrives)." },
             }), ct);
-            return;
+            return null;
         }
 
         // CB-97 (SOP 17): a merge_claim only goes through when the agent's folder holds the card's commits.
@@ -97,14 +232,14 @@ public sealed class McpProxy(
                 id = claim.Id,
                 result = new { content = new[] { new { type = "text", text = refusal } }, isError = true },
             }), ct);
-            return;
+            return null;
         }
 
         var server = config.Current.ServerUri;
         if (server is null)
         {
             await WriteProblem(ctx, StatusCodes.Status503ServiceUnavailable, "No server is configured.");
-            return;
+            return null;
         }
 
         var target = new Uri(server, $"/mcp?project={Uri.EscapeDataString(project)}");
@@ -127,17 +262,26 @@ public sealed class McpProxy(
                 agentTokens.Invalidate(binding.Handle, binding.SessionId);
             }
 
-            await CopyResponseAsync(response!, ctx, ct);
+            string? responseSessionId = null;
+            if (response!.Headers.TryGetValues("Mcp-Session-Id", out var ids))
+            {
+                responseSessionId = ids.FirstOrDefault();
+            }
+
+            await CopyResponseAsync(response, ctx, ct);
+            return responseSessionId;
         }
         catch (Server.ServerApiException e)
         {
             log.Write(LogKinds.Error, binding.Handle, $"proxy: agent token refused: {e.Message}");
             await WriteProblem(ctx, e.Status is 401 or 403 ? StatusCodes.Status403Forbidden : StatusCodes.Status502BadGateway, e.Message);
+            return null;
         }
         catch (HttpRequestException e)
         {
             log.Write(LogKinds.Error, binding.Handle, $"proxy: server unreachable: {e.Message}");
             await WriteProblem(ctx, StatusCodes.Status502BadGateway, "The coordboard server is unreachable.");
+            return null;
         }
         finally
         {

@@ -15,7 +15,7 @@ switch (command)
         // SOP 05 step 5: a stdio MCP server for an app the PO runs (stdout is the protocol; logs go to stderr).
         return await McpStdioCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.In, Console.Out, Console.Error);
     case "link":
-        return Coordboard.Client.Setup.LinkCommand.Execute(rest, configPath, Option(rest, "--config") is not null);
+        return await Coordboard.Client.Setup.LinkCommand.ExecuteAsync(rest, new ConfigStore(configPath), configPath, Option(rest, "--config") is not null);
     case "doctor":
         // CB-368: check this device's agents, launchers, bridges and connection (the running client does the work).
         return await Coordboard.Client.Doctor.DoctorCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);

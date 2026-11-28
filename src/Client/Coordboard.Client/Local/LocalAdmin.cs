@@ -43,6 +43,23 @@ public sealed class LocalAdmin
         return admin;
     }
 
+    /// <summary>The per-agent local MCP secret from the credential store, created and stored on first use (CB-334).</summary>
+    public static async Task<string> LoadOrCreateAgentMcpSecretAsync(ICredentialStore store, string handle, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        var key = CredentialKeys.AgentMcpSecret(handle);
+        var saved = await store.GetStringAsync(key, ct).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(saved))
+        {
+            return saved;
+        }
+
+        var secret = "cbs_" + Base64Url.Encode(RandomNumberGenerator.GetBytes(32));
+        await store.SetStringAsync(key, secret, ct).ConfigureAwait(false);
+        return secret;
+    }
+
     public string CliSecret { get; }
 
     public string SignInLink(int port) => $"http://127.0.0.1:{port}/auth?t={Secret}";
