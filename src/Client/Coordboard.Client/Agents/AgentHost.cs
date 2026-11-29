@@ -1253,8 +1253,28 @@ public sealed class AgentHost : IDisposable
             return;
         }
 
-        foreach (var child in snap.ChildrenOf(wrapperPid).Where(c => c.StartedAt is not { } at || at >= attachedAt.AddSeconds(-5)).ToList())
+        // Review r1: Windows may already have given the dead wrapper's pid to a new process. Its children also have that
+        // ParentPid, so only children that started before that new process can be the wrapper's.
+        DateTimeOffset? reusedAt = null;
+        if (snap.Find(wrapperPid) is { } holder)
         {
+            if (holder.StartedAt is not { } h)
+            {
+                _log.Write(LogKinds.Info, handle, $"pid {wrapperPid} of the gone run wrapper is in use again and its start time is unknown: left its children alone");
+                return;
+            }
+            reusedAt = h;
+        }
+
+        foreach (var child in snap.ChildrenOf(wrapperPid))
+        {
+            if (child.StartedAt is not { } at)
+            {
+                // Can't tell when it started, so can't tell whose it is: leave it (the doctor still reports an orphaned bridge).
+                _log.Write(LogKinds.Info, handle, $"left {child.Name} (pid {child.Pid}) running: its start time is unknown, so it may not be the gone wrapper's");
+                continue;
+            }
+            if (at < attachedAt.AddSeconds(-5) || (reusedAt is { } r && at >= r)) continue;
             KillTree(child.Pid);
             _log.Write(LogKinds.Error, handle, $"ended {child.Name} (pid {child.Pid}): its run wrapper {wrapperPid} is gone");
         }
