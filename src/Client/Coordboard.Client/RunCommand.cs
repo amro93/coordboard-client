@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Http.Json;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
@@ -61,6 +62,11 @@ public static class RunCommand
         try
         {
             using var process = Process.Start(psi)!;
+            // CB-366: the child must never outlive this wrapper (an orphaned bridge kept its port with a revoked token).
+            // Windows: a kill-on-close job, so the child ends even when this wrapper is killed. Elsewhere: Ctrl-C, SIGTERM
+            // and SIGHUP end the child's tree, and the client's lost-run sweep ends it after a kill -9.
+            ChildProcessJob.Add(process);
+            using var signals = EndChildOnSignals(process);
             await process.WaitForExitAsync();
             exit = process.ExitCode;
         }
@@ -70,5 +76,32 @@ public static class RunCommand
         }
 
         return exit;
+    }
+
+    /// <summary>Ends the child's process tree when this wrapper is asked to stop (not needed on Windows: the job does it).</summary>
+    private static IDisposable? EndChildOnSignals(Process child)
+    {
+        if (OperatingSystem.IsWindows()) return null;
+        void End(PosixSignalContext ctx)
+        {
+            try
+            {
+                if (!child.HasExited) child.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+                // already gone
+            }
+        }
+        var regs = new[] { PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT }.Select(sig => PosixSignalRegistration.Create(sig, End)).ToList();
+        return new Disposables(regs);
+    }
+
+    private sealed class Disposables(IEnumerable<IDisposable> items) : IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var d in items) d.Dispose();
+        }
     }
 }

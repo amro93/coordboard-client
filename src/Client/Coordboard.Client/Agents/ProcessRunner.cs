@@ -114,7 +114,7 @@ internal static class ChildProcessJob
 {
     private const int JobObjectExtendedLimitInformation = 9;
     private const uint JobObjectLimitKillOnJobClose = 0x2000;
-    private static readonly Lazy<IntPtr> Job = new(Create);
+    private static readonly Lazy<IntPtr> Job = new(CreateKillOnClose);
 
     public static void Add(Process process)
     {
@@ -125,7 +125,7 @@ internal static class ChildProcessJob
 
         try
         {
-            if (!AssignProcessToJobObject(Job.Value, process.Handle))
+            if (!Assign(Job.Value, process))
             {
                 Console.Error.WriteLine($"coordboard-client: agent process {process.Id} could not join the client's job (error {Marshal.GetLastWin32Error()}); it is still stopped on a clean stop.");
             }
@@ -136,7 +136,20 @@ internal static class ChildProcessJob
         }
     }
 
-    private static IntPtr Create()
+    /// <summary>Puts <paramref name="process"/> in <paramref name="job"/>; false when Windows refused it.</summary>
+    internal static bool Assign(IntPtr job, Process process) => AssignProcessToJobObject(job, process.Handle);
+
+    /// <summary>Closes a job handle (tests: the same as the holding process ending).</summary>
+    internal static void Close(IntPtr job)
+    {
+        if (job != IntPtr.Zero) CloseHandle(job);
+    }
+
+    /// <summary>
+    /// A job that kills its processes when its last handle closes: the holder ending (even killed) ends them too. Windows
+    /// only; IntPtr.Zero elsewhere or when it can't be made.
+    /// </summary>
+    internal static IntPtr CreateKillOnClose()
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -178,6 +191,10 @@ internal static class ChildProcessJob
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct JobObjectBasicLimit

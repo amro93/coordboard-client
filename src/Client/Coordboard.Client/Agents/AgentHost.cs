@@ -930,6 +930,23 @@ public sealed class AgentHost : IDisposable
     /// </summary>
     public Func<int, DateTimeOffset, bool> IsOwnerAlive { get; set; } = OwnerProcess.IsAlive;
 
+    /// <summary>The process table for the lost-run sweep (CB-366); set by the worker, none in tests unless given.</summary>
+    public Doctor.ISystemProbe? SystemProbe { get; set; }
+
+    /// <summary>Ends a process and its children (CB-366: the orphans of a dead run wrapper). Tests replace it.</summary>
+    public Action<int> KillTree { get; set; } = pid =>
+    {
+        try
+        {
+            using var p = System.Diagnostics.Process.GetProcessById(pid);
+            p.Kill(entireProcessTree: true);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            // already gone, or not ours to end
+        }
+    };
+
     /// <summary>CB-368: the hand-started runs attached right now (for the doctor).</summary>
     public IReadOnlyList<Doctor.AttachedRunInfo> AttachedRuns() =>
         [.. _attached.Values.Select(e => new Doctor.AttachedRunInfo(e.Run.RunId, e.Run.Handle, e.OwnerPid, e.Run.StartedAt, _loops.IsLooping(e.Run.RunId)))
@@ -1195,6 +1212,8 @@ public sealed class AgentHost : IDisposable
                     continue;
                 }
 
+                // CB-366: what the dead wrapper started (a bridge, an app) must not keep running with the revoked token.
+                await EndOrphansAsync(entry.Run.Handle, pid, entry.Run.StartedAt).ConfigureAwait(false);
                 if (await DetachAsync(runId, LostExitCode).ConfigureAwait(false))
                 {
                     released++;
@@ -1212,6 +1231,33 @@ public sealed class AgentHost : IDisposable
         }
 
         return released;
+    }
+
+    /// <summary>
+    /// CB-366: ends the processes a dead run wrapper started (its children, which keep the wrapper's pid as their parent),
+    /// so an orphaned bridge can't keep the port with a revoked token. Only processes that started after the run was
+    /// attached count, so a reused pid never ends someone else's process.
+    /// </summary>
+    private async Task EndOrphansAsync(string handle, int wrapperPid, DateTimeOffset attachedAt)
+    {
+        if (SystemProbe is not { } probe) return;
+        Doctor.SystemSnapshot snap;
+        try
+        {
+            snap = await probe.SnapshotAsync().ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // best effort: the run is released either way
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return;
+        }
+
+        foreach (var child in snap.ChildrenOf(wrapperPid).Where(c => c.StartedAt is not { } at || at >= attachedAt.AddSeconds(-5)).ToList())
+        {
+            KillTree(child.Pid);
+            _log.Write(LogKinds.Error, handle, $"ended {child.Name} (pid {child.Pid}): its run wrapper {wrapperPid} is gone");
+        }
     }
 
     /// <summary>The exit code recorded for a hand-started run whose wrapper died without ending it.</summary>
