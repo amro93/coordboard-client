@@ -577,7 +577,9 @@ public sealed class AgentHost : IDisposable
             _log.Write(LogKinds.Info, a.Handle, $"kept a stopped run's changes as WIP commit {left.Commit[..Math.Min(12, left.Commit.Length)]} on {left.Branch} ({left.Files.Count} file(s))");
             try
             {
-                await _api.ReportWipAsync(deviceToken, project, a.Handle, new WipReport(card, left.Commit, left.Branch!, left.Files, reason), ct);
+                // CB-453: the card note also names the files that were left out as local config.
+                var noted = left.SkippedNote() is { } skippedNote ? $"{reason}. {skippedNote}" : reason;
+                await _api.ReportWipAsync(deviceToken, project, a.Handle, new WipReport(card, left.Commit, left.Branch!, left.Files, noted), ct);
             }
 #pragma warning disable CA1031 // the card note is best effort: the prompt already names the commit
             catch (Exception e) when (e is not OperationCanceledException)

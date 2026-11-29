@@ -130,10 +130,12 @@ public static class AgentLink
                 Write(Path.Combine(folder, ".mcp.json"), e => ClaudeMcpJson(e, port, handle, agentSecret));
                 Write(Path.Combine(folder, ".claude", "settings.local.json"), ClaudeEnableServer);
                 ExcludeFromGit(folder, "/.mcp.json");
+                ExcludeFromGit(folder, "/.mcp.json*"); // CB-453: and every backup or copy of it, which can hold the agent's secret
                 break;
             case "kilo-code":
                 Write(Path.Combine(folder, "kilo.json"), e => KiloJson(e, exe, handle, configPath));
                 ExcludeFromGit(folder, "/kilo.json");
+                ExcludeFromGit(folder, "/kilo.json*"); // CB-453: and its backups
                 break;
             case "antigravity":
                 foreach (var home in AntigravityHomes())
