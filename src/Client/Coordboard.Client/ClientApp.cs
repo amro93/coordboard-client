@@ -109,6 +109,9 @@ public static class ClientApp
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
         s.AddSingleton<TrunkVerifier>();
+        // CB-357: how each agent runs here (the board's Connected client page and the local page).
+        s.AddSingleton(sp => new AgentReportBuilder(sp.GetRequiredService<AgentHost>(), config, sp.GetRequiredService<IWorkspaceProbe>(), sp.GetRequiredService<TimeProvider>()));
+        s.AddSingleton<ClientReporter>();
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         s.AddSingleton<McpProxy>();

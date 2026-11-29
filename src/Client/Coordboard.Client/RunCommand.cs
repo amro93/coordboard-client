@@ -37,7 +37,8 @@ public static class RunCommand
 
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, cliSecret);
-        using var attach = await http.PostAsJsonAsync("/api/local/attach", new AttachRequest(handle, Environment.ProcessId, Takeover: Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep));
+        using var attach = await http.PostAsJsonAsync("/api/local/attach", new AttachRequest(handle, Environment.ProcessId, Takeover: Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep,
+            Via: AttachVia.Run, Command: ReportRedactor.CommandLine(args[sep + 1], args[(sep + 2)..])));
         if (!attach.IsSuccessStatusCode)
         {
             Console.Error.WriteLine($"attach refused: {await attach.Content.ReadAsStringAsync()}");

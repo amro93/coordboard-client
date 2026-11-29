@@ -59,6 +59,9 @@ public interface IServerApi
     /// <summary>CB-363: notes a WIP commit of a stopped run's leftovers on the agent's card.</summary>
     Task ReportWipAsync(string deviceToken, string project, string handle, WipReport report, CancellationToken ct);
 
+    /// <summary>CB-357: POST /devices/{deviceId}/report: how this client and each homed agent run (replaced on each report).</summary>
+    Task ReportClientAsync(string deviceToken, string project, Guid deviceId, ClientReport report, CancellationToken ct);
+
     /// <summary>The agent's role brief, read through MCP (<c>tools/call role_brief</c>) with the agent token. Null when unavailable.</summary>
     Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct);
 }

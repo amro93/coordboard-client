@@ -1,0 +1,223 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Reflection;
+using System.Text.RegularExpressions;
+using Coordboard.Client.Config;
+using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>
+/// CB-357: how each agent homed on this client runs and where to open it, for the board's <i>Connected client</i> page and
+/// the client's own local page. Paths and command lines only: the command is built from the adapter's template with the
+/// session id and model filled in and <c>&lt;prompt&gt;</c> for the prompt; the environment (where the local token
+/// travels) is never read, and command lines are passed through <see cref="ReportRedactor"/>.
+/// </summary>
+public sealed partial class AgentReportBuilder
+{
+    private readonly AgentHost _host;
+    private readonly ConfigStore _config;
+    private readonly IWorkspaceProbe _probe;
+    private readonly TimeProvider _clock;
+    private readonly Func<string, string?> _find;
+    private readonly string _userProfile;
+    private readonly ConcurrentDictionary<string, (string Status, string? Reason, DateTimeOffset Since)> _since = new(StringComparer.Ordinal);
+
+    /// <param name="host">The agents homed here and their attached sessions.</param>
+    /// <param name="config">client.json: the agents' folders and the app command templates.</param>
+    /// <param name="probe">Reads the work folder's branch.</param>
+    /// <param name="clock">The time, for statuses and their "since".</param>
+    /// <param name="find">Finds a command (tests replace it): <see cref="CommandResolver.TryFind"/>.</param>
+    /// <param name="userProfile">The user's home folder, where Claude Code keeps its transcripts (tests replace it).</param>
+    public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null)
+    {
+        _host = host;
+        _config = config;
+        _probe = probe;
+        _clock = clock;
+        _find = find ?? CommandResolver.TryFind;
+        _userProfile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
+    /// <summary>The client's version (the informational version without the build metadata).</summary>
+    public static string? ClientVersion =>
+        typeof(AgentReportBuilder).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion is { } v
+            ? v.Split('+')[0]
+            : typeof(AgentReportBuilder).Assembly.GetName().Version?.ToString();
+
+    /// <summary>The whole report: this client and every agent homed on it.</summary>
+    public ClientReport BuildClient()
+    {
+        var cfg = _config.Current;
+        var agents = _host.Agents.OrderBy(a => a.Handle, StringComparer.Ordinal).Select(Build).ToList();
+        var dirs = cfg.Agents.Values.Select(v => v.WorkDir).Where(d => !string.IsNullOrWhiteSpace(d)).Select(d => d!).ToList();
+        return new ClientReport(ClientVersion, cfg.Port, CommonRoot(dirs), agents);
+    }
+
+    public AgentReport Build(AgentState a)
+    {
+        var cfg = _config.Current;
+        var local = cfg.Agents.GetValueOrDefault(a.Handle);
+        var now = _clock.GetUtcNow();
+        var attached = _host.AttachedFor(a.Handle);
+
+        string? serverApp, lastVia, card;
+        Guid? session;
+        DateTimeOffset? sessionStarted, nextWake;
+        string status;
+        string? reason;
+        string? lastTranscript;
+        lock (a.Gate)
+        {
+            serverApp = a.App;
+            lastVia = a.LastAttachVia;
+            card = a.Card?.Key ?? a.SessionCard;
+            session = a.SessionId;
+            sessionStarted = a.SessionStartedAt;
+            (status, reason) = Status(a, now);
+            nextWake = new[] { a.NextWakeAt, a.BackoffUntil, a.LimitUntil }.Where(t => t > now).Min();
+            lastTranscript = a.Runs.LastOrDefault(r => r.SessionId == a.SessionId && !string.IsNullOrWhiteSpace(r.TranscriptPath))?.TranscriptPath;
+        }
+
+        var appKey = DefaultAdapters.NormalizeApp(local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : serverApp ?? "generic");
+        var appName = AppName(appKey, serverApp);
+        var workDir = string.IsNullOrWhiteSpace(local?.WorkDir) ? null : local!.WorkDir;
+        var branch = workDir is null ? null : _probe.Branch(workDir);
+        var since = Since(a.Handle, status, reason, now);
+
+        var mode = attached is not null
+            ? attached.ViaMcp ? AgentModes.McpAttached : AgentModes.RunAttached
+            : _host.IsAttachedOnly(a.Handle)
+                ? lastVia is AttachVia.Mcp or AttachVia.Http || (lastVia is null && McpSettingsFile(appKey, workDir) is not null) ? AgentModes.McpAttached : AgentModes.RunAttached
+                : AgentModes.ClientRun;
+
+        if (mode != AgentModes.ClientRun)
+        {
+            // An interactive session: the app keeps its own conversation, the board can't start its next turn.
+            return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
+                attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
+                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake);
+        }
+
+        var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
+        string? fresh = null, resume = null, foundAt = null, via = null;
+        if (!string.IsNullOrWhiteSpace(template.Command))
+        {
+            fresh = Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: true, a.Model);
+            resume = template.ResumeArgs.Count > 0 ? Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: false, a.Model) : null;
+            foundAt = _find(template.Command);
+            if (foundAt is not null)
+            {
+                var configured = cfg.Adapters.TryGetValue(appKey, out var c) && !string.IsNullOrWhiteSpace(c.Command);
+                via = CommandResolver.IsBundledClaude(foundAt) ? CliFoundVia.ClaudeDesktop
+                    : configured ? CliFoundVia.Configured
+                    : CliFoundVia.Path;
+            }
+        }
+
+        string? transcript = null, open = null;
+        if (appKey == "claude-code" && session is { } sid)
+        {
+            transcript = lastTranscript ?? (workDir is null ? null : ClaudeTranscriptPath(_userProfile, workDir, sid));
+            var exe = foundAt is null || via == CliFoundVia.Path ? "claude" : ReportRedactor.Quote(foundAt);
+            open = $"{exe} --resume {sid}";
+        }
+
+        return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
+            null, null, null, null, status, reason, since, nextWake);
+    }
+
+    /// <summary>The agent's status and why, in the words of the board's client page.</summary>
+    public static (string Status, string? Reason) Status(AgentState a, DateTimeOffset now) => a switch
+    {
+        { Paused: true } => ("paused", a.LocalPaused ? "paused on this device" : "paused by the board"),
+        _ when a.LimitUntil > now => ("at limit", $"at its usage limit until {a.LimitUntil.Value.ToString("u", CultureInfo.InvariantCulture)}"),
+        { Running: true } => ("working", a.Card?.Key is { } k ? $"working on {k}" : "working"),
+        _ when a.StuckReason is not null => ("stuck", $"stuck: {a.StuckReason}"),
+        _ when a.BackoffUntil > now => ("waiting", $"backing off after failed runs until {a.BackoffUntil.Value.ToString("u", CultureInfo.InvariantCulture)}"),
+        { Retired: true } => ("idle", "retired"),
+        { WaitingForSessionSince: { } } => ("no session", "messages are waiting: attach a session"),
+        _ => ("idle", null),
+    };
+
+    /// <summary>Since when the agent has had this status (as seen by this client since it started).</summary>
+    private DateTimeOffset Since(string handle, string status, string? reason, DateTimeOffset now) =>
+        _since.AddOrUpdate(handle, _ => (status, reason, now), (_, old) => old.Status == status && old.Reason == reason ? old : (status, reason, now)).Since;
+
+    private static string? Line(AdapterConfig template, string handle, string project, Guid? session, string? workDir, bool freshSession, string? model)
+    {
+        var spec = new TemplateAdapter("report", template).Build(new RunContext(
+            handle, project, model, session ?? Guid.Empty, freshSession, "<prompt>", workDir, LocalToken: "", McpUrl: "<mcp-url>"));
+        var line = ReportRedactor.CommandLine(spec.FileName, spec.Args);
+        // No session yet: show where its id goes rather than a zero guid.
+        return session is null ? line?.Replace(Guid.Empty.ToString(), "<session>", StringComparison.Ordinal) : line;
+    }
+
+    /// <summary>
+    /// Where Claude Code keeps a session's transcript: <c>~/.claude/projects/&lt;folder&gt;/&lt;session&gt;.jsonl</c>, the folder
+    /// being the work folder with every character that is not a letter or digit replaced by <c>-</c>.
+    /// </summary>
+    public static string ClaudeTranscriptPath(string userProfile, string workDir, Guid session) =>
+        Path.Combine(userProfile, ".claude", "projects", ProjectSlug(workDir), session + ".jsonl");
+
+    public static string ProjectSlug(string workDir) => NotAlphanumeric().Replace(workDir.TrimEnd('\\', '/'), "-");
+
+    /// <summary>The MCP settings file <c>link</c> writes for the app (only when it exists): never its contents.</summary>
+    public string? McpSettingsFile(string appKey, string? workDir)
+    {
+        IEnumerable<string> candidates = appKey switch
+        {
+            "claude-code" when workDir is not null => [Path.Combine(workDir, ".mcp.json")],
+            "kilo-code" when workDir is not null => [Path.Combine(workDir, "kilo.json")],
+            "antigravity" => AgentLink.AntigravityHomes(_userProfile).Select(h => Path.Combine(h, "mcp_config.json")),
+            "gemini-cli" when workDir is not null => [Path.Combine(workDir, ".gemini", "settings.json")],
+            "codex" when workDir is not null => [Path.Combine(workDir, ".codex", "config.toml")],
+            _ => [],
+        };
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
+    private static string AppName(string appKey, string? serverApp) => appKey switch
+    {
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "gemini-cli" => "Gemini CLI",
+        "kilo-code" => "Kilo",
+        "antigravity" => "Antigravity",
+        _ => serverApp ?? appKey,
+    };
+
+    /// <summary>The folder every agent work folder sits in (the machine's agent work-folder root), or null.</summary>
+    public static string? CommonRoot(IReadOnlyList<string> dirs)
+    {
+        if (dirs.Count == 0)
+        {
+            return null;
+        }
+
+        var parts = dirs.Select(d => d.TrimEnd('\\', '/').Split('\\', '/')).ToList();
+        if (parts.Count == 1)
+        {
+            return Path.GetDirectoryName(dirs[0].TrimEnd('\\', '/'));
+        }
+
+        var n = 0;
+        while (parts.All(p => p.Length > n) && parts.All(p => string.Equals(p[n], parts[0][n], StringComparison.OrdinalIgnoreCase)))
+        {
+            n++;
+        }
+
+        if (n == 0)
+        {
+            return null;
+        }
+
+        var sep = dirs[0].Contains('\\', StringComparison.Ordinal) ? "\\" : "/";
+        var root = string.Join(sep, parts[0].Take(n));
+        return root.EndsWith(':') ? root + sep : root;
+    }
+
+    [GeneratedRegex("[^a-zA-Z0-9]")]
+    private static partial Regex NotAlphanumeric();
+}

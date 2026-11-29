@@ -316,7 +316,8 @@ public static class CommandResolver
     private static bool IsClaude(string command) =>
         Path.GetFileNameWithoutExtension(command).Equals("claude", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsBundledClaude(string path) =>
+    /// <summary>The path is the Claude desktop app's bundled Claude Code (CB-357 names where the CLI was found).</summary>
+    public static bool IsBundledClaude(string path) =>
         IsClaude(path) && path.Replace('\\', '/').Contains("/claude-code/", StringComparison.OrdinalIgnoreCase);
 
     private static string? OnPath(string command)

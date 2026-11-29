@@ -86,6 +86,57 @@ public sealed record RunReport(
     decimal? CostUsd = null,
     string? TranscriptPath = null);
 
+/// <summary>
+/// CB-357: what the client reports about itself and each agent homed on it, on every sync (replaced on the board each
+/// time). Paths and command lines only: never a token, a secret, an environment variable or a file's contents.
+/// </summary>
+public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents);
+
+/// <summary>CB-357: how one agent runs on this client and where to open it (see <see cref="ClientReport"/>).</summary>
+public sealed record AgentReport(
+    string Handle,
+    string Mode,
+    string? App,
+    string? Command,
+    string? ResumeRunCommand,
+    string? CliFoundAt,
+    string? CliFoundVia,
+    string? WorkDir,
+    string? Branch,
+    Guid? SessionId,
+    DateTimeOffset? SessionStartedAt,
+    string? TranscriptPath,
+    string? ResumeCommand,
+    int? WrapperPid,
+    string? WrapperCommand,
+    DateTimeOffset? AttachedAt,
+    string? McpSettingsFile,
+    string Status,
+    string? StatusReason,
+    DateTimeOffset? StatusSince,
+    DateTimeOffset? NextWakeAt);
+
+/// <summary>CB-357: how an agent runs on its client.</summary>
+public static class AgentModes
+{
+    /// <summary>The client starts the app's CLI itself, headless (no window).</summary>
+    public const string ClientRun = "client-run";
+
+    /// <summary>An interactive session a person started under <c>coordboard-client run &lt;handle&gt; -- &lt;cmd&gt;</c>.</summary>
+    public const string RunAttached = "run-attached";
+
+    /// <summary>An interactive app that starts <c>coordboard-client mcp &lt;handle&gt;</c> (or the client's HTTP MCP) from its MCP settings.</summary>
+    public const string McpAttached = "mcp-attached";
+}
+
+/// <summary>CB-357: where an app's CLI was found.</summary>
+public static class CliFoundVia
+{
+    public const string Configured = "configured";
+    public const string Path = "path";
+    public const string ClaudeDesktop = "claude-desktop";
+}
+
 public sealed record LimitReport(DateTimeOffset Until, string Window);
 
 /// <summary>CB-363: a stopped run's leftovers kept as a WIP commit (the board notes it on the card).</summary>

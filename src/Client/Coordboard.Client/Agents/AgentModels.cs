@@ -106,6 +106,22 @@ public sealed record AgentView(
     bool ForceFresh,
     Guid? RunningRunId);
 
+/// <summary>CB-357: which launcher attached a hand-started run.</summary>
+public static class AttachVia
+{
+    /// <summary><c>coordboard-client run &lt;handle&gt; -- &lt;cmd&gt;</c>.</summary>
+    public const string Run = "run";
+
+    /// <summary><c>coordboard-client mcp &lt;handle&gt;</c>, started by the app from its MCP settings.</summary>
+    public const string Mcp = "mcp";
+
+    /// <summary>The client's own HTTP MCP endpoint (<c>/agents/{handle}/mcp</c>), set in the app's MCP settings by <c>link</c>.</summary>
+    public const string Http = "http";
+}
+
+/// <summary>CB-357: a hand-started run attached right now (no token: its hash stays in the host).</summary>
+public sealed record AttachedRunView(Guid RunId, string? Via, int? WrapperPid, string? WrapperCommand, DateTimeOffset AttachedAt, bool ViaMcp);
+
 /// <summary>Mutable per-agent state. Guarded by <see cref="Gate"/>.</summary>
 public sealed class AgentState(string handle)
 {
@@ -192,6 +208,12 @@ public sealed class AgentState(string handle)
     public DateTimeOffset? BackoffUntil { get; set; }
 
     public ITimer? WakeTimer { get; set; }
+
+    /// <summary>CB-357: when the scheduled wake timer fires (null when none is set).</summary>
+    public DateTimeOffset? NextWakeAt { get; set; }
+
+    /// <summary>CB-357: the launcher of the agent's last hand-attached session (<see cref="AttachVia"/>), null if never.</summary>
+    public string? LastAttachVia { get; set; }
 
     public DateTimeOffset? LastWakeAt { get; set; }
 

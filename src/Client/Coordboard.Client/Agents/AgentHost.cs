@@ -34,9 +34,16 @@ public sealed class AgentHost : IDisposable
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
-    private sealed class AttachedEntry(RunRecord run, string tokenHash, IDisposable loopReg, int? ownerPid, bool isMcpSession, string? mcpSessionId, DateTimeOffset lastHeartbeat)
+    private sealed class AttachedEntry(RunRecord run, string tokenHash, IDisposable loopReg, int? ownerPid, bool isMcpSession, string? mcpSessionId, DateTimeOffset lastHeartbeat,
+        string? via = null, string? command = null)
     {
         public RunRecord Run { get; } = run;
+
+        /// <summary>CB-357: which launcher attached the run (<see cref="AttachVia"/>); null after a client restart.</summary>
+        public string? Via { get; } = via;
+
+        /// <summary>CB-357: the launcher's command line, secrets masked (<see cref="ReportRedactor"/>).</summary>
+        public string? Command { get; } = command;
 
         public string TokenHash { get; } = tokenHash;
 
@@ -957,6 +964,24 @@ public sealed class AgentHost : IDisposable
         [.. _attached.Values.Select(e => new Doctor.AttachedRunInfo(e.Run.RunId, e.Run.Handle, e.OwnerPid, e.Run.StartedAt, _loops.IsLooping(e.Run.RunId)))
             .OrderBy(r => r.Handle, StringComparer.Ordinal)];
 
+    /// <summary>
+    /// CB-357: the hand-started run attached to the agent right now (launcher, its pid and command, since when), or null
+    /// when none is: then the client runs the agent itself, or (attached-only) it waits for a session.
+    /// </summary>
+    public AttachedRunView? AttachedFor(string handle)
+    {
+        foreach (var e in _attached.Values)
+        {
+            if (string.Equals(e.Run.Handle, handle, StringComparison.Ordinal))
+            {
+                var via = e.Via ?? (e.IsMcpSession ? AttachVia.Http : null);
+                return new AttachedRunView(e.Run.RunId, via, e.OwnerPid, e.Command, e.Run.StartedAt, e.IsMcpSession || via is AttachVia.Mcp or AttachVia.Http);
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>CB-330: the client never starts or claims for this agent; only hand-attached sessions work it.</summary>
     public bool IsAttachedOnly(string handle) =>
         _config.Current.Agents.TryGetValue(handle, out var local) && local.IsAttachedOnly;
@@ -969,7 +994,9 @@ public sealed class AgentHost : IDisposable
     /// old run ends as killed and its local token stops working). Without it a second attach is refused.
     /// A run the client started itself is never taken over: pause the agent first.
     /// </param>
-    public async Task<(string Token, Guid SessionId, Guid RunId)> AttachAsync(string handle, int? ownerPid = null, bool takeover = false)
+    /// <param name="via">CB-357: <c>run</c> (the wrapper) or <c>mcp</c> (the stdio MCP server an app started).</param>
+    /// <param name="command">CB-357: the launcher's command line (paths and arguments; secrets are masked here).</param>
+    public async Task<(string Token, Guid SessionId, Guid RunId)> AttachAsync(string handle, int? ownerPid = null, bool takeover = false, string? via = null, string? command = null)
     {
         if (!_agents.TryGetValue(handle, out var a))
         {
@@ -1041,7 +1068,13 @@ public sealed class AgentHost : IDisposable
         var token = _localTokens.Issue(new AgentBinding(project, handle, run.SessionId, run.RunId));
         var hash = LocalTokenRegistry.HashOf(token);
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
-        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now);
+        via = via is AttachVia.Mcp ? AttachVia.Mcp : AttachVia.Run;
+        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now, via, ReportRedactor.Redact(command));
+        lock (a.Gate)
+        {
+            a.LastAttachVia = via;
+        }
+
         _store.SaveAttached(new AttachedRunRow(run.RunId, project, handle, run.SessionId, hash, ownerPid, run.StartedAt));
         Save();
         _log.Write(LogKinds.Wake, handle, "hand-started run attached");
@@ -1149,7 +1182,12 @@ public sealed class AgentHost : IDisposable
         var token = _localTokens.Issue(binding);
         var hash = LocalTokenRegistry.HashOf(token);
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in mcp session: {tool}"));
-        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid: null, isMcpSession: true, mcpSessionId, now);
+        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid: null, isMcpSession: true, mcpSessionId, now, AttachVia.Http, null);
+        lock (a.Gate)
+        {
+            a.LastAttachVia = AttachVia.Http;
+        }
+
         _store.SaveAttached(new AttachedRunRow(run.RunId, project, handle, run.SessionId, hash, null, run.StartedAt));
         Save();
         _log.Write(LogKinds.Wake, handle, "mcp session attached");
@@ -1735,7 +1773,20 @@ public sealed class AgentHost : IDisposable
             due = TimeSpan.Zero;
         }
 
-        a.WakeTimer = _clock.CreateTimer(_ => _ = WakeAsync(a.Handle, reason), null, due, Timeout.InfiniteTimeSpan);
+        lock (a.Gate)
+        {
+            a.NextWakeAt = _clock.GetUtcNow() + due;
+        }
+
+        a.WakeTimer = _clock.CreateTimer(_ =>
+        {
+            lock (a.Gate)
+            {
+                a.NextWakeAt = null;
+            }
+
+            _ = WakeAsync(a.Handle, reason);
+        }, null, due, Timeout.InfiniteTimeSpan);
     }
 
     private static void RecordQueue(AgentState a, ClaimResponse claim, Guid session, DateTimeOffset now, string state)

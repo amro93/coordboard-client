@@ -134,7 +134,7 @@ public sealed class LocalAttacher : IAsyncDisposable
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, "/api/local/attach")
             {
-                Content = JsonContent.Create(new AttachRequest(_handle, Environment.ProcessId, takeover)),
+                Content = JsonContent.Create(new AttachRequest(_handle, Environment.ProcessId, takeover, Agents.AttachVia.Mcp, $"coordboard-client mcp {_handle}")),
             };
             request.Headers.Add(LocalAdmin.CliHeader, secret);
             response = await _http.SendAsync(request, ct).ConfigureAwait(false);

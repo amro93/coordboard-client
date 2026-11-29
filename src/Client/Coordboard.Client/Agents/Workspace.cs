@@ -23,6 +23,9 @@ public interface IWorkspaceProbe
 
     /// <summary>True when the commit is on <paramref name="trunkRef"/> (git merge-base --is-ancestor).</summary>
     bool IsOnTrunk(string dir, string hash, string trunkRef);
+
+    /// <summary>CB-357: the checked-out branch (null when detached, not a repository, or unknown).</summary>
+    string? Branch(string dir) => null;
 }
 
 public sealed class GitWorkspaceProbe : IWorkspaceProbe
@@ -59,6 +62,9 @@ public sealed class GitWorkspaceProbe : IWorkspaceProbe
 
     public bool IsOnTrunk(string dir, string hash, string trunkRef) =>
         Directory.Exists(dir) && Git(dir, "merge-base", "--is-ancestor", hash, trunkRef) is not null;
+
+    public string? Branch(string dir) =>
+        Directory.Exists(dir) && Git(dir, "rev-parse", "--abbrev-ref", "HEAD") is { Length: > 0 } b && b != "HEAD" ? b : null;
 
     /// <summary>Runs git in <paramref name="dir"/>; the trimmed output on success, null on any failure.</summary>
     private static string? Git(string dir, params string[] args)

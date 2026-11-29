@@ -11,8 +11,11 @@ namespace Coordboard.Client.Local;
 
 public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes);
 
-/// <summary><c>run</c> attach: the agent and the wrapper's pid (a run whose wrapper dies is released).</summary>
-public sealed record AttachRequest(string Handle, int? Pid = null, bool Takeover = false);
+/// <summary>
+/// <c>run</c> attach: the agent and the wrapper's pid (a run whose wrapper dies is released). CB-357: <c>Via</c> says
+/// which launcher (<c>run</c> or <c>mcp</c>) and <c>Command</c> its command line, shown on the board's client page.
+/// </summary>
+public sealed record AttachRequest(string Handle, int? Pid = null, bool Takeover = false, string? Via = null, string? Command = null);
 
 public sealed record DetachRequest(int ExitCode);
 
@@ -97,6 +100,12 @@ public static class LocalApi
                 agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal),
             }, Json);
         });
+
+        // CB-357: how the agent runs here and how to open it (the same block as the board's Connected client page).
+        api.MapGet("/agents/{handle}/report", (string handle, AgentHost host, AgentReportBuilder reports) =>
+            host.Find(handle) is { } a
+                ? Results.Json(new { report = reports.Build(a), runs = host.Runs(handle).Take(5) }, Json)
+                : Results.NotFound());
 
         api.MapGet("/agents/{handle}/queue", (string handle, AgentHost host) => Results.Json(host.Queue(handle), Json));
 
@@ -233,7 +242,7 @@ public static class LocalApi
                     }
                 }
 
-                var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid, req.Takeover);
+                var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid, req.Takeover, req.Via, req.Command);
                 return Results.Json(new { token, sessionId, runId, mcpUrl = host.McpUrl }, Json);
             }
             catch (KeyNotFoundException e)

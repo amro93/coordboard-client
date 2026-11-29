@@ -1,0 +1,62 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>
+/// CB-357: masks what could be a secret in a command line the client reports (a wrapper's command, the app's command):
+/// the value after a flag or a <c>name=value</c> whose name says token, key, secret, password or credential, a bearer
+/// token, and well-known key shapes (sk-…, ghp_…, github_pat_…, xox?-…, AKIA…, JWTs, the client's own cbl_ tokens).
+/// The report never carries environment variables or file contents; this covers what a person typed on a command line.
+/// </summary>
+public static partial class ReportRedactor
+{
+    public const string Mask = "[REDACTED]";
+
+    /// <summary>The longest command line kept (the rest is cut with an ellipsis).</summary>
+    public const int MaxLength = 1000;
+
+    public static string? Redact(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var s = text.ReplaceLineEndings(" ").Trim();
+        s = SecretFlagSpace().Replace(s, m => m.Groups[1].Value + m.Groups[2].Value + Mask);
+        s = Bearer().Replace(s, m => m.Groups[1].Value + Mask);
+        s = SecretAssignment().Replace(s, m => m.Groups[1].Value + Mask);
+        s = KnownKey().Replace(s, Mask);
+        return s.Length > MaxLength ? s[..(MaxLength - 1)] + "…" : s;
+    }
+
+    /// <summary>A command and its arguments as one line (arguments with spaces quoted), secrets masked.</summary>
+    public static string? CommandLine(string fileName, IEnumerable<string> args)
+    {
+        var sb = new StringBuilder(Quote(fileName));
+        foreach (var a in args)
+        {
+            sb.Append(' ').Append(Quote(a));
+        }
+
+        return Redact(sb.ToString());
+    }
+
+    public static string Quote(string arg) =>
+        arg.Length == 0 ? "\"\"" : arg.Any(c => char.IsWhiteSpace(c) || c == '"') ? "\"" + arg.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"" : arg;
+
+    // --api-key VALUE, -token VALUE, --password "VALUE" (the flag's own name says what follows)
+    [GeneratedRegex(@"(?<=^|\s)(--?[\w-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w-]*)(\s+)(""[^""]*""|\S+)", RegexOptions.IgnoreCase)]
+    private static partial Regex SecretFlagSpace();
+
+    // --token=VALUE, API_KEY=VALUE, password:VALUE
+    [GeneratedRegex(@"((?:^|[\s""'])-{0,2}[\w.-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w.-]*\s*[=:]\s*)(?!Bearer\s|Basic\s|\[REDACTED\])(""[^""]*""|'[^']*'|\S+)", RegexOptions.IgnoreCase)]
+    private static partial Regex SecretAssignment();
+
+    [GeneratedRegex(@"(\b(?:Bearer|Basic|token)\s+)[\w.~+/=-]{8,}", RegexOptions.IgnoreCase)]
+    private static partial Regex Bearer();
+
+    [GeneratedRegex(@"\b(?:sk-[\w-]{8,}|ghp_\w{8,}|gho_\w{8,}|github_pat_\w{8,}|xox[abprs]-[\w-]{8,}|AKIA[0-9A-Z]{12,}|cbl_[\w-]{8,}|eyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]+)")]
+    private static partial Regex KnownKey();
+}

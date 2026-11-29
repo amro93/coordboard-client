@@ -20,6 +20,7 @@ public sealed class ClientWorker(
     ActivityLog log,
     WorkspaceReporter workspaces,
     TrunkVerifier trunk,
+    ClientReporter reports,
     Doctor.ISystemProbe? systemProbe = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
@@ -133,6 +134,9 @@ public sealed class ClientWorker(
         // Hand-started runs whose wrapper was killed (never ended): release them so the agent can attach and wake again.
         host.SystemProbe ??= systemProbe; // CB-366: the sweep also ends a dead wrapper's children
         await host.ReleaseLostRunsAsync();
+
+        // CB-357: how this client and each agent run (the board's Connected client page).
+        await reports.ReportAsync(ct);
 
         if (_pushTask is null || _pushTask.IsCompleted)
         {
