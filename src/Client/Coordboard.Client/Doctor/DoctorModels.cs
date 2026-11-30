@@ -78,8 +78,11 @@ public interface ISystemProbe
     Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default);
 }
 
-/// <summary>A hand-started run the client holds for an agent (from the agent host).</summary>
-/// <summary>An attached run as the doctor sees it; <paramref name="LastCallAt"/> is its last board call (CB-397), null when none.</summary>
+/// <summary>
+/// A run the client holds for an attached agent (from the agent host). <paramref name="OwnerPid"/> is the process that
+/// attached it (null for a client-hosted MCP session, CB-334); <paramref name="LastCallAt"/> is its last board call
+/// (CB-397), null when none.
+/// </summary>
 public sealed record AttachedRunInfo(Guid RunId, string Handle, int? OwnerPid, DateTimeOffset StartedAt, bool Looping, DateTimeOffset? LastCallAt = null);
 
 /// <summary>Everything a check reads. Built once per doctor run.</summary>

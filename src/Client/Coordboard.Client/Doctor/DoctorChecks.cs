@@ -276,36 +276,35 @@ public static class DoctorChecks
         foreach (var g in clients.GroupBy(p => p.Handle!, StringComparer.OrdinalIgnoreCase))
         {
             var handle = g.Key;
-            // Each launcher belongs to one app: an `mcp` server to the app that started it, a `run` wrapper to the app it runs.
-            var apps = new Dictionary<int, (ProcessInfo App, ClientProcess Launcher)>();
-            foreach (var launcher in g)
-            {
-                var app = launcher.Mode == "mcp"
-                    ? AppAbove(c, launcher.Process)
-                    : c.System.ChildrenOf(launcher.Process.Pid).FirstOrDefault(p => !IsBoardHelper(p));
-                if (app is not null)
-                {
-                    apps.TryAdd(app.Pid, (app, launcher));
-                }
-            }
-
+            // Each launcher belongs to one app: an `mcp` server to the app that started it, a `run` wrapper to the app it
+            // runs. One app can have several launchers (a refused server and the one after an /mcp reload): keep them all.
+            var pairs = g.Select(l => (App: l.Mode == "mcp" ? AppAbove(c, l.Process) : AppBelow(c, l.Process), Launcher: l))
+                .Where(x => x.App is not null).Select(x => (App: x.App!, x.Launcher)).ToList();
+            var apps = pairs.GroupBy(x => x.App.Pid).Select(x => (App: x.First().App, Launchers: x.Select(y => y.Launcher).ToList())).ToList();
             if (apps.Count < 2)
             {
                 continue;
             }
 
-            var run = c.AttachedRuns.Where(r => string.Equals(r.Handle, handle, StringComparison.OrdinalIgnoreCase) && r.OwnerPid is not null)
+            var run = c.AttachedRuns.Where(r => string.Equals(r.Handle, handle, StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(r => r.StartedAt).FirstOrDefault();
-            var owner = run is null ? null : apps.Values
-                .Where(a => a.Launcher.Process.Pid == run.OwnerPid || a.App.Pid == run.OwnerPid)
+            // Review r1: the holder is matched against every launcher of an app, not only the first one seen.
+            var owner = run?.OwnerPid is not { } ownerPid ? null : apps
+                .Where(a => a.App.Pid == ownerPid || a.Launchers.Exists(l => l.Process.Pid == ownerPid))
                 .Select(a => (int?)a.App.Pid).FirstOrDefault();
-            var newest = apps.Values.OrderByDescending(a => a.App.StartedAt ?? DateTimeOffset.MinValue).ThenByDescending(a => a.App.Pid).First().App;
-            var sessions = string.Join("; ", apps.Values.OrderBy(a => a.App.StartedAt ?? DateTimeOffset.MinValue).Select(a =>
-                $"{a.App.Name} pid {Pid(a.App.Pid)}{(a.App.StartedAt is { } s ? $" (started {s:u})" : "")} via `{a.Launcher.Mode} {handle}` pid {Pid(a.Launcher.Process.Pid)} ({a.Launcher.Install})"));
-            var holder = owner is { } o
-                ? $"the board connection belongs to {apps[o].App.Name} pid {Pid(o)}, attached {run!.StartedAt:u}, "
-                  + (run.LastCallAt is { } last ? $"idle since {last:u} ({(int)(c.Now - last).TotalMinutes} min)" : "no board call since it attached")
-                : "no session holds the board connection";
+            var newest = apps.OrderByDescending(a => a.App.StartedAt ?? DateTimeOffset.MinValue).ThenByDescending(a => a.App.Pid).First().App;
+            var sessions = string.Join("; ", apps.OrderBy(a => a.App.StartedAt ?? DateTimeOffset.MinValue).Select(a =>
+                $"{a.App.Name} pid {Pid(a.App.Pid)}{(a.App.StartedAt is { } s ? $" (started {s:u})" : "")} via "
+                + string.Join(", ", a.Launchers.Select(l => $"`{l.Mode} {handle}` pid {Pid(l.Process.Pid)} ({l.Install})"))));
+            var last = run?.LastCallAt is { } at
+                ? $"last board call {at:u} ({(int)(c.Now - at).TotalMinutes} min ago; a waiting board_wait counts from its start)"
+                : "no board call since it attached";
+            var holder = (owner, run) switch
+            {
+                ({ } o, { } r) => $"the board connection belongs to {apps.First(a => a.App.Pid == o).App.Name} pid {Pid(o)}, attached {r.StartedAt:u}, {last}",
+                (null, { OwnerPid: null } r) => $"the board connection is a client-hosted MCP session (HTTP, CB-334), attached {r.StartedAt:u}, {last}",
+                _ => "no session holds the board connection",
+            };
             var fix = owner is { } held && held != newest.Pid
                 ? $"End the session you don't use (pid {Pid(held)} holds the connection), or move the connection to the newest one (pid {Pid(newest.Pid)}): "
                   + "in that session reload its MCP servers (Claude Code: /mcp) and it takes the agent over (CB-331)."
@@ -316,25 +315,55 @@ public static class DoctorChecks
         }
     }
 
-    /// <summary>The app above an <c>mcp</c> server: its nearest ancestor that is not a shell or a board helper.</summary>
+    /// <summary>
+    /// The app above an <c>mcp</c> server: its nearest ancestor that is not a shell or a board helper. Review r1: a parent
+    /// counts only when it started before its child (a dead app's pid can be reused by an unrelated process); with an
+    /// unknown start time on either side it doesn't count (as CB-366 does).
+    /// </summary>
     private static ProcessInfo? AppAbove(DoctorContext c, ProcessInfo server)
     {
+        var child = server;
         var current = c.System.Find(server.ParentPid);
         for (var depth = 0; current is not null && depth < 4; depth++)
         {
-            if (!IsBoardHelper(current) && !Shells.Contains(current.Name))
+            if (!StartedBefore(current, child))
+            {
+                return null;
+            }
+
+            if (!IsBoardHelper(current) && !IsShell(current))
             {
                 return current;
             }
 
+            child = current;
             current = current.ParentPid == current.Pid ? null : c.System.Find(current.ParentPid);
         }
 
         return null;
     }
 
-    /// <summary>Shells an app may put between itself and its MCP server.</summary>
-    private static readonly HashSet<string> Shells = new(StringComparer.OrdinalIgnoreCase) { "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe" };
+    /// <summary>The app a <c>run</c> wrapper runs: its first child that is not a board helper, through any shell between (review r1).</summary>
+    private static ProcessInfo? AppBelow(DoctorContext c, ProcessInfo wrapper)
+    {
+        var current = c.System.ChildrenOf(wrapper.Pid).FirstOrDefault(p => !IsBoardHelper(p) && StartedBefore(wrapper, p));
+        for (var depth = 0; current is not null && IsShell(current) && depth < 4; depth++)
+        {
+            var parent = current;
+            current = c.System.ChildrenOf(parent.Pid).FirstOrDefault(p => !IsBoardHelper(p) && StartedBefore(parent, p));
+        }
+
+        return current;
+    }
+
+    private static bool StartedBefore(ProcessInfo parent, ProcessInfo child) =>
+        parent.StartedAt is { } p && child.StartedAt is { } ch && p <= ch;
+
+    /// <summary>Shells an app may put between itself and its MCP server (Windows .exe names and their bare names elsewhere).</summary>
+    private static readonly HashSet<string> Shells = new(StringComparer.OrdinalIgnoreCase) { "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "fish" };
+
+    private static bool IsShell(ProcessInfo p) =>
+        Shells.Contains(p.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? p.Name[..^4] : p.Name);
 
     /// <summary>Windows processes a console launch adds under any parent (not agent apps).</summary>
     private static readonly HashSet<string> OsHelpers = new(StringComparer.OrdinalIgnoreCase) { "conhost.exe", "OpenConsole.exe", "WerFault.exe" };
