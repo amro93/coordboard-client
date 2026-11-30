@@ -81,11 +81,8 @@ public sealed class WorktreeLeftovers(IGitCommands git)
         if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir)) return null;
         var status = git.Run(workDir, "status", "--porcelain=v1", "--untracked-files=all");
         if (string.IsNullOrWhiteSpace(status)) return null;
-        var files = status.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Select(l => l.Length > 3 ? l[3..].Trim() : l.Trim())
-            .Select(f => f.Contains(" -> ", StringComparison.Ordinal) ? f[(f.IndexOf(" -> ", StringComparison.Ordinal) + 4)..] : f) // a rename: the new path
-            .Select(f => f.Trim('"'))
-            .Where(f => f.Length > 0).Distinct(StringComparer.Ordinal).ToList();
+        var entries = status.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(Entry).Where(e => e.Path.Length > 0).ToList();
+        var files = entries.Select(e => e.Path).Distinct(StringComparer.Ordinal).ToList();
         if (files.Count == 0) return null;
 
         var branch = git.Run(workDir, "symbolic-ref", "--short", "-q", "HEAD");
@@ -98,10 +95,16 @@ public sealed class WorktreeLeftovers(IGitCommands git)
 
         // CB-453: never stage local config or a file holding a secret (a link backup such as .mcp.json.bak-x carries the agent's
         // MCP secret since CB-334): stage the rest by path, and name what was left out.
-        var skipped = files.Where(f => LooksLocal(workDir, f)).ToList();
-        var keep = files.Where(f => !skipped.Contains(f, StringComparer.Ordinal)).ToList();
+        var skipped = entries.Where(e => LooksLocal(workDir, e.Path, untracked: e.Code == "??")).Select(e => e.Path).Distinct(StringComparer.Ordinal).ToList();
+        var kept = entries.Where(e => !skipped.Contains(e.Path, StringComparer.Ordinal)).ToList();
+        var keep = kept.Select(e => e.Path).Distinct(StringComparer.Ordinal).ToList();
         if (keep.Count == 0) return new Leftovers(null, branch, files, "only local config was left (nothing to keep)", skipped);
         if (git.Run(workDir, ["add", "-A", "--", .. keep]) is null) return new Leftovers(null, branch, keep, "git add failed", skipped);
+        // A rename is committed on both sides: the old path's removal is staged too (review CB-453). It is gone from the folder,
+        // so `git add` would refuse it as an unmatched path; rm --cached --ignore-unmatch stages the removal or does nothing.
+        var renamedFrom = kept.Select(e => e.OldPath).OfType<string>().Distinct(StringComparer.Ordinal).ToList();
+        if (renamedFrom.Count > 0 && git.Run(workDir, ["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", .. renamedFrom]) is null)
+            return new Leftovers(null, branch, keep, "git rm --cached failed for a rename's old path", skipped);
         var message = $"WIP {card ?? "(no card)"} (left by run {previousRunId?.ToString() ?? "unknown"}, stopped: {Short(stopReason)})";
         // Hooks stay on (never --no-verify); a hook that refuses leaves the changes staged and the prompt says so.
         if (git.Run(workDir, "commit", "-q", "-m", message) is null)
@@ -110,13 +113,34 @@ public sealed class WorktreeLeftovers(IGitCommands git)
         return head is null ? new Leftovers(null, branch, keep, "the commit could not be read back", skipped) : new Leftovers(head, branch, keep, null, skipped);
     }
 
+    /// <summary>One line of <c>git status --porcelain=v1</c>: its two-letter code, the path and, for a rename, the old path.</summary>
+    private static (string Code, string Path, string? OldPath) Entry(string line)
+    {
+        var code = line.Length >= 2 ? line[..2] : line;
+        var rest = (line.Length > 3 ? line[3..] : "").Trim();
+        var arrow = rest.IndexOf(" -> ", StringComparison.Ordinal);
+        return arrow >= 0
+            ? (code, rest[(arrow + 4)..].Trim('"'), rest[..arrow].Trim('"'))
+            : (code, rest.Trim('"'), null);
+    }
+
+    /// <summary>A bearer token, or a coordboard secret (cbs_ local MCP, cbp_ personal), with a real-length value.</summary>
+    private static readonly System.Text.RegularExpressions.Regex SecretValue = new(
+        @"Bearer\s+[A-Za-z0-9._~+/=-]{20,}|\bcb[sp]_[A-Za-z0-9_-]{16,}", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>Files whose text is config, where a secret is a value (not source code that only names a header).</summary>
+    private static readonly HashSet<string> ConfigExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "", ".json", ".jsonc", ".env", ".yaml", ".yml", ".ini", ".toml", ".txt", ".cfg", ".conf", ".config", ".properties", ".xml",
+    };
+
     /// <summary>
     /// A file that is this machine's local config, or holds a secret, and must never be committed (CB-453): an app's MCP
     /// setting or any copy of it (.mcp.json*, kilo.json*, mcp_config.json*), a backup (*.bak, *.bak-*), an env file (.env*),
-    /// a local override (*.local.*), or a text file containing an Authorization header, a bearer token or a coordboard secret
-    /// (cbs_, cbp_).
+    /// a local override (*.local.*), or an untracked or config-like file holding a secret value (a bearer token or a
+    /// cbs_/cbp_ secret of real length). Tracked source code that only mentions a header or a prefix is never skipped.
     /// </summary>
-    public static bool LooksLocal(string workDir, string path)
+    public static bool LooksLocal(string workDir, string path, bool untracked = true)
     {
         ArgumentNullException.ThrowIfNull(path);
         var name = Path.GetFileName(path.Replace('\\', '/').TrimEnd('/'));
@@ -126,14 +150,13 @@ public sealed class WorktreeLeftovers(IGitCommands git)
             || lower.EndsWith(".bak", StringComparison.Ordinal) || lower.Contains(".bak-", StringComparison.Ordinal)
             || lower.Contains(".local.", StringComparison.Ordinal))
             return true;
+        if (!untracked && !ConfigExtensions.Contains(Path.GetExtension(name))) return false; // tracked source: by our rules it holds no secret
         try
         {
             var full = Path.Combine(workDir, path);
             var info = new FileInfo(full);
             if (!info.Exists || info.Length > 1_000_000) return false;
-            var text = File.ReadAllText(full);
-            return text.Contains("Authorization", StringComparison.OrdinalIgnoreCase) || text.Contains("Bearer ", StringComparison.Ordinal)
-                   || text.Contains("cbs_", StringComparison.Ordinal) || text.Contains("cbp_", StringComparison.Ordinal);
+            return SecretValue.IsMatch(File.ReadAllText(full));
         }
 #pragma warning disable CA1031 // unreadable: judged by its name only
         catch (Exception)
