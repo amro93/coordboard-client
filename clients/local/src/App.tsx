@@ -6,6 +6,7 @@ import { DevicePanel } from "@/components/device-panel";
 import { SetupPanel } from "@/components/setup-panel";
 import { AgentsTable } from "@/components/agents-table";
 import { QueuePanel } from "@/components/queue-panel";
+import { AgentReportPanel } from "@/components/agent-report-panel";
 import { RunsTable } from "@/components/runs-table";
 import { IssuesPanel, LiveLog } from "@/components/log-panels";
 import { DoctorPanel } from "@/components/doctor-panel";
@@ -50,6 +51,7 @@ export function App() {
       <SetupPanel device={device} open={setupRequested} />
       <DoctorPanel />
       <AgentsTable agents={agents} selected={handle} onSelect={(h) => setSelected((cur) => (cur === h ? null : h))} />
+      {handle && <AgentReportPanel handle={handle} />}
       {handle && <QueuePanel handle={handle} />}
       <RunsTable handle={handle} />
       <div className="grid gap-4 lg:grid-cols-2">

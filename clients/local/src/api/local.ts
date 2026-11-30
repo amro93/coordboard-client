@@ -150,6 +150,32 @@ export const getState = () => apiFetch<ClientState>(`${BASE}/state`);
 export const getRuns = (handle?: string) =>
   apiFetch<Run[]>(`${BASE}/runs${handle ? `?handle=${encodeURIComponent(handle)}` : ""}`);
 export const getQueue = (handle: string) => apiFetch<QueueItem[]>(`${BASE}/agents/${encodeURIComponent(handle)}/queue`);
+/** CB-357: how an agent runs on this client (the same block as the board's Connected client page). */
+export type AgentReport = {
+  handle: string;
+  mode: "client-run" | "run-attached" | "mcp-attached";
+  app: string | null;
+  command: string | null;
+  resumeRunCommand: string | null;
+  cliFoundAt: string | null;
+  cliFoundVia: string | null;
+  workDir: string | null;
+  branch: string | null;
+  sessionId: string | null;
+  sessionStartedAt: string | null;
+  transcriptPath: string | null;
+  resumeCommand: string | null;
+  wrapperPid: number | null;
+  wrapperCommand: string | null;
+  attachedAt: string | null;
+  mcpSettingsFile: string | null;
+  status: string;
+  statusReason: string | null;
+  statusSince: string | null;
+  nextWakeAt: string | null;
+};
+export const getAgentReport = (handle: string) =>
+  apiFetch<{ report: AgentReport; runs: Run[] }>(`${BASE}/agents/${encodeURIComponent(handle)}/report`);
 export const getIssues = () => apiFetch<LogEntry[]>(`${BASE}/issues`);
 export const agentAction = (handle: string, action: AgentAction) =>
   apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}`, { method: "POST" });
