@@ -424,6 +424,7 @@ public sealed class McpProxy(
                 }
 
                 var bufferedSse = new MemoryStream();
+                var toolsChanged = false;
                 // CB-404: this answer is its own stream; a resume with one of its event ids replays only this stream.
                 var streamId = McpSession.NewStreamId();
                 await using var stream = await response.Content.ReadAsStreamAsync(upstreamCt);
@@ -439,8 +440,9 @@ public sealed class McpProxy(
                         return;
                     }
 
-                    var data = currentData.ToString().TrimEnd('\n');
+                    var data = ToolListRelay.AdvertiseListChanged(currentData.ToString().TrimEnd('\n'));
                     currentData.Clear();
+                    toolsChanged |= ToolListRelay.Changed(data);
                     var evt = session.RecordEvent(streamId, currentEvent, data);
                     currentEvent = null;
                     var formatted = McpSession.FormatSseEvent(evt);
@@ -478,11 +480,31 @@ public sealed class McpProxy(
                 }
 
                 await FlushEventAsync();
+                if (toolsChanged)
+                {
+                    RelayToolListChanged(session);
+                }
+
                 return new CachedMcpResponse((int)response.StatusCode, response.Content.Headers.ContentType?.ToString(), headers, bufferedSse.ToArray());
             }
 
             // A JSON (non-SSE) answer belongs to no resumable stream: it is not recorded as an event (CB-404 review r1).
             var rawBytes = await response.Content.ReadAsByteArrayAsync(upstreamCt);
+            if (response.IsSuccessStatusCode && rawBytes.Length > 0)
+            {
+                // CB-408: the daemon sends list_changed itself (initialize says so), when the board marks a result.
+                var text = System.Text.Encoding.UTF8.GetString(rawBytes);
+                var advertised = ToolListRelay.AdvertiseListChanged(text);
+                if (!ReferenceEquals(advertised, text))
+                {
+                    rawBytes = System.Text.Encoding.UTF8.GetBytes(advertised);
+                }
+
+                if (ToolListRelay.Changed(text))
+                {
+                    RelayToolListChanged(session);
+                }
+            }
 
             var cached = new CachedMcpResponse((int)response.StatusCode, response.Content.Headers.ContentType?.ToString(), headers, rawBytes);
             await WriteCachedResponseAsync(ctx, cached, effectiveSessionId, ct);
@@ -512,6 +534,17 @@ public sealed class McpProxy(
         {
             response?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// CB-408: the board marked this result as changing the agent's tool list (a role change): the agent's app gets
+    /// <c>notifications/tools/list_changed</c> on the session's standalone stream (the GET it keeps open); a GET that
+    /// resumes after a drop gets it from the buffer.
+    /// </summary>
+    private void RelayToolListChanged(McpSession session)
+    {
+        session.RecordEvent(McpSession.StandaloneStream, null, ToolListRelay.Notification);
+        log.Write(LogKinds.Proxy, session.Handle, "tool list changed: notifications/tools/list_changed sent");
     }
 
     private static async Task WriteCachedResponseAsync(HttpContext ctx, CachedMcpResponse cached, string sessionId, CancellationToken ct)

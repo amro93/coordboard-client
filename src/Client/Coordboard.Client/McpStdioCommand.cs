@@ -269,9 +269,18 @@ public static class McpStdioCommand
                 }
 
                 lastEventId = ExtractLastEventId(body) ?? lastEventId;
+                var toolsChanged = false;
                 foreach (var message in Messages(body, response.Content.Headers.ContentType?.MediaType))
                 {
-                    await output.WriteLineAsync(message).ConfigureAwait(false);
+                    // CB-408: the daemon sends list_changed itself, so the initialize answer says so; a result the board
+                    // marks as changing the caller's tools is followed by notifications/tools/list_changed.
+                    await output.WriteLineAsync(Proxy.ToolListRelay.AdvertiseListChanged(message)).ConfigureAwait(false);
+                    toolsChanged |= Proxy.ToolListRelay.Changed(message);
+                }
+
+                if (toolsChanged)
+                {
+                    await output.WriteLineAsync(Proxy.ToolListRelay.Notification).ConfigureAwait(false);
                 }
 
                 await output.FlushAsync(ct).ConfigureAwait(false);
