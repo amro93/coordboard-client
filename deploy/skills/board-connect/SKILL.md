@@ -47,7 +47,9 @@ Board tools need no `stream` argument: the connection says who you are.
 4. Nothing left: `board_status` with one line, then end your turn. The board messages you (and the client wakes agents
    it runs itself); when the user writes "continue", start again at 1.
 5. The board says PAUSED, or a message is titled STOP: commit your work in progress on your branch, say so on the board,
-   and stop.
+   settle the STOP (`board_done`) and stop. When the board runs again you get a message titled RESUMED: settle it and
+   start again at 1. If you keep listening with `board_wait` while paused, it waits for that RESUMED message once you
+   have read the STOP.
 
 ## If something fails
 - `attach refused: ... already running`: another session is attached as this agent. Close it, or wait ~30 s after it
