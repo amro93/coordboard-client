@@ -28,18 +28,25 @@ public sealed class LocalAdmin
     /// <summary>Credential-store key of the persistent page secret.</summary>
     public const string SecretKey = "local-admin-secret";
 
-    /// <summary>The page secret from the credential store, created and stored on first use.</summary>
-    public static async Task<LocalAdmin> LoadOrCreateAsync(ICredentialStore store, CancellationToken ct = default)
+    /// <summary>The page secret and per-port CLI secret from the credential store, created and stored on first use.</summary>
+    public static async Task<LocalAdmin> LoadOrCreateAsync(ICredentialStore store, int port = 7788, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(store);
         var saved = await store.GetAsync(SecretKey, ct).ConfigureAwait(false);
-        if (saved is { Length: > 0 })
+        var secret = saved is { Length: > 0 } ? Encoding.UTF8.GetString(saved) : null;
+        var cliKey = CredentialKeys.CliSecret(port);
+        var savedCli = await store.GetStringAsync(cliKey, ct).ConfigureAwait(false);
+        var admin = new LocalAdmin(secret, string.IsNullOrEmpty(savedCli) ? null : savedCli);
+        if (secret is null)
         {
-            return new LocalAdmin(Encoding.UTF8.GetString(saved));
+            await store.SetAsync(SecretKey, Encoding.UTF8.GetBytes(admin.Secret), ct).ConfigureAwait(false);
         }
 
-        var admin = new LocalAdmin();
-        await store.SetAsync(SecretKey, Encoding.UTF8.GetBytes(admin.Secret), ct).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(savedCli))
+        {
+            await store.SetStringAsync(cliKey, admin.CliSecret, ct).ConfigureAwait(false);
+        }
+
         return admin;
     }
 

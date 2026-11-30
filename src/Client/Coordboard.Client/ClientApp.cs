@@ -75,8 +75,8 @@ public static class ClientApp
         s.AddSingleton(o.Clock ?? TimeProvider.System);
         var credentials = o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs();
         s.AddSingleton(credentials);
-        // The page secret survives restarts, so the printed link and an open page keep working.
-        s.AddSingleton(o.Admin ?? LocalAdmin.LoadOrCreateAsync(credentials).GetAwaiter().GetResult());
+        // The page secret and per-port CLI secret survive restarts, so the printed link and live wrappers keep working.
+        s.AddSingleton(o.Admin ?? LocalAdmin.LoadOrCreateAsync(credentials, config.Current.Port).GetAwaiter().GetResult());
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
         s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
         s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
@@ -151,9 +151,21 @@ public static class ClientApp
             var path = ctx.Request.Path;
             if (path.StartsWithSegments("/api/local"))
             {
-                // The CLI secret opens attach (run, mcp) and the read-only doctor report (coordboard-client doctor, CB-368).
+                // The CLI secret opens attach (run, mcp) and the read-only doctor report (coordboard-client doctor, CB-368);
+                // a live run may also end itself with its own local bearer token (CB-335).
                 var cliPath = path.StartsWithSegments("/api/local/attach") || (path.StartsWithSegments("/api/local/doctor") && HttpMethods.IsGet(ctx.Request.Method));
                 var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request));
+                if (!ok && HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } pv
+                    && pv.StartsWith("/api/local/attach/", StringComparison.OrdinalIgnoreCase)
+                    && pv.EndsWith("/end", StringComparison.OrdinalIgnoreCase)
+                    && Guid.TryParse(pv["/api/local/attach/".Length..^"/end".Length], out var endRunId)
+                    && ctx.Request.Headers.Authorization.ToString() is { } auth
+                    && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                    && ctx.RequestServices.GetRequiredService<LocalTokenRegistry>().TryResolve(auth["Bearer ".Length..].Trim(), out var binding)
+                    && binding.RunId == endRunId)
+                {
+                    ok = true;
+                }
                 if (!ok)
                 {
                     ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
