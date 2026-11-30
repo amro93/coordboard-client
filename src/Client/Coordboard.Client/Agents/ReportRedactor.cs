@@ -57,6 +57,6 @@ public static partial class ReportRedactor
     [GeneratedRegex(@"(\b(?:Bearer|Basic|token)\s+)[\w.~+/=-]{8,}", RegexOptions.IgnoreCase)]
     private static partial Regex Bearer();
 
-    [GeneratedRegex(@"\b(?:sk-[\w-]{8,}|ghp_\w{8,}|gho_\w{8,}|github_pat_\w{8,}|xox[abprs]-[\w-]{8,}|AKIA[0-9A-Z]{12,}|cbl_[\w-]{8,}|eyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]+)")]
+    [GeneratedRegex(@"\b(?:sk-[\w-]{8,}|ghp_\w{8,}|gho_\w{8,}|github_pat_\w{8,}|xox[abprs]-[\w-]{8,}|AKIA[0-9A-Z]{12,}|cbl_[\w-]{8,}|cb[spd]_[\w-]{8,}|eyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]+)")]
     private static partial Regex KnownKey();
 }
