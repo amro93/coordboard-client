@@ -9,7 +9,7 @@ using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Setup;
 
-public sealed record AgentSetupRequest(string App, string Folder, string? Handle);
+public sealed record AgentSetupRequest(string App, string Folder, string? Handle, bool HomeExisting = false);
 
 public sealed record ConnectionTest(bool Ok, string Detail);
 
@@ -70,7 +70,7 @@ public sealed class AgentSetupService(
         }
 
         var userToken = await signIn.GetAccessTokenAsync(ct);
-        var registered = await RegisterAsync(userToken, cfg.Project!, app, req.Handle, deviceId, ct);
+        var registered = await RegisterAsync(userToken, cfg.Project!, app, req.Handle, deviceId, req.HomeExisting, ct);
         var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{cfg.Port}/mcp");
         config.Update(c => c.Agents[registered] = new AgentLocalConfig { WorkDir = folder, App = app.Key });
         log.Write(LogKinds.Info, registered, $"registered as {app.Name} agent in {folder}; MCP setting in {file}");
@@ -79,7 +79,7 @@ public sealed class AgentSetupService(
     }
 
     /// <summary>Registers the agent with a readable handle (&lt;app&gt;-builder-&lt;n&gt;, the first free n).</summary>
-    private async Task<string> RegisterAsync(string userToken, string project, AgentApp app, string? wanted, Guid deviceId, CancellationToken ct)
+    private async Task<string> RegisterAsync(string userToken, string project, AgentApp app, string? wanted, Guid deviceId, bool homeExisting, CancellationToken ct)
     {
         var candidates = string.IsNullOrWhiteSpace(wanted)
             ? Enumerable.Range(1, 9).Select(n => $"{app.HandlePrefix}-builder-{n}").ToList()
@@ -94,6 +94,24 @@ public sealed class AgentSetupService(
             }
             catch (ServerApiException e) when (e.Status is 400 or 409 && e.Message.Contains(" exists", StringComparison.OrdinalIgnoreCase))
             {
+                if (!string.IsNullOrWhiteSpace(wanted))
+                {
+                    if (!homeExisting)
+                    {
+                        var info = await api.GetAgentHomeAsync(userToken, project, handle, ct);
+                        if (info.HomeDeviceName is not null)
+                        {
+                            var att = info.Attached ? " and attached now" : "";
+                            throw new InvalidOperationException($"{handle} is homed on {info.HomeDeviceName}{att}: move it here? (pass home_existing=true to confirm)", e);
+                        }
+
+                        throw new InvalidOperationException($"{handle} already exists with no home device: home it on this device? (pass home_existing=true to confirm)", e);
+                    }
+
+                    await api.CallToolAsync(userToken, project, "agent_save", new { handle, home_device = deviceId.ToString() }, ct);
+                    return handle;
+                }
+
                 last = e;
             }
         }

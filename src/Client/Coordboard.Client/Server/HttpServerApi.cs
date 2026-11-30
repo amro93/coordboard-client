@@ -54,8 +54,17 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public async Task<IReadOnlyList<AgentInfo>> GetAgentsAsync(string deviceToken, string project, Guid deviceId, CancellationToken ct) =>
         await GetAsync<List<AgentInfo>>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/agents", deviceToken, ct);
 
+    public Task<AgentHomeInfo> GetAgentHomeAsync(string bearer, string project, string handle, CancellationToken ct) =>
+        GetAsync<AgentHomeInfo>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/home", bearer, ct);
+
     public Task<RegisteredAgent> RegisterAgentAsync(string userToken, string project, RegisterAgentRequest request, CancellationToken ct) =>
         PostAsync<RegisteredAgent>($"/api/v1/coord/projects/{Esc(project)}/agents", userToken, request, ct);
+
+    public async Task<string> CallToolAsync(string bearer, string project, string tool, object args, CancellationToken ct)
+    {
+        var r = await PostAsync<JsonElement>($"/api/v1/coord/projects/{Esc(project)}/tools/{Esc(tool)}", bearer, args, ct);
+        return r.ValueKind == JsonValueKind.Object && r.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
+    }
 
     public Task<IssuedToken> GetAgentTokenAsync(string deviceToken, string project, string handle, Guid sessionId, IReadOnlyList<string> scopes, CancellationToken ct) =>
         PostAsync<IssuedToken>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/token", deviceToken, new { sessionId, scopes }, ct);

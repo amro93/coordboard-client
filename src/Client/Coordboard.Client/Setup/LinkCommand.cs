@@ -1,6 +1,8 @@
+using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Local;
 using Coordboard.Client.Security;
+using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Setup;
 
@@ -22,6 +24,21 @@ public static class LinkCommand
         var normalizedApp = DefaultAdapters.NormalizeApp(app);
         try
         {
+            if (config.Current.IsConfigured && config.Current.DeviceId is { } deviceId && config.Current.Project is { } project)
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                var api = new HttpServerApi(http, config);
+                var creds = CredentialStoreFactory.CreateForCurrentOs();
+                using var deviceTokens = new DeviceTokenSource(api, config, new DeviceKeys(creds), TimeProvider.System);
+                var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
+                var error = await CheckHomeAsync(api, token, project, deviceId, config.Current.DeviceName, handle, ct).ConfigureAwait(false);
+                if (error is not null)
+                {
+                    Console.Error.WriteLine(error);
+                    return 2;
+                }
+            }
+
             string? secret = null;
             if (normalizedApp == "claude-code")
             {
@@ -63,6 +80,27 @@ public static class LinkCommand
 
         Console.WriteLine("board-connect is installed for Claude Code, Kilo Code and Antigravity (/board-connect in Antigravity).");
         return 0;
+    }
+
+    public static async Task<string?> CheckHomeAsync(
+        IServerApi api, string bearer, string project, Guid deviceId, string? deviceName, string handle, CancellationToken ct = default)
+    {
+        var info = await api.GetAgentHomeAsync(bearer, project, handle, ct).ConfigureAwait(false);
+        if (!info.Exists)
+        {
+            return $"Agent '{handle}' does not exist on project {project}. Create it first or run `coordboard-client setup`.";
+        }
+
+        if (info.HomeDeviceId != deviceId)
+        {
+            var current = info.HomeDeviceName is not null
+                ? $"'{info.HomeDeviceName}' ({info.HomeDeviceId})"
+                : "no device (none)";
+            var target = deviceName is not null ? $"'{deviceName}' ({deviceId})" : deviceId.ToString();
+            return $"Agent '{handle}' is homed on {current}, not this device {target}. Move its home first: run `agent_save handle={handle} home_device={deviceId}` or click 'Home on this device' on the agent's page.";
+        }
+
+        return null;
     }
 
     private static bool IsValueOf(string[] a, string value)

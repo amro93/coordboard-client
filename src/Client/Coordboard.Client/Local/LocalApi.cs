@@ -219,7 +219,7 @@ public static class LocalApi
             Results.Json(await doctor.RunAsync(ct), Json));
 
         // coordboard-client run <handle> -- <command>
-        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, CancellationToken ct) =>
+        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, CancellationToken ct) =>
         {
             try
             {
@@ -236,7 +236,30 @@ public static class LocalApi
                 var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid, req.Takeover);
                 return Results.Json(new { token, sessionId, runId, mcpUrl = host.McpUrl }, Json);
             }
-            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException)
+            catch (KeyNotFoundException e)
+            {
+                var detail = e.Message;
+                if (config.Current.Project is { } project)
+                {
+                    try
+                    {
+                        var bearer = await deviceTokens.GetAsync(ct);
+                        var info = await server.GetAgentHomeAsync(bearer, project, req.Handle, ct);
+                        detail = !info.Exists
+                            ? $"Agent '{req.Handle}' does not exist on project {project}."
+                            : info.HomeDeviceName is not null
+                                ? $"Agent '{req.Handle}' is homed on '{info.HomeDeviceName}' ({info.HomeDeviceId}), not this device."
+                                : $"Agent '{req.Handle}' has no home device yet (move its home to this device first).";
+                    }
+                    catch
+                    {
+                        // Offline or unconfigured: keep the local message.
+                    }
+                }
+
+                return Results.Problem(detail: detail, statusCode: 409);
+            }
+            catch (InvalidOperationException e)
             {
                 return Results.Problem(detail: e.Message, statusCode: 409);
             }

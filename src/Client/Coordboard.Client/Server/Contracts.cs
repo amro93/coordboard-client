@@ -17,6 +17,8 @@ public sealed record EnrollResponse(Guid DeviceId, string Status, string Fingerp
 
 public sealed record DeviceInfo(string Status, string? Name, string? Fingerprint, DateTimeOffset? LastSeenAt);
 
+public sealed record AgentHomeInfo(string Handle, bool Exists, string? Kind, Guid? HomeDeviceId, string? HomeDeviceName, bool Attached = false);
+
 public sealed record AgentInfo(
     Guid ParticipantId,
     string Handle,
