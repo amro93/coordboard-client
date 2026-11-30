@@ -22,6 +22,18 @@ public sealed class ConfigStore : IDisposable
     private string? _lastText;
     private FileSystemWatcher? _watcher;
 
+    public string? FilePath => _path;
+
+    public bool FileExists => _path is null || File.Exists(_path);
+
+    public static bool IsPackagedAppData(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var norm = path.Replace('/', '\\');
+        return norm.Contains(@"\AppData\Local\Packages\", StringComparison.OrdinalIgnoreCase)
+            && norm.Contains(@"\LocalCache\", StringComparison.OrdinalIgnoreCase);
+    }
+
     public ConfigStore(string? path, ClientConfig? initial = null)
     {
         _path = path;

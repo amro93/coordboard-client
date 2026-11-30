@@ -5,7 +5,13 @@ using Coordboard.Client.Local;
 using Coordboard.Client.Security;
 
 var (command, rest) = args.Length > 0 && !args[0].StartsWith('-') ? (args[0], args[1..]) : ("serve", args);
-var configPath = Option(rest, "--config") ?? ConfigStore.DefaultPath();
+var explicitConfig = Option(rest, "--config");
+var configPath = explicitConfig ?? ConfigStore.DefaultPath();
+if (explicitConfig is not null && command is "run" or "link" or "doctor" && !File.Exists(configPath))
+{
+    Console.Error.WriteLine($"client.json not found at {Path.GetFullPath(configPath)}");
+    return 2;
+}
 
 switch (command)
 {

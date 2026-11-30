@@ -102,6 +102,7 @@ public static class DoctorChecks
         new Check("mixed-installs", MixedInstalls),
         new Check("adapter-missing", AdapterMissing),
         new Check("app-sessions", AppSessions),
+        new Check("packaged-appdata", PackagedAppData),
     ];
 
     private sealed class Check(string name, Func<DoctorContext, IEnumerable<DoctorFinding>> run) : IDoctorCheck
@@ -215,6 +216,25 @@ public static class DoctorChecks
                 $"{handle} is configured here but not homed on this device",
                 $"agents.{handle} in {c.ConfigPath ?? "client.json"}; the board's homed list for this device does not have it",
                 "Remove it from client.json, or have a project admin home it here.", FixKinds.Manual, "CB-322");
+        }
+    }
+
+    public static IEnumerable<DoctorFinding> PackagedAppData(DoctorContext c)
+    {
+        var paths = new[]
+        {
+            c.ConfigPath,
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        };
+        var hit = paths.FirstOrDefault(Config.ConfigStore.IsPackagedAppData);
+        if (hit is not null)
+        {
+            yield return new("packaged-appdata", "packaged-appdata", null, Severities.High,
+                "Client config or data is inside a packaged app's private AppData copy",
+                $"Detected packaged LocalCache path: {hit}; processes outside the package (such as Antigravity) cannot see it.",
+                "Start coordboard-client from a normal terminal, or pass --config pointing to a shared folder outside AppData\\Local\\Packages.",
+                FixKinds.Manual, "CB-458");
         }
     }
 

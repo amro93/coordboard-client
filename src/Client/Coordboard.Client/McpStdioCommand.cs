@@ -43,25 +43,58 @@ public static class McpStdioCommand
             }
         }
 
+        var workspace = Option(args, "--workspace");
+        var explicitConfig = Option(args, "--config");
+        var port = config.Current.Port;
+
+        // Open the per-agent decision log for all mcp runs (gated or not) so attach results and port are always recorded.
+        StreamWriter? file = null;
+        try
+        {
+            var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
+            Directory.CreateDirectory(logDir);
+            var stream = new FileStream(Path.Combine(logDir, $"mcp-{handle}.log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            file = new StreamWriter(stream) { AutoFlush = true };
+            await file.WriteLineAsync($"{DateTimeOffset.UtcNow:u} pid {Environment.ProcessId} cwd {Environment.CurrentDirectory} port {port} config {config.FilePath ?? "(in-memory)"}{(workspace is not null ? $" workspace {workspace}" : "")}").ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            await log.WriteLineAsync($"decision log unavailable: {e.Message}").ConfigureAwait(false);
+        }
+
+        await using var fileOwner = file;
+        using var both = new TeeWriter(log, file ?? TextWriter.Null);
+        log = both;
+
+        if (explicitConfig is not null && !config.FileExists)
+        {
+            var missing = $"client.json not found at {Path.GetFullPath(explicitConfig)}";
+            await log.WriteLineAsync($"{handle}: {missing}").ConfigureAwait(false);
+            using var missingProxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            await PumpAsync(missingProxy, (_, _) => Task.FromResult<(string, string)?>(null), input, output, log, ct, () => missing, port).ConfigureAwait(false);
+            return 2;
+        }
+
         // CB-331: the stdio server stays up whatever happens to the attach. It takes over an earlier session of the
         // agent on this device once, at start; later it re-attaches (never taking over) when the client restarted or
         // was not running yet, and answers each call with the reason while it can't.
-        await using var attacher = new LocalAttacher(config.Current.Port, handle, log);
+        await using var attacher = new LocalAttacher(port, handle, log);
 
         // CB-412: an app with a global MCP config (Antigravity) starts this server in every window: attach only in the
         // window whose workspace is the agent's worktree.
-        if (Option(args, "--workspace") is { } workspace)
+        if (workspace is not null)
         {
-            return await GatedAsync(handle, workspace, attacher, input, output, log, ct).ConfigureAwait(false);
+            return await GatedAsync(handle, workspace, port, attacher, input, output, log, ct).ConfigureAwait(false);
         }
 
-        await attacher.TryAttachAsync(takeover: true, wait: TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+        var attached = await attacher.TryAttachAsync(takeover: true, wait: TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+        await log.WriteLineAsync($"{handle}: attach on port {port} -> {(attached ? "ok" : attacher.LastReason ?? "failed")}").ConfigureAwait(false);
 
         var exit = 0;
         try
         {
             using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-            await PumpAsync(proxy, attacher.ConnectionAsync, input, output, log, ct).ConfigureAwait(false);
+            await PumpAsync(proxy, attacher.ConnectionAsync, input, output, log, ct, () => attacher.LastReason, port).ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -75,35 +108,21 @@ public static class McpStdioCommand
         return exit;
     }
 
-    private static async Task<int> GatedAsync(string handle, string workspace, LocalAttacher attacher, TextReader input, TextWriter output, TextWriter log, CancellationToken ct)
+    private static async Task<int> GatedAsync(string handle, string workspace, int port, LocalAttacher attacher, TextReader input, TextWriter output, TextWriter log, CancellationToken ct)
     {
         using var writer = new FilteringWriter(output);
-        // The decision is also kept in a small per-agent log, so a window that shows no board tools can be explained.
-        // Shared access: several servers for one agent (one per window, or a probe) write the same log.
-        StreamWriter? file = null;
-        try
-        {
-            var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
-            Directory.CreateDirectory(logDir);
-            var stream = new FileStream(Path.Combine(logDir, $"mcp-{handle}.log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-            file = new StreamWriter(stream) { AutoFlush = true };
-            await file.WriteLineAsync($"{DateTimeOffset.UtcNow:u} pid {Environment.ProcessId} cwd {Environment.CurrentDirectory} workspace {workspace}").ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            await log.WriteLineAsync($"decision log unavailable: {e.Message}").ConfigureAwait(false);
-        }
-
-        await using var fileOwner = file;
-        using var both = new TeeWriter(log, file ?? TextWriter.Null);
-        log = both;
         var gate = new WorkspaceGate(handle, workspace, writer, log,
-            (takeover, token) => attacher.TryAttachAsync(takeover, TimeSpan.FromSeconds(20), token));
+            async (takeover, token) =>
+            {
+                var ok = await attacher.TryAttachAsync(takeover, TimeSpan.FromSeconds(20), token).ConfigureAwait(false);
+                await log.WriteLineAsync($"{handle}: attach on port {port} -> {(ok ? "ok" : attacher.LastReason ?? "failed")}").ConfigureAwait(false);
+                return ok;
+            });
         var exit = 0;
         try
         {
             using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-            var pump = PumpAsync(proxy, attacher.ConnectionAsync, gate.Forwarded, writer, log, ct);
+            var pump = PumpAsync(proxy, attacher.ConnectionAsync, gate.Forwarded, writer, log, ct, () => attacher.LastReason, port);
             await gate.RunAsync(input, ct).ConfigureAwait(false);
             await pump.ConfigureAwait(false);
         }
@@ -144,7 +163,7 @@ public static class McpStdioCommand
     /// Forwards newline-delimited JSON-RPC messages (MCP stdio transport) to the streamable HTTP endpoint and writes each
     /// answer as one line. Keeps the MCP session id the server hands out. Public for tests.
     /// </summary>
-    public static async Task PumpAsync(HttpClient http, Connection connection, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default)
+    public static async Task PumpAsync(HttpClient http, Connection connection, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default, Func<string?>? reason = null, int? port = null)
     {
         string? session = null;
         string? lastEventId = null;
@@ -165,8 +184,13 @@ public static class McpStdioCommand
                 var conn = await connection(reattached, ct).ConfigureAwait(false);
                 if (conn is not { } c)
                 {
+                    var r = reason?.Invoke();
                     failure = !reattached
-                        ? "This agent is not attached to the coordboard client yet (is it running? is the agent homed on this device?). Try again shortly."
+                        ? (r is { Length: > 0 }
+                            ? (r.StartsWith("client.json not found", StringComparison.Ordinal)
+                                ? r
+                                : $"This agent is not attached to the coordboard client yet (port {port?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?"}: {r}). Try again shortly.")
+                            : "This agent is not attached to the coordboard client yet (is it running? is the agent homed on this device?). Try again shortly.")
                         : $"The board refused the call (401): {Trim(refused ?? "")}. This session's board connection ended: another session of this agent took it over, or the coordboard client restarted and this agent is attached elsewhere. Restart this app to take it back.";
                     break;
                 }

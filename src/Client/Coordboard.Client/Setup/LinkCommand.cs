@@ -22,6 +22,10 @@ public static class LinkCommand
         var folder = Path.GetFullPath(Option(args, "--folder") ?? Directory.GetCurrentDirectory());
         var exe = Environment.ProcessPath ?? "coordboard-client";
         var normalizedApp = DefaultAdapters.NormalizeApp(app);
+        if (ConfigStore.IsPackagedAppData(configPath) || ConfigStore.IsPackagedAppData(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)))
+        {
+            await Console.Error.WriteLineAsync($"Warning: AppData/config ({configPath}) is inside a packaged app's private LocalCache; other apps may not see it. Pass --config pointing to a shared path.").ConfigureAwait(false);
+        }
         try
         {
             if (config.Current.IsConfigured && config.Current.DeviceId is { } deviceId && config.Current.Project is { } project)
