@@ -24,7 +24,12 @@ public static class DoctorCommand
             return 3;
         }
 
-        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"), Timeout = TimeSpan.FromMinutes(1) };
+        // CB-369 review: --fix verifies each fix with up to 3 doctor runs (each takes a process snapshot), so it gets longer.
+        using var http = new HttpClient
+        {
+            BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"),
+            Timeout = args.Contains("--fix") ? TimeSpan.FromMinutes(5) : TimeSpan.FromMinutes(1),
+        };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
         // CB-342: --project KEY checks another project this client serves; without it, the first project.
         var project = args.SkipWhile(a => a != "--project").Skip(1).FirstOrDefault();
