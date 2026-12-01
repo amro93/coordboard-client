@@ -247,13 +247,13 @@ public static class CommandResolver
     {
         if (Path.IsPathRooted(command) || command.Contains(Path.DirectorySeparatorChar) || command.Contains(Path.AltDirectorySeparatorChar))
         {
-            if (File.Exists(command))
+            if (IsBundledClaude(command))
             {
-                return command;
+                // A pinned bundled path goes stale when the desktop app updates: prefer the newest bundled copy.
+                return BundledClaude() ?? (File.Exists(command) ? command : null);
             }
 
-            // A pinned bundled path goes stale when the desktop app updates: take the newest bundled copy instead.
-            return IsBundledClaude(command) ? BundledClaude() : null;
+            return File.Exists(command) ? command : null;
         }
 
         return OnPath(command) ?? (IsClaude(command) ? BundledClaude() : null);

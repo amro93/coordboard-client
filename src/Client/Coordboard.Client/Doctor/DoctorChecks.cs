@@ -554,7 +554,21 @@ public static class DoctorChecks
 
             var app = local?.App ?? a.App ?? "generic";
             var adapter = c.Config.Adapters.TryGetValue(app, out var custom) ? custom : Config.DefaultAdapters.All.GetValueOrDefault(app);
-            if (adapter?.Command is not { Length: > 0 } command || c.ResolveCommand(command) is not null)
+            if (adapter?.Command is not { Length: > 0 } command)
+            {
+                continue;
+            }
+
+            if (Agents.CommandResolver.IsBundledClaude(command))
+            {
+                yield return new($"pinned-adapter:{a.Handle}", "pinned-adapter", a.Handle, Severities.Low,
+                    $"{a.Handle} pins a versioned Claude Code path in client.json",
+                    $"adapter '{app}' command '{command}' is a versioned Claude Desktop path",
+                    "Set adapters.claude-code.command to \"claude\" in client.json so it resolves from PATH or the newest installed version.",
+                    FixKinds.Manual, "CB-337");
+            }
+
+            if (c.ResolveCommand(command) is not null)
             {
                 continue;
             }
