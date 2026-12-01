@@ -1125,6 +1125,25 @@ public sealed class AgentHost : IDisposable
     /// Reuses the current MCP session attach and refreshes its heartbeat; starts a new attach (taking over any
     /// previous attach) on <c>initialize</c> or a new <c>Mcp-Session-Id</c>.
     /// </summary>
+    /// <summary>
+    /// CB-428: the binding of the agent's current attached session (a hand-started run or an MCP session), read without
+    /// touching it (no heartbeat, no takeover); null when the agent is not attached here.
+    /// </summary>
+    public Proxy.AgentBinding? AttachedBinding(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a) || _config.Current.Project is not { } project)
+        {
+            return null;
+        }
+
+        lock (a.Gate)
+        {
+            return a.Running && a.RunId is { } id && _attached.TryGetValue(id, out var e)
+                ? new Proxy.AgentBinding(project, handle, e.Run.SessionId, e.Run.RunId)
+                : null;
+        }
+    }
+
     public async Task<Proxy.AgentBinding> EnsureMcpSessionAsync(string handle, string? mcpSessionId, bool isInitialize, CancellationToken ct = default)
     {
         if (!_agents.TryGetValue(handle, out var a))

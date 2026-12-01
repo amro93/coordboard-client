@@ -7,7 +7,7 @@ using Coordboard.Client.Security;
 var (command, rest) = args.Length > 0 && !args[0].StartsWith('-') ? (args[0], args[1..]) : ("serve", args);
 var explicitConfig = Option(rest, "--config");
 var configPath = explicitConfig ?? ConfigStore.DefaultPath();
-if (explicitConfig is not null && command is "run" or "link" or "doctor" && !File.Exists(configPath))
+if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wait" && !File.Exists(configPath))
 {
     Console.Error.WriteLine($"client.json not found at {Path.GetFullPath(configPath)}");
     return 2;
@@ -29,6 +29,9 @@ switch (command)
         return Coordboard.Client.Setup.LinkCommand.InstallSkills(rest);
     case "remove":
         return await RemoveProjectAsync(rest, new ConfigStore(configPath));
+    case "wait":
+        // CB-428: an attached session's waiter: blocks until new work for the agent, prints the [board] line, exits 0.
+        return await WaitCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard-client                      run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
@@ -49,6 +52,9 @@ switch (command)
                                                    connect an app you run to the board as that agent (board-connect):
                                                    writes its MCP setting to run `coordboard-client mcp <handle>`
             coordboard-client mcp <handle>         the stdio MCP server those settings start (attaches through the client)
+            coordboard-client wait <handle> [--project KEY] [--seconds N]
+                                                   wait until the board has new work for an attached agent, print the
+                                                   [board] line and exit (run it in the background before ending a turn)
             coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection
             coordboard-client skills install       install the board-connect skill for Claude Code, Kilo Code, Antigravity
             Options: --config <path to client.json> (default: per-user app data folder)

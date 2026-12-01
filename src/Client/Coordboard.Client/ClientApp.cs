@@ -141,6 +141,7 @@ public static class ClientApp
         s.AddSingleton<LoopDetector>();
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
         s.AddSingleton<AgentHost>();
+        s.AddSingleton<AgentWaiter>(); // CB-428
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
         s.AddSingleton<TrunkVerifier>();
@@ -221,7 +222,10 @@ public static class ClientApp
             {
                 // The CLI secret opens attach (run, mcp) and the read-only doctor report (coordboard-client doctor, CB-368);
                 // a live run may also end itself with its own local bearer token (CB-335).
-                var cliPath = path.StartsWithSegments("/api/local/attach") || (path.StartsWithSegments("/api/local/doctor") && HttpMethods.IsGet(ctx.Request.Method));
+                // CB-428: and an agent's waiter (coordboard-client wait), which only reads through the agent's own attach.
+                var cliPath = path.StartsWithSegments("/api/local/attach") || (path.StartsWithSegments("/api/local/doctor") && HttpMethods.IsGet(ctx.Request.Method))
+                              || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } wp && wp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
+                                  && wp.EndsWith("/wait", StringComparison.OrdinalIgnoreCase));
                 var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request));
                 if (!ok && HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } pv
                     && pv.StartsWith("/api/local/attach/", StringComparison.OrdinalIgnoreCase)

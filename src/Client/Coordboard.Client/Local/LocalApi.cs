@@ -140,6 +140,10 @@ public static class LocalApi
             }
         });
 
+        // CB-428: block until new work for the agent (coordboard-client wait); a newer wait for the agent replaces this one.
+        api.MapPost("/agents/{handle}/wait", async (string handle, int? seconds, AgentWaiter waiter, CancellationToken ct) =>
+            Results.Json(await waiter.WaitAsync(handle, seconds, ct), Json));
+
         api.MapPost("/agents/{handle}/{action}", async (string handle, string action, AgentHost host) =>
         {
             var ok = action switch
