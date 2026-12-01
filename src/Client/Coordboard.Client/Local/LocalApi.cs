@@ -236,6 +236,10 @@ public static class LocalApi
         api.MapGet("/doctor", async (Coordboard.Client.Doctor.DoctorService doctor, CancellationToken ct) =>
             Results.Json(await doctor.RunAsync(ct), Json));
 
+        // CB-369: doctor --fix: auto fixes on the client's own state only, each verified; the rest is reported.
+        api.MapPost("/doctor/fix", async (Coordboard.Client.Doctor.DoctorFixer fixer, CancellationToken ct) =>
+            Results.Json(await fixer.FixAsync(ct), Json));
+
         // coordboard-client run <handle> -- <command>
         api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, CancellationToken ct) =>
         {

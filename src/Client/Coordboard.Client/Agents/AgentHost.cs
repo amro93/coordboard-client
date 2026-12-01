@@ -1303,6 +1303,22 @@ public sealed class AgentHost : IDisposable
     }
 
     /// <summary>
+    /// CB-369 (doctor --fix): releases one attached run the client holds whose owner process is gone, or whose daemon-hosted
+    /// MCP session timed out. Detach only: unlike the sweep it ends no process (what the dead wrapper started is inferred
+    /// from the process list, so the doctor only reports it). False when the run is unknown or its owner is still alive.
+    /// </summary>
+    public async Task<bool> ReleaseLostRunAsync(Guid runId)
+    {
+        if (!_attached.TryGetValue(runId, out var entry)) return false;
+        var lost = entry.OwnerPid is { } pid
+            ? !IsOwnerAlive(pid, entry.Run.StartedAt)
+            : entry.IsMcpSession && _clock.GetUtcNow() - entry.LastHeartbeat > McpSessionTimeout;
+        if (!lost || !await DetachAsync(runId, LostExitCode).ConfigureAwait(false)) return false;
+        _log.Write(LogKinds.Info, entry.Run.Handle, $"doctor --fix released run {runId}: its owner is gone");
+        return true;
+    }
+
+    /// <summary>
     /// Ends hand-started runs whose wrapper process is gone (it was killed, so its own "end" never came),
     /// or daemon-hosted MCP sessions whose heartbeat timed out; without this the agent stays "running" until
     /// the client restarts and every new attach is refused. Returns how many were released.

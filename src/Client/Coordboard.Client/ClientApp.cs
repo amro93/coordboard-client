@@ -157,6 +157,16 @@ public static class ClientApp
         s.AddSingleton<ClientWorker>();
         s.AddSingleton<Setup.AgentSetupService>();
         s.AddSingleton<Doctor.DoctorService>();
+        // CB-369: doctor --fix, only on the client's own state (its runs, loop counters, re-sync).
+        s.AddSingleton<Doctor.IDoctorFix, Doctor.LostRunFix>();
+        s.AddSingleton<Doctor.IDoctorFix, Doctor.LoopStoppedFix>();
+        s.AddSingleton<Doctor.IDoctorFix>(sp => new Doctor.ConnectionFix(() =>
+        {
+            sp.GetRequiredService<ClientWorker>().Kick();
+            return true;
+        }));
+        s.AddSingleton(sp => new Doctor.DoctorFixer(ct => sp.GetRequiredService<Doctor.DoctorService>().RunAsync(ct),
+            sp.GetServices<Doctor.IDoctorFix>(), sp.GetRequiredService<TimeProvider>()));
     }
 
     private static void Configure(WebApplication app)
@@ -226,7 +236,9 @@ public static class ClientApp
                 // The CLI secret opens attach (run, mcp) and the read-only doctor report (coordboard-client doctor, CB-368);
                 // a live run may also end itself with its own local bearer token (CB-335).
                 // CB-428: and an agent's waiter (coordboard-client wait), which only reads through the agent's own attach.
+                // CB-369: and doctor --fix, which changes only the client's own state (its runs, loop counters, re-sync).
                 var cliPath = path.StartsWithSegments("/api/local/attach") || (path.StartsWithSegments("/api/local/doctor") && HttpMethods.IsGet(ctx.Request.Method))
+                              || (path.Equals("/api/local/doctor/fix", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsPost(ctx.Request.Method))
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } wp && wp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
                                   && wp.EndsWith("/wait", StringComparison.OrdinalIgnoreCase));
                 var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request));

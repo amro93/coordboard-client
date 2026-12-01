@@ -8,8 +8,9 @@ using Coordboard.Client.Security;
 namespace Coordboard.Client.Doctor;
 
 /// <summary>
-/// <c>coordboard-client doctor [--json]</c> (CB-368): asks the running client to check this device and prints the findings,
-/// most severe first. Exit code 0 = healthy, 1 = findings, 3 = the client is not running.
+/// <c>coordboard-client doctor [--fix] [--json]</c> (CB-368): asks the running client to check this device and prints the
+/// findings, most severe first. <c>--fix</c> (CB-369) first applies the auto fixes on the client's own state, each verified,
+/// and prints what it did. Exit code 0 = healthy, 1 = findings, 3 = the client is not running.
 /// </summary>
 public static class DoctorCommand
 {
@@ -28,10 +29,20 @@ public static class DoctorCommand
         // CB-342: --project KEY checks another project this client serves; without it, the first project.
         var project = args.SkipWhile(a => a != "--project").Skip(1).FirstOrDefault();
         var prefix = project is null ? "" : "/projects/" + Uri.EscapeDataString(project);
+        var fix = args.Contains("--fix");
         string json;
         try
         {
-            json = await http.GetStringAsync(prefix + "/api/local/doctor", ct).ConfigureAwait(false);
+            if (fix)
+            {
+                using var resp = await http.PostAsync(prefix + "/api/local/doctor/fix", null, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                json = await http.GetStringAsync(prefix + "/api/local/doctor", ct).ConfigureAwait(false);
+            }
         }
         catch (HttpRequestException e)
         {
@@ -42,11 +53,40 @@ public static class DoctorCommand
         if (args.Contains("--json"))
         {
             await output.WriteLineAsync(json).ConfigureAwait(false);
-            return Healthy(json) ? 0 : 1;
+            return Healthy(fix ? After(json) : json) ? 0 : 1;
+        }
+
+        if (fix)
+        {
+            await output.WriteLineAsync(FormatFix(json)).ConfigureAwait(false);
+            await output.WriteLineAsync().ConfigureAwait(false);
+            json = After(json);
         }
 
         await output.WriteLineAsync(Format(json)).ConfigureAwait(false);
         return Healthy(json) ? 0 : 1;
+    }
+
+    /// <summary>The doctor report after the fixes (the "after" of a fix report).</summary>
+    private static string After(string fixJson)
+    {
+        using var doc = JsonDocument.Parse(fixJson);
+        return doc.RootElement.GetProperty("after").GetRawText();
+    }
+
+    /// <summary>What --fix did, one line per finding. Public for tests.</summary>
+    public static string FormatFix(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var results = doc.RootElement.GetProperty("results");
+        var lines = new List<string> { $"doctor --fix: {results.GetArrayLength().ToString(CultureInfo.InvariantCulture)} finding(s) looked at" };
+        foreach (var r in results.EnumerateArray())
+        {
+            string S(string name) => r.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
+            lines.Add($"  {S("outcome"),-9} {S("id")}: {S("detail")}");
+        }
+
+        return string.Join(Environment.NewLine, lines);
     }
 
     private static bool Healthy(string json)

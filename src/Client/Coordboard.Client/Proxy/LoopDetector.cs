@@ -118,6 +118,26 @@ public sealed class LoopDetector(TimeProvider? clock = null)
     }
 
     /// <summary>True while the run's last loop is within the window (it clears once the window is quiet).</summary>
+    /// <summary>
+    /// CB-369 (doctor --fix): forgets the run's counted calls, so a session the detector stopped can call the board again.
+    /// False when the run is unknown here.
+    /// </summary>
+    public bool Reset(Guid runId)
+    {
+        if (!_runs.TryGetValue(runId, out var c))
+        {
+            return false;
+        }
+
+        lock (c)
+        {
+            c.Calls.Clear();
+            c.Fired = false;
+        }
+
+        return true;
+    }
+
     public bool IsLooping(Guid runId)
     {
         if (!_runs.TryGetValue(runId, out var c))

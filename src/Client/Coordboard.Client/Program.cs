@@ -56,6 +56,8 @@ switch (command)
                                                    wait until the board has new work for an attached agent, print the
                                                    [board] line and exit (run it in the background before ending a turn)
             coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection
+            coordboard-client doctor --fix         also fix what the client owns (its runs, loop counters, re-sync),
+                                                   each verified; everything else is only reported
             coordboard-client skills install       install the board-connect skill for Claude Code, Kilo Code, Antigravity
             Options: --config <path to client.json> (default: per-user app data folder)
             """);

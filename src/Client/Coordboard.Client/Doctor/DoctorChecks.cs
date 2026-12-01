@@ -249,7 +249,7 @@ public static class DoctorChecks
                 string.Join("; ", g.Select(p => $"{p.Mode} (pid {Pid(p.Process.Pid)}, {p.Install})")),
                 "Only one launcher may hold the agent: the newest mcp session takes it over (CB-331). Start the app one way only "
                 + "(either the app's own MCP setting, or `run`, not both).",
-                FixKinds.Auto, "CB-331");
+                FixKinds.Manual, "CB-331");
         }
     }
 
@@ -443,7 +443,7 @@ public static class DoctorChecks
             yield return new($"orphaned-bridge:{Pid(b.Process.Pid)}", "orphaned-bridge", null, Severities.Medium,
                 $"A bridge (pid {Pid(b.Process.Pid)}, port {b.Port}) outlived its wrapper",
                 $"parent pid {Pid(b.Process.ParentPid)} is gone; its local token was revoked, so calls through it get 401",
-                "End the orphaned bridge; the wrapper's job object ends children with it (CB-366).", FixKinds.Auto, "CB-366");
+                "End the orphaned bridge (it is not in the client's job object, so the doctor never ends it by itself: CB-369).", FixKinds.Confirm, "CB-370");
         }
 
         foreach (var g in bridges.Where(b => b.Port is not null).GroupBy(b => b.Port!).Where(g => g.Count() > 1))
@@ -451,7 +451,7 @@ public static class DoctorChecks
             yield return new($"shared-bridge-port:{g.Key}", "orphaned-bridge", null, Severities.High,
                 $"{g.Count()} bridges run for port {g.Key}",
                 string.Join("; ", g.Select(b => $"pid {Pid(b.Process.Pid)} (parent {Pid(b.Process.ParentPid)}{(c.System.IsAlive(b.Process.ParentPid) ? "" : ", gone")})")),
-                "End the bridge whose wrapper is gone; keep the newest.", FixKinds.Auto, "CB-366");
+                "End the bridge whose wrapper is gone; keep the newest (inferred from the process list: never ended by the doctor itself, CB-369).", FixKinds.Confirm, "CB-370");
         }
     }
 
@@ -468,7 +468,7 @@ public static class DoctorChecks
             yield return new($"lost-run:{r.RunId}", "lost-run", r.Handle, Severities.Low,
                 $"{r.Handle}'s attached session ended without detaching",
                 $"run {r.RunId} attached {r.StartedAt:u} by pid {Pid(r.OwnerPid!.Value)}, which is gone",
-                "Released on the next sweep (30 s).", FixKinds.Auto);
+                "Released on the next sweep (30 s), or now by doctor --fix.", FixKinds.Auto);
         }
     }
 
@@ -480,7 +480,7 @@ public static class DoctorChecks
             yield return new($"loop-stopped:{r.RunId}", "loop-stopped", r.Handle, Severities.Medium,
                 $"{r.Handle}'s session was stopped by the loop detector",
                 $"run {r.RunId} attached {r.StartedAt:u}: every board call now answers 'Loop detected'",
-                "Re-attach the session (restart its bridge or app); the time-based window stops false loops (CB-365).", FixKinds.Auto, "CB-365");
+                "doctor --fix resets the session's loop counters; if it loops again, re-attach the session (restart its bridge or app) (CB-365).", FixKinds.Auto, "CB-365");
         }
     }
 
