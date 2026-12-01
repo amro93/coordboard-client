@@ -22,6 +22,7 @@ public sealed partial class AgentReportBuilder
     private readonly TimeProvider _clock;
     private readonly Func<string, string?> _find;
     private readonly string _userProfile;
+    private readonly AgentCliRegistry? _clis;
     private readonly ConcurrentDictionary<string, (string Status, string? Reason, DateTimeOffset Since)> _since = new(StringComparer.Ordinal);
 
     /// <param name="host">The agents homed here and their attached sessions.</param>
@@ -30,7 +31,8 @@ public sealed partial class AgentReportBuilder
     /// <param name="clock">The time, for statuses and their "since".</param>
     /// <param name="find">Finds a command (tests replace it): <see cref="CommandResolver.TryFind"/>.</param>
     /// <param name="userProfile">The user's home folder, where Claude Code keeps its transcripts (tests replace it).</param>
-    public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null)
+    /// <param name="clis">Optional per-machine CLI registry (CB-501).</param>
+    public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null, AgentCliRegistry? clis = null)
     {
         _host = host;
         _config = config;
@@ -38,6 +40,7 @@ public sealed partial class AgentReportBuilder
         _clock = clock;
         _find = find ?? CommandResolver.TryFind;
         _userProfile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        _clis = clis;
     }
 
     /// <summary>The client's version (the informational version without the build metadata).</summary>
@@ -52,7 +55,7 @@ public sealed partial class AgentReportBuilder
         var cfg = _config.Current;
         var agents = _host.Agents.OrderBy(a => a.Handle, StringComparer.Ordinal).Select(Build).ToList();
         var dirs = cfg.Agents.Values.Select(v => v.WorkDir).Where(d => !string.IsNullOrWhiteSpace(d)).Select(d => d!).ToList();
-        return new ClientReport(ClientVersion, cfg.Port, CommonRoot(dirs), agents);
+        return new ClientReport(ClientVersion, cfg.Port, CommonRoot(dirs), agents, _clis?.Statuses);
     }
 
     public AgentReport Build(AgentState a)

@@ -21,7 +21,8 @@ public sealed class ClientWorker(
     WorkspaceReporter workspaces,
     TrunkVerifier trunk,
     ClientReporter reports,
-    Doctor.ISystemProbe? systemProbe = null) : BackgroundService
+    Doctor.ISystemProbe? systemProbe = null,
+    AgentCliRegistry? clis = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -70,6 +71,10 @@ public sealed class ClientWorker(
             Kick();
         };
         config.Changed += _ => Kick();
+        if (clis is not null)
+        {
+            await clis.CheckAllAsync(stoppingToken);
+        }
 
         while (!stoppingToken.IsCancellationRequested)
         {

@@ -1,0 +1,467 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using Coordboard.Client.Config;
+using Coordboard.Client.Setup;
+
+namespace Coordboard.Client.Agents;
+
+public enum CliFailureKind
+{
+    None,
+    Transient,
+    RateLimited,
+    UsageLimit,
+    Auth,
+    PermissionDenied,
+    ModelNotFound,
+    AgentFailure,
+}
+
+public sealed record CliCommandSpec(
+    string FileName,
+    IReadOnlyList<string> ArgumentList,
+    string? WorkDir,
+    IReadOnlyDictionary<string, string> Env,
+    string? StdIn = null);
+
+public sealed record CliEvent(
+    string? SessionId = null,
+    string? ToolName = null,
+    string? ToolTarget = null,
+    bool ToolError = false,
+    string? Text = null,
+    bool TurnCompleted = false,
+    bool IsError = false,
+    string? ErrorMessage = null,
+    CliFailureKind FailureKind = CliFailureKind.None,
+    bool PermissionDenied = false,
+    decimal? CostUsd = null,
+    long? TokensIn = null,
+    long? TokensOut = null);
+
+public sealed record CliStatus(
+    string Name,
+    string Provider,
+    bool Available,
+    string? Path,
+    string? Version,
+    string? Reason);
+
+/// <summary>Vendor-neutral contract for supervised spawn-per-turn agent CLIs (CB-501, sop-v2/05).</summary>
+public interface IAgentCli
+{
+    string Name { get; }
+    string Provider { get; }
+    string Command { get; }
+
+    CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null);
+
+    CliEvent? Parse(string line);
+
+    CliFailureKind ClassifyStderr(string line);
+}
+
+public sealed class ClaudeCodeCli : IAgentCli
+{
+    public string Name => "claude-code";
+    public string Provider => "anthropic";
+    public string Command => "claude";
+
+    public CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null)
+    {
+        var args = new List<string> { "-p", prompt, "--output-format", "stream-json", "--verbose" };
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            args.Add("--resume");
+            args.Add(sessionId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            args.Add("--model");
+            args.Add(model);
+        }
+
+        return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
+    }
+
+    public CliEvent? Parse(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return null;
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(line);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var sessionId = Str(root, "session_id");
+            var type = Str(root, "type");
+
+            if (type == "rate_limit_event")
+            {
+                // Quota telemetry only (cli-versions.md); never treat as a failure/limit.
+                return new CliEvent(SessionId: sessionId);
+            }
+
+            if (type == "assistant" && root.TryGetProperty("message", out var msg) && msg.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+            {
+                string? text = null;
+                string? tool = null;
+                string? target = null;
+                foreach (var block in content.EnumerateArray())
+                {
+                    var bt = Str(block, "type");
+                    if (bt == "text")
+                    {
+                        text = Str(block, "text") ?? text;
+                    }
+                    else if (bt == "tool_use")
+                    {
+                        tool = Str(block, "name") ?? tool;
+                        if (block.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
+                        {
+                            target = Str(inp, "file_path") ?? Str(inp, "path") ?? Str(inp, "command") ?? target;
+                        }
+                    }
+                }
+
+                return new CliEvent(SessionId: sessionId, ToolName: tool, ToolTarget: target, Text: text);
+            }
+
+            if (type == "result")
+            {
+                var isErr = root.TryGetProperty("is_error", out var ie) && ie.ValueKind == JsonValueKind.True;
+                var denied = root.TryGetProperty("permission_denials", out var pd) && pd.ValueKind == JsonValueKind.Array && pd.GetArrayLength() > 0;
+                var resultText = Str(root, "result");
+                decimal? cost = root.TryGetProperty("total_cost_usd", out var c) && c.TryGetDecimal(out var cd) ? cd : null;
+                long? tokIn = null;
+                long? tokOut = null;
+                if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
+                {
+                    tokIn = Num(u, "input_tokens") + Num(u, "cache_read_input_tokens") + Num(u, "cache_creation_input_tokens");
+                    tokOut = Num(u, "output_tokens");
+                }
+
+                var kind = denied
+                    ? CliFailureKind.PermissionDenied
+                    : isErr
+                        ? AgentCliClassifier.ClassifyText(resultText ?? "")
+                        : CliFailureKind.None;
+                if (isErr && kind == CliFailureKind.None)
+                {
+                    kind = CliFailureKind.AgentFailure;
+                }
+
+                return new CliEvent(
+                    SessionId: sessionId,
+                    Text: resultText,
+                    TurnCompleted: true,
+                    IsError: isErr,
+                    ErrorMessage: isErr ? resultText : null,
+                    FailureKind: kind,
+                    PermissionDenied: denied,
+                    CostUsd: cost,
+                    TokensIn: tokIn,
+                    TokensOut: tokOut);
+            }
+
+            return sessionId is not null ? new CliEvent(SessionId: sessionId) : null;
+        }
+    }
+
+    public CliFailureKind ClassifyStderr(string line) => AgentCliClassifier.ClassifyText(line);
+
+    private static string? Str(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static long Num(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+}
+
+public sealed class KiloCli : IAgentCli
+{
+    public string Name => "kilo-code";
+    public string Provider => "kilo";
+    public string Command => "kilo";
+
+    public CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null)
+    {
+        var args = new List<string> { "run", "--format", "json", prompt };
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            args.Add("--session");
+            args.Add(sessionId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            args.Add("--model");
+            args.Add(model);
+        }
+
+        return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
+    }
+
+    public CliEvent? Parse(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return null;
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(line);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var sessionId = Str(root, "sessionID");
+            var type = Str(root, "type");
+
+            if (type == "text" && root.TryGetProperty("part", out var textPart))
+            {
+                return new CliEvent(SessionId: sessionId, Text: Str(textPart, "text"));
+            }
+
+            if (type == "tool_use" && root.TryGetProperty("part", out var part))
+            {
+                var tool = Str(part, "tool");
+                var status = part.TryGetProperty("state", out var st) ? Str(st, "status") : null;
+                var toolErr = string.Equals(status, "error", StringComparison.OrdinalIgnoreCase);
+                var errMsg = toolErr && st.ValueKind == JsonValueKind.Object ? (Str(st, "error") ?? Str(st, "output")) : null;
+                var denied = toolErr && errMsg is not null
+                    && (errMsg.Contains("prevents you from using", StringComparison.OrdinalIgnoreCase)
+                        || errMsg.Contains("permission", StringComparison.OrdinalIgnoreCase));
+                return new CliEvent(
+                    SessionId: sessionId,
+                    ToolName: tool,
+                    ToolError: toolErr,
+                    ErrorMessage: errMsg,
+                    PermissionDenied: denied,
+                    FailureKind: denied ? CliFailureKind.PermissionDenied : CliFailureKind.None);
+            }
+
+            if (type == "step_finish" && root.TryGetProperty("part", out var sf))
+            {
+                var reason = Str(sf, "reason");
+                var done = string.Equals(reason, "stop", StringComparison.OrdinalIgnoreCase);
+                decimal? cost = sf.TryGetProperty("cost", out var c) && c.TryGetDecimal(out var cd) ? cd : null;
+                long? tokIn = null;
+                long? tokOut = null;
+                if (sf.TryGetProperty("tokens", out var t) && t.ValueKind == JsonValueKind.Object)
+                {
+                    tokIn = Num(t, "input");
+                    tokOut = Num(t, "output");
+                }
+
+                return new CliEvent(SessionId: sessionId, TurnCompleted: done, CostUsd: cost, TokensIn: tokIn, TokensOut: tokOut);
+            }
+
+            if (type == "error")
+            {
+                string? msg = null;
+                if (root.TryGetProperty("error", out var err))
+                {
+                    if (err.TryGetProperty("data", out var data))
+                    {
+                        msg = Str(data, "message");
+                    }
+
+                    msg ??= Str(err, "name");
+                }
+
+                var kind = AgentCliClassifier.ClassifyText(msg ?? "");
+                if (kind == CliFailureKind.None)
+                {
+                    kind = CliFailureKind.AgentFailure;
+                }
+
+                return new CliEvent(SessionId: sessionId, IsError: true, ErrorMessage: msg, FailureKind: kind);
+            }
+
+            return sessionId is not null ? new CliEvent(SessionId: sessionId) : null;
+        }
+    }
+
+    public CliFailureKind ClassifyStderr(string line) => AgentCliClassifier.ClassifyText(line);
+
+    private static string? Str(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static long Num(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+}
+
+internal static class AgentCliClassifier
+{
+    public static CliFailureKind ClassifyText(string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return CliFailureKind.None;
+        }
+
+        if (line.Contains("unrecognized_model", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("model not found", StringComparison.OrdinalIgnoreCase))
+        {
+            return CliFailureKind.ModelNotFound;
+        }
+
+        if (line.Contains("not logged in", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("unauthorized", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("invalid api key", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("authentication", StringComparison.OrdinalIgnoreCase))
+        {
+            return CliFailureKind.Auth;
+        }
+
+        if (line.Contains("usage limit", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("out of extra usage", StringComparison.OrdinalIgnoreCase))
+        {
+            return CliFailureKind.UsageLimit;
+        }
+
+        if (line.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("429", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("overloaded", StringComparison.OrdinalIgnoreCase))
+        {
+            return CliFailureKind.RateLimited;
+        }
+
+        if (line.Contains("permission", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("denied", StringComparison.OrdinalIgnoreCase))
+        {
+            return CliFailureKind.PermissionDenied;
+        }
+
+        if (line.Contains("timeout", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("connection reset", StringComparison.OrdinalIgnoreCase))
+        {
+            return CliFailureKind.Transient;
+        }
+
+        return CliFailureKind.None;
+    }
+}
+
+/// <summary>Per-machine registry of agent CLIs; checks availability and version at startup (CB-501).</summary>
+public sealed class AgentCliRegistry
+{
+    private readonly Dictionary<string, IAgentCli> _clis;
+    private readonly IProcessRunner _runner;
+    private readonly Func<string, string?> _find;
+    private readonly TimeSpan _checkTimeout;
+    private readonly ConcurrentDictionary<string, CliStatus> _statuses = new(StringComparer.OrdinalIgnoreCase);
+
+    public AgentCliRegistry(IEnumerable<IAgentCli> clis, IProcessRunner? runner = null, Func<string, string?>? find = null, TimeSpan? checkTimeout = null)
+    {
+        _clis = clis.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
+        _runner = runner ?? new SystemProcessRunner();
+        _find = find ?? CommandResolver.TryFind;
+        _checkTimeout = checkTimeout ?? TimeSpan.FromSeconds(10);
+    }
+
+    public IReadOnlyList<CliStatus> Statuses => _statuses.Values.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
+
+    public IAgentCli? Get(string name) => _clis.GetValueOrDefault(DefaultAdapters.NormalizeApp(name));
+
+    public bool IsAvailable(string name) =>
+        _statuses.TryGetValue(DefaultAdapters.NormalizeApp(name), out var s) && s.Available;
+
+    public async Task<IReadOnlyList<CliStatus>> CheckAllAsync(CancellationToken ct = default)
+    {
+        foreach (var cli in _clis.Values)
+        {
+            _statuses[cli.Name] = await CheckOneAsync(cli, ct).ConfigureAwait(false);
+        }
+
+        return Statuses;
+    }
+
+    private async Task<CliStatus> CheckOneAsync(IAgentCli cli, CancellationToken ct)
+    {
+        var path = _find(cli.Command);
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: null, Version: null, Reason: $"{cli.Command} not found");
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(_checkTimeout);
+        IAgentProcess? proc = null;
+        try
+        {
+            proc = _runner.Start(new ProcessSpec(path, ["--version"], null, new Dictionary<string, string>(StringComparer.Ordinal), null));
+            string? firstLine = null;
+            await foreach (var line in proc.Output.ReadAllAsync(timeoutCts.Token).ConfigureAwait(false))
+            {
+                if (firstLine is null && !string.IsNullOrWhiteSpace(line))
+                {
+                    firstLine = line.Trim();
+                }
+            }
+
+            var code = await proc.Exit.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            if (code != 0)
+            {
+                return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: firstLine, Reason: $"--version exited {code}");
+            }
+
+            if (cli.ClassifyStderr(firstLine ?? "") == CliFailureKind.Auth)
+            {
+                return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: firstLine, Reason: "signed out");
+            }
+
+            return new CliStatus(cli.Name, cli.Provider, Available: true, Path: path, Version: firstLine, Reason: null);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                proc?.Kill();
+            }
+            catch
+            {
+                // Best effort kill on timed-out --version check.
+            }
+
+            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: null, Reason: "--version timed out");
+        }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
+        {
+            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: null, Reason: e.Message);
+        }
+        finally
+        {
+            proc?.Dispose();
+        }
+    }
+}

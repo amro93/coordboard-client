@@ -90,7 +90,7 @@ public sealed record RunReport(
 /// CB-357: what the client reports about itself and each agent homed on it, on every sync (replaced on the board each
 /// time). Paths and command lines only: never a token, a secret, an environment variable or a file's contents.
 /// </summary>
-public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents);
+public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents, IReadOnlyList<Agents.CliStatus>? Clis = null);
 
 /// <summary>CB-357: how one agent runs on this client and where to open it (see <see cref="ClientReport"/>).</summary>
 public sealed record AgentReport(

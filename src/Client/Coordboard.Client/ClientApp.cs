@@ -140,13 +140,16 @@ public static class ClientApp
         s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
+        s.AddSingleton<IAgentCli, ClaudeCodeCli>();
+        s.AddSingleton<IAgentCli, KiloCli>();
+        s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>()));
         s.AddSingleton<AgentHost>();
         s.AddSingleton<AgentWaiter>(); // CB-428
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
         s.AddSingleton<TrunkVerifier>();
         // CB-357: how each agent runs here (the board's Connected client page and the local page).
-        s.AddSingleton(sp => new AgentReportBuilder(sp.GetRequiredService<AgentHost>(), config, sp.GetRequiredService<IWorkspaceProbe>(), sp.GetRequiredService<TimeProvider>()));
+        s.AddSingleton(sp => new AgentReportBuilder(sp.GetRequiredService<AgentHost>(), config, sp.GetRequiredService<IWorkspaceProbe>(), sp.GetRequiredService<TimeProvider>(), clis: sp.GetRequiredService<AgentCliRegistry>()));
         s.AddSingleton<ClientReporter>();
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
