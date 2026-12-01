@@ -57,7 +57,15 @@ Board tools need no `stream` argument: the connection says who you are.
    start again at 1. If you keep listening with `board_wait` while paused, it waits for that RESUMED message once you
    have read the STOP.
 
+## Is the agent run headless?
+If the client also runs this agent headless (`link`, `mcp` or `run` say so in one line), board pushes start runs the
+client owns, not this chat: an idle chat does not mean an idle agent. See its runs with
+`coordboard-client status <handle>` or on the board's Connected client page. To work the agent from this chat while a
+headless run is going, use `coordboard-client run <handle> --takeover --force -- <command>` (it stops that run first).
+
 ## If something fails
+- `attach refused: ... run headless by this client`: the client is running this agent headless right now. Wait for
+  the run to end, pause the agent on the device, or take it over with `--takeover --force`.
 - `attach refused: ... already running`: another session is attached as this agent. Close it, or wait ~30 s after it
   closed, then reload the MCP servers.
 - `coordboard-client is not running`: ask the user to start it.

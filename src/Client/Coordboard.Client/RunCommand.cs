@@ -22,7 +22,7 @@ public static class RunCommand
         var handle = args.FirstOrDefault(a => !a.StartsWith('-'));
         if (handle is null || sep < 0 || sep == args.Length - 1 || Array.IndexOf(args, handle) > sep)
         {
-            Console.Error.WriteLine("usage: coordboard-client run <handle> [--takeover] -- <command> [args]");
+            Console.Error.WriteLine("usage: coordboard-client run <handle> [--takeover [--force]] -- <command> [args]");
             return 2;
         }
 
@@ -39,15 +39,44 @@ public static class RunCommand
 
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, cliSecret);
-        using var attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, Takeover: Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep,
-            Via: AttachVia.Run, Command: ReportRedactor.CommandLine(args[sep + 1], args[(sep + 2)..])));
+        var takeover = Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep;
+        var force = Array.IndexOf(args, "--force") is >= 0 and var f && f < sep;
+        var command = ReportRedactor.CommandLine(args[sep + 1], args[(sep + 2)..]);
+        var attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, takeover, AttachVia.Run, command, force));
         if (!attach.IsSuccessStatusCode)
         {
-            Console.Error.WriteLine($"attach refused: {await attach.Content.ReadAsStringAsync()}");
-            return 4;
+            var refusal = await attach.Content.ReadAsStringAsync();
+            attach.Dispose();
+            // CB-528: a takeover of a headless run asks before it stops that run (non-interactive: --force).
+            if (takeover && !force && refusal.Contains("run headless by this client", StringComparison.Ordinal) && !Console.IsInputRedirected)
+            {
+                Console.Error.WriteLine($"attach refused: {refusal}");
+                Console.Error.Write("Stop that headless run and take the agent over here? [y/N] ");
+                if (Console.ReadLine()?.Trim().ToLowerInvariant() is "y" or "yes")
+                {
+                    attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, true, AttachVia.Run, command, Force: true));
+                }
+                else
+                {
+                    return 4;
+                }
+            }
+
+            if (!attach.IsSuccessStatusCode)
+            {
+                Console.Error.WriteLine($"attach refused: {await attach.Content.ReadAsStringAsync()}");
+                attach.Dispose();
+                return 4;
+            }
         }
 
-        var info = await attach.Content.ReadFromJsonAsync<JsonElement>();
+        using var attached = attach;
+        var info = await attached.Content.ReadFromJsonAsync<JsonElement>();
+        if (info.TryGetProperty("notice", out var notice) && notice.ValueKind == JsonValueKind.String)
+        {
+            Console.Error.WriteLine(notice.GetString());
+        }
+
         var runId = info.GetProperty("runId").GetGuid();
         var psi = new ProcessStartInfo(CommandResolver.Resolve(args[sep + 1])) { UseShellExecute = false };
         foreach (var a in args[(sep + 2)..])

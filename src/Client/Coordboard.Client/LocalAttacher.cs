@@ -158,6 +158,11 @@ public sealed class LocalAttacher : IAsyncDisposable
                 _current = (info.GetProperty("runId").GetGuid(), info.GetProperty("mcpUrl").GetString()!, info.GetProperty("token").GetString()!);
                 _lastReason = null;
                 await _log.WriteLineAsync($"{_handle} attached{(takeover ? " (took over any earlier session)" : "")}; board tools through {_current.Value.Url}").ConfigureAwait(false);
+                // CB-528: say when the client also runs this agent headless (its work there is not in this chat).
+                if (info.TryGetProperty("notice", out var notice) && notice.ValueKind == JsonValueKind.String)
+                {
+                    await _log.WriteLineAsync(notice.GetString()).ConfigureAwait(false);
+                }
                 return (true, false);
             }
 

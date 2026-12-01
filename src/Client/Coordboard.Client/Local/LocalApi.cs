@@ -15,7 +15,20 @@ public sealed record SettingsDto(string? Server, string? Tenant, string? Project
 /// <c>run</c> attach: the agent and the wrapper's pid (a run whose wrapper dies is released). CB-357: <c>Via</c> says
 /// which launcher (<c>run</c> or <c>mcp</c>) and <c>Command</c> its command line, shown on the board's client page.
 /// </summary>
-public sealed record AttachRequest(string Handle, int? Pid = null, bool Takeover = false, string? Via = null, string? Command = null);
+/// <summary>
+/// CB-528: what a session attaching as an agent the client runs headless is told: board pushes start headless runs, which
+/// this chat doesn't see, and how to see them. Null for an attached-only agent.
+/// </summary>
+public static partial class LocalApiNotices
+{
+    public static string? ForAgent(bool attachedOnly, string? project, string handle) => attachedOnly
+        ? null
+        : $"{handle} is an agent this client runs headless{(project is null ? "" : $" in project {project}")}: while this session is attached the client starts no run for it, " +
+          "but once it ends, board pushes start headless runs again, which this chat doesn't see. " +
+          $"See them with `coordboard-client status {handle}` or on the Connected client page.";
+}
+
+public sealed record AttachRequest(string Handle, int? Pid = null, bool Takeover = false, string? Via = null, string? Command = null, bool Force = false);
 
 public sealed record DetachRequest(int ExitCode);
 
@@ -29,6 +42,9 @@ public static class LocalApi
         string.IsNullOrWhiteSpace(series) ? null : [.. series.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private static string? AttachNotice(AgentHost host, ConfigStore config, string handle) =>
+        LocalApiNotices.ForAgent(host.IsAttachedOnly(handle), config.Current.Project, handle);
 
     public static void Map(WebApplication app)
     {
@@ -361,8 +377,8 @@ public static class LocalApi
                     }
                 }
 
-                var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid, req.Takeover, req.Via, req.Command);
-                return Results.Json(new { token, sessionId, runId, mcpUrl = host.McpUrl }, Json);
+                var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid, req.Takeover, req.Via, req.Command, stopHeadless: req.Force);
+                return Results.Json(new { token, sessionId, runId, mcpUrl = host.McpUrl, notice = AttachNotice(host, config, req.Handle) }, Json);
             }
             catch (KeyNotFoundException e)
             {

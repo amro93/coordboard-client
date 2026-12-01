@@ -62,6 +62,13 @@ public static class LinkCommand
             }
 
             Console.WriteLine("Reload the app's MCP servers (Claude Code: /mcp or a new session; Kilo Code and Antigravity: a new chat or restart), then call board_inbox.");
+            // CB-528: an agent the client also runs headless does its board work in runs this chat doesn't see.
+            var attachedOnly = config.Current.Agents.TryGetValue(handle, out var local) && local.IsAttachedOnly;
+            if (Coordboard.Client.Local.LocalApiNotices.ForAgent(attachedOnly, config.Current.Project, handle) is { } notice)
+            {
+                Console.WriteLine(notice);
+            }
+
             return 0;
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)

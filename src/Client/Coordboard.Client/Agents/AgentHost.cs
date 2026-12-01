@@ -1090,7 +1090,12 @@ public sealed class AgentHost : IDisposable
     /// </param>
     /// <param name="via">CB-357: <c>run</c> (the wrapper) or <c>mcp</c> (the stdio MCP server an app started).</param>
     /// <param name="command">CB-357: the launcher's command line (paths and arguments; secrets are masked here).</param>
-    public async Task<(string Token, Guid SessionId, Guid RunId)> AttachAsync(string handle, int? ownerPid = null, bool takeover = false, string? via = null, string? command = null)
+    /// <param name="stopHeadless">
+    /// CB-528: with <paramref name="takeover"/>, a headless run the client started itself is stopped first (recorded as
+    /// "stopped by takeover"); without it such a run refuses the attach and names the run going.
+    /// </param>
+    public async Task<(string Token, Guid SessionId, Guid RunId)> AttachAsync(string handle, int? ownerPid = null, bool takeover = false, string? via = null, string? command = null,
+        bool stopHeadless = false)
     {
         if (!_agents.TryGetValue(handle, out var a))
         {
@@ -1105,6 +1110,45 @@ public sealed class AgentHost : IDisposable
         {
             Guid? previous = null;
             int? previousPid = null;
+            Guid? headless = null;
+            lock (a.Gate)
+            {
+                if (!a.Running)
+                {
+                    break;
+                }
+
+                if (a.RunId is { } own && !_attached.ContainsKey(own))
+                {
+                    var going = a.Runs.LastOrDefault(r => r.RunId == own);
+                    if (!(takeover && stopHeadless))
+                    {
+                        throw new InvalidOperationException(
+                            $"Agent '{handle}' is being run headless by this client: {(going?.Card is { } c ? $"card {c}, " : "")}since {going?.StartedAt:u}. " +
+                            "To stop that run and take the agent over here, add --takeover --force (or pause the agent on this device first). " +
+                            $"Its runs: coordboard-client status {handle}");
+                    }
+
+                    headless = own;
+                }
+                else if (a.RunId is not { } id0 || !_attached.ContainsKey(id0))
+                {
+                    throw new InvalidOperationException($"Agent '{handle}' is already running: the client started it itself. Pause it on this device first.");
+                }
+            }
+
+            if (headless is { } stop)
+            {
+                // CB-528: stop the client's own run (recorded as stopped by takeover), then attach once it has ended.
+                StopRun(a, stop, RunResults.Killed, TakeoverReason);
+                for (var i = 0; i < 300 && IsRunGoing(a, stop); i++)
+                {
+                    await Task.Delay(100).ConfigureAwait(false);
+                }
+
+                continue;
+            }
+
             lock (a.Gate)
             {
                 if (!a.Running)
@@ -1452,6 +1496,31 @@ public sealed class AgentHost : IDisposable
         }
     }
 
+    /// <summary>CB-528: why a run a session took over ended (shown by status and on the Connected client page).</summary>
+    public const string TakeoverReason = "stopped by takeover: a session took the agent over";
+
+    private static bool IsRunGoing(AgentState a, Guid runId)
+    {
+        lock (a.Gate)
+        {
+            return a.Running && a.RunId == runId;
+        }
+    }
+
+    /// <summary>CB-528: the headless run going now for an agent the client runs itself (null when none, or when a session is attached).</summary>
+    public RunRecord? HeadlessRunNow(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return null;
+        }
+
+        lock (a.Gate)
+        {
+            return a.Running && a.RunId is { } id && !_attached.ContainsKey(id) ? a.Runs.LastOrDefault(r => r.RunId == id) : null;
+        }
+    }
+
     /// <summary>The exit code recorded for a hand-started run whose wrapper died without ending it.</summary>
     public const int LostExitCode = -1;
 
@@ -1476,6 +1545,14 @@ public sealed class AgentHost : IDisposable
             : exitCode == 0 ? RunResults.Ok
             : exitCode == TakenOverExitCode ? RunResults.Killed
             : RunResults.Error;
+        // CB-528: a run that ends without a note says why (status and the Connected client page show it).
+        run.Error ??= exitCode switch
+        {
+            TakenOverExitCode => "stopped by takeover: a newer session took the agent over",
+            LostExitCode => "lost: its wrapper ended without ending the run (killed or crashed)",
+            0 => null,
+            _ => $"exit code {exitCode}",
+        };
         entry.LoopReg.Dispose();
         var pending = false;
         if (_agents.TryGetValue(run.Handle, out var a))

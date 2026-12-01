@@ -7,7 +7,7 @@ using Coordboard.Client.Security;
 var (command, rest) = args.Length > 0 && !args[0].StartsWith('-') ? (args[0], args[1..]) : ("serve", args);
 var explicitConfig = Option(rest, "--config");
 var configPath = explicitConfig ?? ConfigStore.DefaultPath();
-if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wait" && !File.Exists(configPath))
+if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wait" or "status" && !File.Exists(configPath))
 {
     Console.Error.WriteLine($"client.json not found at {Path.GetFullPath(configPath)}");
     return 2;
@@ -25,6 +25,9 @@ switch (command)
     case "doctor":
         // CB-368: check this device's agents, launchers, bridges and connection (the running client does the work).
         return await Coordboard.Client.Doctor.DoctorCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
+    case "status":
+        // CB-528: how each agent runs here, the run going now and its last runs.
+        return await StatusCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "skills":
         return Coordboard.Client.Setup.LinkCommand.InstallSkills(rest);
     case "remove":
@@ -49,7 +52,7 @@ switch (command)
                                                    deleted on this machine, the other projects keep running
             coordboard-client enroll ...           the same as connect
             An agent of another project is named PROJECT/handle in run, mcp and link; doctor takes --project KEY.
-            coordboard-client run <handle> -- <command> [args]
+            coordboard-client run <handle> [--takeover [--force]] -- <command> [args]
                                                    start an agent by hand with COORDBOARD_AGENT_TOKEN / COORDBOARD_MCP_URL set
             coordboard-client link <handle> --app claude|kilo|antigravity [--folder DIR]
                                                    connect an app you run to the board as that agent (board-connect):
@@ -64,6 +67,7 @@ switch (command)
             coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection
             coordboard-client doctor --fix         also fix what the client owns (its runs, loop counters, re-sync),
                                                    each verified; everything else is only reported
+            coordboard-client status [<handle>]    how each agent runs here (headless or attached), its run now and its last runs
             coordboard-client skills install       install the board-connect skill for Claude Code, Kilo Code, Antigravity
             Options: --config <path to client.json> (default: per-user app data folder)
             """);
