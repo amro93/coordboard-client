@@ -51,7 +51,8 @@ public sealed record ClaimResponse(
     string? UnreadFingerprint,
     CurrentCard? CurrentCard,
     bool Paused,
-    bool CardClaimed = false);
+    bool CardClaimed = false,
+    bool WorkWaiting = false); // CB-543: a work notice for this agent is in the batch (older boards never send it)
 
 public sealed record SessionStart(Guid SessionId, string? CardKey, string? HandoverNote);
 
