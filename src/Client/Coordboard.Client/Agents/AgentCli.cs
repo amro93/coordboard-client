@@ -320,8 +320,18 @@ public sealed class KiloCli : IAgentCli
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
 }
 
-internal static class AgentCliClassifier
+internal static partial class AgentCliClassifier
 {
+    /// <summary>
+    /// CB-488: the usage-cap texts of the CLIs (docs/reference/agent-cli-limits.md): Claude Code 2.1.331 says "You've hit
+    /// your limit · resets …", "Usage limit reached", "Claude AI usage limit reached|&lt;epoch&gt;" or "You've reached your
+    /// &lt;model&gt; limit"; Kilo and gateways say usage limit, quota or credits. A context limit is not a usage cap.
+    /// </summary>
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"hit your limit|reached your [\w .-]*limit|\b(usage|weekly|daily|monthly|5-hour|session|spend|credit) limit\b|out of (extra usage|credits)|insufficient (credits|balance)|quota exceeded",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex UsageCap();
+
     public static CliFailureKind ClassifyText(string? line)
     {
         if (string.IsNullOrWhiteSpace(line))
@@ -343,8 +353,7 @@ internal static class AgentCliClassifier
             return CliFailureKind.Auth;
         }
 
-        if (line.Contains("usage limit", StringComparison.OrdinalIgnoreCase)
-            || line.Contains("out of extra usage", StringComparison.OrdinalIgnoreCase))
+        if (UsageCap().IsMatch(line))
         {
             return CliFailureKind.UsageLimit;
         }
