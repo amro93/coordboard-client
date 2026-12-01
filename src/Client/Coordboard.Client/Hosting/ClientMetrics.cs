@@ -13,6 +13,9 @@ public static class MetricSeries
     /// <summary>A tool call that failed (an error answer or no answer).</summary>
     public const string ToolErrors = "tool_errors";
 
+    /// <summary>Tools that wait on purpose (a long-poll): counted only in their own tool series, never as latency (review r1).</summary>
+    public static bool IsLongPoll(string tool) => string.Equals(tool, "board_wait", StringComparison.Ordinal);
+
     /// <summary>One tool's calls ("tool:board_inbox"), for the whole client; value = latency in ms.</summary>
     public static string Tool(string name) => "tool:" + name;
 
@@ -98,12 +101,12 @@ public sealed class ClientMetrics : IDisposable
     public void Record(string series, string? agent = null, double value = 1)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(series);
+        // Under the gate, so a call racing Dispose never reaches a disposed subject (review r1).
         lock (_gate)
         {
             if (_disposed) return;
+            _events.OnNext(new MetricEvent(series, string.IsNullOrWhiteSpace(agent) ? MetricSeries.Client : agent, value, MinuteOf(_clock.GetUtcNow())));
         }
-
-        _events.OnNext(new MetricEvent(series, string.IsNullOrWhiteSpace(agent) ? MetricSeries.Client : agent, value, MinuteOf(_clock.GetUtcNow())));
     }
 
     /// <summary>The stored minutes of this project between two times, optionally of some series only.</summary>
@@ -127,7 +130,7 @@ public sealed class ClientMetrics : IDisposable
         }
         catch (Exception e) when (e is Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ObjectDisposedException)
         {
-            merged = points; // the live stream still shows them; the database catches up with the next second's
+            merged = points; // the live stream still shows them; this second's points are not stored (review r1: said plainly)
         }
 
         foreach (var p in merged)

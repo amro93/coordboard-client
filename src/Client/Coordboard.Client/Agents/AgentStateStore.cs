@@ -256,6 +256,7 @@ public sealed class AgentStateStore : IDisposable
         }
 
         var merged = new List<MetricPoint>(points.Count);
+        var newKeys = new Dictionary<(string Project, string Series, string Agent), long>();
         WithDb(db =>
         {
             using var tx = db.BeginTransaction();
@@ -275,7 +276,7 @@ public sealed class AgentStateStore : IDisposable
             var max = cmd.Parameters.Add("$max", SqliteType.Real);
             foreach (var p in points)
             {
-                k.Value = MetricKey(db, tx, project, p.Series, p.Agent);
+                k.Value = MetricKey(db, tx, project, p.Series, p.Agent, newKeys);
                 m.Value = p.Minute;
                 c.Value = p.Count;
                 sum.Value = p.Sum;
@@ -292,6 +293,8 @@ public sealed class AgentStateStore : IDisposable
             }
 
             tx.Commit();
+            // Cached only once committed: a rolled-back key id would point at no metric_keys row (review r1).
+            foreach (var (key, id) in newKeys) _metricKeys[key] = id;
         });
         return merged;
     }
@@ -322,9 +325,10 @@ public sealed class AgentStateStore : IDisposable
     }
 
     // Under the gate (WithDb): the id of a (project, series, agent), created on first use.
-    private long MetricKey(SqliteConnection db, SqliteTransaction tx, string project, string series, string agent)
+    private long MetricKey(SqliteConnection db, SqliteTransaction tx, string project, string series, string agent,
+        Dictionary<(string Project, string Series, string Agent), long> newKeys)
     {
-        if (_metricKeys.TryGetValue((project, series, agent), out var id)) return id;
+        if (_metricKeys.TryGetValue((project, series, agent), out var id) || newKeys.TryGetValue((project, series, agent), out id)) return id;
         using var cmd = db.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
@@ -335,7 +339,7 @@ public sealed class AgentStateStore : IDisposable
         cmd.Parameters.AddWithValue("$s", series);
         cmd.Parameters.AddWithValue("$a", agent);
         id = (long)cmd.ExecuteScalar()!;
-        _metricKeys[(project, series, agent)] = id;
+        newKeys[(project, series, agent)] = id;
         return id;
     }
 

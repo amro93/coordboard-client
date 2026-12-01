@@ -361,12 +361,22 @@ public sealed class McpProxy(
     private void RecordToolCalls(AgentBinding binding, byte[] body, long started, bool failed)
     {
         if (metrics is null) return;
-        var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-        foreach (var tool in ToolNames(body))
+        RecordToolCalls(metrics, binding.Handle, ToolNames(body), System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds, failed);
+    }
+
+    /// <summary>
+    /// CB-414: a tool call's metrics. A long-poll (board_wait, up to 50 s by design) is waiting, not a call's latency: it goes
+    /// only to its own <c>tool:board_wait</c> series, never into the agent's tool_calls or tool_errors (review r1; the board's
+    /// SLO excludes it the same way).
+    /// </summary>
+    internal static void RecordToolCalls(Hosting.ClientMetrics metrics, string agent, IEnumerable<string> tools, double ms, bool failed)
+    {
+        foreach (var tool in tools)
         {
-            metrics.Record(Hosting.MetricSeries.ToolCalls, binding.Handle, ms);
             metrics.Record(Hosting.MetricSeries.Tool(tool), Hosting.MetricSeries.Client, ms);
-            if (failed) metrics.Record(Hosting.MetricSeries.ToolErrors, binding.Handle);
+            if (Hosting.MetricSeries.IsLongPoll(tool)) continue;
+            metrics.Record(Hosting.MetricSeries.ToolCalls, agent, ms);
+            if (failed) metrics.Record(Hosting.MetricSeries.ToolErrors, agent);
         }
     }
 
