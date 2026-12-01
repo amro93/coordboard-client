@@ -394,8 +394,8 @@ public sealed class AgentHost : IDisposable
             claimSession = preFresh ? Guid.CreateVersion7() : a.SessionId!.Value;
         }
 
-        // CB-63: the board claims the next card for a free agent in the same call (unless autoClaim is off for it).
-        var autoClaim = !cfg.Agents.TryGetValue(a.Handle, out var agentConfig) || agentConfig.AutoClaim;
+        // CB-63: the board claims the next card for a free agent in the same call (only when autoClaim is on for it; off by default, CB-543).
+        var autoClaim = cfg.Agents.TryGetValue(a.Handle, out var agentConfig) && agentConfig.AutoClaim;
         var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim), ct);
         var now = _clock.GetUtcNow();
         _log.Write(LogKinds.Claim, a.Handle, claim.CardClaimed
