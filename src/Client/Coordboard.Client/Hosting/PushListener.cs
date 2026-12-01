@@ -29,6 +29,9 @@ public sealed class PushListener(
     /// <summary>Raised when the server says the device is revoked (the worker then stops everything).</summary>
     public event Action? DeviceRevoked;
 
+    /// <summary>CB-371: the stream dropped (closed, failed, or refused with 401/403): the doctor runs soon.</summary>
+    public event Action<string>? Dropped;
+
     private void CatchUp(CancellationToken ct)
     {
         foreach (var a in host.Agents)
@@ -70,6 +73,7 @@ public sealed class PushListener(
                 }
 
                 log.Write(LogKinds.Push, null, "push stream closed by the server");
+                Dropped?.Invoke("push stream closed by the server");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -83,6 +87,7 @@ public sealed class PushListener(
                 }
 
                 log.Write(LogKinds.Error, null, $"push: {e.Message}");
+                Dropped?.Invoke(e is ServerApiException { IsUnauthorized: true } ? "push refused: 401" : "push dropped");
             }
 
             var delay = ReconnectDelay(attempt++);

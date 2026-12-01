@@ -228,5 +228,6 @@ export type DoctorFinding = {
   fixKind: "auto" | "confirm" | "manual";
   card: string | null;
 };
-export type DoctorReport = { at: string; processes: number; findings: DoctorFinding[]; healthy: boolean };
+/** CB-371: `confirm` = findings whose fix waits for a person's OK (the console prompt). */
+export type DoctorReport = { at: string; processes: number; findings: DoctorFinding[]; healthy: boolean; confirm?: DoctorFinding[] };
 export const getDoctor = () => apiFetch<DoctorReport>(`${BASE}/doctor`);

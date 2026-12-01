@@ -319,15 +319,35 @@ public static class LocalApi
         });
 
         // CB-368: the doctor (read-only checks of this device's agents, launchers, bridges and connection).
-        api.MapGet("/doctor", async (Coordboard.Client.Doctor.DoctorService doctor, CancellationToken ct) =>
-            Results.Json(await doctor.RunAsync(ct), Json));
+        // CB-371: plus the findings whose fix waits for a person's yes (the console prompt).
+        api.MapGet("/doctor", async (Coordboard.Client.Doctor.DoctorService doctor, Coordboard.Client.Doctor.DoctorReporter reporter, CancellationToken ct) =>
+        {
+            var report = await doctor.RunAsync(ct);
+            return Results.Json(new { report.At, report.Processes, report.Findings, report.Healthy, confirm = reporter.PendingConfirms }, Json);
+        });
 
         // CB-369: doctor --fix: auto fixes on the client's own state only, each verified; the rest is reported.
-        api.MapPost("/doctor/fix", async (Coordboard.Client.Doctor.DoctorFixer fixer, CancellationToken ct) =>
-            Results.Json(await fixer.FixAsync(ct), Json));
+        // CB-371: each fix's outcome goes to the board (agent.health fixed / fix-failed).
+        api.MapPost("/doctor/fix", async (Coordboard.Client.Doctor.DoctorFixer fixer, Coordboard.Client.Doctor.DoctorReporter reporter, CancellationToken ct) =>
+        {
+            var fixes = await fixer.FixAsync(ct);
+            await reporter.ReportFixesAsync(fixes, ct);
+            return Results.Json(fixes, Json);
+        });
 
         // coordboard-client run <handle> -- <command>
-        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, CancellationToken ct) =>
+        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, CancellationToken ct) =>
+        {
+            var result = await AttachAsync(req, host, worker, server, deviceTokens, config, ct);
+            if (result is IStatusCodeHttpResult { StatusCode: 409 })
+            {
+                watchdog.Trigger($"attach refused: {req.Handle}"); // CB-371
+            }
+
+            return result;
+        });
+
+        static async Task<IResult> AttachAsync(AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, CancellationToken ct)
         {
             try
             {
@@ -371,7 +391,7 @@ public static class LocalApi
             {
                 return Results.Problem(detail: e.Message, statusCode: 409);
             }
-        });
+        }
 
         // SOP 30 step 3: the installed agent apps, then app + folder -> registered agent, MCP setting, connection test.
         api.MapGet("/setup", (AgentSetupService setup, ConfigStore config, DeviceService device) => Results.Json(new
@@ -395,8 +415,15 @@ public static class LocalApi
         api.MapPost("/setup/test", async (TestRequest req, AgentSetupService setup, CancellationToken ct) =>
             await Try(async () => Results.Json(await setup.TestAsync(req.Handle, ct), Json)));
 
-        api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host) =>
-            await host.DetachAsync(runId, req.ExitCode) ? Results.NoContent() : Results.NotFound());
+        api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host, Coordboard.Client.Doctor.DoctorWatchdog watchdog) =>
+        {
+            if (req.ExitCode is { } code && code != 0)
+            {
+                watchdog.Trigger($"mcp exit {code}"); // CB-371: an attached app or its mcp ended with an error
+            }
+
+            return await host.DetachAsync(runId, req.ExitCode) ? Results.NoContent() : Results.NotFound();
+        });
     }
 
     private static void SetAdminCookie(HttpContext ctx, LocalAdmin admin) =>

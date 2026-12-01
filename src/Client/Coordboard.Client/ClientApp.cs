@@ -170,6 +170,8 @@ public static class ClientApp
         }));
         s.AddSingleton(sp => new Doctor.DoctorFixer(ct => sp.GetRequiredService<Doctor.DoctorService>().RunAsync(ct),
             sp.GetServices<Doctor.IDoctorFix>(), sp.GetRequiredService<TimeProvider>()));
+        s.AddSingleton<Doctor.DoctorReporter>(); // CB-371
+        s.AddSingleton<Doctor.DoctorWatchdog>();
     }
 
     private static void Configure(WebApplication app)

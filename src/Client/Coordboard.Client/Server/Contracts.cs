@@ -91,6 +91,13 @@ public sealed record RunReport(
 /// CB-357: what the client reports about itself and each agent homed on it, on every sync (replaced on the board each
 /// time). Paths and command lines only: never a token, a secret, an environment variable or a file's contents.
 /// </summary>
+/// <summary>CB-371: one doctor event (kind finding, fixed, fix-failed or resolved) for the board's agent.health.</summary>
+public sealed record HealthEvent(
+    string Kind, string FindingId, string? Check, string? Agent, string? Severity, string? Title, string? Evidence,
+    string? Fix, string? FixKind, string? Detail = null);
+
+public sealed record HealthReport(IReadOnlyList<HealthEvent> Events);
+
 public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents, IReadOnlyList<Agents.CliStatus>? Clis = null);
 
 /// <summary>CB-357: how one agent runs on this client and where to open it (see <see cref="ClientReport"/>).</summary>

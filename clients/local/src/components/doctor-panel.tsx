@@ -32,7 +32,10 @@ function Finding({ f }: { f: DoctorFinding }) {
   );
 }
 
-/** CB-368: the doctor's findings for this device, most severe first. Read-only; fixes arrive with CB-369. */
+/**
+ * CB-368: the doctor's findings for this device, most severe first. CB-371: fixes that wait for a person's OK are shown
+ * first as a prompt. Read-only: auto fixes run with `doctor --fix` (CB-369).
+ */
 export function DoctorPanel() {
   const { t } = useTranslation();
   // The check starts a process scan (about a second), so it runs once a minute, not with the 3 s state poll.
@@ -47,7 +50,20 @@ export function DoctorPanel() {
         </Button>
       }
     >
-      <p className="mb-2 text-xs text-muted-foreground">{t("doctor.subtitle")}</p>
+      <p className="mb-2 text-xs text-muted-foreground">
+        {t("doctor.subtitle")} {t("doctor.reported")}
+      </p>
+      {data?.confirm && data.confirm.length > 0 && (
+        <div role="alert" className="mb-3 rounded-md border border-status-waiting p-2">
+          <p className="text-sm font-medium">{t("doctor.confirmTitle", { count: data.confirm.length })}</p>
+          <p className="mb-1 text-xs text-muted-foreground">{t("doctor.confirmBody")}</p>
+          <ul>
+            {data.confirm.map((f) => (
+              <Finding key={f.id} f={f} />
+            ))}
+          </ul>
+        </div>
+      )}
       {data && (
         <p className="mb-2 text-xs text-muted-foreground">
           {t("doctor.summary", { count: data.findings.length, processes: data.processes, time: time(data.at) })}

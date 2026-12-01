@@ -62,6 +62,9 @@ public interface IServerApi
     /// <summary>CB-357: POST /devices/{deviceId}/report: how this client and each homed agent run (replaced on each report).</summary>
     Task ReportClientAsync(string deviceToken, string project, Guid deviceId, ClientReport report, CancellationToken ct);
 
+    /// <summary>CB-371: POST /devices/{deviceId}/health: the doctor's findings and fixes (agent.health).</summary>
+    Task ReportHealthAsync(string deviceToken, string project, Guid deviceId, HealthReport report, CancellationToken ct);
+
     /// <summary>The agent's role brief, read through MCP (<c>tools/call role_brief</c>) with the agent token. Null when unavailable.</summary>
     Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct);
 }

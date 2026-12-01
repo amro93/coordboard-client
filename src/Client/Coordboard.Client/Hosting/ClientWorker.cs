@@ -23,7 +23,8 @@ public sealed class ClientWorker(
     ClientReporter reports,
     Doctor.ISystemProbe? systemProbe = null,
     AgentCliRegistry? clis = null,
-    KiloSessionPusher? kiloPusher = null) : BackgroundService
+    KiloSessionPusher? kiloPusher = null,
+    Doctor.DoctorWatchdog? watchdog = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -77,6 +78,9 @@ public sealed class ClientWorker(
             await clis.CheckAllAsync(stoppingToken);
         }
 
+        // CB-371: the doctor every minute and on triggers; its findings and fixes go to the board (agent.health).
+        var doctorTask = watchdog is null ? Task.CompletedTask : Task.Run(() => watchdog.RunAsync(stoppingToken), stoppingToken);
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -103,6 +107,14 @@ public sealed class ClientWorker(
         }
 
         await StopPushAsync();
+        try
+        {
+            await doctorTask;
+        }
+        catch (OperationCanceledException)
+        {
+            // stopping
+        }
     }
 
     private async Task TickAsync(CancellationToken ct)
