@@ -131,6 +131,7 @@ public static class ClientApp
     internal static void AddProjectServices(IServiceCollection s, ConfigStore config)
     {
         s.AddSingleton<ActivityLog>();
+        s.AddSingleton<ClientMetrics>(); // CB-414: this project's metrics (per-minute rows in the shared state database)
         s.AddSingleton<DeviceKeys>();
         s.AddSingleton<SignInService>();
         s.AddSingleton<DeviceTokenSource>();

@@ -28,7 +28,8 @@ public sealed class McpProxy(
     Agents.AgentHost? host = null,
     Security.ICredentialStore? credentials = null,
     McpSessionStore? sessions = null,
-    TimeProvider? clock = null)
+    TimeProvider? clock = null,
+    Hosting.ClientMetrics? metrics = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
     public const string IdempotencyHeader = "Idempotency-Key";
@@ -323,7 +324,80 @@ public sealed class McpProxy(
         }
     }
 
+    // CB-414: every board tool call through the proxy is a metric (latency, errors), per agent and per tool.
     private async Task<CachedMcpResponse?> ExecuteSessionForwardAsync(
+        HttpContext ctx, AgentBinding binding, McpSession session, byte[] body, string? idempotencyKey, CancellationToken ct)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var failed = true;
+        try
+        {
+            var r = await ExecuteSessionForwardCoreAsync(ctx, binding, session, body, idempotencyKey, ct);
+            failed = false;
+            return r;
+        }
+        finally
+        {
+            RecordToolCalls(binding, body, started, failed || ctx.Response.StatusCode >= 400);
+        }
+    }
+
+    private async Task<string?> ForwardToBoardAsync(HttpContext ctx, AgentBinding binding, string project, byte[] body, CancellationToken ct)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var failed = true;
+        try
+        {
+            var r = await ForwardToBoardCoreAsync(ctx, binding, project, body, ct);
+            failed = false;
+            return r;
+        }
+        finally
+        {
+            RecordToolCalls(binding, body, started, failed || ctx.Response.StatusCode >= 400);
+        }
+    }
+
+    private void RecordToolCalls(AgentBinding binding, byte[] body, long started, bool failed)
+    {
+        if (metrics is null) return;
+        var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        foreach (var tool in ToolNames(body))
+        {
+            metrics.Record(Hosting.MetricSeries.ToolCalls, binding.Handle, ms);
+            metrics.Record(Hosting.MetricSeries.Tool(tool), Hosting.MetricSeries.Client, ms);
+            if (failed) metrics.Record(Hosting.MetricSeries.ToolErrors, binding.Handle);
+        }
+    }
+
+    /// <summary>The tool names of the tools/call requests in a JSON-RPC body (one call or a batch); empty for anything else.</summary>
+    internal static List<string> ToolNames(byte[] body)
+    {
+        var names = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var calls = doc.RootElement.ValueKind == JsonValueKind.Array ? doc.RootElement.EnumerateArray().ToList() : [doc.RootElement];
+            foreach (var call in calls)
+            {
+                if (call.ValueKind == JsonValueKind.Object
+                    && call.TryGetProperty("method", out var m) && m.ValueKind == JsonValueKind.String && m.GetString() == "tools/call"
+                    && call.TryGetProperty("params", out var p) && p.ValueKind == JsonValueKind.Object
+                    && p.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
+                {
+                    names.Add(n.GetString()!);
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // not JSON: no tool call to count
+        }
+
+        return names;
+    }
+
+    private async Task<CachedMcpResponse?> ExecuteSessionForwardCoreAsync(
         HttpContext ctx,
         AgentBinding binding,
         McpSession session,
@@ -614,7 +688,7 @@ public sealed class McpProxy(
         return false;
     }
 
-    private async Task<string?> ForwardToBoardAsync(HttpContext ctx, AgentBinding binding, string project, byte[] body, CancellationToken ct)
+    private async Task<string?> ForwardToBoardCoreAsync(HttpContext ctx, AgentBinding binding, string project, byte[] body, CancellationToken ct)
     {
         // Observe only; the bytes we forward are `body`, untouched.
         var loopCall = Observe(binding, body);

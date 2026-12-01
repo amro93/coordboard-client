@@ -22,6 +22,8 @@
 		<!-- The local state database (agents' sessions, runs, queue): one SQLite file next to client.json. -->
 		<PackageReference Include="Microsoft.Data.Sqlite" />
 		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" />
+		<!-- CB-414, D11: event streams (metrics pipeline) with R3. -->
+		<PackageReference Include="R3" />
 	</ItemGroup>
 	<ItemGroup>
 		<InternalsVisibleTo Include="Coord.Client.Tests" />

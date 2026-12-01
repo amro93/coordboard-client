@@ -14,7 +14,8 @@ public sealed class DoctorService(
     DeviceService device,
     PushListener push,
     ISystemProbe probe,
-    TimeProvider clock)
+    TimeProvider clock,
+    Hosting.ClientMetrics? metrics = null)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -47,6 +48,7 @@ public sealed class DoctorService(
                 .ThenBy(f => f.Id, StringComparer.Ordinal)
                 .ToList();
             Last = new DoctorReport(context.Now, snapshot.Processes.Count, findings);
+            metrics?.Record(Hosting.MetricSeries.DoctorFindings, null, findings.Count); // CB-414
             return Last;
         }
         finally

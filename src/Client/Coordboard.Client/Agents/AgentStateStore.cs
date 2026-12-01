@@ -4,6 +4,15 @@ using Microsoft.Data.Sqlite;
 
 namespace Coordboard.Client.Agents;
 
+/// <summary>
+/// CB-414: one metric of one agent ("*" = the whole client) in one minute (unix minutes): how many events, their sum,
+/// smallest and largest value (a latency in ms, a duration in s, a token count, a gauge reading).
+/// </summary>
+public sealed record MetricPoint(string Series, string Agent, long Minute, long Count, double Sum, double Min, double Max)
+{
+    public double Average => Count == 0 ? 0 : Sum / Count;
+}
+
 /// <summary>What the client keeps of one agent across restarts (SOP 25 "Restarts and updates").</summary>
 public sealed class SavedAgent
 {
@@ -229,6 +238,107 @@ public sealed class AgentStateStore : IDisposable
         });
     }
 
+    // CB-414: a metric's (project, series, agent) is stored once (metric_keys), so a minute row is a few numbers.
+    private readonly Dictionary<(string Project, string Series, string Agent), long> _metricKeys = [];
+    private readonly Dictionary<string, long> _purgedBefore = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// CB-414: adds one second's aggregates to their minute rows (count and sum add up, min and max widen) and answers the
+    /// minute rows as they are now, for the live stream. Minutes before <paramref name="keepFrom"/> are deleted, at most once
+    /// a minute (the 24 h ring buffer). Without a file (tests, the migrator) nothing is kept and the given points are answered.
+    /// </summary>
+    public IReadOnlyList<MetricPoint> AddMetrics(string project, IReadOnlyList<MetricPoint> points, long keepFrom)
+    {
+        ArgumentNullException.ThrowIfNull(points);
+        if (_path is null)
+        {
+            return points;
+        }
+
+        var merged = new List<MetricPoint>(points.Count);
+        WithDb(db =>
+        {
+            using var tx = db.BeginTransaction();
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO metrics(key, minute, count, sum, min, max) VALUES($k, $m, $c, $sum, $min, $max)
+                ON CONFLICT(key, minute) DO UPDATE SET count = count + excluded.count, sum = sum + excluded.sum,
+                    min = MIN(min, excluded.min), max = MAX(max, excluded.max)
+                RETURNING count, sum, min, max
+                """;
+            var k = cmd.Parameters.Add("$k", SqliteType.Integer);
+            var m = cmd.Parameters.Add("$m", SqliteType.Integer);
+            var c = cmd.Parameters.Add("$c", SqliteType.Integer);
+            var sum = cmd.Parameters.Add("$sum", SqliteType.Real);
+            var min = cmd.Parameters.Add("$min", SqliteType.Real);
+            var max = cmd.Parameters.Add("$max", SqliteType.Real);
+            foreach (var p in points)
+            {
+                k.Value = MetricKey(db, tx, project, p.Series, p.Agent);
+                m.Value = p.Minute;
+                c.Value = p.Count;
+                sum.Value = p.Sum;
+                min.Value = p.Min;
+                max.Value = p.Max;
+                using var r = cmd.ExecuteReader();
+                merged.Add(r.Read() ? p with { Count = r.GetInt64(0), Sum = r.GetDouble(1), Min = r.GetDouble(2), Max = r.GetDouble(3) } : p);
+            }
+
+            if (!_purgedBefore.TryGetValue(project, out var done) || done < keepFrom)
+            {
+                Exec(db, tx, "DELETE FROM metrics WHERE minute < $f AND key IN (SELECT id FROM metric_keys WHERE project = $p)", ("$f", keepFrom), ("$p", project));
+                _purgedBefore[project] = keepFrom;
+            }
+
+            tx.Commit();
+        });
+        return merged;
+    }
+
+    /// <summary>CB-414: the minute rows of a project from <paramref name="from"/> to <paramref name="to"/> (unix minutes), optionally of some series.</summary>
+    public List<MetricPoint> ReadMetrics(string project, long from, long to, IReadOnlyCollection<string>? series = null)
+    {
+        var rows = new List<MetricPoint>();
+        WithDb(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                SELECT k.series, k.agent, m.minute, m.count, m.sum, m.min, m.max FROM metrics m JOIN metric_keys k ON k.id = m.key
+                WHERE k.project = $p AND m.minute >= $f AND m.minute <= $t ORDER BY m.minute, k.series, k.agent
+                """;
+            cmd.Parameters.AddWithValue("$p", project);
+            cmd.Parameters.AddWithValue("$f", from);
+            cmd.Parameters.AddWithValue("$t", to);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var s = r.GetString(0);
+                if (series is { Count: > 0 } && !series.Contains(s)) continue;
+                rows.Add(new MetricPoint(s, r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetDouble(4), r.GetDouble(5), r.GetDouble(6)));
+            }
+        });
+        return rows;
+    }
+
+    // Under the gate (WithDb): the id of a (project, series, agent), created on first use.
+    private long MetricKey(SqliteConnection db, SqliteTransaction tx, string project, string series, string agent)
+    {
+        if (_metricKeys.TryGetValue((project, series, agent), out var id)) return id;
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO metric_keys(project, series, agent) VALUES($p, $s, $a) ON CONFLICT(project, series, agent) DO NOTHING;
+            SELECT id FROM metric_keys WHERE project = $p AND series = $s AND agent = $a;
+            """;
+        cmd.Parameters.AddWithValue("$p", project);
+        cmd.Parameters.AddWithValue("$s", series);
+        cmd.Parameters.AddWithValue("$a", agent);
+        id = (long)cmd.ExecuteScalar()!;
+        _metricKeys[(project, series, agent)] = id;
+        return id;
+    }
+
     /// <summary>CB-342: forgets everything saved for one project (its enrolment was removed from this client).</summary>
     public void DeleteProject(string project)
     {
@@ -239,6 +349,11 @@ public sealed class AgentStateStore : IDisposable
             {
                 Exec(db, null, $"DELETE FROM {table} WHERE project = $p", ("$p", project));
             }
+
+            Exec(db, null, "DELETE FROM metrics WHERE key IN (SELECT id FROM metric_keys WHERE project = $p)", ("$p", project));
+            Exec(db, null, "DELETE FROM metric_keys WHERE project = $p", ("$p", project));
+            foreach (var key in _metricKeys.Keys.Where(k => k.Project == project).ToList()) _metricKeys.Remove(key);
+            _purgedBefore.Remove(project);
         });
     }
 
@@ -292,6 +407,11 @@ public sealed class AgentStateStore : IDisposable
                 PRIMARY KEY(project, handle, seq));
             CREATE TABLE IF NOT EXISTS attached_runs(run_id TEXT PRIMARY KEY, project TEXT NOT NULL, handle TEXT NOT NULL, session_id TEXT NOT NULL,
                 token_hash TEXT NOT NULL, owner_pid INTEGER NULL, started_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS metric_keys(id INTEGER PRIMARY KEY, project TEXT NOT NULL, series TEXT NOT NULL, agent TEXT NOT NULL,
+                UNIQUE(project, series, agent));
+            CREATE TABLE IF NOT EXISTS metrics(key INTEGER NOT NULL, minute INTEGER NOT NULL,
+                count INTEGER NOT NULL, sum REAL NOT NULL, min REAL NOT NULL, max REAL NOT NULL,
+                PRIMARY KEY(key, minute)) WITHOUT ROWID;
             """);
         return _db;
     }

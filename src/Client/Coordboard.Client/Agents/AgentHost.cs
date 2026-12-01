@@ -32,6 +32,7 @@ public sealed class AgentHost : IDisposable
     private readonly WorktreeLeftovers _leftovers;
     private readonly ConfigStore _config;
     private readonly MachineSlots _slots;
+    private readonly Hosting.ClientMetrics? _metrics; // CB-414
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
@@ -92,8 +93,10 @@ public sealed class AgentHost : IDisposable
         AgentStateStore? store = null,
         WorktreeLeftovers? leftovers = null,
         Proxy.McpSessionStore? mcpSessions = null,
-        MachineSlots? slots = null)
+        MachineSlots? slots = null,
+        Hosting.ClientMetrics? metrics = null)
     {
+        _metrics = metrics;
         _slots = slots ?? new MachineSlots(config, clock);
         _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
         _api = api;
@@ -279,6 +282,7 @@ public sealed class AgentHost : IDisposable
             return new WakeResult(WakeOutcome.Unknown);
         }
 
+        _metrics?.Record(Hosting.MetricSeries.Wakes, handle);
         var now = _clock.GetUtcNow();
         lock (a.Gate)
         {
@@ -328,6 +332,7 @@ public sealed class AgentHost : IDisposable
             if (!_slots.TryAcquire(app, out var retryAt, out var why))
             {
                 _log.Write(LogKinds.Wake, handle, $"waits: {why}; tries again at {retryAt:HH:mm:ss} UTC ({reason})");
+                _metrics?.Record(Hosting.MetricSeries.SlotRefusals, handle);
                 ScheduleWake(a, retryAt, why);
                 return new WakeResult(WakeOutcome.SlotsBusy);
             }
@@ -398,6 +403,7 @@ public sealed class AgentHost : IDisposable
         var autoClaim = cfg.Agents.TryGetValue(a.Handle, out var agentConfig) && agentConfig.AutoClaim;
         var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim), ct);
         var now = _clock.GetUtcNow();
+        _metrics?.Record(Hosting.MetricSeries.MessagesWaiting, a.Handle, claim.Messages.Count);
         _log.Write(LogKinds.Claim, a.Handle, claim.CardClaimed
             ? $"claimed {claim.Messages.Count} message(s) and card {claim.CurrentCard?.Key} ({reason})"
             : $"claimed {claim.Messages.Count} message(s) ({reason})");
@@ -607,6 +613,7 @@ public sealed class AgentHost : IDisposable
             a.RunTask = task;
         }
 
+        _metrics?.Record(Hosting.MetricSeries.WakesStarted, a.Handle);
         return new WakeResult(WakeOutcome.Started, task);
     }
 
@@ -852,6 +859,13 @@ public sealed class AgentHost : IDisposable
             run.Result == RunResults.Ok ? LogKinds.Run : run.Result is RunResults.Loop ? LogKinds.Loop : run.Result is RunResults.Timeout ? LogKinds.Timeout : LogKinds.Error,
             a.Handle,
             $"run ended: {run.Result} after {duration.TotalSeconds:0}s" + (run.Error is null ? "" : $" — {run.Error}"));
+        if (_metrics is { } m)
+        {
+            m.Record(Hosting.MetricSeries.Runs, a.Handle, duration.TotalSeconds);
+            if (run.Result != RunResults.Ok) m.Record(Hosting.MetricSeries.RunErrors, a.Handle);
+            if (run.TokensIn is { } tin) m.Record(Hosting.MetricSeries.TokensIn, a.Handle, tin);
+            if (run.TokensOut is { } tout) m.Record(Hosting.MetricSeries.TokensOut, a.Handle, tout);
+        }
         if (backoffUntil is not null)
         {
             _log.Write(LogKinds.Backoff, a.Handle, $"fast failure: next try not before {backoffUntil:HH:mm:ss} UTC (level {a.BackoffLevel})");

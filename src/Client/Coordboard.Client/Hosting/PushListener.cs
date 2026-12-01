@@ -15,7 +15,8 @@ public sealed class PushListener(
     AgentHost host,
     ConfigStore config,
     TimeProvider clock,
-    ActivityLog log)
+    ActivityLog log,
+    ClientMetrics? metrics = null)
 {
     public static readonly TimeSpan MaxReconnectDelay = TimeSpan.FromSeconds(60);
 
@@ -64,6 +65,7 @@ public sealed class PushListener(
                     }
 
                     attempt = 0;
+                    metrics?.Record(MetricSeries.HubEvents); // CB-414
                     await DispatchAsync(e, ct);
                 }
 
@@ -88,6 +90,7 @@ public sealed class PushListener(
             State = $"reconnecting in {delay.TotalSeconds:0}s";
             ConnectedAt = null;
             Reconnects++;
+            metrics?.Record(MetricSeries.Reconnects); // CB-414
             try
             {
                 await wait;

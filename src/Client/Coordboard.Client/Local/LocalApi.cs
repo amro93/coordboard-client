@@ -24,6 +24,10 @@ public sealed record TestRequest(string Handle);
 /// <summary>The local UI API (<c>/api/local/*</c>, SOP 25), the OIDC callback and the admin-cookie link.</summary>
 public static class LocalApi
 {
+    /// <summary>"tool_calls,runs" as a set; null (all series) when empty.</summary>
+    private static HashSet<string>? SeriesOf(string? series) =>
+        string.IsNullOrWhiteSpace(series) ? null : [.. series.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public static void Map(WebApplication app)
@@ -131,6 +135,46 @@ public static class LocalApi
                 await foreach (var e in log.SubscribeAsync(ct))
                 {
                     await WriteEvent(ctx, e, ct);
+                    await ctx.Response.Body.FlushAsync(ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // browser closed the stream
+            }
+        });
+
+        // CB-414: the metrics (per-minute points of the last 24 h): a read and a live stream (no polling in the page).
+        api.MapGet("/metrics", (DateTimeOffset? from, DateTimeOffset? to, string? series, ClientMetrics metrics, TimeProvider clock) =>
+        {
+            var now = clock.GetUtcNow();
+            var start = from ?? now.AddHours(-1);
+            if (start < now - ClientMetrics.Retention) start = now - ClientMetrics.Retention;
+            return Results.Json(metrics.Read(start, to ?? now, SeriesOf(series)), Json);
+        });
+
+        api.MapGet("/metrics/stream", async (HttpContext ctx, string? series, ClientMetrics metrics, IHostApplicationLifetime lifetime) =>
+        {
+            ctx.Response.Headers.ContentType = "text/event-stream";
+            ctx.Response.Headers.CacheControl = "no-cache";
+            using var both = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, lifetime.ApplicationStopping);
+            var ct = both.Token;
+            var wanted = SeriesOf(series);
+            var channel = System.Threading.Channels.Channel.CreateBounded<MetricPoint>(new System.Threading.Channels.BoundedChannelOptions(1000)
+            {
+                FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest, // a slow page loses old points, never blocks the pipeline
+            });
+            using var sub = R3.ObservableSubscribeExtensions.Subscribe(metrics.Points, p =>
+            {
+                if (wanted is null || wanted.Contains(p.Series)) channel.Writer.TryWrite(p);
+            });
+            await ctx.Response.WriteAsync(": metrics\n\n", ct);
+            await ctx.Response.Body.FlushAsync(ct);
+            try
+            {
+                await foreach (var p in channel.Reader.ReadAllAsync(ct))
+                {
+                    await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(p, Json)}\n\n", ct);
                     await ctx.Response.Body.FlushAsync(ct);
                 }
             }
