@@ -188,6 +188,48 @@ public static class LocalApi
         api.MapPost("/agents/{handle}/wait", async (string handle, int? seconds, AgentWaiter waiter, CancellationToken ct) =>
             Results.Json(await waiter.WaitAsync(handle, seconds, ct), Json));
 
+        // CB-545: register (or end) the agent's live Kilo session: the port goes in client.json, a new server password in the
+        // credential store; the password is returned once, to the CLI that starts kilo serve and kilo attach with it.
+        api.MapPost("/agents/{handle}/kilo-session", async (string handle, int port, AgentHost host, ConfigStore config, ICredentialStore store, CancellationToken ct) =>
+        {
+            if (port is < 1024 or > 65535)
+            {
+                return Results.BadRequest(new { error = "port must be 1024-65535" });
+            }
+
+            if (!host.Agents.Any(a => a.Handle == handle) || config.Current.Project is not { } project)
+            {
+                return Results.NotFound(new { error = $"{handle} is not homed on this device" });
+            }
+
+            var password = "kilo_" + Base64Url.Encode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
+            await store.SetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), password, ct);
+            var cfg = config.Update(c =>
+            {
+                var local = c.Agents.TryGetValue(handle, out var l) ? l : c.Agents[handle] = new AgentLocalConfig();
+                local.KiloSessionPort = port;
+                local.AttachedOnly = true; // the person drives the session; the client never starts a run for it
+            });
+            return Results.Json(new { password, port, workDir = cfg.Agents[handle].WorkDir, url = $"http://127.0.0.1:{port}" }, Json);
+        });
+
+        api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialStore store, CancellationToken ct) =>
+        {
+            if (config.Current.Project is { } project)
+            {
+                await store.DeleteAsync(CredentialKeys.KiloSessionPassword(project, handle), ct);
+            }
+
+            config.Update(c =>
+            {
+                if (c.Agents.TryGetValue(handle, out var l))
+                {
+                    l.KiloSessionPort = null;
+                }
+            });
+            return Results.Json(new { ended = true }, Json);
+        });
+
         api.MapPost("/agents/{handle}/{action}", async (string handle, string action, AgentHost host) =>
         {
             var ok = action switch

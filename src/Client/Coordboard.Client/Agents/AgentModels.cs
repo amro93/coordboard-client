@@ -19,6 +19,9 @@ public enum WakeOutcome
     /// <summary>CB-330: an attached-only agent with no session attached: nothing claimed, the wake waits for a session.</summary>
     WaitingForSession,
 
+    /// <summary>CB-545: the push went to the agent's live Kilo session as a prompt (posted once that session is idle).</summary>
+    Pushed,
+
     /// <summary>CB-342: the machine's run slots for the app are taken, or the app is paused here (a usage limit); retried later.</summary>
     SlotsBusy,
 }

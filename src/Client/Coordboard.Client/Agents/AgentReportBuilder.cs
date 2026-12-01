@@ -95,6 +95,13 @@ public sealed partial class AgentReportBuilder
                 ? lastVia is AttachVia.Mcp or AttachVia.Http || (lastVia is null && McpSettingsFile(appKey, workDir) is not null) ? AgentModes.McpAttached : AgentModes.RunAttached
                 : AgentModes.ClientRun;
 
+        // CB-545: a live Kilo session the client pushes prompts into (the last push error, if any, is the status reason).
+        if (_host.KiloSession(a.Handle) is not null)
+        {
+            mode = AgentModes.KiloSession;
+            reason = _host.SessionPusher?.LastError(a.Handle) ?? reason;
+        }
+
         if (mode != AgentModes.ClientRun)
         {
             // An interactive session: the app keeps its own conversation, the board can't start its next turn.

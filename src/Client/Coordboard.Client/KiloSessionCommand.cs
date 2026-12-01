@@ -1,0 +1,168 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Coordboard.Client.Local;
+using Coordboard.Client.Security;
+
+namespace Coordboard.Client;
+
+/// <summary>
+/// CB-545: <c>coordboard-client kilo-session &lt;agent&gt; [--port N] [--project KEY] [--kilo PATH]</c> starts an interactive
+/// Kilo session the board can wake: <c>kilo serve</c> in the agent's folder plus <c>kilo attach</c> in this terminal, so the
+/// person still watches and types in it. The running client registers the session (port in client.json, a new server
+/// password in the credential store, handed to the two processes only through their environment). When the board pushes
+/// for the agent, the client posts a prompt into the session once it is idle. Closing the TUI stops the server and ends
+/// the registration.
+/// </summary>
+public static class KiloSessionCommand
+{
+    public const int DefaultPort = 47800;
+
+    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(config);
+        var handle = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
+        if (string.IsNullOrWhiteSpace(handle))
+        {
+            await error.WriteLineAsync("usage: coordboard-client kilo-session <agent> [--port N] [--project KEY] [--kilo PATH]").ConfigureAwait(false);
+            return 2;
+        }
+
+        var port = DefaultPort;
+        if (Option(args, "--port") is { } p && (!int.TryParse(p, NumberStyles.Integer, CultureInfo.InvariantCulture, out port) || port is < 1024 or > 65535))
+        {
+            await error.WriteLineAsync("--port must be 1024-65535").ConfigureAwait(false);
+            return 2;
+        }
+
+        var kilo = Option(args, "--kilo") ?? CommandResolver.TryFind("kilo");
+        if (kilo is null)
+        {
+            await error.WriteLineAsync("kilo is not installed (or not on PATH): pass its path with --kilo").ConfigureAwait(false);
+            return 2;
+        }
+
+        // CB-342: one client serves several projects; --project picks the agent's project (default: the first).
+        var project = Option(args, "--project");
+        var prefix = project is null || string.Equals(project, config.Current.Project, StringComparison.OrdinalIgnoreCase)
+            ? "" : $"/projects/{Uri.EscapeDataString(project)}";
+        var clientPort = config.Current.Port;
+        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(clientPort), ct).ConfigureAwait(false);
+        using var local = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{clientPort.ToString(CultureInfo.InvariantCulture)}") };
+        local.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret ?? "");
+        var path = $"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/kilo-session";
+
+        Registration reg;
+        try
+        {
+            using var res = await local.PostAsync($"{path}?port={port.ToString(CultureInfo.InvariantCulture)}", null, ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                await error.WriteLineAsync($"kilo-session {handle}: the client answered {(int)res.StatusCode}: {await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false)}").ConfigureAwait(false);
+                return 2;
+            }
+
+            reg = (await res.Content.ReadFromJsonAsync<Registration>(new JsonSerializerOptions(JsonSerializerDefaults.Web), ct).ConfigureAwait(false))!;
+        }
+        catch (HttpRequestException e)
+        {
+            await error.WriteLineAsync($"kilo-session {handle}: the coordboard client is not running on port {clientPort.ToString(CultureInfo.InvariantCulture)} ({e.Message})").ConfigureAwait(false);
+            return 2;
+        }
+
+        var dir = string.IsNullOrWhiteSpace(reg.WorkDir) ? Environment.CurrentDirectory : reg.WorkDir;
+        Process? server = null;
+        try
+        {
+            server = Start(kilo, ["serve", "--port", port.ToString(CultureInfo.InvariantCulture)], dir, reg.Password, redirect: true);
+            if (!await ReadyAsync(port, ct).ConfigureAwait(false))
+            {
+                await error.WriteLineAsync($"kilo serve did not answer on port {port.ToString(CultureInfo.InvariantCulture)} within 60 s").ConfigureAwait(false);
+                return 3;
+            }
+
+            await output.WriteLineAsync($"{handle}: Kilo session on {reg.Url} ({dir}); the board wakes it with a prompt when there is new work. Close the TUI to end it.").ConfigureAwait(false);
+            using var tui = Start(kilo, ["attach", reg.Url, "--dir", dir], dir, reg.Password, redirect: false);
+            await tui.WaitForExitAsync(ct).ConfigureAwait(false);
+            return tui.ExitCode;
+        }
+        finally
+        {
+            if (server is { HasExited: false })
+            {
+                server.Kill(entireProcessTree: true);
+            }
+
+            server?.Dispose();
+            try
+            {
+                using var end = await local.DeleteAsync(path, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (HttpRequestException)
+            {
+                // the client went away: its registration is stale but harmless (pushes report the session unreachable)
+            }
+        }
+    }
+
+    private sealed record Registration(string Password, int Port, string? WorkDir, string Url);
+
+    /// <summary>The password goes to kilo through its environment only (KILO_SERVER_PASSWORD), never on a command line.</summary>
+    private static Process Start(string kilo, string[] args, string dir, string password, bool redirect)
+    {
+        var psi = new ProcessStartInfo(kilo) { WorkingDirectory = dir, UseShellExecute = false, RedirectStandardOutput = redirect, RedirectStandardError = redirect };
+        foreach (var a in args)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        psi.Environment["KILO_SERVER_PASSWORD"] = password;
+        psi.Environment["KILO_SERVER_USERNAME"] = "kilo";
+        var p = Process.Start(psi) ?? throw new InvalidOperationException($"could not start {kilo}");
+        if (redirect)
+        {
+            p.OutputDataReceived += (_, _) => { };
+            p.ErrorDataReceived += (_, _) => { };
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+        }
+
+        return p;
+    }
+
+    private static async Task<bool> ReadyAsync(int port, CancellationToken ct)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        for (var i = 0; i < 60; i++)
+        {
+            try
+            {
+                // The server answers 401 without the password: any answer means it is up.
+                using var res = await http.GetAsync(new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}/session/status"), ct).ConfigureAwait(false);
+                if (res.StatusCode is HttpStatusCode.OK or HttpStatusCode.Unauthorized)
+                {
+                    return true;
+                }
+            }
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
+            {
+                // not up yet
+            }
+
+            await Task.Delay(1000, ct).ConfigureAwait(false);
+        }
+
+        return false;
+    }
+
+    private static string? Option(string[] args, string name)
+    {
+        var i = Array.IndexOf(args, name);
+        return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+    }
+}

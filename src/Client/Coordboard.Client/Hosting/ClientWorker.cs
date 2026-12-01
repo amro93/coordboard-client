@@ -22,7 +22,8 @@ public sealed class ClientWorker(
     TrunkVerifier trunk,
     ClientReporter reports,
     Doctor.ISystemProbe? systemProbe = null,
-    AgentCliRegistry? clis = null) : BackgroundService
+    AgentCliRegistry? clis = null,
+    KiloSessionPusher? kiloPusher = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -144,6 +145,7 @@ public sealed class ClientWorker(
 
         // Hand-started runs whose wrapper was killed (never ended): release them so the agent can attach and wake again.
         host.SystemProbe ??= systemProbe; // CB-366: the sweep also ends a dead wrapper's children
+        host.SessionPusher ??= kiloPusher; // CB-545: pushes into live Kilo sessions
         await host.ReleaseLostRunsAsync();
 
         // CB-357: how this client and each agent run (the board's Connected client page).

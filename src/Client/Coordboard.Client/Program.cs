@@ -32,6 +32,9 @@ switch (command)
     case "wait":
         // CB-428: an attached session's waiter: blocks until new work for the agent, prints the [board] line, exits 0.
         return await WaitCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
+    case "kilo-session":
+        // CB-545: an interactive Kilo session the board wakes with a prompt (kilo serve + kilo attach in this terminal).
+        return await KiloSessionCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard-client                      run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
@@ -55,6 +58,9 @@ switch (command)
             coordboard-client wait <handle> [--project KEY] [--seconds N]
                                                    wait until the board has new work for an attached agent, print the
                                                    [board] line and exit (run it in the background before ending a turn)
+            coordboard-client kilo-session <handle> [--port N] [--project KEY] [--kilo PATH]
+                                                   run an interactive Kilo session (kilo serve + attach here) that the
+                                                   board wakes with a prompt when there is new work (no board_wait loop)
             coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection
             coordboard-client doctor --fix         also fix what the client owns (its runs, loop counters, re-sync),
                                                    each verified; everything else is only reported

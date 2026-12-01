@@ -302,6 +302,13 @@ public sealed class AgentHost : IDisposable
                 return new WakeResult(WakeOutcome.AtLimit);
             }
 
+            // CB-545: an agent with a live Kilo session gets the push as a prompt in that session (once it is idle).
+            if (SessionPusher is { } pusher && KiloSession(handle) is { } kilo)
+            {
+                _ = pusher.NotifyAsync(kilo, c => OpenWorkAsync(handle, c), CancellationToken.None);
+                return new WakeResult(WakeOutcome.Pushed);
+            }
+
             // CB-330: an agent that only works in hand-attached sessions is never started by the client. Claiming for it
             // without a session marks messages delivered that nobody reads and makes the agent look active.
             if (!a.Running && !a.Waking && IsAttachedOnly(handle))
@@ -1003,6 +1010,30 @@ public sealed class AgentHost : IDisposable
 
     /// <summary>The process table for the lost-run sweep (CB-366); set by the worker, none in tests unless given.</summary>
     public Doctor.ISystemProbe? SystemProbe { get; set; }
+
+    /// <summary>CB-545: posts board pushes into agents' live Kilo sessions (set by the worker).</summary>
+    public KiloSessionPusher? SessionPusher { get; set; }
+
+    /// <summary>CB-545: the agent's live Kilo session, when <c>coordboard-client kilo-session</c> registered one.</summary>
+    public KiloSessionTarget? KiloSession(string handle) =>
+        _config.Current.Agents.TryGetValue(handle, out var local) && local.KiloSessionPort is { } port && _config.Current.Project is { } project
+            ? new KiloSessionTarget(handle, port, string.IsNullOrWhiteSpace(local.WorkDir) ? null : local.WorkDir, Security.CredentialKeys.KiloSessionPassword(project, handle))
+            : null;
+
+    /// <summary>
+    /// CB-545: a peek at the board (nothing claimed or marked): the agent's open-messages fingerprint, or null when nothing
+    /// is open for it.
+    /// </summary>
+    private async Task<string?> OpenWorkAsync(string handle, CancellationToken ct)
+    {
+        var project = _config.Current.Project!;
+        var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+        var peek = await _api.ClaimAsync(token, project, handle, new ClaimRequest(Guid.NewGuid(), 0), ct).ConfigureAwait(false);
+        return peek.UnreadFingerprint is { } f && f != EmptyFingerprint ? f : null;
+    }
+
+    /// <summary>The board's fingerprint of no open messages (SHA-256 of the empty string).</summary>
+    public const string EmptyFingerprint = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     /// <summary>Ends a process and its children (CB-366: the orphans of a dead run wrapper). Tests replace it.</summary>
     public Action<int> KillTree { get; set; } = pid =>

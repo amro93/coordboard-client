@@ -146,6 +146,8 @@ public static class ClientApp
         s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>()));
         s.AddSingleton<AgentHost>();
         s.AddSingleton<AgentWaiter>(); // CB-428
+        s.AddSingleton<KiloSessionPusher>(sp => new KiloSessionPusher(sp.GetRequiredService<ICredentialStore>(), sp.GetRequiredService<ActivityLog>(),
+            sp.GetRequiredService<TimeProvider>())); // CB-545
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
         s.AddSingleton<TrunkVerifier>();

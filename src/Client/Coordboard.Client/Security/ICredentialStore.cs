@@ -42,6 +42,9 @@ public static class CredentialKeys
 
     public static string CliSecret(int port) => $"coordboard/local/{port}/cli-secret";
 
+    /// <summary>CB-545: the server password of an agent's live Kilo session (per project, since handles repeat across projects).</summary>
+    public static string KiloSessionPassword(string project, string handle) => $"coordboard/local/kilo-session/{project}/{handle}";
+
     /// <summary>An agent's local MCP secret; (CB-342) another project's agents have their own, since handles repeat across projects.</summary>
     public static string AgentMcpSecret(string handle, string? enrolment = null) =>
         enrolment is null ? $"coordboard/local/agent-mcp-secret/{handle}" : $"coordboard/local/{Scrub(enrolment)}/agent-mcp-secret/{handle}";

@@ -128,6 +128,9 @@ public static class AgentModes
 
     /// <summary>An interactive app that starts <c>coordboard-client mcp &lt;handle&gt;</c> (or the client's HTTP MCP) from its MCP settings.</summary>
     public const string McpAttached = "mcp-attached";
+
+    /// <summary>CB-545: an interactive Kilo session (<c>coordboard-client kilo-session</c>) the client wakes with a prompt on a board push.</summary>
+    public const string KiloSession = "kilo-session";
 }
 
 /// <summary>CB-357: where an app's CLI was found.</summary>

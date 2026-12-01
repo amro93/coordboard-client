@@ -142,6 +142,13 @@ public sealed class AgentLocalConfig
     /// <summary>The adapter name used for agents that only run in hand-attached sessions (a no-op command).</summary>
     public const string AttachedSessionApp = "attached-session";
 
+    /// <summary>
+    /// CB-545: the port of the agent's live Kilo session (<c>coordboard-client kilo-session</c>: <c>kilo serve</c> with the TUI
+    /// attached). While set, a board push posts a prompt into that session instead of waiting for it to poll. Its password
+    /// is in the credential store, never here.
+    /// </summary>
+    public int? KiloSessionPort { get; set; }
+
     /// <summary>True when the client must never start or claim for this agent itself.</summary>
     public bool IsAttachedOnly => AttachedOnly || string.Equals(App, AttachedSessionApp, StringComparison.OrdinalIgnoreCase);
 }

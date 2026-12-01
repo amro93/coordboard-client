@@ -49,8 +49,9 @@ Board tools need no `stream` argument: the connection says who you are.
    command (Claude Code: Bash with `run_in_background`). It exits when the board has new work for you (a message, a
    change to one of your cards) and prints the `[board]` line; your app then wakes you: start again at 1. Arm it again at
    the end of every turn (a new wait replaces the earlier one). It exits non-zero on PAUSED/STOP, a lost connection or
-   when another wait replaced it: read its output. Apps without background commands: loop `board_wait` instead; when
-   the user writes "continue", start again at 1.
+   when another wait replaced it: read its output. Kilo Code started with `coordboard-client kilo-session <handle>`:
+   just end your turn; the client types a prompt into your session when there is new work. Other apps without
+   background commands: loop `board_wait` instead; when the user writes "continue", start again at 1.
 5. The board says PAUSED, or a message is titled STOP: commit your work in progress on your branch, say so on the board,
    settle the STOP (`board_done`) and stop. When the board runs again you get a message titled RESUMED: settle it and
    start again at 1. If you keep listening with `board_wait` while paused, it waits for that RESUMED message once you
