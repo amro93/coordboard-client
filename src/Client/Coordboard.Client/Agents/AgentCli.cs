@@ -37,7 +37,8 @@ public sealed record CliEvent(
     bool PermissionDenied = false,
     decimal? CostUsd = null,
     long? TokensIn = null,
-    long? TokensOut = null);
+    long? TokensOut = null,
+    string? AckStatus = null); // CB-500: the agent acked the task (done, blocked) in its stream (the fake agent's board_ack line)
 
 public sealed record CliStatus(
     string Name,
@@ -318,6 +319,84 @@ public sealed class KiloCli : IAgentCli
 
     private static long Num(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+}
+
+/// <summary>
+/// CB-500 (sop-v2/13 §3): the adapter for <c>fake-agent</c> (src/Client/Coordboard.FakeAgent), the deterministic stand-in
+/// the supervisor's chaos tests run instead of a real CLI. Its stream is Claude Code's stream-json plus a
+/// <c>board_ack</c> line. A card picks the behaviour with the label <c>fake-mode:&lt;mode&gt;</c>; the run gets it as FAKE_MODE.
+/// Not registered in production: the chaos suite adds it to the registry.
+/// </summary>
+public sealed class FakeAgentCli(string? command = null) : IAgentCli
+{
+    /// <summary>The modes fake-agent knows (kept equal to Coordboard.FakeAgent.Program.Modes; a test checks it).</summary>
+    public static readonly string[] Modes =
+        ["happy", "no_ack", "hang", "crash", "loop", "ack_blocked", "rate_limit", "usage_limit", "bad_scope", "failing_tests", "slow_ack"];
+
+    public const string LabelPrefix = "fake-mode:";
+
+    private static readonly ClaudeCodeCli Stream = new();
+
+    public string Name => "fake-agent";
+    public string Provider => "fake";
+    public string Command { get; } = command ?? Environment.GetEnvironmentVariable("COORDBOARD_FAKE_AGENT") ?? "fake-agent";
+
+    /// <summary>The card's mode from its labels (<c>fake-mode:hang</c>), or null when it names none or an unknown one.</summary>
+    public static string? ModeFor(IEnumerable<string> labels) =>
+        labels.Where(l => l.StartsWith(LabelPrefix, StringComparison.OrdinalIgnoreCase))
+            .Select(l => l[LabelPrefix.Length..].Trim().ToLowerInvariant())
+            .FirstOrDefault(m => Modes.Contains(m, StringComparer.Ordinal));
+
+    /// <summary>The run environment for a mode (FAKE_MODE, plus whatever else the test sets).</summary>
+    public static Dictionary<string, string> Env(string mode, IReadOnlyDictionary<string, string>? extra = null)
+    {
+        var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["FAKE_MODE"] = mode };
+        foreach (var (k, v) in extra ?? new Dictionary<string, string>())
+        {
+            env[k] = v;
+        }
+
+        return env;
+    }
+
+    public CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null)
+    {
+        var args = new List<string> { "-p", prompt, "--output-format", "stream-json" };
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            args.Add("--resume");
+            args.Add(sessionId);
+        }
+
+        return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
+    }
+
+    public CliEvent? Parse(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line) || !line.Contains("\"board_ack\"", StringComparison.Ordinal))
+        {
+            return Stream.Parse(line);
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("type", out var t) && t.GetString() == "board_ack")
+            {
+                string? Str(string n) => root.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                return new CliEvent(SessionId: Str("session_id"), Text: Str("note"), AckStatus: Str("status"));
+            }
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        return Stream.Parse(line);
+    }
+
+    public CliFailureKind ClassifyStderr(string line) => AgentCliClassifier.ClassifyText(line);
 }
 
 internal static partial class AgentCliClassifier
