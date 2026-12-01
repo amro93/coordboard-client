@@ -14,6 +14,9 @@ public static class DeviceStatuses
     public const string Approved = "approved";
     public const string Revoked = "revoked";
     public const string Unreachable = "unreachable";
+
+    /// <summary>CB-336: the board refused the status check or errored; retried on the next tick, the push stream kept.</summary>
+    public const string Error = "error";
 }
 
 /// <summary>Device enrolment (§2), status, and key rotation (§4).</summary>
@@ -54,54 +57,101 @@ public sealed class DeviceService(
             c.Fingerprint = result.Fingerprint;
         });
         deviceTokens.Invalidate();
+        LastError = null;
         Status = result.Status == "approved" ? DeviceStatuses.Approved : DeviceStatuses.Pending;
         log.Write(LogKinds.Info, null, $"device enrolled as \"{name}\" ({result.Status}), fingerprint {result.Fingerprint}");
         return result;
     }
 
+    /// <summary>
+    /// CB-336: asks the board for this device's status. Only the board's explicit answer is a status: 401 means the
+    /// device token is refreshed once and, when it is still refused, the person asks (that answer names pending,
+    /// rejected or revoked); 400/403/5xx are errors the next tick retries and never stop the push stream.
+    /// </summary>
     public async Task<string> RefreshStatusAsync(CancellationToken ct)
     {
         var cfg = config.Current;
         if (!cfg.IsConfigured)
         {
-            return Status = DeviceStatuses.NotConfigured;
+            return Known(DeviceStatuses.NotConfigured);
         }
 
         if (cfg.DeviceId is not { } deviceId)
         {
-            return Status = await signIn.IsSignedInAsync(ct) ? DeviceStatuses.NotEnrolled : DeviceStatuses.SignedOut;
+            return Known(await signIn.IsSignedInAsync(ct) ? DeviceStatuses.NotEnrolled : DeviceStatuses.SignedOut);
         }
 
         try
         {
-            var token = await deviceTokens.GetAsync(ct);
-            var info = await api.GetDeviceAsync(token, cfg.Project!, deviceId, ct);
-            LastSeenAt = info.LastSeenAt;
-            LastError = null;
-            return Status = info.Status;
+            return Read(await StatusOfAsync(cfg.Project!, deviceId, ct));
         }
-        catch (ServerApiException e) when (e.Status is 400 or 401 or 403)
+        catch (NotSignedInException e)
         {
-            // The device token is refused while the device is pending or revoked: ask as the person.
-            deviceTokens.Invalidate();
-            try
-            {
-                var userToken = await signIn.GetAccessTokenAsync(ct);
-                var info = await api.GetDeviceAsync(userToken, cfg.Project!, deviceId, ct);
-                LastError = null;
-                return Status = info.Status;
-            }
-            catch (Exception inner) when (inner is NotSignedInException or ServerApiException)
-            {
-                LastError = e.Message;
-                return Status = DeviceStatuses.Pending;
-            }
+            // The device token was refused and nobody is signed in to say why: sign in or enrol again (we cannot tell
+            // pending from revoked, so it is not 'pending').
+            return Fail(DeviceStatuses.Error, $"{e.Message} The device token was refused: sign in and enrol this device again.");
+        }
+        catch (ServerApiException e)
+        {
+            // A refusal (400/403) or a server error is not proof that the device is pending: retry on the next tick.
+            return Fail(DeviceStatuses.Error, e.Message);
+        }
+        catch (InvalidOperationException e)
+        {
+            // E.g. the device key is missing from the credential store: enrol again.
+            return Fail(DeviceStatuses.Error, e.Message);
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
         {
-            LastError = e.Message;
-            return Status = DeviceStatuses.Unreachable;
+            return Fail(DeviceStatuses.Unreachable, e.Message);
         }
+    }
+
+    private async Task<DeviceInfo> StatusOfAsync(string project, Guid deviceId, CancellationToken ct)
+    {
+        try
+        {
+            return await AsDeviceAsync(project, deviceId, ct);
+        }
+        catch (ServerApiException e) when (e.IsUnauthorized)
+        {
+            // 401 = re-enrol or refresh: a fresh device token first (a pending, rejected or revoked device is refused here too).
+            deviceTokens.Invalidate();
+            try
+            {
+                return await AsDeviceAsync(project, deviceId, ct);
+            }
+            catch (ServerApiException again) when (again.IsUnauthorized)
+            {
+                // Still refused: only the person's read says whether it is pending, rejected or revoked.
+                return await AsPersonAsync(project, deviceId, ct);
+            }
+        }
+    }
+
+    private async Task<DeviceInfo> AsDeviceAsync(string project, Guid deviceId, CancellationToken ct) =>
+        await api.GetDeviceAsync(await deviceTokens.GetAsync(ct), project, deviceId, ct);
+
+    private async Task<DeviceInfo> AsPersonAsync(string project, Guid deviceId, CancellationToken ct) =>
+        await api.GetDeviceAsync(await signIn.GetAccessTokenAsync(ct), project, deviceId, ct);
+
+    private string Read(DeviceInfo info)
+    {
+        LastSeenAt = info.LastSeenAt;
+        LastError = null;
+        return Status = info.Status;
+    }
+
+    private string Known(string status)
+    {
+        LastError = null;
+        return Status = status;
+    }
+
+    private string Fail(string status, string message)
+    {
+        LastError = message;
+        return Status = status;
     }
 
     /// <summary>New key, signed by the new key and sent with the old key's device token; no re-approval (SOP 04).</summary>

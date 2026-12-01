@@ -117,7 +117,13 @@ public sealed class ClientWorker(
 
         if (status != DeviceStatuses.Approved)
         {
-            await StopPushAsync();
+            // CB-336: a status check the board refused, or could not reach, is retried on the next tick. It is not proof
+            // that this device was unapproved, so a push stream already running is kept (and each enrolment has its own).
+            if (status is not (DeviceStatuses.Error or DeviceStatuses.Unreachable))
+            {
+                await StopPushAsync();
+            }
+
             return;
         }
 

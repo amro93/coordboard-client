@@ -173,10 +173,11 @@ public static class DoctorChecks
                 c.DeviceStatus switch
                 {
                     Hosting.DeviceStatuses.Unreachable => "The board is not reachable: the client retries by itself. Check the API is up.",
+                    Hosting.DeviceStatuses.Error => "The board refused the status check (the device token may need a re-enrol): the client retries by itself. See the client log.",
                     Hosting.DeviceStatuses.Pending => "A project admin approves this device on the board (Devices).",
                     _ => "Sign in and enrol the device in the local page.",
                 },
-                c.DeviceStatus == Hosting.DeviceStatuses.Unreachable ? FixKinds.Auto : FixKinds.Manual);
+                c.DeviceStatus is Hosting.DeviceStatuses.Unreachable or Hosting.DeviceStatuses.Error ? FixKinds.Auto : FixKinds.Manual);
         }
         else if (c.PushState != "live")
         {
