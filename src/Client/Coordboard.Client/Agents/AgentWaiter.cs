@@ -47,7 +47,15 @@ public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSourc
         using var mine = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _waiters.AddOrUpdate(handle, mine, (_, earlier) =>
         {
-            earlier.Cancel();
+            try
+            {
+                earlier.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The earlier wait ended and disposed its source between the lookup and this cancel: nothing to stop.
+            }
+
             return mine;
         });
         try
