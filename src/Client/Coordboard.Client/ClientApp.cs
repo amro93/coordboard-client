@@ -243,7 +243,11 @@ public static class ClientApp
                 var cliPath = path.StartsWithSegments("/api/local/attach") || (path.StartsWithSegments("/api/local/doctor") && HttpMethods.IsGet(ctx.Request.Method))
                               || (path.Equals("/api/local/doctor/fix", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsPost(ctx.Request.Method))
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } wp && wp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
-                                  && wp.EndsWith("/wait", StringComparison.OrdinalIgnoreCase));
+                                  && wp.EndsWith("/wait", StringComparison.OrdinalIgnoreCase))
+                              // CB-545: an agent's own Kilo session registration (coordboard-client kilo-session), like attach.
+                              || ((HttpMethods.IsPost(ctx.Request.Method) || HttpMethods.IsDelete(ctx.Request.Method)) && path.Value is { } kp
+                                  && kp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
+                                  && kp.EndsWith("/kilo-session", StringComparison.OrdinalIgnoreCase));
                 var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request));
                 if (!ok && HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } pv
                     && pv.StartsWith("/api/local/attach/", StringComparison.OrdinalIgnoreCase)

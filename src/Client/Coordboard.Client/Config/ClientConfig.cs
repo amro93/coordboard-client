@@ -150,7 +150,8 @@ public sealed class AgentLocalConfig
     public int? KiloSessionPort { get; set; }
 
     /// <summary>True when the client must never start or claim for this agent itself.</summary>
-    public bool IsAttachedOnly => AttachedOnly || string.Equals(App, AttachedSessionApp, StringComparison.OrdinalIgnoreCase);
+    public bool IsAttachedOnly => AttachedOnly || KiloSessionPort is not null // CB-545: while its Kilo session is registered
+        || string.Equals(App, AttachedSessionApp, StringComparison.OrdinalIgnoreCase);
 }
 
 public static class DefaultAdapters

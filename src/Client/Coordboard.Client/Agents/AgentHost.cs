@@ -1028,6 +1028,9 @@ public sealed class AgentHost : IDisposable
     {
         var project = _config.Current.Project!;
         var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+        // A throwaway session id: with max 0 the board answers before it creates or ends any session (a pure peek). If the
+        // claim ever handles the session before the max check, this must pass the agent's current session instead, or
+        // every push would end the agent's sessions.
         var peek = await _api.ClaimAsync(token, project, handle, new ClaimRequest(Guid.NewGuid(), 0), ct).ConfigureAwait(false);
         return peek.UnreadFingerprint is { } f && f != EmptyFingerprint ? f : null;
     }

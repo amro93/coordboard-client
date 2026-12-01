@@ -189,7 +189,8 @@ public static class LocalApi
             Results.Json(await waiter.WaitAsync(handle, seconds, ct), Json));
 
         // CB-545: register (or end) the agent's live Kilo session: the port goes in client.json, a new server password in the
-        // credential store; the password is returned once, to the CLI that starts kilo serve and kilo attach with it.
+        // credential store; the password is returned once, to the CLI that starts kilo serve and kilo attach with it. Ending it
+        // clears the port only, so an agent the client ran before is run by it again (AttachedOnly is never touched).
         api.MapPost("/agents/{handle}/kilo-session", async (string handle, int port, AgentHost host, ConfigStore config, ICredentialStore store, CancellationToken ct) =>
         {
             if (port is < 1024 or > 65535)
@@ -207,8 +208,7 @@ public static class LocalApi
             var cfg = config.Update(c =>
             {
                 var local = c.Agents.TryGetValue(handle, out var l) ? l : c.Agents[handle] = new AgentLocalConfig();
-                local.KiloSessionPort = port;
-                local.AttachedOnly = true; // the person drives the session; the client never starts a run for it
+                local.KiloSessionPort = port; // attached-only while set (IsAttachedOnly): the person drives the session
             });
             return Results.Json(new { password, port, workDir = cfg.Agents[handle].WorkDir, url = $"http://127.0.0.1:{port}" }, Json);
         });
