@@ -449,6 +449,12 @@ public sealed class AgentHost : IDisposable
             resumed = a.ResumeInterrupted ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages]) : null;
         }
 
+        // CB-543: with auto-claim off, a free agent starts on the board's work notices ("Work ready", "CAN CLAIM BUT DIDN'T"):
+        // they come as notices, not messages, and the agent claims for itself (task_claim). An agent with a card has its work.
+        bool autoClaim = cfg.Agents.TryGetValue(a.Handle, out var agentCfg) && agentCfg.AutoClaim;
+        bool claimOwn = !autoClaim && claim.CurrentCard is null && !string.IsNullOrWhiteSpace(claim.Notices);
+        forced |= claimOwn;
+
         var sameUnread = !forced && claim.UnreadFingerprint is not null && claim.UnreadFingerprint == a.LastRunFingerprint;
         RecordQueue(a, claim, claimSession, now, sameUnread ? "read · not run (same unread)" : "delivered · read");
 

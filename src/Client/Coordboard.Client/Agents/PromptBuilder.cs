@@ -72,6 +72,11 @@ public static class PromptBuilder
         {
             sb.AppendLine("None.");
         }
+        else if (claim.Messages.Count == 0 && claim.CurrentCard is null && !string.IsNullOrWhiteSpace(claim.Notices))
+        {
+            // CB-543: the agent claims for itself; the board's notices say work is waiting.
+            sb.AppendLine("None. You have no card in progress and the board's notices say work is waiting: run task_claim to take your next card (or review / merge turn), then start on it.");
+        }
         else if (claim.Messages.Count == 0)
         {
             sb.AppendLine("None: a person woke you by hand. Continue your work: your current card, else setup_current / task_claim for the next one.");
