@@ -229,6 +229,19 @@ public sealed class AgentStateStore : IDisposable
         });
     }
 
+    /// <summary>CB-342: forgets everything saved for one project (its enrolment was removed from this client).</summary>
+    public void DeleteProject(string project)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(project);
+        WithDb(db =>
+        {
+            foreach (var table in new[] { "agents", "runs", "queue", "attached_runs" })
+            {
+                Exec(db, null, $"DELETE FROM {table} WHERE project = $p", ("$p", project));
+            }
+        });
+    }
+
     private void WithDb(Action<SqliteConnection> work)
     {
         if (_path is null)

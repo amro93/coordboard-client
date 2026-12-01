@@ -19,6 +19,8 @@ public sealed class LocalAttacher : IAsyncDisposable
     private static readonly TimeSpan RetryEvery = TimeSpan.FromSeconds(5);
 
     private readonly string _handle;
+    private readonly string _name;
+    private readonly string _prefix;
     private readonly TextWriter _log;
     private readonly Func<CancellationToken, Task<string?>> _secret;
     private readonly HttpClient _http;
@@ -39,7 +41,11 @@ public sealed class LocalAttacher : IAsyncDisposable
     /// <summary>For tests: the secret source, the client's local API and the clock.</summary>
     public LocalAttacher(string handle, TextWriter log, Func<CancellationToken, Task<string?>> secret, HttpClient localApi, TimeProvider clock)
     {
-        _handle = handle;
+        // CB-342: "PROJECT/handle" attaches to an agent of another project this client serves.
+        var address = Config.AgentAddress.Parse(handle);
+        _handle = address.Handle;
+        _name = address.ToString();
+        _prefix = address.Prefix;
         _log = log;
         _secret = secret;
         _http = localApi;
@@ -132,9 +138,9 @@ public sealed class LocalAttacher : IAsyncDisposable
         HttpResponseMessage response;
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/local/attach")
+            using var request = new HttpRequestMessage(HttpMethod.Post, _prefix + "/api/local/attach")
             {
-                Content = JsonContent.Create(new AttachRequest(_handle, Environment.ProcessId, takeover, Agents.AttachVia.Mcp, $"coordboard-client mcp {_handle}")),
+                Content = JsonContent.Create(new AttachRequest(_handle, Environment.ProcessId, takeover, Agents.AttachVia.Mcp, $"coordboard-client mcp {_name}")),
             };
             request.Headers.Add(LocalAdmin.CliHeader, secret);
             response = await _http.SendAsync(request, ct).ConfigureAwait(false);
@@ -182,7 +188,7 @@ public sealed class LocalAttacher : IAsyncDisposable
                 var secret = await _secret(CancellationToken.None).ConfigureAwait(false);
                 if (secret is not null)
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/local/attach/{c.RunId}/end")
+                    using var request = new HttpRequestMessage(HttpMethod.Post, $"{_prefix}/api/local/attach/{c.RunId}/end")
                     {
                         Content = JsonContent.Create(new DetachRequest(ExitCode)),
                     };

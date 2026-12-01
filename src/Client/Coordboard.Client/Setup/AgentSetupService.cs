@@ -71,7 +71,7 @@ public sealed class AgentSetupService(
 
         var userToken = await signIn.GetAccessTokenAsync(ct);
         var registered = await RegisterAsync(userToken, cfg.Project!, app, req.Handle, deviceId, req.HomeExisting, ct);
-        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{cfg.Port}/mcp");
+        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{cfg.Port}{cfg.LocalPrefix}/mcp");
         config.Update(c => c.Agents[registered] = new AgentLocalConfig { WorkDir = folder, App = app.Key });
         log.Write(LogKinds.Info, registered, $"registered as {app.Name} agent in {folder}; MCP setting in {file}");
         var test = await TestAsync(registered, ct);

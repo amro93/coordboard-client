@@ -26,6 +26,8 @@ public static class RunCommand
             return 2;
         }
 
+        // CB-342: "PROJECT/handle" runs an agent of another project this client serves.
+        var address = AgentAddress.Parse(handle);
         var port = config.Current.Port;
         var store = CredentialStoreFactory.CreateForCurrentOs();
         var cliSecret = await store.GetStringAsync(CredentialKeys.CliSecret(port));
@@ -37,7 +39,7 @@ public static class RunCommand
 
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, cliSecret);
-        using var attach = await http.PostAsJsonAsync("/api/local/attach", new AttachRequest(handle, Environment.ProcessId, Takeover: Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep,
+        using var attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, Takeover: Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep,
             Via: AttachVia.Run, Command: ReportRedactor.CommandLine(args[sep + 1], args[(sep + 2)..])));
         if (!attach.IsSuccessStatusCode)
         {
@@ -55,8 +57,8 @@ public static class RunCommand
 
         psi.Environment["COORDBOARD_AGENT_TOKEN"] = info.GetProperty("token").GetString();
         psi.Environment["COORDBOARD_MCP_URL"] = info.GetProperty("mcpUrl").GetString();
-        psi.Environment["COORDBOARD_PROJECT"] = config.Current.Project;
-        psi.Environment["COORDBOARD_AGENT"] = handle;
+        psi.Environment["COORDBOARD_PROJECT"] = address.Project ?? config.Current.Project;
+        psi.Environment["COORDBOARD_AGENT"] = address.Handle;
         psi.Environment["COORDBOARD_SESSION_ID"] = info.GetProperty("sessionId").GetString();
 
         var exit = 1;
@@ -73,7 +75,7 @@ public static class RunCommand
         }
         finally
         {
-            using var _ = await http.PostAsJsonAsync($"/api/local/attach/{runId}/end", new DetachRequest(exit));
+            using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(exit));
         }
 
         return exit;

@@ -33,6 +33,33 @@ public sealed class ClientConfig
     /// <summary>Per-agent local settings (working folder, app override), keyed by handle.</summary>
     public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// CB-342: the machine's run slots per agent app (<c>claude-code</c>: 3), shared by every project this client serves.
+    /// An app not listed has no cap. Belongs to the machine, so it is read from the top level of client.json.
+    /// </summary>
+    public Dictionary<string, int> RunSlots { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
+    /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its
+    /// own device, keys, tokens, agents and state. Machine settings (port, adapters, run slots, limits) stay top level.
+    /// </summary>
+    public List<EnrolmentConfig> Projects { get; set; } = [];
+
+    /// <summary>
+    /// CB-342: null for the first (top-level) enrolment; for another enrolment its key ("server/tenant/project"), which
+    /// keeps its credentials (sign-in, agent MCP secrets) apart from the other projects'. Never saved.
+    /// </summary>
+    [JsonIgnore]
+    public string? EnrolmentKey { get; set; }
+
+    /// <summary>
+    /// CB-342: the path of this project on the local client: "" for the first project (its old addresses keep working),
+    /// "/projects/{key}" for another one (its MCP endpoint, sign-in callback and local API live under it).
+    /// </summary>
+    [JsonIgnore]
+    public string LocalPrefix => EnrolmentKey is null ? "" : "/projects/" + Uri.EscapeDataString(Project ?? "");
+
     [JsonIgnore]
     public bool IsConfigured => !string.IsNullOrWhiteSpace(Server) && !string.IsNullOrWhiteSpace(Project);
 
@@ -41,6 +68,24 @@ public sealed class ClientConfig
 
     public ClientConfig Clone() =>
         JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(this, ConfigStore.Json), ConfigStore.Json)!;
+}
+
+/// <summary>CB-342: one more project this client serves (the first one is the top level of client.json).</summary>
+public sealed class EnrolmentConfig
+{
+    public string? Server { get; set; }
+    public string? Tenant { get; set; }
+    public string? Project { get; set; }
+    public Guid? DeviceId { get; set; }
+    public string? DeviceName { get; set; }
+    public string? Fingerprint { get; set; }
+
+    /// <summary>This project's agents (handles repeat across projects).</summary>
+    public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>"server/tenant/project": names the enrolment's credentials.</summary>
+    [JsonIgnore]
+    public string Key => $"{Server?.TrimEnd('/').ToLowerInvariant()}/{Tenant?.ToLowerInvariant() ?? "-"}/{Project?.ToUpperInvariant()}";
 }
 
 /// <summary>How to start one agent app. Placeholders: {sessionId} {prompt} {model} {handle} {project} {mcpUrl} {workDir}.</summary>

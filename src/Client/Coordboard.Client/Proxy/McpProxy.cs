@@ -579,7 +579,7 @@ public sealed class McpProxy(
         }
 
         var provided = ReadLocalToken(ctx.Request);
-        var expected = await credentials.GetStringAsync(Security.CredentialKeys.AgentMcpSecret(handle), ct);
+        var expected = await credentials.GetStringAsync(Security.CredentialKeys.AgentMcpSecret(handle, config.Current.EnrolmentKey), ct);
         if (string.IsNullOrEmpty(expected) || !Local.LocalAdmin.Equal(provided, expected))
         {
             await WriteProblem(ctx, StatusCodes.Status401Unauthorized, $"Unknown or invalid local secret for agent '{handle}'.");

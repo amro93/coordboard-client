@@ -51,11 +51,11 @@ public sealed class LocalAdmin
     }
 
     /// <summary>The per-agent local MCP secret from the credential store, created and stored on first use (CB-334).</summary>
-    public static async Task<string> LoadOrCreateAgentMcpSecretAsync(ICredentialStore store, string handle, CancellationToken ct = default)
+    public static async Task<string> LoadOrCreateAgentMcpSecretAsync(ICredentialStore store, string handle, CancellationToken ct = default, string? enrolment = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
-        var key = CredentialKeys.AgentMcpSecret(handle);
+        var key = CredentialKeys.AgentMcpSecret(handle, enrolment);
         var saved = await store.GetStringAsync(key, ct).ConfigureAwait(false);
         if (!string.IsNullOrEmpty(saved))
         {

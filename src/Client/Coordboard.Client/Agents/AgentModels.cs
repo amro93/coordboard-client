@@ -18,6 +18,9 @@ public enum WakeOutcome
 
     /// <summary>CB-330: an attached-only agent with no session attached: nothing claimed, the wake waits for a session.</summary>
     WaitingForSession,
+
+    /// <summary>CB-342: the machine's run slots for the app are taken, or the app is paused here (a usage limit); retried later.</summary>
+    SlotsBusy,
 }
 
 public sealed record WakeResult(WakeOutcome Outcome, Task<RunRecord>? Run = null);
@@ -134,6 +137,9 @@ public sealed class AgentState(string handle)
     public string? Name { get; set; }
 
     public string? App { get; set; }
+
+    /// <summary>CB-342: the app whose machine run slot this agent holds (a client-started wake or run), null when none.</summary>
+    public string? SlotApp { get; set; }
 
     public string? Model { get; set; }
 

@@ -42,6 +42,12 @@ public sealed class ClientOverrides
 
     public bool RunWorker { get; init; } = true;
 
+    /// <summary>
+    /// CB-342: the server for another project's enrolment (its key, "server/tenant/PROJECT"); tests give each project its
+    /// own fake. Null: a real server client.
+    /// </summary>
+    public Func<string, IServerApi>? EnrolmentServerApi { get; init; }
+
     public Action<IWebHostBuilder>? ConfigureWebHost { get; init; }
 }
 
@@ -72,6 +78,7 @@ public static class ClientApp
 
         var s = builder.Services;
         s.AddSingleton(config);
+        s.AddSingleton(o);
         s.AddSingleton(o.Clock ?? TimeProvider.System);
         var credentials = o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs();
         s.AddSingleton(credentials);
@@ -92,6 +99,37 @@ public static class ClientApp
             s.AddSingleton<IServerApi, HttpServerApi>();
         }
 
+        // CB-342: the machine's run slots and provider pauses, and the local database (keyed by project), are shared by
+        // every project this client serves; the rest is per project (see AddProjectServices).
+        s.AddSingleton(sp => new MachineSlots(config, sp.GetRequiredService<TimeProvider>()));
+        s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
+        s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
+        s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
+        s.AddSingleton(o.SystemProbe ?? new Doctor.SystemProbe());
+        AddProjectServices(s, config);
+        s.AddSingleton<Enrolments>();
+        // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
+        s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
+        if (o.RunWorker)
+        {
+            s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
+            s.AddHostedService(sp => sp.GetRequiredService<Enrolments>()); // the other projects' workers
+        }
+
+        s.ConfigureHttpJsonOptions(j => j.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase);
+
+        var app = builder.Build();
+        Configure(app);
+        return app;
+    }
+
+    /// <summary>
+    /// CB-342: the services of one project (an enrolment): its config view, server, device, tokens, agents, push stream
+    /// and worker. The first project's live in the app itself; each other project's in its own container
+    /// (<see cref="Enrolments"/>), which shares only the machine's services with the app.
+    /// </summary>
+    internal static void AddProjectServices(IServiceCollection s, ConfigStore config)
+    {
         s.AddSingleton<ActivityLog>();
         s.AddSingleton<DeviceKeys>();
         s.AddSingleton<SignInService>();
@@ -102,42 +140,72 @@ public static class ClientApp
         s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
-        // The local database (coordboard.db next to client.json): agents' sessions, runs and queue survive restarts.
-        s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
         s.AddSingleton<AgentHost>();
-        s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
         s.AddSingleton<TrunkVerifier>();
         // CB-357: how each agent runs here (the board's Connected client page and the local page).
         s.AddSingleton(sp => new AgentReportBuilder(sp.GetRequiredService<AgentHost>(), config, sp.GetRequiredService<IWorkspaceProbe>(), sp.GetRequiredService<TimeProvider>()));
         s.AddSingleton<ClientReporter>();
-        // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
-        s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
         s.AddSingleton<PushListener>();
         s.AddSingleton<ClientWorker>();
-        s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
         s.AddSingleton<Setup.AgentSetupService>();
-        s.AddSingleton(o.SystemProbe ?? new Doctor.SystemProbe());
         s.AddSingleton<Doctor.DoctorService>();
-        if (o.RunWorker)
-        {
-            s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
-        }
-
-        s.ConfigureHttpJsonOptions(j => j.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase);
-
-        var app = builder.Build();
-        Configure(app);
-        return app;
     }
 
     private static void Configure(WebApplication app)
     {
         var config = app.Services.GetRequiredService<ConfigStore>();
         var admin = app.Services.GetRequiredService<LocalAdmin>();
+        var enrolments = app.Services.GetRequiredService<Enrolments>();
+
+        // CB-342: /projects/{key}/... is that project's client. The first project answers there and at the old paths;
+        // another project's requests are served by its own container (its MCP proxy, agents, local API, sign-in).
+        app.Use(async (ctx, next) =>
+        {
+            if (!ctx.Request.Path.StartsWithSegments("/projects", out var rest) || rest.Value is not { Length: > 1 } r)
+            {
+                await next();
+                return;
+            }
+
+            var cut = r.IndexOf('/', 1);
+            var key = Uri.UnescapeDataString(cut < 0 ? r[1..] : r[1..cut]);
+            var inner = cut < 0 ? "/" : r[cut..];
+            if (string.Equals(key, config.Current.Project, StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Request.PathBase = ctx.Request.PathBase.Add("/projects/" + Uri.EscapeDataString(key));
+                ctx.Request.Path = inner;
+                await next();
+                return;
+            }
+
+            if (enrolments.ServicesOf(key) is not { } services)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+                await ctx.Response.WriteAsJsonAsync(new { status = 404, detail = $"This client does not serve project {key}." });
+                return;
+            }
+
+            await using var scope = services.CreateAsyncScope();
+            var outer = ctx.RequestServices;
+            ctx.RequestServices = scope.ServiceProvider;
+            ctx.Request.PathBase = ctx.Request.PathBase.Add("/projects/" + Uri.EscapeDataString(key));
+            ctx.Request.Path = inner;
+            try
+            {
+                await next();
+            }
+            finally
+            {
+                ctx.RequestServices = outer;
+            }
+        });
+
+        // Routes are matched after the project prefix is taken off (by default they would be matched before it).
+        app.UseRouting();
 
         app.Use(async (ctx, next) =>
         {
@@ -188,6 +256,7 @@ public static class ClientApp
         app.MapMethods("/agents/{handle}/mcp", ["DELETE"], (string handle, HttpContext ctx, McpProxy proxy) => proxy.HandleAgentDeleteAsync(handle, ctx));
         app.MapMethods("/agents/{handle}/mcp", ["GET"], (string handle, HttpContext ctx, McpProxy proxy) => proxy.HandleAgentStreamAsync(handle, ctx));
         LocalApi.Map(app);
+        ProjectsApi.Map(app); // CB-342
 
         app.UseDefaultFiles();
         app.UseStaticFiles();

@@ -1,0 +1,85 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { addProject, getProjects, PROJECT_PREFIX, removeProject } from "@/api/local";
+import { Button, Card } from "@/components/ui";
+import { cn } from "@/lib/cn";
+
+// CB-342: the projects this client serves, each with its agents; one is shown on the page, the others are a click away.
+export function ProjectsPanel() {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const projects = useQuery({ queryKey: ["projects"], queryFn: getProjects, refetchInterval: 5_000 });
+  const [adding, setAdding] = useState(false);
+  const [server, setServer] = useState("");
+  const [project, setProject] = useState("");
+  const [tenant, setTenant] = useState("");
+  const refresh = () => queryClient.invalidateQueries({ queryKey: ["projects"] });
+  const add = useMutation({
+    mutationFn: (body: { server: string; project: string; tenant?: string }) => addProject(body),
+    onSuccess: (r) => {
+      setAdding(false);
+      window.location.assign(`${r.path}/?setup=1`); // sign in and enrol the new project on its own page
+    },
+  });
+  const remove = useMutation({ mutationFn: (key: string) => removeProject(key), onSuccess: refresh });
+
+  const list = projects.data ?? [];
+  if (list.length === 0 && !adding) return null;
+  const here = PROJECT_PREFIX ? decodeURIComponent(PROJECT_PREFIX.slice("/projects/".length)) : null;
+
+  return (
+    <Card
+      title={t("projects.title")}
+      actions={<Button onClick={() => setAdding((a) => !a)}>{t("projects.add")}</Button>}
+    >
+      <p className="mb-3 text-xs text-muted-foreground">{t("projects.hint")}</p>
+      <ul className="grid gap-1.5" data-testid="projects">
+        {list.map((p) => {
+          const current = here ? p.project?.toLowerCase() === here.toLowerCase() : p.first;
+          return (
+            <li key={p.project ?? p.path} className={cn("flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm", current && "border-primary")}>
+              <a className="font-medium hover:underline" href={p.path}>
+                {p.project}
+              </a>
+              {p.first && <span className="text-xs text-muted-foreground">{t("projects.first")}</span>}
+              <span className="text-xs text-muted-foreground">{p.server}</span>
+              <span className="text-xs text-muted-foreground">{p.deviceStatus}</span>
+              <span className="text-xs">{t("projects.agents", { count: p.agents.length })}</span>
+              <span className="truncate text-xs text-muted-foreground">{p.agents.map((a) => `${a.handle} (${a.status})`).join(", ")}</span>
+              {!p.first && p.project && (
+                <Button
+                  variant="danger"
+                  className="ml-auto"
+                  disabled={remove.isPending}
+                  onClick={() => {
+                    if (window.confirm(t("projects.removeConfirm", { project: p.project }))) remove.mutate(p.project!);
+                  }}
+                >
+                  {t("projects.remove")}
+                </Button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {adding && (
+        <form
+          className="mt-3 grid gap-2 sm:grid-cols-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            add.mutate({ server: server.trim(), project: project.trim(), tenant: tenant.trim() || undefined });
+          }}
+        >
+          <input aria-label={t("projects.server")} placeholder={t("projects.server")} className="rounded-md border bg-background px-2 py-1.5 text-sm" value={server} onChange={(e) => setServer(e.target.value)} />
+          <input aria-label={t("projects.project")} placeholder={t("projects.project")} className="rounded-md border bg-background px-2 py-1.5 text-sm" value={project} onChange={(e) => setProject(e.target.value)} />
+          <input aria-label={t("projects.tenant")} placeholder={t("projects.tenant")} className="rounded-md border bg-background px-2 py-1.5 text-sm" value={tenant} onChange={(e) => setTenant(e.target.value)} />
+          <Button type="submit" variant="primary" disabled={!server.trim() || !project.trim() || add.isPending}>
+            {t("projects.add")}
+          </Button>
+          {add.error && <p className="text-xs text-status-stuck sm:col-span-4">{add.error.message}</p>}
+        </form>
+      )}
+    </Card>
+  );
+}

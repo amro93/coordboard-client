@@ -146,5 +146,15 @@
   "report.openCommand": "Open the session (run from the work folder)",
   "report.openWindow": "Open its window on this computer: the session lives in the app.",
   "report.nextWake": "Next wake",
-  "report.lastRuns": "Last runs"
+  "report.lastRuns": "Last runs",
+  "projects.title": "Projects on this client",
+  "projects.hint": "One client serves every project this machine works for. Each project has its own sign-in, device and agents; run slots and usage pauses are shared by the machine.",
+  "projects.agents": "{{count}} agent(s)",
+  "projects.first": "first",
+  "projects.add": "Add a project",
+  "projects.server": "Board address",
+  "projects.project": "Project key",
+  "projects.tenant": "Tenant (optional)",
+  "projects.remove": "Remove",
+  "projects.removeConfirm": "Stop serving {{project}} here? Its device key, sign-in and agents are deleted on this machine; the other projects keep running."
 }

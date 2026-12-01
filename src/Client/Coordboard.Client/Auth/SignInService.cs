@@ -37,7 +37,7 @@ public sealed class SignInService : IDisposable
         _access = new RefreshingToken(clock, RefreshAsync);
     }
 
-    public string RedirectUri => $"http://127.0.0.1:{_config.Current.Port}/callback";
+    public string RedirectUri => $"http://127.0.0.1:{_config.Current.Port}{_config.Current.LocalPrefix}/callback";
 
     public static (string Verifier, string Challenge) CreatePkce()
     {
@@ -95,7 +95,7 @@ public sealed class SignInService : IDisposable
     }
 
     public async Task<bool> IsSignedInAsync(CancellationToken ct) =>
-        _config.Current.ServerUri is { } server && await _store.GetAsync(CredentialKeys.RefreshToken(server), ct) is not null;
+        _config.Current.ServerUri is { } server && await _store.GetAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), ct) is not null;
 
     /// <summary>The person's access token, refreshed with the stored refresh token one minute before expiry.</summary>
     public Task<string> GetAccessTokenAsync(CancellationToken ct) => _access.GetAsync(ct);
@@ -105,7 +105,7 @@ public sealed class SignInService : IDisposable
         _access.Invalidate();
         if (_config.Current.ServerUri is { } server)
         {
-            await _store.DeleteAsync(CredentialKeys.RefreshToken(server), ct);
+            await _store.DeleteAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), ct);
         }
     }
 
@@ -114,7 +114,7 @@ public sealed class SignInService : IDisposable
     private async Task<IssuedToken> RefreshAsync(CancellationToken ct)
     {
         var server = _config.Current.ServerUri ?? throw new InvalidOperationException("No server is configured.");
-        var refresh = await _store.GetStringAsync(CredentialKeys.RefreshToken(server), ct)
+        var refresh = await _store.GetStringAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), ct)
             ?? throw new NotSignedInException();
         var discovery = await DiscoverAsync(ct);
         OidcTokenResponse tokens;
@@ -129,13 +129,13 @@ public sealed class SignInService : IDisposable
         }
         catch (ServerApiException e) when (e.Status is 400 or 401)
         {
-            await _store.DeleteAsync(CredentialKeys.RefreshToken(server), ct);
+            await _store.DeleteAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), ct);
             throw new NotSignedInException();
         }
 
         if (tokens.RefreshToken is { Length: > 0 } rotated)
         {
-            await _store.SetStringAsync(CredentialKeys.RefreshToken(server), rotated, ct);
+            await _store.SetStringAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), rotated, ct);
         }
 
         return new IssuedToken(tokens.AccessToken, tokens.ExpiresIn);
@@ -146,7 +146,7 @@ public sealed class SignInService : IDisposable
         var server = _config.Current.ServerUri!;
         if (tokens.RefreshToken is { Length: > 0 } refresh)
         {
-            await _store.SetStringAsync(CredentialKeys.RefreshToken(server), refresh, ct);
+            await _store.SetStringAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), refresh, ct);
         }
 
         _access.Set(new IssuedToken(tokens.AccessToken, tokens.ExpiresIn));

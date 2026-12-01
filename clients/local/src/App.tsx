@@ -10,6 +10,7 @@ import { AgentReportPanel } from "@/components/agent-report-panel";
 import { RunsTable } from "@/components/runs-table";
 import { IssuesPanel, LiveLog } from "@/components/log-panels";
 import { DoctorPanel } from "@/components/doctor-panel";
+import { ProjectsPanel } from "@/components/projects-panel";
 
 export function App() {
   const { t } = useTranslation();
@@ -47,6 +48,7 @@ export function App() {
           {device.project ? ` · ${device.project}` : ""}
         </p>
       </header>
+      <ProjectsPanel />
       <DevicePanel device={device} />
       <SetupPanel device={device} open={setupRequested} />
       <DoctorPanel />

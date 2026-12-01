@@ -27,6 +27,8 @@ switch (command)
         return await Coordboard.Client.Doctor.DoctorCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "skills":
         return Coordboard.Client.Setup.LinkCommand.InstallSkills(rest);
+    case "remove":
+        return await RemoveProjectAsync(rest, new ConfigStore(configPath));
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard-client                      run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
@@ -34,7 +36,13 @@ switch (command)
                                                    set server/project, sign in in the browser (SSO), enrol this device
                                                    (a project admin's device is approved at once), then choose the agent
                                                    app and the repository folder in the local page that opens
+            coordboard-client connect --add --server URL --project KEY [--tenant T]
+                                                   serve one more project from this client (its own device, sign-in,
+                                                   agents and tokens; run slots and usage pauses are shared per machine)
+            coordboard-client remove --project KEY stop serving a project added with --add: its keys and agents are
+                                                   deleted on this machine, the other projects keep running
             coordboard-client enroll ...           the same as connect
+            An agent of another project is named PROJECT/handle in run, mcp and link; doctor takes --project KEY.
             coordboard-client run <handle> -- <command> [args]
                                                    start an agent by hand with COORDBOARD_AGENT_TOKEN / COORDBOARD_MCP_URL set
             coordboard-client link <handle> --app claude|kilo|antigravity [--folder DIR]
@@ -50,6 +58,7 @@ switch (command)
 
 var store = new ConfigStore(configPath);
 var autoSignIn = false;
+string? signInProject = null;
 if (command is "connect" or "enroll")
 {
     var server = Option(rest, "--server");
@@ -66,13 +75,43 @@ if (command is "connect" or "enroll")
         return 2;
     }
 
-    store.Update(c =>
+    var current = store.Current;
+    var add = rest.Contains("--add");
+    var sameProject = string.Equals(current.Project, project, StringComparison.OrdinalIgnoreCase);
+    if (add && !sameProject && current.Projects.Any(p => string.Equals(p.Project, project, StringComparison.OrdinalIgnoreCase)))
     {
-        c.Server = server.TrimEnd('/');
-        c.Project = project;
-        c.Tenant = Option(rest, "--tenant") ?? c.Tenant;
-        c.DeviceName = Option(rest, "--name") ?? c.DeviceName;
-    });
+        Console.WriteLine($"This client already serves {project}.");
+    }
+    else if (add && current.IsConfigured && !sameProject)
+    {
+        // CB-342: one more project in the same client (its own enrolment), the others keep running.
+        if (Coordboard.Client.Local.ProjectsApi.Add(store, server, project, Option(rest, "--tenant"), Option(rest, "--name")) is { } refused)
+        {
+            Console.Error.WriteLine(refused);
+            return 2;
+        }
+
+        Console.WriteLine($"{project} added: this client now serves {string.Join(", ", new[] { current.Project! }.Concat(store.Current.Projects.Select(p => p.Project!)))}.");
+    }
+    else if (current.IsConfigured && !sameProject)
+    {
+        // CB-342: connecting another project never replaces the one this client serves.
+        Console.Error.WriteLine($"This client already serves project {current.Project}. To serve {project} too, from the same client:");
+        Console.Error.WriteLine($"  coordboard-client connect --add --server {server} --project {project}{(Option(rest, "--tenant") is { } tn ? $" --tenant {tn}" : "")}");
+        return 2;
+    }
+    else
+    {
+        store.Update(c =>
+        {
+            c.Server = server.TrimEnd('/');
+            c.Project = project;
+            c.Tenant = Option(rest, "--tenant") ?? c.Tenant;
+            c.DeviceName = Option(rest, "--name") ?? c.DeviceName;
+        });
+    }
+
+    signInProject = project;
     autoSignIn = true;
 }
 else if (command != "serve")
@@ -95,7 +134,7 @@ if (!LocalPortIsFree(store.Current.Port))
     Console.WriteLine($"Open the local UI: {running.SignInLink(store.Current.Port)}");
     if (command is "connect" or "enroll")
     {
-        Console.WriteLine("The new server and project are saved in client.json; the running client picks them up.");
+        Console.WriteLine("The project is saved in client.json; the running client picks it up. Sign in for it on the local page.");
     }
 
     return 0;
@@ -117,7 +156,11 @@ app.Lifetime.ApplicationStarted.Register(() =>
     {
         _ = Task.Run(async () =>
         {
-            var url = await app.Services.GetRequiredService<SignInService>().BeginAsync(CancellationToken.None);
+            // CB-342: the sign-in of the project just connected (the first one, or one added with --add).
+            var services = signInProject is not null && !string.Equals(signInProject, store.Current.Project, StringComparison.OrdinalIgnoreCase)
+                ? app.Services.GetRequiredService<Coordboard.Client.Hosting.Enrolments>().ServicesOf(signInProject) ?? app.Services
+                : app.Services;
+            var url = await services.GetRequiredService<SignInService>().BeginAsync(CancellationToken.None);
             app.Services.GetRequiredService<IBrowserLauncher>().Open(url);
             Console.WriteLine("Sign in in the browser window that just opened. After the sign-in the local page asks for your agent app and repository folder.");
         });
@@ -134,6 +177,34 @@ finally
 }
 
 return 0;
+
+// CB-342: remove --project KEY: stop serving a project added with connect --add. A running client stops it and deletes its
+// keys and agents when it sees client.json change; when no client runs, they are deleted here.
+static async Task<int> RemoveProjectAsync(string[] rest, ConfigStore store)
+{
+    var project = Option(rest, "--project");
+    if (project is null)
+    {
+        Console.Error.WriteLine("remove needs --project KEY.");
+        return 2;
+    }
+
+    var entry = store.Current.Projects.FirstOrDefault(p => string.Equals(p.Project, project, StringComparison.OrdinalIgnoreCase));
+    if (Coordboard.Client.Local.ProjectsApi.Remove(store, project) is { } refused)
+    {
+        Console.Error.WriteLine(refused);
+        return 2;
+    }
+
+    if (LocalPortIsFree(store.Current.Port) && entry is not null)
+    {
+        await Coordboard.Client.Hosting.Enrolments.ForgetLocallyAsync(CredentialStoreFactory.CreateForCurrentOs(),
+            Coordboard.Client.Agents.AgentStateStore.For(store), entry, CancellationToken.None);
+    }
+
+    Console.WriteLine($"{project} removed: its device key, sign-in and agents are gone from this machine.");
+    return 0;
+}
 
 // The running client answers its local API without a cookie with a 401 that names its sign-in link.
 static async Task<bool> IsCoordboardClientAsync(int port)

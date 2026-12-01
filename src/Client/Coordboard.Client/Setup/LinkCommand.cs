@@ -28,14 +28,17 @@ public static class LinkCommand
         }
         try
         {
-            if (config.Current.IsConfigured && config.Current.DeviceId is { } deviceId && config.Current.Project is { } project)
+            // CB-342: "PROJECT/handle" links an agent of another project this client serves (its own device and secrets).
+            var address = AgentAddress.Parse(handle);
+            var projectConfig = address.StoreIn(config);
+            if (projectConfig.Current.IsConfigured && projectConfig.Current.DeviceId is { } deviceId && projectConfig.Current.Project is { } project)
             {
                 using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-                var api = new HttpServerApi(http, config);
+                var api = new HttpServerApi(http, projectConfig);
                 var creds = CredentialStoreFactory.CreateForCurrentOs();
-                using var deviceTokens = new DeviceTokenSource(api, config, new DeviceKeys(creds), TimeProvider.System);
+                using var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
                 var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-                var error = await CheckHomeAsync(api, token, project, deviceId, config.Current.DeviceName, handle, ct).ConfigureAwait(false);
+                var error = await CheckHomeAsync(api, token, project, deviceId, projectConfig.Current.DeviceName, address.Handle, ct).ConfigureAwait(false);
                 if (error is not null)
                 {
                     Console.Error.WriteLine(error);
@@ -46,12 +49,12 @@ public static class LinkCommand
             string? secret = null;
             if (normalizedApp == "claude-code")
             {
-                secret = await LocalAdmin.LoadOrCreateAgentMcpSecretAsync(CredentialStoreFactory.CreateForCurrentOs(), handle, ct).ConfigureAwait(false);
+                secret = await LocalAdmin.LoadOrCreateAgentMcpSecretAsync(CredentialStoreFactory.CreateForCurrentOs(), address.Handle, ct, projectConfig.Current.EnrolmentKey).ConfigureAwait(false);
             }
 
             var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null, config.Current.Port, secret);
             Console.WriteLine(normalizedApp == "claude-code"
-                ? $"{handle} linked for {app}: the board server `coordboard` points at http://127.0.0.1:{config.Current.Port}/agents/{handle}/mcp (per-agent secret stored in the OS credential store)."
+                ? $"{handle} linked for {app}: the board server `coordboard` points at http://127.0.0.1:{config.Current.Port}{address.Prefix}/agents/{address.Handle}/mcp (per-agent secret stored in the OS credential store)."
                 : $"{handle} linked for {app}: the board server `coordboard` runs `{exe} mcp {handle}` (no token is written).");
             foreach (var f in written)
             {

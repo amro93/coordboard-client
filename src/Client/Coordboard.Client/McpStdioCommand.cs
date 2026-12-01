@@ -28,7 +28,7 @@ public static class McpStdioCommand
 
         // CB-426: inside a run the client started itself (headless agent), the app's MCP server is a child of that run and
         // inherits its local token: use it, no attach (the client already holds the run, so an attach would be refused).
-        if (RunToken(handle, Environment.GetEnvironmentVariable) is { } run)
+        if (RunToken(Config.AgentAddress.Parse(handle).Handle, Environment.GetEnvironmentVariable) is { } run)
         {
             await log.WriteLineAsync($"{handle}: inside a client-started run, board tools through {run.Url}").ConfigureAwait(false);
             using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
@@ -53,7 +53,7 @@ public static class McpStdioCommand
         {
             var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
             Directory.CreateDirectory(logDir);
-            var stream = new FileStream(Path.Combine(logDir, $"mcp-{handle}.log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            var stream = new FileStream(Path.Combine(logDir, $"mcp-{handle.Replace('/', '-')}.log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
             file = new StreamWriter(stream) { AutoFlush = true };
             await file.WriteLineAsync($"{DateTimeOffset.UtcNow:u} pid {Environment.ProcessId} cwd {Environment.CurrentDirectory} port {port} config {config.FilePath ?? "(in-memory)"}{(workspace is not null ? $" workspace {workspace}" : "")}").ConfigureAwait(false);
         }

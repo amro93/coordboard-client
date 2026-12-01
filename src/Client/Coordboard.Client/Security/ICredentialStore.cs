@@ -34,13 +34,22 @@ public static class CredentialStoreExtensions
 /// <summary>Credential names. One device key per (server, project): one enrolment = one project (SOP 04).</summary>
 public static class CredentialKeys
 {
-    public static string RefreshToken(Uri server) => $"coordboard/{server.Authority}/refresh-token";
+    /// <summary>The sign-in of the first project, or (CB-342) of another project: each extra enrolment signs in on its own.</summary>
+    public static string RefreshToken(Uri server, string? enrolment = null) =>
+        enrolment is null ? $"coordboard/{server.Authority}/refresh-token" : $"coordboard/enrolment/{Scrub(enrolment)}/refresh-token";
 
     public static string DeviceKey(Uri server, string project) => $"coordboard/{server.Authority}/{project}/device-key";
 
     public static string CliSecret(int port) => $"coordboard/local/{port}/cli-secret";
 
-    public static string AgentMcpSecret(string handle) => $"coordboard/local/agent-mcp-secret/{handle}";
+    /// <summary>An agent's local MCP secret; (CB-342) another project's agents have their own, since handles repeat across projects.</summary>
+    public static string AgentMcpSecret(string handle, string? enrolment = null) =>
+        enrolment is null ? $"coordboard/local/agent-mcp-secret/{handle}" : $"coordboard/local/{Scrub(enrolment)}/agent-mcp-secret/{handle}";
+
+    // An enrolment key ("https://board/tenant/PROJECT") as one credential-name segment.
+    private static string Scrub(string enrolment) =>
+        new([.. enrolment.Replace("https://", "", StringComparison.OrdinalIgnoreCase).Replace("http://", "", StringComparison.OrdinalIgnoreCase)
+            .Select(ch => char.IsLetterOrDigit(ch) || ch is '.' or '-' or '_' ? ch : '_')]);
 }
 
 /// <summary>Process-memory store for tests (and as a last resort when no OS store exists).</summary>

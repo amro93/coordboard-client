@@ -31,6 +31,7 @@ public sealed class AgentHost : IDisposable
     private readonly LoopDetector _loops;
     private readonly WorktreeLeftovers _leftovers;
     private readonly ConfigStore _config;
+    private readonly MachineSlots _slots;
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
@@ -90,8 +91,10 @@ public sealed class AgentHost : IDisposable
         ActivityLog log,
         AgentStateStore? store = null,
         WorktreeLeftovers? leftovers = null,
-        Proxy.McpSessionStore? mcpSessions = null)
+        Proxy.McpSessionStore? mcpSessions = null,
+        MachineSlots? slots = null)
     {
+        _slots = slots ?? new MachineSlots(config, clock);
         _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
         _api = api;
         _mcpSessions = mcpSessions;
@@ -113,7 +116,7 @@ public sealed class AgentHost : IDisposable
     private static ConcurrentDictionary<Guid, AttachedRunRow> LoadAttached(AgentStateStore store, string? project) =>
         new(store.LoadAttached(project).Select(r => KeyValuePair.Create(r.RunId, r)));
 
-    public string McpUrl => $"http://127.0.0.1:{_config.Current.Port}/mcp?project={Uri.EscapeDataString(_config.Current.Project ?? "")}";
+    public string McpUrl => $"http://127.0.0.1:{_config.Current.Port}{_config.Current.LocalPrefix}/mcp?project={Uri.EscapeDataString(_config.Current.Project ?? "")}";
 
     public IReadOnlyCollection<AgentState> Agents => _agents.Values.ToList();
 
@@ -252,6 +255,23 @@ public sealed class AgentHost : IDisposable
         return WakeAsync(handle, "woken from the local UI", ct);
     }
 
+    /// <summary>CB-342: the provider (agent app) whose machine slots a client-started run of this agent uses.</summary>
+    private string ProviderOf(AgentState a)
+    {
+        var local = _config.Current.Agents.GetValueOrDefault(a.Handle);
+        return DefaultAdapters.NormalizeApp(local?.App ?? a.App ?? "generic");
+    }
+
+    /// <summary>Gives back the machine run slot the agent holds, if any (call under the agent's gate).</summary>
+    private void ReleaseSlot(AgentState a)
+    {
+        if (a.SlotApp is { } app)
+        {
+            _slots.Release(app);
+            a.SlotApp = null;
+        }
+    }
+
     public async Task<WakeResult> WakeAsync(string handle, string reason, CancellationToken ct = default)
     {
         if (_stopping || !_agents.TryGetValue(handle, out var a))
@@ -303,6 +323,16 @@ public sealed class AgentHost : IDisposable
                 return new WakeResult(WakeOutcome.BackingOff);
             }
 
+            // CB-342: the machine's run slots and provider pauses, shared by every project this client serves.
+            var app = ProviderOf(a);
+            if (!_slots.TryAcquire(app, out var retryAt, out var why))
+            {
+                _log.Write(LogKinds.Wake, handle, $"waits: {why}; tries again at {retryAt:HH:mm:ss} UTC ({reason})");
+                ScheduleWake(a, retryAt, why);
+                return new WakeResult(WakeOutcome.SlotsBusy);
+            }
+
+            a.SlotApp = app;
             a.Waking = true;
         }
 
@@ -326,6 +356,7 @@ public sealed class AgentHost : IDisposable
             lock (a.Gate)
             {
                 a.Waking = false;
+                if (!a.Running) ReleaseSlot(a); // the wake started no run
                 if (!a.Running && a.PendingWake && !_stopping)
                 {
                     pending = true;
@@ -794,6 +825,13 @@ public sealed class AgentHost : IDisposable
             }
 
             a.Running = false;
+            ReleaseSlot(a);
+            if (usage.LimitHit && usage.LimitUntil is { } pauseUntil)
+            {
+                // CB-342: one subscription per machine: the app pauses for every agent here, in every project.
+                _slots.Pause(ProviderOf(a), pauseUntil);
+            }
+
             a.RunTask = null;
             a.Process = null;
             a.RunId = null;

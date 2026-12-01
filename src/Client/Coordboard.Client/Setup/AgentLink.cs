@@ -44,7 +44,8 @@ public static class AgentLink
         servers[ServerName] = new JsonObject
         {
             ["type"] = "http",
-            ["url"] = $"http://127.0.0.1:{port}/agents/{Uri.EscapeDataString(handle)}/mcp",
+            // CB-342: "PROJECT/handle" is an agent of another project: /projects/{key}/agents/{handle}/mcp.
+            ["url"] = $"http://127.0.0.1:{port}{Config.AgentAddress.Parse(handle).Prefix}/agents/{Uri.EscapeDataString(Config.AgentAddress.Parse(handle).Handle)}/mcp",
             ["headers"] = new JsonObject
             {
                 ["Authorization"] = $"Bearer {secret}",
@@ -88,7 +89,7 @@ public static class AgentLink
         var servers = root["mcpServers"] as JsonObject ?? [];
         root["mcpServers"] = servers;
         var (command, args) = StdioCommand(exe, handle, configPath, workspace);
-        servers[$"{ServerName}-{handle}"] = new JsonObject { ["command"] = command, ["args"] = Array(args) };
+        servers[$"{ServerName}-{handle.Replace('/', '-')}"] = new JsonObject { ["command"] = command, ["args"] = Array(args) };
         return root.ToJsonString(Pretty) + "\n";
     }
 

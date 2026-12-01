@@ -25,10 +25,13 @@ public static class DoctorCommand
 
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"), Timeout = TimeSpan.FromMinutes(1) };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
+        // CB-342: --project KEY checks another project this client serves; without it, the first project.
+        var project = args.SkipWhile(a => a != "--project").Skip(1).FirstOrDefault();
+        var prefix = project is null ? "" : "/projects/" + Uri.EscapeDataString(project);
         string json;
         try
         {
-            json = await http.GetStringAsync("/api/local/doctor", ct).ConfigureAwait(false);
+            json = await http.GetStringAsync(prefix + "/api/local/doctor", ct).ConfigureAwait(false);
         }
         catch (HttpRequestException e)
         {

@@ -1,6 +1,12 @@
 // Hand-written types for the client's local API (src/Client/Coordboard.Client/Local/LocalApi.cs).
 
-const BASE = "/api/local";
+// CB-342: the client serves several projects; another project's page is /projects/{key}/ and its API lives under it.
+export const PROJECT_PREFIX = (() => {
+  const m = /^\/projects\/([^/]+)/.exec(window.location.pathname);
+  return m ? `/projects/${m[1]}` : "";
+})();
+
+const BASE = `${PROJECT_PREFIX}/api/local`;
 
 export type AgentStatus = "working" | "idle" | "waiting" | "stuck" | "paused" | "at limit" | "no session";
 
@@ -147,6 +153,24 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
 }
 
 export const getState = () => apiFetch<ClientState>(`${BASE}/state`);
+
+/** CB-342: one project this client serves (the first is the top level of client.json). */
+export type Project = {
+  project: string | null;
+  server: string | null;
+  tenant: string | null;
+  first: boolean;
+  path: string;
+  deviceStatus: string | null;
+  agents: Agent[];
+};
+
+// The projects list is the client's own (never under a project's prefix).
+export const getProjects = () => apiFetch<Project[]>("/api/local/projects");
+export const addProject = (body: { server: string; project: string; tenant?: string; name?: string }) =>
+  apiFetch<{ path: string }>("/api/local/projects", { method: "POST", body: JSON.stringify(body) });
+export const removeProject = (project: string) =>
+  apiFetch<void>(`/api/local/projects/${encodeURIComponent(project)}`, { method: "DELETE" });
 export const getRuns = (handle?: string) =>
   apiFetch<Run[]>(`${BASE}/runs${handle ? `?handle=${encodeURIComponent(handle)}` : ""}`);
 export const getQueue = (handle: string) => apiFetch<QueueItem[]>(`${BASE}/agents/${encodeURIComponent(handle)}/queue`);

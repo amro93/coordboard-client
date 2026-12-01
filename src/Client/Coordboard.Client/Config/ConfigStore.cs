@@ -18,6 +18,10 @@ public sealed class ConfigStore : IDisposable
 
     private readonly Lock _gate = new();
     private readonly string? _path;
+
+    // CB-342: a view of one more project (an entry of Projects) over the machine's store; null for the store itself.
+    private readonly ConfigStore? _machine;
+    private readonly string? _enrolment;
     private ClientConfig _current;
     private string? _lastText;
     private FileSystemWatcher? _watcher;
@@ -50,9 +54,87 @@ public sealed class ConfigStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// CB-342: the config as one more project sees it (<see cref="ClientConfig.Projects"/> entry <paramref name="key"/>):
+    /// its server, tenant, project, device and agents, with the machine settings (port, adapters, run slots, limits)
+    /// of the top level. Updates go back into that entry (and the machine settings), in the same file.
+    /// </summary>
+    public ConfigStore ForEnrolment(string key)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        if (_machine is not null) throw new InvalidOperationException("a project view has no projects of its own");
+        return new ConfigStore(this, key);
+    }
+
+    private ConfigStore(ConfigStore machine, string key)
+    {
+        _machine = machine;
+        _enrolment = key;
+        _path = machine._path;
+        _current = Compose(machine.Current, key) ?? throw new InvalidOperationException($"no project {key} in client.json");
+        machine.Changed += c =>
+        {
+            if (Compose(c, key) is { } view)
+            {
+                lock (_gate)
+                {
+                    _current = view;
+                }
+
+                Changed?.Invoke(view);
+            }
+        };
+    }
+
+    /// <summary>The key of the project this view shows; null for the machine's own store (the first project).</summary>
+    public string? EnrolmentKey => _enrolment;
+
+    /// <summary>The view of entry <paramref name="key"/>, or null when client.json no longer has it.</summary>
+    public static ClientConfig? Compose(ClientConfig machine, string key)
+    {
+        ArgumentNullException.ThrowIfNull(machine);
+        var e = machine.Projects.FirstOrDefault(x => string.Equals(x.Key, key, StringComparison.Ordinal));
+        if (e is null) return null;
+        var view = machine.Clone();
+        view.Server = e.Server;
+        view.Tenant = e.Tenant;
+        view.Project = e.Project;
+        view.DeviceId = e.DeviceId;
+        view.DeviceName = e.DeviceName ?? machine.DeviceName;
+        view.Fingerprint = e.Fingerprint;
+        view.Agents = new Dictionary<string, AgentLocalConfig>(e.Agents, StringComparer.OrdinalIgnoreCase);
+        view.Projects = [];
+        view.EnrolmentKey = key;
+        return view;
+    }
+
+    private static void WriteBack(ClientConfig machine, ClientConfig view, string key)
+    {
+        var e = machine.Projects.FirstOrDefault(x => string.Equals(x.Key, key, StringComparison.Ordinal))
+                ?? throw new InvalidOperationException($"project {key} was removed from client.json");
+        // The enrolment's own fields; server, tenant and project name the enrolment and never change in a view.
+        e.DeviceId = view.DeviceId;
+        e.DeviceName = view.DeviceName;
+        e.Fingerprint = view.Fingerprint;
+        e.Agents = view.Agents;
+        // Machine settings changed through a project view are the machine's.
+        machine.Port = view.Port;
+        machine.ContextLimitTokens = view.ContextLimitTokens;
+        machine.MaxRunMinutes = view.MaxRunMinutes;
+        machine.BatchSize = view.BatchSize;
+        machine.Adapters = view.Adapters;
+        machine.RunSlots = view.RunSlots;
+    }
+
     /// <summary>Follows hand edits of the file while the client runs.</summary>
     public void Watch()
     {
+        if (_machine is not null)
+        {
+            _machine.Watch();
+            return;
+        }
+
         if (_path is null || _watcher is not null)
         {
             return;
@@ -73,6 +155,7 @@ public sealed class ConfigStore : IDisposable
     /// <summary>Reads the file again; a changed, valid file becomes the live copy and raises <see cref="Changed"/>.</summary>
     public bool Reload()
     {
+        if (_machine is not null) return _machine.Reload();
         var text = ReadText(_path); // outside the lock: readers of Current never wait on the file
         ClientConfig? next;
         lock (_gate)
@@ -120,6 +203,21 @@ public sealed class ConfigStore : IDisposable
 
     public ClientConfig Update(Action<ClientConfig> change)
     {
+        ArgumentNullException.ThrowIfNull(change);
+        if (_machine is not null)
+        {
+            var key = _enrolment!;
+            ClientConfig? mine = null;
+            _machine.Update(m =>
+            {
+                var view = Compose(m, key) ?? throw new InvalidOperationException($"project {key} was removed from client.json");
+                change(view);
+                WriteBack(m, view, key);
+                mine = Compose(m, key);
+            });
+            return mine!; // Changed was raised through the machine's store
+        }
+
         var text = ReadText(_path);
         ClientConfig next;
         lock (_gate)

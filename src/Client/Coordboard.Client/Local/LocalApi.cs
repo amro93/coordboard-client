@@ -182,6 +182,11 @@ public static class LocalApi
             var target = (dto.Server?.TrimEnd('/'), dto.Project);
             var retarget = !string.Equals(before.Server, target.Item1, StringComparison.OrdinalIgnoreCase)
                            || !string.Equals(before.Project, target.Project, StringComparison.Ordinal);
+            if (retarget && before.EnrolmentKey is not null)
+            {
+                // CB-342: another project's server and project name its enrolment: remove it and add the other one.
+                return Results.Problem(detail: "This project's server and project can't change: remove it and add the other project.", statusCode: 400);
+            }
             if (retarget && before.DeviceId is not null)
             {
                 // A device enrolment is for one server + project: switching means re-enrolment (SOP 25).
