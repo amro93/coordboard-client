@@ -210,18 +210,23 @@ public static class DefaultAdapters
             Command = "claude",
             FreshArgs = ["-p", "--output-format", "stream-json", "--verbose", "--session-id", "{sessionId}",
                 // A permission the run lacks becomes a board approval the PO decides (SOP 05, CB-358).
-                "--permission-prompt-tool", "mcp__coordboard__approval_request"],
+                "--permission-prompt-tool", "mcp__coordboard__approval_request",
+                // CB-588: headless Claude Code never auto-allows an MCP tool and approval_request refuses board tools,
+                // so the board server is allowed here; the board's own permissions (SOP 33) decide every call.
+                "--allowedTools", "mcp__coordboard"],
             ResumeArgs = ["-p", "--output-format", "stream-json", "--verbose", "--resume", "{sessionId}",
                 // A permission the run lacks becomes a board approval the PO decides (SOP 05, CB-358).
-                "--permission-prompt-tool", "mcp__coordboard__approval_request"],
+                "--permission-prompt-tool", "mcp__coordboard__approval_request",
+                // CB-588: headless Claude Code never auto-allows an MCP tool and approval_request refuses board tools,
+                // so the board server is allowed here; the board's own permissions (SOP 33) decide every call.
+                "--allowedTools", "mcp__coordboard"],
             ModelArgs = ["--model", "{model}"],
             // CB-362: plan-first runs stay in normal headless mode but lose the editing tools. Plan mode
             // (--permission-mode plan) is not used: it refuses the board MCP tools, so the agent could neither
-            // write plan-<KEY> nor call approval_request. Headless Claude Code also needs the board MCP server
-            // allowed explicitly (a folder's settings may allow nothing), so allow mcp__coordboard and disallow the
-            // editing tools; disallow wins over a folder's own allow (spiked on 2.1.331). The board's hand-over gate
+            // write plan-<KEY> nor call approval_request. The board MCP server is already allowed by every run's
+            // args (CB-588); disallow wins over a folder's own allow (spiked on 2.1.331). The board's hand-over gate
             // is the real enforcement.
-            ReadOnlyArgs = ["--allowedTools", "mcp__coordboard", "--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash"],
+            ReadOnlyArgs = ["--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash"],
             PromptVia = "stdin",
             Parser = "claude-stream-json",
         },

@@ -89,6 +89,10 @@ public sealed class ClaudeCodeCli : IAgentCli
             args.Add(TemplateAdapter.BuildMcpConfigJson(mcpUrl));
         }
 
+        // CB-588: headless Claude Code refuses an MCP tool it has not been allowed; the board decides each call itself.
+        args.Add("--allowedTools");
+        args.Add(TemplateAdapter.BoardToolsAllow);
+
         return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
     }
 

@@ -135,6 +135,14 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
             args.AddRange(template.ReadOnlyArgs.Select(a => Fill(a, values)));
         }
 
+        // CB-588: a client.json adapter written before the allow was a default still gets it, or every board tool
+        // call of a headless run in a folder without settings would be refused.
+        if (string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase) && !AllowsBoardTools(args))
+        {
+            args.Add("--allowedTools");
+            args.Add(BoardToolsAllow);
+        }
+
         var env = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (k, v) in template.Env)
         {
@@ -199,6 +207,24 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
         }
 
         return s;
+    }
+
+    /// <summary>CB-588: the Claude Code allow rule for every tool of the board MCP server.</summary>
+    public const string BoardToolsAllow = "mcp__coordboard";
+
+    /// <summary>CB-588: true when the Claude Code arguments already allow the board MCP server's tools.</summary>
+    public static bool AllowsBoardTools(IReadOnlyList<string> args)
+    {
+        for (var i = 0; i < args.Count - 1; i++)
+        {
+            if (args[i] is "--allowedTools" or "--allowed-tools"
+                && args[i + 1].Split([' ', ','], StringSplitOptions.RemoveEmptyEntries).Contains(BoardToolsAllow, StringComparer.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>CB-499: inline --mcp-config pointing directly at the board MCP endpoint; token travels via env.</summary>
