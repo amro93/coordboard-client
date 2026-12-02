@@ -68,7 +68,15 @@ public sealed record ClaimedMessage(
     string? Title,
     string? Body,
     string? Card,
-    bool StillOpen);
+    bool StillOpen,
+    string? Kind = null,
+    string? CardTitle = null);
+
+/// <summary>
+/// CB-613: one open item in a peek, for the wake prompt. Board-made fields only (kind, priority, sender handle, card key,
+/// the card's own title): never a message body or a message title, so no sender's free text can steer a session.
+/// </summary>
+public sealed record PeekItem(string Kind, string Priority, string? From, string? Card, string? CardTitle);
 
 /// <summary>
 /// The agent's current card. Fence, RunStep, Supervised and SupervisorId (CB-494) describe the claim, so the supervisor
@@ -87,7 +95,8 @@ public sealed record ClaimResponse(
     bool Paused,
     bool CardClaimed = false,
     bool WorkWaiting = false,
-    TaskToken? TaskToken = null); // CB-543, CB-491
+    TaskToken? TaskToken = null, // CB-543, CB-491
+    IReadOnlyList<PeekItem>? PeekItems = null, int PeekCount = 0, bool Stop = false); // CB-613
 
 public sealed record SessionStart(Guid SessionId, string? CardKey, string? HandoverNote);
 

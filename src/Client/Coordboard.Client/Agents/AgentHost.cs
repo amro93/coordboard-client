@@ -656,6 +656,11 @@ public sealed class AgentHost : IDisposable
         }
 
         var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed);
+        // CB-613: the same wake line the Kilo push uses, naming what the run was woken for (board-made fields only).
+        if (WakePeekFor(claim) is { } wake)
+        {
+            prompt = WakePrompt.Build(wake) + "\n\n" + prompt;
+        }
         // CB-496 (sop-v2/04 §6.3): a nudge turn starts with the nudge (why the last turn did not ack, and how to ack).
         if (driven is not null && claim.CurrentCard?.RunStep == SupervisedDriver.Nudging)
         {
@@ -1219,10 +1224,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
             : null;
 
     /// <summary>
-    /// CB-545: a peek at the board (nothing claimed or marked): the agent's open-messages fingerprint, or null when nothing
-    /// is open for it.
+    /// CB-545/CB-613: a peek at the board (nothing claimed or marked): what is open for the agent (the wake prompt's
+    /// items and the open-messages fingerprint), or null when nothing is open for it.
     /// </summary>
-    private async Task<string?> OpenWorkAsync(string handle, CancellationToken ct)
+    private async Task<WakePeek?> OpenWorkAsync(string handle, CancellationToken ct)
     {
         var project = _config.Current.Project!;
         var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
@@ -1230,7 +1235,21 @@ var readOnly = a.Card?.PlanRequired ?? false;
         // claim ever handles the session before the max check, this must pass the agent's current session instead, or
         // every push would end the agent's sessions.
         var peek = await _api.ClaimAsync(token, project, handle, new ClaimRequest(Guid.NewGuid(), 0), ct).ConfigureAwait(false);
-        return peek.UnreadFingerprint is { } f && f != EmptyFingerprint ? f : null;
+        return peek.UnreadFingerprint is { } f && f != EmptyFingerprint ? WakePeek.From(peek) : null;
+    }
+
+    /// <summary>CB-613: the wake summary for a headless run, from what the claim handed the agent.</summary>
+    private static WakePeek? WakePeekFor(ClaimResponse claim)
+    {
+        var items = claim.Messages
+            .Select(m => new WakeItem(m.Kind ?? "message", m.Priority, m.From, m.Card, m.CardTitle))
+            .ToList();
+        if (claim.CurrentCard is { } card)
+        {
+            items.Insert(0, new WakeItem("card", "normal", null, card.Key, card.Title));
+        }
+
+        return items.Count == 0 ? null : new WakePeek(claim.UnreadFingerprint ?? "", claim.Paused, claim.Stop, items, Math.Max(items.Count, claim.PeekCount));
     }
 
     /// <summary>The board's fingerprint of no open messages (SHA-256 of the empty string).</summary>

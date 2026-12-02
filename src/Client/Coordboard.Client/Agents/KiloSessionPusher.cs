@@ -24,9 +24,8 @@ public sealed record KiloSessionTarget(string Handle, int Port, string? WorkDir,
 /// </summary>
 public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog log, TimeProvider clock, HttpMessageHandler? handler = null)
 {
-    /// <summary>The prompt the session gets.</summary>
-    public const string Prompt =
-        "[coordboard] New work on the board for you. Run board_inbox and settle each message; with no card in progress, run task_claim. Then continue.";
+    /// <summary>The prompt the session gets (CB-613: the shared wake prompt, naming the open work).</summary>
+    public static string Prompt(WakePeek? peek) => WakePrompt.Build(peek);
 
     /// <summary>How often a busy session is asked whether its turn ended.</summary>
     public TimeSpan PollEvery { get; init; } = TimeSpan.FromSeconds(2);
@@ -57,7 +56,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     /// A push for the agent: posts one prompt once the session is idle. <paramref name="openWork"/> peeks the board and returns
     /// the agent's open-messages fingerprint, or null when nothing is open.
     /// </summary>
-    public Task NotifyAsync(KiloSessionTarget target, Func<CancellationToken, Task<string?>> openWork, CancellationToken ct = default)
+    public Task NotifyAsync(KiloSessionTarget target, Func<CancellationToken, Task<WakePeek?>> openWork, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(target);
         var loop = _loops.GetOrAdd(target.Handle, _ => new Loop());
@@ -75,7 +74,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         }
     }
 
-    private async Task RunAsync(Loop loop, KiloSessionTarget target, Func<CancellationToken, Task<string?>> openWork, CancellationToken ct)
+    private async Task RunAsync(Loop loop, KiloSessionTarget target, Func<CancellationToken, Task<WakePeek?>> openWork, CancellationToken ct)
     {
         try
         {
@@ -112,7 +111,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         }
     }
 
-    private async Task DeliverAsync(Loop loop, KiloSessionTarget t, Func<CancellationToken, Task<string?>> openWork, CancellationToken ct)
+    private async Task DeliverAsync(Loop loop, KiloSessionTarget t, Func<CancellationToken, Task<WakePeek?>> openWork, CancellationToken ct)
     {
         var password = await credentials.GetStringAsync(t.PasswordKey, ct).ConfigureAwait(false);
         if (string.IsNullOrEmpty(password))
@@ -151,19 +150,23 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             await Task.Delay(PollEvery, clock, ct).ConfigureAwait(false);
         }
 
-        var fingerprint = await openWork(ct).ConfigureAwait(false);
-        if (fingerprint is null || fingerprint == loop.LastPostedFingerprint)
+        // CB-613: the post names the open work, from the peek the pusher already made.
+        var peek = await openWork(ct).ConfigureAwait(false);
+        if (peek is null || peek.Fingerprint == loop.LastPostedFingerprint)
         {
             loop.LastError = null;
             log.Write(LogKinds.Wake, t.Handle, "kilo session push: nothing new open for the agent, no prompt");
             return;
         }
 
+        var text = WakePrompt.Build(peek);
+        var fingerprint = peek.Fingerprint;
+
         // CB-589: name the model pinned in the agent's kilo.json, so a pushed turn never runs on the model the conversation
         // happened to start on (kilo-dev's 00:42 conversation kept running deepseek-v4.1-flash after kilo.json pinned -1017).
         object body = PinnedModel(t.WorkDir) is { } m
-            ? new { parts = new[] { new { type = "text", text = Prompt } }, model = new { providerID = m.Provider, modelID = m.Model } }
-            : new { parts = new[] { new { type = "text", text = Prompt } } };
+            ? new { parts = new[] { new { type = "text", text } }, model = new { providerID = m.Provider, modelID = m.Model } }
+            : new { parts = new[] { new { type = "text", text } } };
         using var res = await http.PostAsJsonAsync($"/session/{Uri.EscapeDataString(session)}/prompt_async", body, Json, ct).ConfigureAwait(false);
         Ensure(res, t);
         loop.LastPostedFingerprint = fingerprint;
@@ -238,3 +241,4 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         res.EnsureSuccessStatusCode();
     }
 }
+
