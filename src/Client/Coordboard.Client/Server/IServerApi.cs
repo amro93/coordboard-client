@@ -32,6 +32,9 @@ public interface IServerApi
 
     Task<IssuedToken> GetAgentTokenAsync(string deviceToken, string project, string handle, Guid sessionId, IReadOnlyList<string> scopes, CancellationToken ct);
 
+    /// <summary>CB-491: mints a per-task agent token for the card at turn start (409 when fenced).</summary>
+    Task<TaskToken> GetTaskTokenAsync(string deviceToken, string project, string handle, string cardKey, Guid sessionId, CancellationToken ct);
+
     // §8 push
     IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, CancellationToken ct);
 

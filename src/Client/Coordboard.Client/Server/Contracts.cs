@@ -11,6 +11,9 @@ public sealed record OidcTokenResponse(string AccessToken, int ExpiresIn, string
 /// <summary>An access token and its lifetime in seconds.</summary>
 public sealed record IssuedToken(string AccessToken, int ExpiresIn);
 
+/// <summary>CB-491: a short-lived per-task agent token carrying the card key and its claim fence.</summary>
+public sealed record TaskToken(string AccessToken, int ExpiresIn, string CardKey, long Fence);
+
 public sealed record EnrollRequest(string Name, string PublicKey);
 
 public sealed record EnrollResponse(Guid DeviceId, string Status, string Fingerprint);
@@ -52,7 +55,8 @@ public sealed record ClaimResponse(
     CurrentCard? CurrentCard,
     bool Paused,
     bool CardClaimed = false,
-    bool WorkWaiting = false); // CB-543: a work notice for this agent is in the batch (older boards never send it)
+    bool WorkWaiting = false,
+    TaskToken? TaskToken = null); // CB-543, CB-491
 
 public sealed record SessionStart(Guid SessionId, string? CardKey, string? HandoverNote);
 

@@ -69,6 +69,9 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public Task<IssuedToken> GetAgentTokenAsync(string deviceToken, string project, string handle, Guid sessionId, IReadOnlyList<string> scopes, CancellationToken ct) =>
         PostAsync<IssuedToken>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/token", deviceToken, new { sessionId, scopes }, ct);
 
+    public Task<TaskToken> GetTaskTokenAsync(string deviceToken, string project, string handle, string cardKey, Guid sessionId, CancellationToken ct) =>
+        PostAsync<TaskToken>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/token", deviceToken, new { sessionId }, ct);
+
     public async IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, [EnumeratorCancellation] CancellationToken ct)
     {
         using var req = Request(HttpMethod.Get, $"/api/v1/coord/projects/{Esc(project)}/push", deviceToken);

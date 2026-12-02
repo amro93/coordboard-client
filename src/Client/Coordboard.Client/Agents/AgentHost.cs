@@ -544,6 +544,27 @@ public sealed class AgentHost : IDisposable
             roleBrief = await TryRoleBriefAsync(a.Handle, project, sessionId, ct);
         }
 
+        if (claim.CurrentCard is { } currentCard)
+        {
+            if (claim.TaskToken is { } claimedToken)
+            {
+                _agentTokens.SeedTaskToken(project, a.Handle, claimedToken);
+            }
+
+            if (claim.TaskToken is null || !claim.CardClaimed)
+            {
+                try
+                {
+                    await _agentTokens.MintForTurnAsync(a.Handle, sessionId, currentCard.Key, ct);
+                }
+                catch (ServerApiException ex) when (ex.Status == 409)
+                {
+                    _log.Write(LogKinds.Wake, a.Handle, $"fenced: stopped before starting turn on {currentCard.Key} ({ex.Message})");
+                    return new WakeResult(WakeOutcome.NothingNew);
+                }
+            }
+        }
+
         var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed);
         string? workDir = cfg.Agents.TryGetValue(a.Handle, out var local) ? local.WorkDir : null;
 

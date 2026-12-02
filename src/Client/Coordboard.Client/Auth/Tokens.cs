@@ -78,6 +78,15 @@ public interface IAgentTokenSource
 
     /// <summary>Drops every cached token of the agent (revoke control): the next wake fetches a fresh one.</summary>
     void Revoke(string handle);
+
+    /// <summary>CB-491: mints (and caches per enrolment) a per-task agent token for this turn.</summary>
+    Task<TaskToken> MintForTurnAsync(string handle, Guid sessionId, string cardKey, CancellationToken ct);
+
+    /// <summary>CB-491: returns the cached per-task token for this enrolment, handle and card, if any.</summary>
+    TaskToken? CurrentTaskToken(string project, string handle, string cardKey);
+
+    /// <summary>CB-491: stores a per-task token minted during claim for this enrolment.</summary>
+    void SeedTaskToken(string project, string handle, TaskToken token);
 }
 
 /// <summary>Device JWT (15 min) obtained with a signed 60-second assertion (CLIENT-API §3).</summary>
@@ -121,6 +130,7 @@ public sealed class AgentTokenSource(IServerApi api, IDeviceTokenSource deviceTo
 {
     private static readonly string[] Scopes = ["coord.*"];
     private readonly ConcurrentDictionary<(string Handle, Guid Session), RefreshingToken> _tokens = new();
+    private readonly ConcurrentDictionary<(string Server, string Project, string Handle, string CardKey), TaskToken> _taskTokens = new();
 
     public Task<string> GetAsync(string handle, Guid sessionId, CancellationToken ct)
     {
@@ -158,5 +168,60 @@ public sealed class AgentTokenSource(IServerApi api, IDeviceTokenSource deviceTo
                 t.Dispose();
             }
         }
+
+        foreach (var key in _taskTokens.Keys.Where(k => string.Equals(k.Handle, handle, StringComparison.Ordinal)).ToList())
+        {
+            _taskTokens.TryRemove(key, out _);
+        }
+    }
+
+    public async Task<TaskToken> MintForTurnAsync(string handle, Guid sessionId, string cardKey, CancellationToken ct)
+    {
+        var cfg = config.Current;
+        var project = cfg.Project!;
+        var device = await deviceTokens.GetAsync(ct);
+        TaskToken minted;
+        try
+        {
+            minted = await api.GetTaskTokenAsync(device, project, handle, cardKey, sessionId, ct);
+        }
+        catch (ServerApiException e) when (e.IsUnauthorized)
+        {
+            deviceTokens.Invalidate();
+            device = await deviceTokens.GetAsync(ct);
+            minted = await api.GetTaskTokenAsync(device, project, handle, cardKey, sessionId, ct);
+        }
+
+        SeedTaskToken(project, handle, minted);
+        return minted;
+    }
+
+    public TaskToken? CurrentTaskToken(string project, string handle, string cardKey)
+    {
+        var key = TaskKey(project, handle, cardKey);
+        return key is not null && _taskTokens.TryGetValue(key.Value, out var token) ? token : null;
+    }
+
+    public void SeedTaskToken(string project, string handle, TaskToken token)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        if (TaskKey(project, handle, token.CardKey) is { } key)
+        {
+            _taskTokens[key] = token;
+        }
+    }
+
+    private (string Server, string Project, string Handle, string CardKey)? TaskKey(string project, string handle, string cardKey)
+    {
+        var cfg = config.Current;
+        var server = cfg.ServerUri?.GetLeftPart(UriPartial.Authority);
+        var configuredProject = cfg.Project;
+        if (string.IsNullOrWhiteSpace(server) || string.IsNullOrWhiteSpace(configuredProject)
+            || !string.Equals(configuredProject, project, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return (server.ToLowerInvariant(), configuredProject.ToUpperInvariant(), handle.Trim().ToLowerInvariant(), cardKey.Trim().ToUpperInvariant());
     }
 }
