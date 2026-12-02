@@ -242,6 +242,7 @@ public sealed class AgentState(string handle)
 
     // session
     public Guid? SessionId { get; set; }
+    public string? CliSessionId { get; set; }
 
     public DateTimeOffset? SessionStartedAt { get; set; }
 

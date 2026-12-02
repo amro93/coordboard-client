@@ -732,6 +732,7 @@ public sealed class AgentHost : IDisposable
             if (fresh)
             {
                 a.SessionId = sessionId;
+                a.CliSessionId = null;
                 a.SessionStartedAt = now;
                 a.SessionCard = claim.CurrentCard?.Key;
                 a.ForceFresh = false;
@@ -857,7 +858,7 @@ public sealed class AgentHost : IDisposable
             }
 
 var readOnly = a.Card?.PlanRequired ?? false;
-            var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl, IsSupervised: supervised, ReadOnly: readOnly));
+            var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl, IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId));
             try
             {
                 process = _runner.Start(spec);
@@ -1111,6 +1112,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
             duration = end - run.StartedAt;
             fastFailure = run.Result is RunResults.Error or RunResults.Loop && duration < FastFailure && !usage.LimitHit;
+
+            if (!string.IsNullOrWhiteSpace(usage.ExternalSessionId))
+            {
+                a.CliSessionId = usage.ExternalSessionId;
+            }
 
             if (usage.ContextTokens is not null)
             {
@@ -2157,6 +2163,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             return new SavedAgent
             {
                 SessionId = a.SessionId,
+                CliSessionId = a.CliSessionId,
                 SessionStartedAt = a.SessionStartedAt,
                 SessionCard = a.SessionCard,
                 LastContextTokens = a.LastContextTokens,
@@ -2212,6 +2219,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     private List<RunRecord> Restore(AgentState a, SavedAgent s)
     {
         a.SessionId = s.SessionId;
+        a.CliSessionId = s.CliSessionId;
         a.SessionStartedAt = s.SessionStartedAt;
         a.SessionCard = s.SessionCard;
         a.LastContextTokens = s.LastContextTokens;

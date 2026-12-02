@@ -243,13 +243,14 @@ public static class DefaultAdapters
         },
         ["kilo-code"] = new()
         {
-            // Kilo CLI (kilo.exe, e.g. bundled with Kilo Desktop): `kilo run <message>` runs one turn headless.
+            // Kilo CLI (kilo.exe, e.g. bundled with Kilo Desktop): `kilo run --auto --format json <message>` runs one turn headless.
             Command = "kilo",
-            FreshArgs = ["run", "{prompt}"],
+            FreshArgs = ["run", "--auto", "--format", "json", "{prompt}"],
+            ResumeArgs = ["run", "--auto", "--format", "json", "--session", "{cliSessionId}", "{prompt}"],
             ModelArgs = ["-m", "{model}"],
             PromptVia = "arg",
-            Parser = "text",
-            // CB-435: Kilo prints the agent's answer as plain text, so only its own error lines count as a limit.
+            Parser = "kilo-json",
+            // CB-435: Kilo prints its events as JSON, so only its own error lines (and stderr) count as a limit.
             LimitPatterns = [KiloLimitPattern],
         },
         ["codex"] = new()

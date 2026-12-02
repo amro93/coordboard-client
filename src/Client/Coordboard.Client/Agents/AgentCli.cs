@@ -213,7 +213,7 @@ public sealed class KiloCli : IAgentCli
 
     public CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null)
     {
-        var args = new List<string> { "run", "--format", "json", prompt };
+        var args = new List<string> { "run", "--auto", "--format", "json", prompt };
         if (!string.IsNullOrWhiteSpace(sessionId))
         {
             args.Add("--session");

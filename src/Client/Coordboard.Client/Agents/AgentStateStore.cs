@@ -17,6 +17,7 @@ public sealed record MetricPoint(string Series, string Agent, long Minute, long 
 public sealed class SavedAgent
 {
     public Guid? SessionId { get; set; }
+    public string? CliSessionId { get; set; }
     public DateTimeOffset? SessionStartedAt { get; set; }
     public string? SessionCard { get; set; }
     public long? LastContextTokens { get; set; }

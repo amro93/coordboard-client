@@ -17,7 +17,8 @@ public sealed record RunContext(
     string LocalToken,
     string McpUrl,
     bool IsSupervised = false,
-    bool ReadOnly = false);
+    bool ReadOnly = false,
+    string? CliSessionId = null);
 
 /// <summary>A process to start. Secrets travel only in <see cref="Env"/>, never in files.</summary>
 public sealed record ProcessSpec(
@@ -59,6 +60,10 @@ public sealed class RunUsage
     public HashSet<string> PendingBashToolIds { get; } = new(StringComparer.Ordinal);
     public decimal? CostUsd { get; set; }
     public string? TranscriptPath { get; set; }
+    /// <summary>CB-503: external CLI session ID captured from the output stream (e.g. Kilo's <c>sessionID</c>).</summary>
+    public string? ExternalSessionId { get; set; }
+    /// <summary>CB-503: error message from the last parsed JSON error event, used for limit-pattern matching.</summary>
+    public string? LastErrorMessage { get; set; }
 }
 
 public interface IAgentAdapter
@@ -111,6 +116,7 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
         var values = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["{sessionId}"] = ctx.SessionId.ToString(),
+            ["{cliSessionId}"] = ctx.CliSessionId ?? "",
             ["{prompt}"] = ctx.Prompt,
             ["{model}"] = ctx.Model ?? "",
             ["{handle}"] = ctx.Handle,
@@ -118,7 +124,9 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
             ["{mcpUrl}"] = ctx.McpUrl,
             ["{workDir}"] = ctx.WorkDir ?? "",
         };
-        var argTemplate = ctx.FreshSession || template.ResumeArgs.Count == 0 ? template.FreshArgs : template.ResumeArgs;
+        var needsCliSession = template.ResumeArgs.Any(a => a.Contains("{cliSessionId}", StringComparison.Ordinal));
+        var canResume = !ctx.FreshSession && template.ResumeArgs.Count > 0 && (!needsCliSession || !string.IsNullOrWhiteSpace(ctx.CliSessionId));
+        var argTemplate = canResume ? template.ResumeArgs : template.FreshArgs;
         var args = argTemplate.Select(a => Fill(a, values)).ToList();
         if (ctx.IsSupervised && string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
         {
@@ -169,6 +177,9 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
             case "codex-json":
                 OutputParsers.ParseCodexJson(line, usage);
                 break;
+            case "kilo-json":
+                OutputParsers.ParseKiloJson(line, usage);
+                break;
             default:
                 if (!string.IsNullOrWhiteSpace(line))
                 {
@@ -187,9 +198,11 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
 
         if (_limitPatterns.Length > 0)
         {
-            if (_limitPatterns.Any(r => OutputParsers.SafeIsMatch(r, line)))
+            var errText = usage.LastErrorMessage;
+            if (_limitPatterns.Any(r => OutputParsers.SafeIsMatch(r, line)
+                || (errText is { Length: > 0 } && OutputParsers.SafeIsMatch(r, "Error: " + errText))))
             {
-                OutputParsers.DetectLimit(line, usage, now, anyPhrase: true);
+                OutputParsers.DetectLimit(errText ?? line, usage, now, anyPhrase: true);
             }
         }
         else if (template.Parser is "text" || OutputParsers.IsErrorOrPlainLine(line))
@@ -368,6 +381,84 @@ public static partial class OutputParsers
                  && Str(item, "type") is "agent_message" or "assistant_message" && Str(item, "text") is { Length: > 0 } text)
         {
             usage.LastText = text;
+        }
+    }
+
+    /// <summary>CB-503: Kilo <c>run --format json</c>: <c>text</c>, <c>tool_use</c>, <c>step_finish</c>, and <c>error</c> events.</summary>
+    public static void ParseKiloJson(string line, RunUsage usage)
+    {
+        usage.LastErrorMessage = null;
+        if (!TryParse(line, out var root))
+        {
+            return;
+        }
+
+        if (Str(root, "sessionID") is { Length: > 0 } sid)
+        {
+            usage.ExternalSessionId = sid;
+        }
+
+        var type = Str(root, "type");
+        usage.ToolCalls ??= 0;
+        if (type == "text" && root.TryGetProperty("part", out var textPart) && Str(textPart, "text") is { Length: > 0 } text)
+        {
+            usage.LastText = text;
+        }
+        else if (type == "tool_use" && root.TryGetProperty("part", out var part))
+        {
+            if (Str(part, "tool") is { Length: > 0 } toolName)
+            {
+                usage.ToolsUsed.Add(toolName);
+                usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
+                if (part.TryGetProperty("state", out var state) && state.ValueKind == JsonValueKind.Object)
+                {
+                    if (state.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
+                    {
+                        if ((Str(inp, "filePath") ?? Str(inp, "file_path") ?? Str(inp, "path")) is { Length: > 0 } filePath
+                            && toolName is "write" or "edit" or "apply_patch")
+                        {
+                            usage.FilesWritten.Add(Path.GetFileName(filePath));
+                        }
+                        if (Str(inp, "command") is { Length: > 0 } cmd && toolName is "bash" or "background_process")
+                        {
+                            var sanitized = RunSummaryBuilder.SanitizeCommand(cmd);
+                            if (sanitized.Length > 0 && usage.CommandsRun.Count < 16)
+                                usage.CommandsRun.Add(sanitized);
+                        }
+                    }
+
+                    if (Str(state, "output") is { Length: > 0 } output && toolName is "bash" or "background_process")
+                    {
+                        RunSummaryBuilder.ExtractBashSignals(output, usage);
+                    }
+                }
+            }
+        }
+        else if (type == "step_finish" && root.TryGetProperty("part", out var sf))
+        {
+            if (sf.TryGetProperty("cost", out var cost) && cost.ValueKind == JsonValueKind.Number && cost.TryGetDecimal(out var d))
+            {
+                usage.CostUsd = (usage.CostUsd ?? 0m) + d;
+            }
+            if (sf.TryGetProperty("tokens", out var t) && t.ValueKind == JsonValueKind.Object)
+            {
+                var input = Num(t, "input");
+                var output = Num(t, "output");
+                var cacheRead = t.TryGetProperty("cache", out var c) && c.ValueKind == JsonValueKind.Object ? Num(c, "read") : 0;
+                usage.TokensIn = (usage.TokensIn ?? 0) + input + cacheRead;
+                usage.TokensOut = (usage.TokensOut ?? 0) + output;
+                usage.ContextTokens = input + cacheRead + output;
+            }
+        }
+        else if (type == "error" && root.TryGetProperty("error", out var err))
+        {
+            var msg = err.TryGetProperty("data", out var data) ? Str(data, "message") : null;
+            msg ??= Str(err, "name");
+            if (!string.IsNullOrWhiteSpace(msg))
+            {
+                usage.LastText = msg;
+                usage.LastErrorMessage = msg;
+            }
         }
     }
 
