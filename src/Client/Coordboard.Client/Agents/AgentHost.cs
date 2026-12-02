@@ -938,7 +938,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 lease = Driver.KeepLeaseAsync(project, a.Handle, driven,
                     () => CheckpointFor(app, run, workDir, usage),
                     reason => StopRun(a, run.RunId, RunResults.Killed, reason),
-                    reason => StopRun(a, run.RunId, RunResults.Killed, reason), leaseCts.Token);
+                    reason => StopRun(a, run.RunId, RunResults.Interrupted, reason), leaseCts.Token);
             }
 
             var tail = new Queue<string>();
@@ -1032,7 +1032,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             var facts = new TurnFacts(stop == RunResults.Loop, usage.ToolCalls, headBefore, GitWorkspaceProbe.Head(workDir),
-                run.ExitCode, stop == RunResults.Timeout, run.Error, Stalled: stop == RunResults.Stalled);
+                run.ExitCode, stop == RunResults.Timeout, run.Error, Stalled: stop == RunResults.Stalled, Interrupted: stop == RunResults.Interrupted);
             // CB-497 (next to CB-512's classifier): a stalled run is RunResults.Stalled, its own cause; the idle watchdog
             // stopped it, so it is never released as a rate/usage/auth provider error whatever its tail says.
             var classified = facts.Stalled
@@ -2545,4 +2545,5 @@ var readOnly = a.Card?.PlanRequired ?? false;
         r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected,
         r.Card, r.Summary, r.CostUsd, r.TranscriptPath);
 }
+
 

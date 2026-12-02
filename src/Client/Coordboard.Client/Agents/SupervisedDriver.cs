@@ -13,7 +13,7 @@ public sealed record DrivenCard(string Key, long Fence);
 /// made (null when the app's output doesn't show them), the commit before and after it, and how it ended.
 /// </summary>
 public sealed record TurnFacts(bool Looped, int? ToolCalls, string? HeadBefore, string? HeadAfter, int? ExitCode, bool TimedOut, string? ErrorTail,
-    bool Stalled = false, string? GateOutput = null);
+    bool Stalled = false, string? GateOutput = null, bool Interrupted = false);
 
 /// <summary>CB-496 review: where the end of a turn left the card.</summary>
 public enum AfterTurn
@@ -48,6 +48,8 @@ public enum CheckOutcome
     /// card stays at <c>checking</c>, and the next wake checks it again.
     /// </summary>
     Unchecked,
+    /// <summary>CB-515: the turn was stopped to deliver an urgent card message; not a nudge (the card goes back to running).</summary>
+    Interrupted,
 }
 
 /// <summary>CB-496: the check step's outcome, the block reason or the next nudge's prompt.</summary>
@@ -180,6 +182,15 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
             {
                 var why = string.IsNullOrWhiteSpace(report.Summary) ? "the agent reported it is blocked" : $"the agent reported: {report.Summary}";
                 return await BlockAsync(project, handle, card, why, ct).ConfigureAwait(false);
+            }
+
+            if (facts.Interrupted)
+            {
+                // CB-515: the supervisor stopped this turn to deliver an urgent card message. It is not a nudge: no
+                // count, no nudge prompt; the card goes back to running so the next wake is a normal turn whose claim
+                // carries the message (and starts with it, not with a crash nudge).
+                await AdvanceAsync(project, handle, card, Checking, Running, ct).ConfigureAwait(false);
+                return new CheckResult(CheckOutcome.Interrupted);
             }
 
             if (run.Nudges >= run.MaxNudges)
@@ -425,3 +436,5 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         log.Write(LogKinds.Info, handle, $"{card.Key}: run step {from} → {to} (fence {card.Fence})");
     }
 }
+
+

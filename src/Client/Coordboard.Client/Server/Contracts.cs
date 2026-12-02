@@ -240,6 +240,8 @@ public static class RunResults
     public const string Timeout = "timeout";
     /// <summary>CB-497: the run printed nothing for the idle timeout (a hung agent).</summary>
     public const string Stalled = "stalled";
+    /// <summary>CB-515: the supervisor stopped the turn to deliver an urgent card message (not a failure, not a nudge).</summary>
+    public const string Interrupted = "interrupted";
     public const string Stuck = "stuck";
 }
 
@@ -259,3 +261,4 @@ public sealed class ServerApiException(int status, string message) : Exception(m
 public sealed record SupervisorInstanceBody(Guid Instance);
 
 public sealed record SupervisorStateDto(Guid? Instance, bool Draining, DateTimeOffset? LastSeenAt);
+
