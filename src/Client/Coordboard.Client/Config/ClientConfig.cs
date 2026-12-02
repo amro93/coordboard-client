@@ -46,6 +46,15 @@ public sealed class ClientConfig
     public int MaxConcurrentTasks { get; set; }
 
     /// <summary>
+    /// CB-495: how often the supervisor renews the lease of a card a supervised agent drives (minutes, default 4), and how
+    /// many renewals in a row may fail before the client self-fences (kills the agent) so its lease cannot run out under it
+    /// (default 2). At startup <c>HeartbeatEveryMinutes x (MaxHeartbeatFailures + 1)</c> must be less than the 15-minute lease.
+    /// </summary>
+    public int HeartbeatEveryMinutes { get; set; } = 4;
+
+    public int MaxHeartbeatFailures { get; set; } = 2;
+
+    /// <summary>
     /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
     /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its
     /// own device, keys, tokens, agents and state. Machine settings (port, adapters, run slots, limits) stay top level.

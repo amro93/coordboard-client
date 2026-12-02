@@ -65,6 +65,12 @@ public static class ClientApp
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
 
         var config = o.Config ?? new ConfigStore(ConfigStore.DefaultPath());
+        // CB-495 (sop-v2/15 §5): a self-fence that could fire after the lease runs out is refused at startup, not run.
+        if (o.RunWorker)
+        {
+            SupervisedDriver.EnsureHeartbeatTiming(config.Current);
+        }
+
         var port = config.Current.Port;
         if (o.ConfigureWebHost is not null)
         {

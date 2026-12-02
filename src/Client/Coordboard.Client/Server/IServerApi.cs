@@ -84,10 +84,12 @@ public interface IServerApi
         Task.FromResult(new SupervisorStateDto(instance, false, null));
 
     /// <summary>
-    /// CB-494: POST /agents/{handle}/cards/{card}/heartbeat: renews the lease of a card this supervisor drives. A stale fence
-    /// (the card was reaped or reclaimed) throws a 409 <see cref="ServerApiException"/>: the supervisor drops the card.
+    /// CB-494: POST /agents/{handle}/cards/{card}/heartbeat: renews the lease of a card this supervisor drives and, with
+    /// CB-495, stores <paramref name="checkpoint"/>. A stale fence (the card was reaped or reclaimed) throws a 409
+    /// <see cref="ServerApiException"/>: the supervisor drops the card.
     /// </summary>
-    Task<CardLease> RenewCardLeaseAsync(string deviceToken, string project, string handle, string cardKey, long fence, CancellationToken ct) =>
+    Task<CardLease> RenewCardLeaseAsync(string deviceToken, string project, string handle, string cardKey, long fence,
+        SupervisedCheckpoint? checkpoint, CancellationToken ct) =>
         Task.FromResult(new CardLease(fence, null, null));
 
     /// <summary>

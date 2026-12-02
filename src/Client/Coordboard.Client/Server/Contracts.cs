@@ -43,6 +43,16 @@ public sealed record ClaimRequest(Guid SessionId, int Max, string Mode = "prompt
 /// <summary>CB-494: a card's claim after a fenced write (heartbeat or run-step change): its fence, lease and run step.</summary>
 public sealed record CardLease(long Fence, DateTimeOffset? LeaseUntil, string? RunStep);
 
+/// <summary>
+/// CB-495 (sop-v2/02 §2): the supervisor's checkpoint for a card it drives, stored by the board on every heartbeat and
+/// kept through a reap so the next claim can resume (session, worktree, last commit, progress, next prompt, last run).
+/// </summary>
+public sealed record SupervisedCheckpoint(string Cli, string? SessionId, string? Branch, string? Worktree,
+    string? LastCommit, int ToolCalls, string? NextPrompt = null, SupervisedLastRun? LastRun = null);
+
+/// <summary>CB-495: how the last turn ended, as the checkpoint carries it.</summary>
+public sealed record SupervisedLastRun(string Result, int? ExitCode, DateTimeOffset At);
+
 public sealed record ClaimedMessage(
     long Number,
     Guid Id,
@@ -59,7 +69,8 @@ public sealed record ClaimedMessage(
 /// is set when the card needs an approved plan first, so the next run starts read-only.
 /// </summary>
 public sealed record CurrentCard(string Key, string? Title, string? Status, string? Prompt,
-    long? Fence = null, string? RunStep = null, bool Supervised = false, string? SupervisorId = null, bool PlanRequired = false);
+    long? Fence = null, string? RunStep = null, bool Supervised = false, string? SupervisorId = null, bool PlanRequired = false,
+    string? Checkpoint = null);
 
 public sealed record ClaimResponse(
     IReadOnlyList<ClaimedMessage> Messages,

@@ -30,6 +30,7 @@ public sealed class AgentHost : IDisposable
     private readonly LocalTokenRegistry _localTokens;
     private readonly LoopDetector _loops;
     private readonly WorktreeLeftovers _leftovers;
+    private readonly IWorkspaceProbe _workspace;
     private readonly ConfigStore _config;
     private readonly MachineSlots _slots;
     private readonly Hosting.ClientMetrics? _metrics; // CB-414
@@ -124,12 +125,14 @@ public sealed class AgentHost : IDisposable
         Proxy.McpSessionStore? mcpSessions = null,
         MachineSlots? slots = null,
         Hosting.ClientMetrics? metrics = null,
-        SupervisorState? supervisor = null)
+        SupervisorState? supervisor = null,
+        IWorkspaceProbe? workspace = null)
     {
         Supervisor = supervisor;
         _metrics = metrics;
         _slots = slots ?? new MachineSlots(config, clock);
         _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
+        _workspace = workspace ?? new GitWorkspaceProbe();
         _api = api;
         _mcpSessions = mcpSessions;
         _deviceTokens = deviceTokens;
@@ -748,6 +751,17 @@ public sealed class AgentHost : IDisposable
         return left;
     }
 
+    /// <summary>CB-495: what this run has done so far, stored by the supervisor's heartbeat.</summary>
+    private SupervisedCheckpoint CheckpointFor(string app, RunRecord run, string? workDir, RunUsage usage)
+    {
+        var dir = string.IsNullOrWhiteSpace(workDir) ? null : workDir;
+        return new SupervisedCheckpoint(app, run.SessionId.ToString(),
+            dir is null ? null : _workspace.Branch(dir),
+            dir,
+            dir is null ? null : _workspace.Probe(dir).Head,
+            usage.ToolCalls);
+    }
+
     private async Task<RunRecord> RunAsync(AgentState a, RunRecord run, string app, string? workDir, string prompt, string project, DrivenCard? driven = null)
     {
         await Task.Yield();
@@ -798,9 +812,12 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             // CB-494: the supervisor renews its card's lease while the turn runs; a stale fence stops the run (no zombie).
+            // CB-495: every beat also stores the checkpoint (cli, session, branch/worktree, last commit, tool calls).
             if (driven is not null)
             {
-                lease = Driver.KeepLeaseAsync(project, a.Handle, driven, reason => StopRun(a, run.RunId, RunResults.Killed, reason), leaseCts.Token);
+                lease = Driver.KeepLeaseAsync(project, a.Handle, driven,
+                    () => CheckpointFor(app, run, workDir, usage),
+                    reason => StopRun(a, run.RunId, RunResults.Killed, reason), leaseCts.Token);
             }
 
             var tail = new Queue<string>();

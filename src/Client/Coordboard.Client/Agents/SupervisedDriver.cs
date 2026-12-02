@@ -25,18 +25,47 @@ public enum TurnStart
 /// CB-494 (sop-v2/04 §3-4): the client supervisor's per-card driver. The board is the state: the card's fence, lease and run
 /// step say where the card is, so a restarted client continues from the run step it reads. Every change is one fenced write:
 /// before a turn the run step goes to <c>running</c> (from <c>checking</c>, <c>nudging</c> or <c>verifying</c>); while the
-/// turn runs the lease is renewed every <see cref="HeartbeatEvery"/>; after it the run step goes to <c>checking</c>. A 409
+/// turn runs the lease is renewed every <see cref="HeartbeatEvery"/> with the checkpoint, and after
+/// <see cref="ClientConfig.MaxHeartbeatFailures"/> failed renewals the client self-fences (kills the run) before the
+/// lease can run out; after it the run step goes to <c>checking</c>. A 409
 /// (a stale fence: the card was reaped and reclaimed, or someone else holds it) drops the card: the run is stopped and
-/// nothing else is written for it. The check, nudge and verify steps, the checkpoint and the self-fence after failed
-/// heartbeats come with CB-495 and CB-496.
+/// nothing else is written for it. The check, nudge and verify steps come with CB-496.
 /// </summary>
 public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, ActivityLog log, TimeProvider clock)
 {
     /// <summary>Lease renewal (decisions doc: heartbeat 4 min, TTL 15 min, so two missed beats still hold the lease).</summary>
-    public static readonly TimeSpan HeartbeatEvery = TimeSpan.FromMinutes(4);
+    public static readonly TimeSpan DefaultHeartbeatEvery = TimeSpan.FromMinutes(4);
+
+    /// <summary>The board's claim lease (ClaimFence.LeaseTtl, sop-v2/15): the client mirrors it for the startup timing check.</summary>
+    public static readonly TimeSpan LeaseTtl = TimeSpan.FromMinutes(15);
 
     public const string Running = "running";
     public const string Checking = "checking";
+
+    /// <summary>CB-495: the configured heartbeat, defaulting to <see cref="DefaultHeartbeatEvery"/> when the config is unset.</summary>
+    public TimeSpan HeartbeatEvery =>
+        TimeSpan.FromMinutes(config.Current.HeartbeatEveryMinutes > 0 ? config.Current.HeartbeatEveryMinutes : DefaultHeartbeatEvery.TotalMinutes);
+
+    /// <summary>
+    /// CB-495 (sop-v2/15 §5): the self-fence must fire before the lease can run out. Every beat extends the lease to
+    /// now + TTL; after <see cref="ClientConfig.MaxHeartbeatFailures"/> failed beats the client kills the agent, so the
+    /// window it needs is <c>HeartbeatEvery x (MaxHeartbeatFailures + 1)</c> (the last good beat's TTL plus one more beat).
+    /// Refuses a config that leaves no margin instead of running a card into a double-claim.
+    /// </summary>
+    public static void EnsureHeartbeatTiming(ClientConfig cfg)
+    {
+        ArgumentNullException.ThrowIfNull(cfg);
+        if (cfg.HeartbeatEveryMinutes <= 0)
+            throw new InvalidOperationException($"heartbeatEveryMinutes must be positive (got {cfg.HeartbeatEveryMinutes})");
+        if (cfg.MaxHeartbeatFailures <= 0)
+            throw new InvalidOperationException($"maxHeartbeatFailures must be at least 1 (got {cfg.MaxHeartbeatFailures})");
+        var every = TimeSpan.FromMinutes(cfg.HeartbeatEveryMinutes);
+        var window = every * (cfg.MaxHeartbeatFailures + 1);
+        if (window >= LeaseTtl)
+            throw new InvalidOperationException(
+                $"heartbeatEveryMinutes x (maxHeartbeatFailures + 1) must be less than the lease: " +
+                $"{cfg.HeartbeatEveryMinutes} min x ({cfg.MaxHeartbeatFailures} + 1) = {window.TotalMinutes:0} min, lease {LeaseTtl.TotalMinutes:0} min");
+    }
 
     /// <summary>Whether the client supervisor drives this agent (agents.&lt;handle&gt;.supervised).</summary>
     public bool IsSupervised(string handle) =>
@@ -85,13 +114,19 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     }
 
     /// <summary>
-    /// Renews the card's lease every <see cref="HeartbeatEvery"/> until <paramref name="ct"/> ends the turn. A 409 calls
-    /// <paramref name="fenced"/> (the caller stops the run) and ends the loop; any other failure is retried at the next beat.
+    /// CB-494/CB-495: renews the card's lease every <see cref="HeartbeatEvery"/> and stores <paramref name="checkpoint"/>
+    /// until <paramref name="ct"/> ends the turn. A 409 calls <paramref name="fenced"/> at once (the card is not this
+    /// supervisor's). Any other failure is retried at the next beat; after <see cref="ClientConfig.MaxHeartbeatFailures"/>
+    /// failures in a row the client self-fences: it calls <paramref name="fenced"/> and stops, so the agent is killed
+    /// before its lease can run out and another supervisor can claim the card.
     /// </summary>
-    public async Task KeepLeaseAsync(string project, string handle, DrivenCard card, Action<string> fenced, CancellationToken ct)
+    public async Task KeepLeaseAsync(string project, string handle, DrivenCard card, Func<SupervisedCheckpoint?>? checkpoint,
+        Action<string> fenced, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(card);
         ArgumentNullException.ThrowIfNull(fenced);
+        var maxFailures = Math.Max(1, config.Current.MaxHeartbeatFailures);
+        var failures = 0;
         try
         {
             while (!ct.IsCancellationRequested)
@@ -100,7 +135,8 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
                 try
                 {
                     var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-                    await api.RenewCardLeaseAsync(token, project, handle, card.Key, card.Fence, ct).ConfigureAwait(false);
+                    await api.RenewCardLeaseAsync(token, project, handle, card.Key, card.Fence, checkpoint?.Invoke(), ct).ConfigureAwait(false);
+                    failures = 0;
                 }
                 catch (ServerApiException e) when (e.Status == 409)
                 {
@@ -110,7 +146,17 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    log.Write(LogKinds.Error, handle, $"lease renewal of {card.Key} failed, retried in {HeartbeatEvery.TotalMinutes:0} min: {e.Message}");
+                    failures++;
+                    if (failures >= maxFailures)
+                    {
+                        log.Write(LogKinds.Error, handle,
+                            $"self-fenced: {card.Key} (fence {card.Fence}): {failures} heartbeats failed in a row ({e.Message}); stopping the run before its lease runs out");
+                        fenced($"self-fenced: {card.Key}: {failures} heartbeats failed in a row; stopped before its lease could run out");
+                        return;
+                    }
+
+                    log.Write(LogKinds.Error, handle,
+                        $"lease renewal of {card.Key} failed ({failures} of {maxFailures}); retried in {HeartbeatEvery.TotalMinutes:0} min: {e.Message}");
                 }
             }
         }

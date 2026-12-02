@@ -46,6 +46,9 @@ public sealed class RunUsage
     public string? LastText { get; set; }
 
     public HashSet<string> ToolsUsed { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>CB-495: how many tool calls the run made (the checkpoint's progress counter).</summary>
+    public int ToolCalls { get; set; }
     public HashSet<string> FilesWritten { get; } = new(StringComparer.Ordinal);
     public List<string> CommandsRun { get; } = [];
     public List<string> Commits { get; } = [];
@@ -246,6 +249,7 @@ public static partial class OutputParsers
                     else if (blockType == "tool_use" && Str(c, "name") is { Length: > 0 } toolName)
                     {
                         usage.ToolsUsed.Add(toolName);
+                        usage.ToolCalls++;
                         if (c.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
                         {
                             if (toolName is "Write" or "Edit" or "MultiEdit" or "NotebookEdit"
