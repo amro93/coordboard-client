@@ -103,4 +103,24 @@ test.describe("console shell", () => {
     const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
     expect(serious, JSON.stringify(serious.map((v) => ({ id: v.id, impact: v.impact, help: v.help })), null, 2)).toEqual([]);
   });
+
+  test("renders CB-418's Inboxes and Traffic pages in the shell", async ({ page }) => {
+    await mockConsole(page);
+    await page.goto("/");
+    const nav = page.getByRole("navigation", { name: "Console pages" }).first();
+    await nav.getByRole("link", { name: "Inboxes" }).first().click();
+    await expect(page).toHaveURL(/#\/inboxes$/);
+    await expect(page.getByRole("heading", { name: "Inboxes", level: 2, exact: true })).toBeVisible();
+    await expect(page.getByTestId("inbox-dev-agent")).toContainText("Which option?");
+
+    await nav.getByRole("link", { name: "Traffic" }).first().click();
+    await expect(page).toHaveURL(/#\/traffic$/);
+    await expect(page.getByRole("heading", { name: "Traffic", level: 2, exact: true })).toBeVisible();
+
+    const results = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+      .analyze();
+    const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
+    expect(serious, JSON.stringify(serious.map((v) => ({ id: v.id, impact: v.impact, help: v.help })), null, 2)).toEqual([]);
+  });
 });

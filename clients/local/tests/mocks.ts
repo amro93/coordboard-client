@@ -80,6 +80,25 @@ export const livePoint = point("tool_calls", "dev-agent", nowMinute(), 5, 500, 2
 /** CB-417: an empty live-sessions snapshot (the Sessions page in the shell). */
 export const sessionsSnapshot = { at: new Date().toISOString(), live: [], ended: [] };
 
+/** CB-418: one escalated message in dev-agent's inbox. */
+export const inboxesSnapshot = {
+  at: new Date().toISOString(),
+  error: null,
+  agents: [
+    {
+      handle: "dev-agent",
+      error: null,
+      receipts: [
+        {
+          number: 7, title: "Which option?", from: "PO", priority: "high", card: "DEV-12",
+          createdAt: new Date(Date.now() - 600_000).toISOString(), deliveredAt: null, readAt: null, doneAt: null,
+          outcome: null, note: null, waitsOn: null, blocked: false, held: false, stillOpen: false, escalated: true,
+        },
+      ],
+    },
+  ],
+};
+
 /** One ended run, so the Agents page's run history (RunsTable) has a row. */
 export const run = {
   runId: "r-1",
@@ -135,7 +154,7 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
         onerror: ((event: Event) => void) | null = null;
         onmessage: ((event: MessageEvent) => void) | null = null;
         constructor(url: string) {
-          const data = url.includes("/sessions/stream") ? payload.sessions : payload.metrics;
+          const data = url.includes("/sessions/stream") ? payload.sessions : url.includes("/inboxes/stream") ? payload.inboxes : payload.metrics;
           setTimeout(() => {
             this.onopen?.(new Event("open"));
             this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(data) }));
@@ -150,6 +169,6 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (window as any).EventSource = FakeEventSource;
     },
-    { metrics: livePoint, sessions: sessionsSnapshot },
+    { metrics: livePoint, sessions: sessionsSnapshot, inboxes: inboxesSnapshot },
   );
 }

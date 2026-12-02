@@ -11,6 +11,12 @@ namespace Coordboard.Client.Local;
 
 public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes);
 
+/// <summary>CB-418: one homed agent's board receipts for the console's Inboxes page.</summary>
+public sealed record InboxAgentDto(string Handle, IReadOnlyList<ReceiptStateDto> Receipts, string? Error);
+
+/// <summary>CB-418: the Inboxes page's whole snapshot (also pushed over SSE).</summary>
+public sealed record InboxesDto(DateTimeOffset At, IReadOnlyList<InboxAgentDto> Agents, string? Error);
+
 /// <summary>
 /// <c>run</c> attach: the agent and the wrapper's pid (a run whose wrapper dies is released). CB-357: <c>Via</c> says
 /// which launcher (<c>run</c> or <c>mcp</c>) and <c>Command</c> its command line, shown on the board's client page.
@@ -41,6 +47,37 @@ public static class LocalApi
     private static string SessionsSignature(SessionsSnapshot snap) =>
         string.Join("|", snap.Live.Select(r => $"{r.Session.RunId}:{r.Session.Stale}:{r.Session.Card}:{r.Session.LastHeartbeatAt:O}:{r.Session.LastCallAt:O}:{r.Session.OutputTail.Count}:{r.Session.OutputTail.LastOrDefault()}:{r.Processes.Count}"))
         + "#" + string.Join("|", snap.Ended.Select(e => e.RunId));
+
+    private static async Task<InboxesDto> InboxesSnapshotAsync(
+        AgentHost host, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, CancellationToken ct)
+    {
+        var cfg = config.Current;
+        if (cfg.Project is not { } project || cfg.DeviceId is null)
+            return new InboxesDto(DateTimeOffset.UtcNow, [], "not signed in");
+        string token;
+        try
+        {
+            token = await deviceTokens.GetAsync(ct);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return new InboxesDto(DateTimeOffset.UtcNow, [], e.Message);
+        }
+        var handles = host.Agents.Select(a => a.Handle).Order(StringComparer.Ordinal).ToList();
+        var rows = await Task.WhenAll(handles.Select(async handle =>
+        {
+            try
+            {
+                var receipts = await server.GetReceiptsAsync(token, project, handle, openOnly: false, ct);
+                return new InboxAgentDto(handle, receipts, null);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                return new InboxAgentDto(handle, [], e.Message);
+            }
+        }));
+        return new InboxesDto(DateTimeOffset.UtcNow, rows, null);
+    }
 
     /// <summary>"tool_calls,runs" as a set; null (all series) when empty.</summary>
     private static HashSet<string>? SeriesOf(string? series) =>
@@ -133,6 +170,36 @@ public static class LocalApi
                 : Results.NotFound());
 
         api.MapGet("/agents/{handle}/queue", (string handle, AgentHost host) => Results.Json(host.Queue(handle), Json));
+
+        // CB-418: the console's Inboxes page: every homed agent's message receipts from the board (unread, read and settle
+        // times, escalations, impediments), so the page never guesses from the local queue.
+        api.MapGet("/inboxes", async (AgentHost host, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, CancellationToken ct) =>
+            Results.Json(await InboxesSnapshotAsync(host, server, deviceTokens, config, ct), Json));
+
+        // CB-418: the same snapshot pushed to an open page (a new one every 5 s), so the Inboxes page never polls.
+        api.MapGet("/inboxes/stream", async (HttpContext ctx, AgentHost host, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, IHostApplicationLifetime lifetime) =>
+        {
+            ctx.Response.Headers.ContentType = "text/event-stream";
+            ctx.Response.Headers.CacheControl = "no-cache";
+            using var both = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, lifetime.ApplicationStopping);
+            var ct = both.Token;
+            await ctx.Response.WriteAsync(": inboxes\n\n", ct);
+            await ctx.Response.Body.FlushAsync(ct);
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var snapshot = await InboxesSnapshotAsync(host, server, deviceTokens, config, ct);
+                    await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(snapshot, Json)}\n\n", ct);
+                    await ctx.Response.Body.FlushAsync(ct);
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // browser closed the stream
+            }
+        });
 
         api.MapGet("/runs", (string? handle, AgentHost host) => Results.Json(host.Runs(handle).Take(200), Json));
 

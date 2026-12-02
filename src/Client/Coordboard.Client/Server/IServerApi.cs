@@ -24,6 +24,10 @@ public interface IServerApi
     // §5 agents, §6 agent token
     Task<IReadOnlyList<AgentInfo>> GetAgentsAsync(string deviceToken, string project, Guid deviceId, CancellationToken ct);
 
+    /// <summary>CB-418: the agent's message receipts on the board (the console's Inboxes page).</summary>
+    Task<IReadOnlyList<ReceiptStateDto>> GetReceiptsAsync(string deviceToken, string project, string handle, bool openOnly, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<ReceiptStateDto>>([]);
+
     Task<AgentHomeInfo> GetAgentHomeAsync(string bearer, string project, string handle, CancellationToken ct);
 
     Task<RegisteredAgent> RegisterAgentAsync(string userToken, string project, RegisterAgentRequest request, CancellationToken ct);

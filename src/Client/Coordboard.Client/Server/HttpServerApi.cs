@@ -54,6 +54,9 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public async Task<IReadOnlyList<AgentInfo>> GetAgentsAsync(string deviceToken, string project, Guid deviceId, CancellationToken ct) =>
         await GetAsync<List<AgentInfo>>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/agents", deviceToken, ct);
 
+    public async Task<IReadOnlyList<ReceiptStateDto>> GetReceiptsAsync(string deviceToken, string project, string handle, bool openOnly, CancellationToken ct) =>
+        await GetAsync<List<ReceiptStateDto>>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/receipts?open={openOnly}", deviceToken, ct);
+
     public Task<AgentHomeInfo> GetAgentHomeAsync(string bearer, string project, string handle, CancellationToken ct) =>
         GetAsync<AgentHomeInfo>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/home", bearer, ct);
 

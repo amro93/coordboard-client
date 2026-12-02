@@ -72,6 +72,11 @@ public sealed record ClaimResponse(
 
 public sealed record SessionStart(Guid SessionId, string? CardKey, string? HandoverNote);
 
+/// <summary>CB-418: one of an agent's message receipts on the board, for the console's Inboxes page.</summary>
+public sealed record ReceiptStateDto(
+    int Number, string Title, string From, string Priority, string? Card, DateTimeOffset CreatedAt, DateTimeOffset? DeliveredAt,
+    DateTimeOffset? ReadAt, DateTimeOffset? DoneAt, string? Outcome, string? Note, string? WaitsOn, bool Blocked, bool Held, bool StillOpen, bool Escalated);
+
 /// <summary>An agent's workspace as the client found it (CB-97).</summary>
 public sealed record WorkspaceReport(bool Repo, string? Remote, string? Head);
 

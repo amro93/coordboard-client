@@ -7,7 +7,7 @@ import { Shell } from "@/components/shell";
 import { useConsoleRoute } from "@/lib/router";
 import { currentTheme, saveTheme, type Theme } from "@/lib/theme";
 import { OverviewPage } from "@/pages/overview";
-import { AgentsPage, ComingSoon, DevicesPage, DoctorPage, LogsPage, SessionsPage } from "@/pages/pages";
+import { AgentsPage, ComingSoon, DevicesPage, DoctorPage, InboxesPage, LogsPage, SessionsPage, TrafficPage } from "@/pages/pages";
 
 export function App() {
   const { t } = useTranslation();
@@ -52,9 +52,9 @@ export function App() {
       case "devices":
         return <DevicesPage device={device} setupRequested={setupRequested} />;
       case "inboxes":
-        return <ComingSoon title={t("nav.inboxes")} subtitle={t("page.inboxes.subtitle")} card="CB-418" />;
+        return <InboxesPage />;
       case "traffic":
-        return <ComingSoon title={t("nav.traffic")} subtitle={t("page.traffic.subtitle")} card="CB-418" />;
+        return <TrafficPage />;
       case "policies":
         return <ComingSoon title={t("nav.policies")} subtitle={t("page.policies.subtitle")} card="CB-420" />;
       case "audit":
@@ -65,7 +65,7 @@ export function App() {
   })();
 
   return (
-<Shell
+    <Shell
       route={route}
       device={device}
       agentCount={agents.length}

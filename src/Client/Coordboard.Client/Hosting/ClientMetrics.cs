@@ -1,6 +1,7 @@
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using R3;
+using System.Globalization;
 
 namespace Coordboard.Client.Hosting;
 
@@ -18,6 +19,25 @@ public static class MetricSeries
 
     /// <summary>One tool's calls ("tool:board_inbox"), for the whole client; value = latency in ms.</summary>
     public static string Tool(string name) => "tool:" + name;
+
+    /// <summary>CB-418: one tool's failed calls; value = 1.</summary>
+    public static string ToolError(string name) => "toolerror:" + name;
+
+    /// <summary>
+    /// CB-418: the upper bounds (ms) of the tool latency histogram. A call goes to the first bound it is at or below,
+    /// or to <c>inf</c>; the Traffic page sums the buckets into p50/p95 (the minute rows keep count/sum/min/max only).
+    /// </summary>
+    public static readonly int[] LatencyBounds = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
+
+    /// <summary>The bucket of a latency, as the Traffic page names it: "50" or "inf".</summary>
+    public static string BucketOf(double ms)
+    {
+        var i = Array.FindIndex(LatencyBounds, b => ms <= b);
+        return i >= 0 ? LatencyBounds[i].ToString(CultureInfo.InvariantCulture) : "inf";
+    }
+
+    /// <summary>One bucket of a tool's latency histogram (count only), e.g. <c>toolbucket:board_inbox:50</c>.</summary>
+    public static string ToolBucket(string name, string bucket) => "toolbucket:" + name + ":" + bucket;
 
     /// <summary>A wake of an agent (any outcome).</summary>
     public const string Wakes = "wakes";

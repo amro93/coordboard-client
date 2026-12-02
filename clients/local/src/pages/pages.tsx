@@ -9,6 +9,8 @@ import { AgentReportPanel } from "@/components/agent-report-panel";
 import { QueuePanel } from "@/components/queue-panel";
 import { RunsTable } from "@/components/runs-table";
 import { LiveSessionsPanel } from "@/components/live-sessions-panel";
+import { InboxesPanel } from "@/components/inboxes-panel";
+import { TrafficPanel } from "@/components/traffic-panel";
 import { IssuesPanel, LiveLog } from "@/components/log-panels";
 import { DoctorPanel } from "@/components/doctor-panel";
 import { DevicePanel } from "@/components/device-panel";
@@ -60,6 +62,14 @@ export function SessionsPage() {
       <LiveSessionsPanel />
     </div>
   );
+}
+
+export function InboxesPage() {
+  return <InboxesPanel />;
+}
+
+export function TrafficPage() {
+  return <TrafficPanel />;
 }
 
 export function DoctorPage() {

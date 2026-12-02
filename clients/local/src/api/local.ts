@@ -262,3 +262,39 @@ export type DoctorFinding = {
 /** CB-371: `confirm` = findings whose fix waits for a person's OK (the console prompt). */
 export type DoctorReport = { at: string; processes: number; findings: DoctorFinding[]; healthy: boolean; confirm?: DoctorFinding[] };
 export const getDoctor = () => apiFetch<DoctorReport>(`${BASE}/doctor`);
+
+/** CB-418: one of an agent's message receipts on the board (GET /agents/{handle}/receipts). */
+export type InboxReceipt = {
+  number: number;
+  title: string;
+  from: string;
+  priority: string;
+  card: string | null;
+  createdAt: string;
+  deliveredAt: string | null;
+  readAt: string | null;
+  doneAt: string | null;
+  outcome: string | null;
+  note: string | null;
+  waitsOn: string | null;
+  blocked: boolean;
+  held: boolean;
+  stillOpen: boolean;
+  escalated: boolean;
+};
+export type InboxAgent = { handle: string; receipts: InboxReceipt[]; error: string | null };
+export type Inboxes = { at: string; agents: InboxAgent[]; error: string | null };
+export const getInboxes = () => apiFetch<Inboxes>(`${BASE}/inboxes`);
+
+/** CB-414: one per-minute metric point (CB-418's Traffic page reads them, one series/agent/minute). */
+export type MetricPoint = { series: string; agent: string; minute: number; count: number; sum: number; min: number; max: number; average: number };
+export const getMetrics = (from?: string, to?: string) => {
+  const q = new URLSearchParams();
+  if (from) q.set("from", from);
+  if (to) q.set("to", to);
+  return apiFetch<MetricPoint[]>(`${BASE}/metrics${q.toString() ? `?${q}` : ""}`);
+};
+/** CB-418: the live metric stream (SSE); every point is the whole minute's aggregate so far. */
+export const METRICS_STREAM = `${BASE}/metrics/stream`;
+/** CB-418: the Inboxes page's live snapshot stream (SSE, a new one every 5 s). */
+export const INBOXES_STREAM = `${BASE}/inboxes/stream`;

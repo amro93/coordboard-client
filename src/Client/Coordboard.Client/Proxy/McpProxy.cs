@@ -376,7 +376,13 @@ public sealed class McpProxy(
             metrics.Record(Hosting.MetricSeries.Tool(tool), Hosting.MetricSeries.Client, ms);
             if (Hosting.MetricSeries.IsLongPoll(tool)) continue;
             metrics.Record(Hosting.MetricSeries.ToolCalls, agent, ms);
-            if (failed) metrics.Record(Hosting.MetricSeries.ToolErrors, agent);
+            // CB-418: the Traffic page's per-tool p50/p95 and error rate (the minute rows keep no percentiles).
+            metrics.Record(Hosting.MetricSeries.ToolBucket(tool, Hosting.MetricSeries.BucketOf(ms)), Hosting.MetricSeries.Client);
+            if (failed)
+            {
+                metrics.Record(Hosting.MetricSeries.ToolErrors, agent);
+                metrics.Record(Hosting.MetricSeries.ToolError(tool), Hosting.MetricSeries.Client);
+            }
         }
     }
 
