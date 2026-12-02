@@ -38,6 +38,11 @@ public sealed record TestRequest(string Handle);
 public static class LocalApi
 {
     /// <summary>"tool_calls,runs" as a set; null (all series) when empty.</summary>
+    /// <summary>CB-417: what changes the Live sessions page (ages excluded: the page counts them itself).</summary>
+    private static string SessionsSignature(SessionsSnapshot snap) =>
+        string.Join("|", snap.Live.Select(r => $"{r.Session.RunId}:{r.Session.Stale}:{r.Session.Card}:{r.Session.LastHeartbeatAt:O}:{r.Session.LastCallAt:O}:{r.Session.OutputTail.Count}:{r.Session.OutputTail.LastOrDefault()}:{r.Processes.Count}"))
+        + "#" + string.Join("|", snap.Ended.Select(e => e.RunId));
+
     private static HashSet<string>? SeriesOf(string? series) =>
         string.IsNullOrWhiteSpace(series) ? null : [.. series.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
 
@@ -132,6 +137,43 @@ public static class LocalApi
         api.MapGet("/runs", (string? handle, AgentHost host) => Results.Json(host.Runs(handle).Take(200), Json));
 
         api.MapGet("/issues", (ActivityLog log) => Results.Json(log.Snapshot(e => LogKinds.IsIssue(e.Kind), 200).Reverse(), Json));
+
+        // CB-417: the console's Live sessions page: every session lease with its heartbeat, process tree and output tail,
+        // and the sessions that ended lately with why. The stream sends a new snapshot when the sessions change (checked
+        // every 2 s) and at least every 10 s, so the page never polls.
+        api.MapGet("/sessions", async (LiveSessions sessions, CancellationToken ct) => Results.Json(await sessions.SnapshotAsync(ct), Json));
+
+        api.MapGet("/sessions/stream", async (HttpContext ctx, LiveSessions sessions, TimeProvider clock, IHostApplicationLifetime lifetime) =>
+        {
+            ctx.Response.Headers.ContentType = "text/event-stream";
+            ctx.Response.Headers.CacheControl = "no-cache";
+            using var both = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, lifetime.ApplicationStopping);
+            var ct = both.Token;
+            string? last = null;
+            var sentAt = DateTimeOffset.MinValue;
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var snap = await sessions.SnapshotAsync(ct);
+                    var signature = SessionsSignature(snap);
+                    var now = clock.GetUtcNow();
+                    if (signature != last || now - sentAt >= TimeSpan.FromSeconds(10))
+                    {
+                        await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(snap, Json)}\n\n", ct);
+                        await ctx.Response.Body.FlushAsync(ct);
+                        last = signature;
+                        sentAt = now;
+                    }
+
+                    await Task.Delay(TimeSpan.FromSeconds(2), clock, ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // browser closed the stream, or the client stops
+            }
+        });
 
         api.MapGet("/log", async (HttpContext ctx, ActivityLog log, IHostApplicationLifetime lifetime) =>
         {

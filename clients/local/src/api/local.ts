@@ -216,6 +216,37 @@ export const testAgent = (handle: string) =>
   apiFetch<ConnectionTest>(`${BASE}/setup/test`, { method: "POST", body: JSON.stringify({ handle }) });
 export const LOG_STREAM = `${BASE}/log`;
 
+/** CB-417: one live session (a lease the client holds). */
+export type LiveSession = {
+  handle: string;
+  app: string | null;
+  kind: "client-run" | "run" | "mcp-stdio" | "mcp-http";
+  runId: string;
+  sessionId: string;
+  card: string | null;
+  startedAt: string;
+  lastHeartbeatAt: string | null;
+  lastCallAt: string | null;
+  pid: number | null;
+  command: string | null;
+  /** Why it looks dead (its process is gone, or no heartbeat for 45 s), else null. */
+  stale: string | null;
+  outputTail: string[];
+};
+export type SessionProcess = { pid: number; parentPid: number; name: string };
+export type LiveSessionRow = {
+  session: LiveSession;
+  heartbeatAgeSeconds: number | null;
+  lastCallAgeSeconds: number | null;
+  server: string;
+  processes: SessionProcess[];
+};
+export type EndedSession = { handle: string; kind: string; runId: string; startedAt: string; endedAt: string; reason: string };
+export type SessionsSnapshot = { at: string; live: LiveSessionRow[]; ended: EndedSession[] };
+export const getSessions = () => apiFetch<SessionsSnapshot>(`${BASE}/sessions`);
+/** CB-417: pushed snapshots of the live sessions (SSE): a new one when they change, at least every 10 s. */
+export const SESSIONS_STREAM = `${BASE}/sessions/stream`;
+
 /** CB-368: one problem the doctor found on this device. */
 export type DoctorFinding = {
   id: string;

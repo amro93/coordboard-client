@@ -128,6 +128,58 @@ public static class AttachVia
 /// <summary>CB-357: a hand-started run attached right now (no token: its hash stays in the host).</summary>
 public sealed record AttachedRunView(Guid RunId, string? Via, int? WrapperPid, string? WrapperCommand, DateTimeOffset AttachedAt, bool ViaMcp);
 
+/// <summary>CB-417: what a live session is: how the app reaches the client.</summary>
+public static class SessionKinds
+{
+    /// <summary>A run the client started itself (headless).</summary>
+    public const string ClientRun = "client-run";
+
+    /// <summary><c>coordboard-client run &lt;handle&gt; -- cmd</c> (the wrapper).</summary>
+    public const string RunWrapper = "run";
+
+    /// <summary>The stdio shim an app started (<c>coordboard-client mcp &lt;handle&gt;</c>).</summary>
+    public const string McpStdio = "mcp-stdio";
+
+    /// <summary>The client's own HTTP MCP endpoint (<c>/agents/{handle}/mcp</c>).</summary>
+    public const string McpHttp = "mcp-http";
+}
+
+/// <summary>
+/// CB-417: one live session (a lease the client holds) for the console's Live sessions page. <paramref name="Stale"/> says
+/// why it looks dead (its process is gone, or no heartbeat for a while); <paramref name="OutputTail"/> holds the last output
+/// lines when the client started the run itself (the adapter's stream), else it is empty.
+/// </summary>
+public sealed record LiveSession(
+    string Handle, string? App, string Kind, Guid RunId, Guid SessionId, string? Card, DateTimeOffset StartedAt,
+    DateTimeOffset? LastHeartbeatAt, DateTimeOffset? LastCallAt, int? Pid, string? Command, string? Stale, IReadOnlyList<string> OutputTail);
+
+/// <summary>CB-417: a session that ended lately, and why (lost, timed out, taken over, ended, an exit code).</summary>
+public sealed record EndedSession(string Handle, string Kind, Guid RunId, DateTimeOffset StartedAt, DateTimeOffset EndedAt, string Reason);
+
+/// <summary>CB-417: the last lines a client-started run wrote (bounded; thread-safe).</summary>
+public sealed class OutputTail(int max = 20)
+{
+    private readonly Queue<string> _lines = new();
+
+    public void Add(string line)
+    {
+        ArgumentNullException.ThrowIfNull(line);
+        lock (_lines)
+        {
+            _lines.Enqueue(line.Length > 300 ? line[..300] : line);
+            while (_lines.Count > max) _lines.Dequeue();
+        }
+    }
+
+    public IReadOnlyList<string> Snapshot()
+    {
+        lock (_lines)
+        {
+            return [.. _lines];
+        }
+    }
+}
+
 /// <summary>Mutable per-agent state. Guarded by <see cref="Gate"/>.</summary>
 public sealed class AgentState(string handle)
 {
@@ -140,6 +192,9 @@ public sealed class AgentState(string handle)
     public string? Name { get; set; }
 
     public string? App { get; set; }
+
+    /// <summary>CB-417: the running client-started run's last output lines (null when none runs).</summary>
+    public OutputTail? Tail { get; set; }
 
     /// <summary>CB-342: the app whose machine run slot this agent holds (a client-started wake or run), null when none.</summary>
     public string? SlotApp { get; set; }

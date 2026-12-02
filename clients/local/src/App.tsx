@@ -11,6 +11,7 @@ import { RunsTable } from "@/components/runs-table";
 import { IssuesPanel, LiveLog } from "@/components/log-panels";
 import { DoctorPanel } from "@/components/doctor-panel";
 import { ProjectsPanel } from "@/components/projects-panel";
+import { LiveSessionsPanel } from "@/components/live-sessions-panel";
 
 export function App() {
   const { t } = useTranslation();
@@ -53,6 +54,8 @@ export function App() {
       <SetupPanel device={device} open={setupRequested} />
       <DoctorPanel />
       <AgentsTable agents={agents} selected={handle} onSelect={(h) => setSelected((cur) => (cur === h ? null : h))} />
+      {/* CB-417: the console's Live sessions page (the console shell, CB-415, routes it) */}
+      <LiveSessionsPanel />
       {handle && <AgentReportPanel handle={handle} />}
       {handle && <QueuePanel handle={handle} />}
       <RunsTable handle={handle} />

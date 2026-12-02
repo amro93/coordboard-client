@@ -727,6 +727,8 @@ public sealed class AgentHost : IDisposable
             }
 
             var tail = new Queue<string>();
+            var live = new OutputTail(); // CB-417: the console's Live sessions page shows the last lines while it runs
+            a.Tail = live;
             var reader = Task.Run(async () =>
             {
                 await foreach (var line in process.Output.ReadAllAsync())
@@ -734,6 +736,7 @@ public sealed class AgentHost : IDisposable
                     adapter.ParseLine(line, usage, _clock.GetUtcNow());
                     if (!string.IsNullOrWhiteSpace(line))
                     {
+                        live.Add(line);
                         // Keep the last lines so a failed run says why (not just "exit code 1").
                         lock (tail)
                         {
@@ -1077,6 +1080,64 @@ public sealed class AgentHost : IDisposable
             // already gone, or not ours to end
         }
     };
+
+    /// <summary>CB-417: an HTTP MCP session with no heartbeat for this long looks dead (its SSE stream beats every 15 s).</summary>
+    public static readonly TimeSpan SessionStaleAfter = TimeSpan.FromSeconds(45);
+
+    private const int EndedKept = 20;
+    private readonly ConcurrentQueue<EndedSession> _ended = new();
+
+    private static string KindOf(AttachedEntry e) =>
+        e.OwnerPid is null && (e.IsMcpSession || e.Via == AttachVia.Http) ? SessionKinds.McpHttp
+        : e.Via == AttachVia.Mcp ? SessionKinds.McpStdio
+        : SessionKinds.RunWrapper;
+
+    /// <summary>
+    /// CB-417: every live session the client holds (the console's Live sessions page): runs it started itself, run
+    /// wrappers, stdio shims and HTTP MCP sessions. A session whose process is gone, or an HTTP session with no heartbeat
+    /// for <see cref="SessionStaleAfter"/>, says why it looks dead; the lost-run sweep (every 30 s) then ends it.
+    /// </summary>
+    public IReadOnlyList<LiveSession> LiveSessions()
+    {
+        var now = _clock.GetUtcNow();
+        var rows = new List<LiveSession>();
+        foreach (var e in _attached.Values)
+        {
+            var kind = KindOf(e);
+            string? stale = null;
+            if (e.OwnerPid is { } pid && !IsOwnerAlive(pid, e.Run.StartedAt))
+            {
+                stale = $"process {pid} is gone: the session is released within 30 s";
+            }
+            else if (kind == SessionKinds.McpHttp && now - e.LastHeartbeat > SessionStaleAfter)
+            {
+                stale = $"no heartbeat for {(int)(now - e.LastHeartbeat).TotalSeconds} s: the app's stream is closed";
+            }
+
+            _agents.TryGetValue(e.Run.Handle, out var agent);
+            rows.Add(new LiveSession(e.Run.Handle, agent?.App, kind, e.Run.RunId, e.Run.SessionId, e.Run.Card ?? agent?.SessionCard, e.Run.StartedAt,
+                kind == SessionKinds.McpHttp ? e.LastHeartbeat : null, _loops.LastCallAt(e.Run.RunId), e.OwnerPid, e.Command, stale, []));
+        }
+
+        foreach (var a in _agents.Values)
+        {
+            lock (a.Gate)
+            {
+                if (!a.Running || a.RunId is not { } runId || _attached.ContainsKey(runId) || a.Process is null)
+                {
+                    continue;
+                }
+
+                rows.Add(new LiveSession(a.Handle, a.App, SessionKinds.ClientRun, runId, a.SessionId ?? Guid.Empty, a.SessionCard,
+                    a.SessionStartedAt ?? now, null, _loops.LastCallAt(runId), null, null, null, a.Tail?.Snapshot() ?? []));
+            }
+        }
+
+        return [.. rows.OrderBy(r => r.Handle, StringComparer.Ordinal).ThenBy(r => r.StartedAt)];
+    }
+
+    /// <summary>CB-417: the sessions that ended lately (newest first), with the reason.</summary>
+    public IReadOnlyList<EndedSession> EndedSessions() => [.. _ended.Reverse()];
 
     /// <summary>CB-368: the hand-started runs attached right now (for the doctor).</summary>
     public IReadOnlyList<Doctor.AttachedRunInfo> AttachedRuns() =>
@@ -1456,6 +1517,7 @@ public sealed class AgentHost : IDisposable
 
                 // CB-366: what the dead wrapper started (a bridge, an app) must not keep running with the revoked token.
                 await EndOrphansAsync(entry.Run.Handle, pid, entry.Run.StartedAt).ConfigureAwait(false);
+                entry.Run.Error ??= $"lost: process {pid} is gone (the app was killed or crashed)"; // CB-417: the reason
                 if (await DetachAsync(runId, LostExitCode).ConfigureAwait(false))
                 {
                     released++;
@@ -1464,6 +1526,7 @@ public sealed class AgentHost : IDisposable
             }
             else if (entry.IsMcpSession && now - entry.LastHeartbeat > McpSessionTimeout)
             {
+                entry.Run.Error ??= $"lost: no MCP request or heartbeat for {McpSessionTimeout.TotalMinutes:0} min"; // CB-417: the reason
                 if (await DetachAsync(runId, LostExitCode).ConfigureAwait(false))
                 {
                     released++;
@@ -1580,6 +1643,9 @@ public sealed class AgentHost : IDisposable
             _ => $"exit code {exitCode}",
         };
         entry.LoopReg.Dispose();
+        // CB-417: the console's Live sessions page lists lately ended sessions with the reason.
+        _ended.Enqueue(new EndedSession(run.Handle, KindOf(entry), runId, run.StartedAt, run.EndedAt.Value, run.Error ?? "ended"));
+        while (_ended.Count > EndedKept) _ended.TryDequeue(out _);
         var pending = false;
         if (_agents.TryGetValue(run.Handle, out var a))
         {

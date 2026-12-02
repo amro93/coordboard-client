@@ -149,6 +149,7 @@ public static class ClientApp
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
         s.AddSingleton<AgentHost>();
         s.AddSingleton<AgentWaiter>(); // CB-428
+        s.AddSingleton<LiveSessions>(); // CB-417: the console's Live sessions page
         s.AddSingleton<KiloSessionPusher>(sp => new KiloSessionPusher(sp.GetRequiredService<ICredentialStore>(), sp.GetRequiredService<ActivityLog>(),
             sp.GetRequiredService<TimeProvider>())); // CB-545
         s.AddSingleton<WorkspaceReporter>();
