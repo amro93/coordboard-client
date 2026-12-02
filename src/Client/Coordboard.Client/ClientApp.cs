@@ -174,6 +174,17 @@ public static class ClientApp
         s.AddSingleton<Doctor.DoctorWatchdog>();
     }
 
+    /// <summary>CB-559: the reads <c>coordboard-client status</c> makes: the agent list, one agent's report, the runs.</summary>
+    internal static bool IsStatusRead(string? path)
+    {
+        if (path is null) return false;
+        if (path.Equals("/api/local/state", StringComparison.OrdinalIgnoreCase) || path.Equals("/api/local/runs", StringComparison.OrdinalIgnoreCase)) return true;
+        const string prefix = "/api/local/agents/";
+        const string suffix = "/report";
+        return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+               && path.Length > prefix.Length + suffix.Length && path.IndexOf('/', prefix.Length) == path.Length - suffix.Length;
+    }
+
     private static void Configure(WebApplication app)
     {
         var config = app.Services.GetRequiredService<ConfigStore>();
@@ -249,7 +260,10 @@ public static class ClientApp
                               // CB-545: an agent's own Kilo session registration (coordboard-client kilo-session), like attach.
                               || ((HttpMethods.IsPost(ctx.Request.Method) || HttpMethods.IsDelete(ctx.Request.Method)) && path.Value is { } kp
                                   && kp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
-                                  && kp.EndsWith("/kilo-session", StringComparison.OrdinalIgnoreCase));
+                                  && kp.EndsWith("/kilo-session", StringComparison.OrdinalIgnoreCase))
+                              // CB-559: coordboard-client status reads the agent list, an agent's report and its runs. Read-only,
+                              // like the doctor report: none of them carries a secret (the report redacts its commands).
+                              || (HttpMethods.IsGet(ctx.Request.Method) && IsStatusRead(path.Value));
                 var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request));
                 if (!ok && HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } pv
                     && pv.StartsWith("/api/local/attach/", StringComparison.OrdinalIgnoreCase)

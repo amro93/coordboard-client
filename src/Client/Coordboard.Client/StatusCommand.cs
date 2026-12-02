@@ -28,9 +28,37 @@ public static class StatusCommand
 
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"), Timeout = TimeSpan.FromSeconds(30) };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
+        return await RunAsync(http, args, config.Current, output, error, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The options of <c>status</c> that take a value (their value is never the handle, CB-559).</summary>
+    private static readonly HashSet<string> ValueOptions = new(StringComparer.OrdinalIgnoreCase) { "--config", "--project" };
+
+    /// <summary>The handle asked for: the first argument that is neither an option nor an option's value (CB-559).</summary>
+    public static string? HandleArg(IReadOnlyList<string> args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        for (var i = 0; i < args.Count; i++)
+        {
+            var a = args[i];
+            if (a.StartsWith('-'))
+            {
+                if (ValueOptions.Contains(a) && !a.Contains('=', StringComparison.Ordinal)) i++;
+                continue;
+            }
+
+            return a;
+        }
+
+        return null;
+    }
+
+    /// <summary>Asks the running client through <paramref name="http"/> (CLI secret already set). Internal for tests.</summary>
+    internal static async Task<int> RunAsync(HttpClient http, string[] args, ClientConfig cfg, TextWriter output, TextWriter error, CancellationToken ct = default)
+    {
         try
         {
-            var handle = args.FirstOrDefault(a => !a.StartsWith('-'));
+            var handle = HandleArg(args);
             var handles = new List<string>();
             if (handle is not null)
             {
@@ -38,21 +66,36 @@ public static class StatusCommand
             }
             else
             {
-                using var state = JsonDocument.Parse(await http.GetStringAsync("/api/local/state", ct).ConfigureAwait(false));
+                using var stateResponse = await http.GetAsync("/api/local/state", ct).ConfigureAwait(false);
+                if (Refused(stateResponse) is { } why)
+                {
+                    await error.WriteLineAsync(why).ConfigureAwait(false);
+                    return 3;
+                }
+
+                stateResponse.EnsureSuccessStatusCode();
+                using var state = JsonDocument.Parse(await stateResponse.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                 handles.AddRange(state.RootElement.GetProperty("agents").EnumerateArray().Select(a => a.GetProperty("handle").GetString()!));
             }
 
             var sb = new StringBuilder();
-            sb.Append(CultureInfo.InvariantCulture, $"project {config.Current.Project ?? "-"} on {config.Current.Server ?? "-"}\n");
+            sb.Append(CultureInfo.InvariantCulture, $"project {cfg.Project ?? "-"} on {cfg.Server ?? "-"}\n");
             foreach (var h in handles)
             {
                 using var reportResponse = await http.GetAsync($"/api/local/agents/{Uri.EscapeDataString(h)}/report", ct).ConfigureAwait(false);
-                if (!reportResponse.IsSuccessStatusCode)
+                if (Refused(reportResponse) is { } why)
+                {
+                    await error.WriteLineAsync(why).ConfigureAwait(false);
+                    return 3;
+                }
+
+                if (reportResponse.StatusCode == System.Net.HttpStatusCode.NotFound)
                 {
                     sb.Append(CultureInfo.InvariantCulture, $"\n{h}: not homed on this device\n");
                     continue;
                 }
 
+                reportResponse.EnsureSuccessStatusCode();
                 var report = await reportResponse.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 var runs = await http.GetStringAsync($"/api/local/runs?handle={Uri.EscapeDataString(h)}", ct).ConfigureAwait(false);
                 sb.Append('\n').Append(Format(h, report, runs));
@@ -68,12 +111,19 @@ public static class StatusCommand
         }
     }
 
+    /// <summary>A 401/403 means the running client refused the CLI secret (an older client, or one restarted since), not that the agent is missing.</summary>
+    private static string? Refused(HttpResponseMessage r) =>
+        r.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
+            ? $"the client refused the CLI secret ({(int)r.StatusCode}): restart coordboard-client and try again"
+            : null;
+
     /// <summary>One agent's block: how it runs, the run going now and its last runs. Public for tests.</summary>
     public static string Format(string handle, string reportJson, string runsJson)
     {
         using var report = JsonDocument.Parse(reportJson);
         using var runs = JsonDocument.Parse(runsJson);
-        var r = report.RootElement;
+        // CB-559: GET /agents/{h}/report answers { report: {...}, runs: [...] }; the block is the inner report.
+        var r = report.RootElement.TryGetProperty("report", out var inner) && inner.ValueKind == JsonValueKind.Object ? inner : report.RootElement;
         var mode = Str(r, "mode");
         var sb = new StringBuilder();
         sb.Append(CultureInfo.InvariantCulture, $"{handle}: {ModeText(mode, Str(r, "app"))}\n");
