@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -96,6 +97,8 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     public const string NoProgress = "no_progress";
 
     private int _leaseLoopsStarted;
+    // CB-515: a run interrupted for a still-pending urgent message twice; the third time it continues instead of looping.
+    private readonly ConcurrentDictionary<string, int> _urgentInterrupts = new(StringComparer.Ordinal);
 
     /// <summary>
     /// CB-594: how many heartbeat loops have registered their first delay. A test must wait for it before advancing the
@@ -329,10 +332,22 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
                     // and the next turn's claim carries the message. A delivery is not a nudge.
                     if (lease.Urgent && interrupt is not null)
                     {
+                        var times = _urgentInterrupts.AddOrUpdate(card.Key, 1, (_, n) => n + 1);
+                        if (times > 2)
+                        {
+                            // CB-515 review: a deliverable message the claim still has not delivered must not interrupt
+                            // every turn forever; after two, let the turn go on (the message waits in the inbox).
+                            log.Write(LogKinds.Error, handle,
+                                $"urgent message for {card.Key} is still pending after 2 interrupts; not interrupting again (it stays in the card's inbox)");
+                            continue;
+                        }
+
                         log.Write(LogKinds.Wake, handle, $"urgent message for {card.Key}: stopping the turn to deliver it");
                         interrupt($"urgent message for {card.Key}: stopping the turn so the next one carries it");
                         return;
                     }
+
+                    if (!lease.Urgent) _urgentInterrupts.TryRemove(card.Key, out _);
                 }
                 catch (ServerApiException e) when (e.Status == 409)
                 {
@@ -436,5 +451,3 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         log.Write(LogKinds.Info, handle, $"{card.Key}: run step {from} → {to} (fence {card.Fence})");
     }
 }
-
-

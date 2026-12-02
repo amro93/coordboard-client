@@ -261,4 +261,3 @@ public sealed class ServerApiException(int status, string message) : Exception(m
 public sealed record SupervisorInstanceBody(Guid Instance);
 
 public sealed record SupervisorStateDto(Guid? Instance, bool Draining, DateTimeOffset? LastSeenAt);
-

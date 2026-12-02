@@ -2545,5 +2545,3 @@ var readOnly = a.Card?.PlanRequired ?? false;
         r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected,
         r.Card, r.Summary, r.CostUsd, r.TranscriptPath);
 }
-
-
