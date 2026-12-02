@@ -358,6 +358,47 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
     }
 
+    /// <summary>
+    /// CB-512 (sop-v2/07 §5): releases a supervised card back to To do without consuming an attempt or nudges
+    /// after a rate limit, usage cap, or auth failure.
+    /// </summary>
+    public async Task<bool> ReleaseForErrorAsync(string project, string handle, DrivenCard card, string kind, DateTimeOffset? notBefore, string reason, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(card);
+        try
+        {
+            var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            var text = await api.ReleaseCardAsync(token, project, handle, card.Key, card.Fence, kind, notBefore, reason, ct).ConfigureAwait(false);
+            log.Write(LogKinds.Wake, handle, text);
+            return true;
+        }
+        catch (ServerApiException e) when (e.Status == 409)
+        {
+            log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor before release ({e.Message})");
+            return false;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.Write(LogKinds.Error, handle, $"could not release {card.Key} ({kind}): {e.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>CB-512 (sop-v2/07 §6): trips the fleet-wide provider breaker on the board.</summary>
+    public async Task TripBreakerAsync(string project, string handle, string provider, string kind, DateTimeOffset pausedUntil, string reason, CancellationToken ct)
+    {
+        try
+        {
+            var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            await api.TripProviderBreakerAsync(token, project, handle, provider, kind, pausedUntil, reason, ct).ConfigureAwait(false);
+            log.Write(LogKinds.Wake, handle, $"provider breaker tripped: {provider} ({kind}) until {pausedUntil:u}");
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.Write(LogKinds.Error, handle, $"could not trip provider breaker for {provider}: {e.Message}");
+        }
+    }
+
     private async Task AdvanceAsync(string project, string handle, DrivenCard card, string from, string to, CancellationToken ct)
     {
         var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);

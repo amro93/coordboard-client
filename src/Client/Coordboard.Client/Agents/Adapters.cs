@@ -480,7 +480,7 @@ public static partial class OutputParsers
     private static long Num(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
 
-    [GeneratedRegex(@"usage limit|weekly limit|quota exceeded|out of (credits|quota)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"hit your limit|usage limit|weekly limit|quota exceeded|out of (credits|quota)", RegexOptions.IgnoreCase)]
     private static partial Regex LimitPhrase();
 
     [GeneratedRegex(@"limit reached\|(\d{9,11})", RegexOptions.IgnoreCase)]

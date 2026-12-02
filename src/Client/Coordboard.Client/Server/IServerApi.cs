@@ -108,6 +108,18 @@ public interface IServerApi
     Task<CardLease> AdvanceRunStepAsync(string deviceToken, string project, string handle, string cardKey, long fence, string from, string to, CancellationToken ct) =>
         Task.FromResult(new CardLease(fence, null, to));
 
+    /// <summary>CB-512: POST /agents/{handle}/cards/{card}/release: releases a supervised card back to ready on rate limit / usage cap / auth failure without using an attempt.</summary>
+    Task<string> ReleaseCardAsync(string deviceToken, string project, string handle, string cardKey, long fence, string kind, DateTimeOffset? notBefore, string reason, CancellationToken ct) =>
+        Task.FromResult($"{cardKey} released ({kind})");
+
+    /// <summary>CB-512: POST /agents/{handle}/providers/trip: trips the fleet-wide provider breaker for this tenant.</summary>
+    Task<ProviderBreakerDto> TripProviderBreakerAsync(string deviceToken, string project, string handle, string provider, string kind, DateTimeOffset pausedUntil, string reason, CancellationToken ct) =>
+        Task.FromResult(new ProviderBreakerDto(provider, kind, reason, pausedUntil, DateTimeOffset.UtcNow, handle));
+
+    /// <summary>CB-512: GET /agents/{handle}/providers: lists active provider breakers for this tenant.</summary>
+    Task<IReadOnlyList<ProviderBreakerDto>> GetProviderBreakersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<ProviderBreakerDto>>([]);
+
     /// <summary>
     /// CB-496: GET /agents/{handle}/cards/{card}/run: the card's run (fence, run step, nudges, the agent's ack) read fresh
     /// for the supervisor's check step; null when the card is no longer this agent's.

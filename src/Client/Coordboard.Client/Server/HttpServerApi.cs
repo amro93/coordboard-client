@@ -165,6 +165,17 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
         (await PostAsync<ResultText>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/block",
             deviceToken, new { fence, reason }, ct)).Result ?? $"{cardKey} blocked";
 
+    public async Task<string> ReleaseCardAsync(string deviceToken, string project, string handle, string cardKey, long fence, string kind, DateTimeOffset? notBefore, string reason, CancellationToken ct) =>
+        (await PostAsync<ResultText>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/release",
+            deviceToken, new { fence, kind, notBefore, reason }, ct)).Result ?? $"{cardKey} released";
+
+    public Task<ProviderBreakerDto> TripProviderBreakerAsync(string deviceToken, string project, string handle, string provider, string kind, DateTimeOffset pausedUntil, string reason, CancellationToken ct) =>
+        PostAsync<ProviderBreakerDto>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/providers/trip",
+            deviceToken, new { provider, kind, pausedUntil, reason }, ct);
+
+    public async Task<IReadOnlyList<ProviderBreakerDto>> GetProviderBreakersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
+        await GetAsync<List<ProviderBreakerDto>>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/providers", deviceToken, ct);
+
     private sealed record ResultText(string? Result);
 
     public Task<SupervisorStateDto> RegisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>

@@ -958,38 +958,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (lease is not null) await lease;
         }
 
-        // CB-494: the turn ended: the card goes to checking (fenced), unless it was fenced out during the run.
-        var afterTurn = driven is null ? AfterTurn.Failed : await Driver.AfterTurnAsync(project, a.Handle, driven, CancellationToken.None);
-        if (driven is not null && afterTurn == AfterTurn.Fenced)
+        // CB-494 / CB-512: classify provider errors first (RateLimited -> release 2 min, no nudge; UsageLimit/Auth -> trip breaker + release, no attempt).
+        if (driven is not null)
         {
-            WorktreeSpec? fencedWt;
-            lock (a.Gate)
-            {
-                a.Card = null;
-                fencedWt = a.ActiveWorktree;
-                a.ActiveWorktree = null;
-            }
-            if (fencedWt is not null && _worktrees is not null)
-            {
-                await _worktrees.CompleteAsync(fencedWt, WorktreeOutcome.Cancelled, CancellationToken.None);
-            }
-        }
-        else if (driven is not null && afterTurn == AfterTurn.Failed)
-        {
-            WorktreeSpec? failedWt;
-            lock (a.Gate)
-            {
-                failedWt = a.ActiveWorktree;
-                if (run.Result != RunResults.Ok) a.ActiveWorktree = null;
-            }
-            if (failedWt is not null && _worktrees is not null && run.Result != RunResults.Ok)
-            {
-                await _worktrees.CompleteAsync(failedWt, WorktreeOutcome.Failed, CancellationToken.None);
-            }
-        }
-        else if (driven is not null && afterTurn == AfterTurn.Checking)
-        {
-            // CB-496 (sop-v2/04 §6.2): the check step: trust only a same-fence ack; no ack is a nudge, within the bounds.
             string? stop;
             lock (a.Gate)
             {
@@ -998,31 +969,96 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
             var facts = new TurnFacts(stop == RunResults.Loop, usage.ToolCalls, headBefore, GitWorkspaceProbe.Head(workDir),
                 run.ExitCode, stop == RunResults.Timeout, run.Error);
-            var check = await Driver.CheckAsync(project, a.Handle, driven, facts, CancellationToken.None);
-            WorktreeSpec? activeWt;
-            lock (a.Gate)
+            var classified = ErrorClassifier.Classify(facts, usage, _clock.GetUtcNow());
+            if (classified.Kind is RunErrorKind.RateLimited or RunErrorKind.UsageLimit or RunErrorKind.Auth)
             {
-                a.NudgePrompt = check.Outcome == CheckOutcome.Nudged ? check.NudgePrompt : null;
-                if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced) a.Card = null;
-                activeWt = a.ActiveWorktree;
-                if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced or CheckOutcome.Verifying) a.ActiveWorktree = null;
-            }
-            if (activeWt is not null && _worktrees is not null)
-            {
-                if (check.Outcome is CheckOutcome.Verifying or CheckOutcome.Nudged or CheckOutcome.Blocked)
+                if (classified.Kind == RunErrorKind.RateLimited)
                 {
-                    await _worktrees.SyncBranchToSourceAsync(activeWt, ct: CancellationToken.None);
+                    await Driver.ReleaseForErrorAsync(project, a.Handle, driven, "rate_limited",
+                        classified.RetryAt ?? _clock.GetUtcNow().AddMinutes(2), classified.Reason, CancellationToken.None);
                 }
-                var wtOutcome = check.Outcome switch
+                else
                 {
-                    CheckOutcome.Verifying => (WorktreeOutcome?)WorktreeOutcome.Done,
-                    CheckOutcome.Blocked => WorktreeOutcome.Blocked,
-                    CheckOutcome.Fenced => WorktreeOutcome.Cancelled,
-                    _ => null,
-                };
-                if (wtOutcome is { } wo)
+                    var until = classified.RetryAt ?? _clock.GetUtcNow().AddHours(classified.Kind == RunErrorKind.Auth ? 24 : 1);
+                    var kind = classified.Kind == RunErrorKind.Auth ? "auth" : "usage_limit";
+                    _slots.Pause(app, until);
+                    await Driver.TripBreakerAsync(project, a.Handle, app, kind, until, classified.Reason, CancellationToken.None);
+                    await Driver.ReleaseForErrorAsync(project, a.Handle, driven, kind, null, classified.Reason, CancellationToken.None);
+                }
+
+                WorktreeSpec? releasedWt;
+                lock (a.Gate)
                 {
-                    await _worktrees.CompleteAsync(activeWt, wo, CancellationToken.None);
+                    a.NudgePrompt = null;
+                    a.Card = null;
+                    releasedWt = a.ActiveWorktree;
+                    a.ActiveWorktree = null;
+                }
+                if (releasedWt is not null && _worktrees is not null)
+                {
+                    await _worktrees.CompleteAsync(releasedWt, WorktreeOutcome.Cancelled, CancellationToken.None);
+                }
+            }
+            else
+            {
+                var afterTurn = await Driver.AfterTurnAsync(project, a.Handle, driven, CancellationToken.None);
+                if (afterTurn == AfterTurn.Fenced)
+                {
+                    WorktreeSpec? fencedWt;
+                    lock (a.Gate)
+                    {
+                        a.Card = null;
+                        fencedWt = a.ActiveWorktree;
+                        a.ActiveWorktree = null;
+                    }
+                    if (fencedWt is not null && _worktrees is not null)
+                    {
+                        await _worktrees.CompleteAsync(fencedWt, WorktreeOutcome.Cancelled, CancellationToken.None);
+                    }
+                }
+                else if (afterTurn == AfterTurn.Failed)
+                {
+                    WorktreeSpec? failedWt;
+                    lock (a.Gate)
+                    {
+                        failedWt = a.ActiveWorktree;
+                        if (run.Result != RunResults.Ok) a.ActiveWorktree = null;
+                    }
+                    if (failedWt is not null && _worktrees is not null && run.Result != RunResults.Ok)
+                    {
+                        await _worktrees.CompleteAsync(failedWt, WorktreeOutcome.Failed, CancellationToken.None);
+                    }
+                }
+                else if (afterTurn == AfterTurn.Checking)
+                {
+                    // CB-496 (sop-v2/04 §6.2): the check step: trust only a same-fence ack; no ack is a nudge, within the bounds.
+                    var check = await Driver.CheckAsync(project, a.Handle, driven, facts, CancellationToken.None);
+                    WorktreeSpec? activeWt;
+                    lock (a.Gate)
+                    {
+                        a.NudgePrompt = check.Outcome == CheckOutcome.Nudged ? check.NudgePrompt : null;
+                        if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced) a.Card = null;
+                        activeWt = a.ActiveWorktree;
+                        if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced or CheckOutcome.Verifying) a.ActiveWorktree = null;
+                    }
+                    if (activeWt is not null && _worktrees is not null)
+                    {
+                        if (check.Outcome is CheckOutcome.Verifying or CheckOutcome.Nudged or CheckOutcome.Blocked)
+                        {
+                            await _worktrees.SyncBranchToSourceAsync(activeWt, ct: CancellationToken.None);
+                        }
+                        var wtOutcome = check.Outcome switch
+                        {
+                            CheckOutcome.Verifying => (WorktreeOutcome?)WorktreeOutcome.Done,
+                            CheckOutcome.Blocked => WorktreeOutcome.Blocked,
+                            CheckOutcome.Fenced => WorktreeOutcome.Cancelled,
+                            _ => null,
+                        };
+                        if (wtOutcome is { } wo)
+                        {
+                            await _worktrees.CompleteAsync(activeWt, wo, CancellationToken.None);
+                        }
+                    }
                 }
             }
         }

@@ -108,6 +108,9 @@ public sealed record ReceiptStateDto(
 /// <summary>An agent's workspace as the client found it (CB-97).</summary>
 public sealed record WorkspaceReport(bool Repo, string? Remote, string? Head);
 
+/// <summary>CB-512 (sop-v2/07 §6): an active fleet-wide provider circuit breaker.</summary>
+public sealed record ProviderBreakerDto(string Provider, string Kind, string Reason, DateTimeOffset PausedUntil, DateTimeOffset TrippedAt, string? TrippedBy);
+
 /// <summary>The commits a merge of the card needs (CB-97 merge preflight).</summary>
 public sealed record MergeCommits(string? Card, IReadOnlyList<string> Commits);
 
