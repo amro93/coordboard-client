@@ -153,6 +153,10 @@ public sealed class AgentHost : IDisposable
 
     public string McpUrl => $"http://127.0.0.1:{_config.Current.Port}{_config.Current.LocalPrefix}/mcp?project={Uri.EscapeDataString(_config.Current.Project ?? "")}";
 
+    /// <summary>CB-499: direct board MCP endpoint for a supervised run (no local proxy).</summary>
+    public static string BoardMcpUrl(Uri serverUri, string project) =>
+        new Uri(serverUri, $"/mcp?project={Uri.EscapeDataString(project)}").AbsoluteUri;
+
     public IReadOnlyCollection<AgentState> Agents => _agents.Values.ToList();
 
     public AgentState? Find(string handle) => _agents.GetValueOrDefault(handle);
@@ -583,12 +587,12 @@ public sealed class AgentHost : IDisposable
 
         if (claim.CurrentCard is { } currentCard)
         {
-            if (claim.TaskToken is { } claimedToken)
+            if (claim.CardClaimed && claim.TaskToken is { } claimedToken)
             {
                 _agentTokens.SeedTaskToken(project, a.Handle, claimedToken);
             }
 
-            if (claim.TaskToken is null || !claim.CardClaimed)
+            if (!claim.CardClaimed || _agentTokens.CurrentTaskToken(project, a.Handle, currentCard.Key) is null)
             {
                 try
                 {
@@ -597,7 +601,11 @@ public sealed class AgentHost : IDisposable
                 catch (ServerApiException ex) when (ex.Status == 409)
                 {
                     _log.Write(LogKinds.Wake, a.Handle, $"fenced: stopped before starting turn on {currentCard.Key} ({ex.Message})");
-                    return new WakeResult(WakeOutcome.NothingNew);
+                    lock (a.Gate)
+                    {
+                        a.Card = null;
+                    }
+                    return new WakeResult(WakeOutcome.Fenced);
                 }
             }
         }
@@ -739,7 +747,10 @@ public sealed class AgentHost : IDisposable
         await Task.Yield();
         var cfg = _config.Current;
         var usage = new RunUsage();
-        var localToken = _localTokens.Issue(new AgentBinding(project, a.Handle, run.SessionId, run.RunId));
+        var taskToken = run.Card is not null ? _agentTokens.CurrentTaskToken(project, a.Handle, run.Card) : null;
+        var supervised = taskToken is not null && cfg.ServerUri is not null;
+        var token = supervised ? taskToken!.AccessToken : _localTokens.Issue(new AgentBinding(project, a.Handle, run.SessionId, run.RunId));
+        var mcpUrl = supervised ? BoardMcpUrl(cfg.ServerUri!, project) : McpUrl;
         using var leaseCts = new CancellationTokenSource();
         Task? lease = null;
         using var loopReg = _loops.Register(run.RunId, tool => StopRun(a, run.RunId, RunResults.Loop, $"loop: {tool} called {LoopDetector.Threshold}× with the same arguments"));
@@ -753,7 +764,7 @@ public sealed class AgentHost : IDisposable
                 _log.Write(LogKinds.Error, a.Handle, $"adapters.{app}.limitPatterns: skipped invalid pattern(s): {string.Join(" | ", t.InvalidLimitPatterns)}");
             }
 
-            var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, localToken, McpUrl));
+            var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl, IsSupervised: supervised));
             try
             {
                 process = _runner.Start(spec);
@@ -839,7 +850,10 @@ public sealed class AgentHost : IDisposable
         }
         finally
         {
-            _localTokens.Revoke(localToken);
+            if (!supervised)
+            {
+                _localTokens.Revoke(token);
+            }
             process?.Dispose();
             await leaseCts.CancelAsync();
             if (lease is not null) await lease;

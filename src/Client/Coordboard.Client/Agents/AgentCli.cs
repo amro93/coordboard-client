@@ -83,6 +83,12 @@ public sealed class ClaudeCodeCli : IAgentCli
             args.Add(model);
         }
 
+        if (env is not null && env.TryGetValue("COORDBOARD_MCP_URL", out var mcpUrl) && !string.IsNullOrWhiteSpace(mcpUrl))
+        {
+            args.Add("--mcp-config");
+            args.Add(TemplateAdapter.BuildMcpConfigJson(mcpUrl));
+        }
+
         return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
     }
 

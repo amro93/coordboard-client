@@ -38,7 +38,12 @@ public static class PromptBuilder
             }
 
             sb.AppendLine();
-            if (claim.CardClaimed)
+            if (claim.TaskToken is not null)
+            {
+                sb.AppendLine("You have a per-task token for this card: call board_context to read its context, and when finished call board_ack (outcome: \"done\" or \"blocked\", summary: \"...\").");
+                sb.AppendLine("If your CLI has no MCP support, run `coordboard-client board-context` and `coordboard-client board-ack --outcome done|blocked --summary \"...\"`.");
+            }
+            else if (claim.CardClaimed)
             {
                 sb.AppendLine("The board claimed this card for you: start on it now (no task_claim needed). Read it with task_get first.");
             }

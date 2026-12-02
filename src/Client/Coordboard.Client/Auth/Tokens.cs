@@ -130,7 +130,7 @@ public sealed class AgentTokenSource(IServerApi api, IDeviceTokenSource deviceTo
 {
     private static readonly string[] Scopes = ["coord.*"];
     private readonly ConcurrentDictionary<(string Handle, Guid Session), RefreshingToken> _tokens = new();
-    private readonly ConcurrentDictionary<(string Server, string Project, string Handle, string CardKey), TaskToken> _taskTokens = new();
+    private readonly ConcurrentDictionary<(string Server, string Project, string Handle, string CardKey), (TaskToken Token, DateTimeOffset ExpiresAt)> _taskTokens = new();
 
     public Task<string> GetAsync(string handle, Guid sessionId, CancellationToken ct)
     {
@@ -199,7 +199,18 @@ public sealed class AgentTokenSource(IServerApi api, IDeviceTokenSource deviceTo
     public TaskToken? CurrentTaskToken(string project, string handle, string cardKey)
     {
         var key = TaskKey(project, handle, cardKey);
-        return key is not null && _taskTokens.TryGetValue(key.Value, out var token) ? token : null;
+        if (key is null || !_taskTokens.TryGetValue(key.Value, out var entry))
+        {
+            return null;
+        }
+
+        if (clock.GetUtcNow() >= entry.ExpiresAt - RefreshingToken.RefreshBefore)
+        {
+            _taskTokens.TryRemove(key.Value, out _);
+            return null;
+        }
+
+        return entry.Token;
     }
 
     public void SeedTaskToken(string project, string handle, TaskToken token)
@@ -207,7 +218,7 @@ public sealed class AgentTokenSource(IServerApi api, IDeviceTokenSource deviceTo
         ArgumentNullException.ThrowIfNull(token);
         if (TaskKey(project, handle, token.CardKey) is { } key)
         {
-            _taskTokens[key] = token;
+            _taskTokens[key] = (token, clock.GetUtcNow().AddSeconds(token.ExpiresIn));
         }
     }
 

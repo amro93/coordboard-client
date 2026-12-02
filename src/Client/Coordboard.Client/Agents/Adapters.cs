@@ -15,7 +15,8 @@ public sealed record RunContext(
     string Prompt,
     string? WorkDir,
     string LocalToken,
-    string McpUrl);
+    string McpUrl,
+    bool IsSupervised = false);
 
 /// <summary>A process to start. Secrets travel only in <see cref="Env"/>, never in files.</summary>
 public sealed record ProcessSpec(
@@ -112,6 +113,12 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
         };
         var argTemplate = ctx.FreshSession || template.ResumeArgs.Count == 0 ? template.FreshArgs : template.ResumeArgs;
         var args = argTemplate.Select(a => Fill(a, values)).ToList();
+        if (ctx.IsSupervised && string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
+        {
+            args.Add("--mcp-config");
+            args.Add(BuildMcpConfigJson(ctx.McpUrl));
+        }
+
         if (!string.IsNullOrWhiteSpace(ctx.Model))
         {
             args.AddRange(template.ModelArgs.Select(a => Fill(a, values)));
@@ -182,6 +189,24 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
 
         return s;
     }
+
+    /// <summary>CB-499: inline --mcp-config pointing directly at the board MCP endpoint; token travels via env.</summary>
+    public static string BuildMcpConfigJson(string mcpUrl) =>
+        JsonSerializer.Serialize(new
+        {
+            mcpServers = new
+            {
+                coordboard = new
+                {
+                    type = "http",
+                    url = mcpUrl,
+                    headers = new Dictionary<string, string>
+                    {
+                        ["Authorization"] = "Bearer ${COORDBOARD_AGENT_TOKEN}",
+                    },
+                },
+            },
+        });
 }
 
 public static partial class OutputParsers
