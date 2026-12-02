@@ -92,6 +92,14 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     public const string MaxNudges = "max_nudges";
     public const string NoProgress = "no_progress";
 
+    private int _leaseLoopsStarted;
+
+    /// <summary>
+    /// CB-594: how many heartbeat loops have registered their first delay. A test must wait for it before advancing the
+    /// fake clock, or the delay can be registered after the advance and the beat never fires at the expected time.
+    /// </summary>
+    public int LeaseLoopsStarted => Volatile.Read(ref _leaseLoopsStarted);
+
     /// <summary>CB-495: the configured heartbeat, defaulting to <see cref="DefaultHeartbeatEvery"/> when the config is unset.</summary>
     public TimeSpan HeartbeatEvery =>
         TimeSpan.FromMinutes(config.Current.HeartbeatEveryMinutes > 0 ? config.Current.HeartbeatEveryMinutes : DefaultHeartbeatEvery.TotalMinutes);
@@ -285,7 +293,11 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         {
             while (!ct.IsCancellationRequested)
             {
-                await Task.Delay(HeartbeatEvery, clock, ct).ConfigureAwait(false);
+                // Create the delay before signalling, so a test that waits on LeaseLoopsStarted can then advance the
+                // fake clock and be sure the timer was registered at the starting time (CB-594).
+                var beat = Task.Delay(HeartbeatEvery, clock, ct);
+                Interlocked.Increment(ref _leaseLoopsStarted);
+                await beat.ConfigureAwait(false);
                 try
                 {
                     var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
