@@ -123,4 +123,41 @@ test.describe("console shell", () => {
     const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
     expect(serious, JSON.stringify(serious.map((v) => ({ id: v.id, impact: v.impact, help: v.help })), null, 2)).toEqual([]);
   });
+
+  test("CB-416: the agent drawer confirms a disruptive action and records it", async ({ page }) => {
+    const actions: unknown[] = [];
+    await mockConsole(page);
+    await page.route("**/api/local/actions**", (r) =>
+      r.request().method() === "GET"
+        ? r.fulfill({ json: actions })
+        : r.fulfill({ status: 204 }),
+    );
+    await page.route("**/api/local/agents/dev-agent/pause", (r) => {
+      actions.push({ id: 1, project: "ACME", handle: "dev-agent", at: new Date().toISOString(), action: "pause", result: "paused", ok: true });
+      return r.fulfill({ status: 204 });
+    });
+    await page.route("**/api/local/agents/dev-agent/log**", (r) =>
+      r.fulfill({ json: [{ seq: 1, at: new Date().toISOString(), kind: "proxy", agent: "dev-agent", message: "tools/call board_inbox" }] }),
+    );
+    await page.route("**/api/local/runs**", (r) => r.fulfill({ json: [] }));
+    await page.route("**/api/local/settings", (r) =>
+      r.fulfill({ json: { server: null, tenant: null, project: "ACME", deviceName: "dev", contextLimitTokens: 200_000, maxRunMinutes: 30 } }),
+    );
+
+    await page.goto("/#/agents");
+    await page.getByRole("cell", { name: "dev-agent" }).click();
+    const drawer = page.getByTestId("agent-drawer");
+    await expect(drawer).toBeVisible();
+    await expect(drawer).toContainText("Last tool calls");
+    await expect(page.getByTestId("drawer-tools")).toContainText("tools/call board_inbox");
+
+    await page.getByTestId("action-pause").click();
+    await expect(page.getByRole("dialog", { name: /Pause/ })).toBeVisible();
+    await page.getByTestId("confirm-yes").click();
+    await expect(page.getByTestId("drawer-action-log")).toContainText("pause");
+    await expect(page.getByTestId("drawer-action-log")).toContainText("paused");
+
+    await page.getByTestId("drawer-close").click();
+    await expect(page.getByTestId("agent-drawer")).toHaveCount(0);
+  });
 });

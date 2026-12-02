@@ -174,6 +174,15 @@ public static class LocalApi
 
         api.MapGet("/agents/{handle}/queue", (string handle, AgentHost host) => Results.Json(host.Queue(handle), Json));
 
+        // CB-416: the selected agent's recent tool calls (the proxy logs "tools/call <tool>" with the agent) for the drawer.
+        api.MapGet("/agents/{handle}/log", (string handle, int? max, ActivityLog log) =>
+            Results.Json(log.Snapshot(e => e.Agent == handle && e.Kind == LogKinds.Proxy && e.Message.StartsWith("tools/call ", StringComparison.Ordinal),
+                Math.Clamp(max ?? 50, 1, 500)).Reverse(), Json));
+
+        // CB-416: the local action log (client state db): every console action with its result, for the drawer and Audit.
+        api.MapGet("/actions", (string? handle, int? max, AgentStateStore store, ConfigStore config) =>
+            Results.Json(store.Actions(config.Current.Project, handle, Math.Clamp(max ?? 100, 1, 500)), Json));
+
         // CB-418: the console's Inboxes page: every homed agent's message receipts from the board (unread, read and settle
         // times, escalations, impediments), so the page never guesses from the local queue.
         api.MapGet("/inboxes", async (AgentHost host, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, CancellationToken ct) =>
@@ -358,18 +367,66 @@ public static class LocalApi
             return Results.Json(new { ended = true }, Json);
         });
 
-        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, AgentHost host) =>
+        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock) =>
         {
-            var ok = action switch
+            var (ok, result) = action switch
             {
-                "pause" => host.Pause(handle),
-                "resume" => host.Resume(handle),
-                "fresh" => host.RequestFreshSession(handle),
-                "revoke-token" => host.RevokeToken(handle),
-                "wake" => (await host.WakeByHandAsync(handle)).Outcome != WakeOutcome.Unknown,
-                _ => false,
+                "pause" => (host.Pause(handle), "paused"),
+                "resume" => (host.Resume(handle), "resumed"),
+                "fresh" => (host.RequestFreshSession(handle), "fresh session on the next wake"),
+                "revoke-token" => (host.RevokeToken(handle), "token revoked"),
+                "wake" => await WakeAsync(handle, host),
+                _ => (false, "unknown action"),
             };
+            Record(store, config, clock, handle, action, result, ok);
             return ok ? Results.NoContent() : Results.NotFound();
+        });
+
+        // CB-416: opens the agent's work folder (or the app's install folder) in the file manager; both are audited.
+        api.MapPost("/agents/{handle}/open-worktree", (string handle, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock) =>
+        {
+            var workDir = config.Current.Agents.TryGetValue(handle, out var local) ? local.WorkDir : null;
+            if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir))
+            {
+                Record(store, config, clock, handle, "open-worktree", "no work folder", false);
+                return Results.NotFound();
+            }
+
+            try
+            {
+                OpenFolder(workDir);
+                Record(store, config, clock, handle, "open-worktree", workDir, true);
+                return Results.NoContent();
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                Record(store, config, clock, handle, "open-worktree", e.Message, false);
+                return Results.Problem(e.Message);
+            }
+        });
+
+        api.MapPost("/agents/{handle}/open-app", (string handle, AgentHost host, AgentCliRegistry clis, AgentStateStore store, ConfigStore config, TimeProvider clock) =>
+        {
+            var app = host.Find(handle)?.App;
+            var path = app is null ? null : clis.Get(app) is { } cli ? CommandResolver.TryFind(cli.Command) : null;
+            var dir = string.IsNullOrWhiteSpace(path) ? null : Path.GetDirectoryName(path);
+            if (dir is null || !Directory.Exists(dir))
+            {
+                Record(store, config, clock, handle, "open-app", "app not found on this machine", false);
+                return Results.NotFound();
+            }
+
+            try
+            {
+                OpenFolder(dir);
+                Record(store, config, clock, handle, "open-app", dir, true);
+                return Results.NoContent();
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                Record(store, config, clock, handle, "open-app", e.Message, false);
+                return Results.Problem(e.Message);
+            }
         });
 
         api.MapPost("/device/rotate", async (DeviceService device, CancellationToken ct) =>
@@ -584,6 +641,23 @@ public static class LocalApi
 
             return Results.NoContent();
         });
+    }
+
+    private static void Record(AgentStateStore store, ConfigStore config, TimeProvider clock, string? handle, string action, string result, bool ok) =>
+        store.AddAction(config.Current.Project, handle ?? "device", clock.GetUtcNow(), action, result, ok);
+
+    private static async Task<(bool Ok, string Result)> WakeAsync(string handle, AgentHost host)
+    {
+        var w = await host.WakeByHandAsync(handle);
+        return (w.Outcome != WakeOutcome.Unknown, w.Outcome.ToString());
+    }
+
+    private static void OpenFolder(string path)
+    {
+        var psi = OperatingSystem.IsWindows()
+            ? new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true }
+            : new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsMacOS() ? "open" : "xdg-open") { UseShellExecute = false, ArgumentList = { path } };
+        using var _ = System.Diagnostics.Process.Start(psi);
     }
 
     private static void SetAdminCookie(HttpContext ctx, LocalAdmin admin) =>

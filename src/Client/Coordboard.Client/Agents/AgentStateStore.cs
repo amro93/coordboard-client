@@ -60,6 +60,9 @@ public sealed class SavedAgents
     public Dictionary<string, SavedAgent> Agents { get; set; } = new(StringComparer.Ordinal);
 }
 
+/// <summary>CB-416: one action the local console ran, with its result. Kept per project and agent in the client's state db.</summary>
+    public sealed record ActionRecord(long Id, string Project, string Handle, DateTimeOffset At, string Action, string Result, bool Ok);
+
 /// <summary>
 /// The client's local database: one SQLite file next to <c>client.json</c> (<c>coordboard.db</c>), with the agents'
 /// state, their recent runs and queue rows per project. Every save is one transaction in WAL mode, so a restart, a
@@ -381,7 +384,7 @@ public sealed class AgentStateStore : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(project);
         WithDb(db =>
         {
-            foreach (var table in new[] { "agents", "runs", "queue", "attached_runs", "app_conversations" })
+foreach (var table in new[] { "agents", "runs", "queue", "attached_runs", "app_conversations", "actions" })
             {
                 Exec(db, null, $"DELETE FROM {table} WHERE project = $p", ("$p", project));
             }
@@ -392,6 +395,65 @@ public sealed class AgentStateStore : IDisposable
             _purgedBefore.Remove(project);
         });
     }
+
+    /// <summary>CB-416: records one console action and its result (the local audit trail; no token or secret in it).</summary>
+    public void AddAction(string? project, string handle, DateTimeOffset at, string action, string result, bool ok)
+    {
+        if (string.IsNullOrEmpty(project) || string.IsNullOrEmpty(handle)) return;
+        if (_path is null)
+        {
+            lock (_gate)
+            {
+                _memoryActions.Add(new ActionRecord(++_memoryActionId, project, handle, at, action, result, ok));
+            }
+
+            return;
+        }
+
+        WithDb(db => Exec(db, null, "INSERT INTO actions(project, handle, at, action, result, ok) VALUES ($p, $h, $at, $a, $r, $ok)",
+            ("$p", project), ("$h", handle), ("$at", at.UtcDateTime.ToString("O")), ("$a", action), ("$r", result), ("$ok", ok ? 1 : 0)));
+    }
+
+    /// <summary>CB-416: an agent's recent console actions, oldest first (the drawer and the Audit page).</summary>
+    public IReadOnlyList<ActionRecord> Actions(string? project, string? handle = null, int max = 100)
+    {
+        if (string.IsNullOrEmpty(project)) return [];
+        if (_path is null)
+        {
+            lock (_gate)
+            {
+                return _memoryActions
+                    .Where(a => a.Project == project && (handle is null || a.Handle == handle))
+                    .OrderByDescending(a => a.Id).Take(max).Reverse().ToList();
+            }
+        }
+
+        var rows = new List<ActionRecord>();
+        WithDb(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = handle is null
+                ? "SELECT id, project, handle, at, action, result, ok FROM actions WHERE project = $p ORDER BY id DESC LIMIT $n"
+                : "SELECT id, project, handle, at, action, result, ok FROM actions WHERE project = $p AND handle = $h ORDER BY id DESC LIMIT $n";
+            cmd.Parameters.AddWithValue("$p", project);
+            if (handle is not null) cmd.Parameters.AddWithValue("$h", handle);
+            cmd.Parameters.AddWithValue("$n", max);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (DateTimeOffset.TryParse(r.GetString(3), System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal, out var at))
+                {
+                    rows.Add(new ActionRecord(r.GetInt64(0), r.GetString(1), r.GetString(2), at, r.GetString(4), r.GetString(5), r.GetInt32(6) != 0));
+                }
+            }
+        });
+        rows.Reverse();
+        return rows;
+    }
+
+    private readonly List<ActionRecord> _memoryActions = [];
+    private long _memoryActionId;
 
     private void WithDb(Action<SqliteConnection> work)
     {
@@ -450,6 +512,9 @@ public sealed class AgentStateStore : IDisposable
             CREATE TABLE IF NOT EXISTS metrics(key INTEGER NOT NULL, minute INTEGER NOT NULL,
                 count INTEGER NOT NULL, sum REAL NOT NULL, min REAL NOT NULL, max REAL NOT NULL,
                 PRIMARY KEY(key, minute)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS actions(id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, handle TEXT NOT NULL,
+                at TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL, ok INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS actions_agent ON actions(project, handle, id);
             """);
         return _db;
     }

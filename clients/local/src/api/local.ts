@@ -298,3 +298,19 @@ export const getMetrics = (from?: string, to?: string) => {
 export const METRICS_STREAM = `${BASE}/metrics/stream`;
 /** CB-418: the Inboxes page's live snapshot stream (SSE, a new one every 5 s). */
 export const INBOXES_STREAM = `${BASE}/inboxes/stream`;
+
+/** CB-416: one console action from the local action log (client state db). */
+export type ActionRecord = { id: number; project: string; handle: string; at: string; action: string; result: string; ok: boolean };
+export const getActions = (handle?: string, max = 100) => {
+  const q = new URLSearchParams();
+  if (handle) q.set("handle", handle);
+  q.set("max", String(max));
+  return apiFetch<ActionRecord[]>(`${BASE}/actions?${q}`);
+};
+/** CB-416: the agent's recent messages the proxy logged ("tools/call <tool>"). */
+export const getAgentLog = (handle: string, max = 50) =>
+  apiFetch<LogEntry[]>(`${BASE}/agents/${encodeURIComponent(handle)}/log?max=${max}`);
+export const openWorktree = (handle: string) =>
+  apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/open-worktree`, { method: "POST" });
+export const openApp = (handle: string) =>
+  apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/open-app`, { method: "POST" });

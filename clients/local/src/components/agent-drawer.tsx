@@ -1,0 +1,163 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import {
+  agentAction, getActions, getAgentLog, getRuns, getSessions, getSettings,
+  openApp, openWorktree, type Agent,
+} from "@/api/local";
+import { Button, Empty, Td, Th } from "@/components/ui";
+import { ConfirmDialog } from "@/components/confirm-dialog";
+import { cn } from "@/lib/cn";
+import { duration, time } from "@/lib/format";
+
+/** CB-416: the selected agent's drawer: current card, context, session timeline (runs and detach reasons), last tool
+ * calls, the actions that exist today (each disruptively confirmed where it changes the session) and their local log. */
+export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => void }) {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const sessions = useQuery({ queryKey: ["sessions"], queryFn: getSessions, refetchInterval: 5_000 });
+  const runs = useQuery({ queryKey: ["runs", agent.handle], queryFn: () => getRuns(agent.handle), refetchInterval: 5_000 });
+  const toolCalls = useQuery({ queryKey: ["agent-log", agent.handle], queryFn: () => getAgentLog(agent.handle), refetchInterval: 5_000 });
+  const actionLog = useQuery({ queryKey: ["actions", agent.handle], queryFn: () => getActions(agent.handle), refetchInterval: 5_000 });
+  const settings = useQuery({ queryKey: ["settings"], queryFn: getSettings });
+  const [confirm, setConfirm] = useState<{ label: string; run: () => void } | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+
+  const action = useMutation({
+    mutationFn: async ({ label, call }: { label: string; call: () => Promise<void> }) => {
+      setPending(label);
+      await call();
+    },
+    onSettled: () => {
+      setPending(null);
+      setConfirm(null);
+      queryClient.invalidateQueries({ queryKey: ["actions", agent.handle] });
+      queryClient.invalidateQueries({ queryKey: ["state"] });
+      queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      queryClient.invalidateQueries({ queryKey: ["runs", agent.handle] });
+    },
+  });
+
+  const run = (label: string, call: () => Promise<void>, disruptive: boolean) => {
+    if (disruptive) setConfirm({ label, run: () => action.mutate({ label, call }) });
+    else action.mutate({ label, call });
+  };
+
+  const paused = agent.status === "paused";
+  const buttons: { label: string; disruptive: boolean; call: () => Promise<void> }[] = [
+    { label: t("drawer.start"), disruptive: false, call: () => agentAction(agent.handle, "wake") },
+    paused
+      ? { label: t("drawer.resume"), disruptive: false, call: () => agentAction(agent.handle, "resume") }
+      : { label: t("drawer.pause"), disruptive: true, call: () => agentAction(agent.handle, "pause") },
+    { label: t("drawer.fresh"), disruptive: true, call: () => agentAction(agent.handle, "fresh") },
+    { label: t("drawer.revoke"), disruptive: true, call: () => agentAction(agent.handle, "revoke-token") },
+    { label: t("drawer.openWorktree"), disruptive: false, call: () => openWorktree(agent.handle) },
+    { label: t("drawer.openApp"), disruptive: false, call: () => openApp(agent.handle) },
+  ];
+
+  const live = sessions.data?.live.filter((l) => l.session.handle === agent.handle) ?? [];
+  const ended = sessions.data?.ended.filter((e) => e.handle === agent.handle).slice(-10).reverse() ?? [];
+  const timeline = [
+    ...live.map((l) => ({ key: `live-${l.session.runId}`, at: l.session.startedAt, kind: t("drawer.live"), what: `${l.session.kind} · ${l.session.app ?? ""}`, note: l.session.stale ?? `${l.heartbeatAgeSeconds ?? "?"}s`, ok: !l.session.stale })),
+    ...ended.map((e) => ({ key: `ended-${e.runId}`, at: e.startedAt, kind: t("drawer.ended"), what: e.kind, note: e.reason, ok: false })),
+    ...(runs.data ?? []).slice(-10).map((r) => ({ key: r.runId, at: r.startedAt, kind: t("drawer.run"), what: r.card ?? "—", note: `${duration(r.durationSeconds)} · ${r.result ?? "—"}`, ok: !r.error })),
+  ].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()).slice(0, 20);
+
+  const context = agent.lastContextTokens != null ? `${agent.lastContextTokens.toLocaleString()}${settings.data?.contextLimitTokens ? ` / ${settings.data.contextLimitTokens.toLocaleString()}` : ""}` : t("common.none");
+
+  return (
+    <>
+      <div className="fixed inset-0 z-40 bg-black/30" role="presentation" onClick={onClose} />
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="agent-drawer-title"
+        data-testid="agent-drawer"
+        className="fixed inset-y-0 right-0 z-50 w-full max-w-xl overflow-y-auto border-l bg-background p-4 shadow-2xl"
+      >
+        <header className="mb-3 flex items-start justify-between gap-3">
+          <div>
+            <h2 id="agent-drawer-title" className="text-base font-semibold">{agent.handle}</h2>
+            <p className="text-[12px] text-muted-foreground">
+              {[agent.app, agent.model, ...agent.roles].filter(Boolean).join(" · ")}
+            </p>
+          </div>
+          <Button onClick={onClose} data-testid="drawer-close">{t("drawer.close")}</Button>
+        </header>
+
+        <dl className="mb-4 grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1 text-[12.5px]">
+          <dt className="text-muted-foreground">{t("agents.status")}</dt><dd>{agent.status}{agent.statusDetail ? `: ${agent.statusDetail}` : ""}</dd>
+          <dt className="text-muted-foreground">{t("drawer.currentCard")}</dt><dd className="font-mono">{agent.currentCard ?? t("common.none")}</dd>
+          <dt className="text-muted-foreground">{t("drawer.context")}</dt><dd className="tabular-nums">{context}</dd>
+          <dt className="text-muted-foreground">{t("drawer.session")}</dt><dd className="font-mono">{agent.sessionId ?? t("common.none")}</dd>
+        </dl>
+
+        <section className="mb-4" aria-labelledby="drawer-actions">
+          <h3 id="drawer-actions" className="mb-2 text-[12.5px] font-semibold">{t("drawer.actions")}</h3>
+          <div className="flex flex-wrap gap-1.5">
+            {buttons.map((b) => (
+              <Button
+                key={b.label}
+                variant={b.disruptive ? "danger" : "default"}
+                disabled={pending != null}
+                onClick={() => run(b.label, b.call, b.disruptive)}
+                data-testid={`action-${b.label.toLowerCase().replace(/\s+/g, "-")}`}
+              >
+                {b.label}
+              </Button>
+            ))}
+          </div>
+          {pending && <p className="mt-1 text-[11.5px] text-muted-foreground">{t("drawer.running", { action: pending })}</p>}
+        </section>
+
+        <section className="mb-4" aria-labelledby="drawer-timeline">
+          <h3 id="drawer-timeline" className="mb-2 text-[12.5px] font-semibold">{t("drawer.timeline")}</h3>
+          {timeline.length === 0 ? <Empty>{t("drawer.noTimeline")}</Empty> : (
+            <ul className="space-y-1 text-[12px]" data-testid="drawer-timeline">
+              {timeline.map((i) => (
+                <li key={i.key} className="flex items-start gap-2 border-b pb-1 last:border-0">
+                  <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", i.ok ? "bg-status-ok" : "bg-status-stuck")} aria-hidden />
+                  <span className="w-16 shrink-0 text-muted-foreground">{time(i.at)}</span>
+                  <span className="w-14 shrink-0">{i.kind}</span>
+                  <span className="min-w-0">{i.what}<span className="ml-1 text-muted-foreground">{i.note}</span></span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="mb-4" aria-labelledby="drawer-tools">
+          <h3 id="drawer-tools" className="mb-2 text-[12.5px] font-semibold">{t("drawer.toolCalls")}</h3>
+          {(toolCalls.data ?? []).length === 0 ? <Empty>{t("drawer.noTools")}</Empty> : (
+            <ul className="max-h-40 space-y-0.5 overflow-auto font-mono text-[11.5px]" data-testid="drawer-tools">
+              {(toolCalls.data ?? []).slice(-15).reverse().map((e) => (
+                <li key={e.seq} className="flex gap-2"><span className="text-muted-foreground">{time(e.at)}</span><span>{e.message}</span></li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section aria-labelledby="drawer-action-log">
+          <h3 id="drawer-action-log" className="mb-2 text-[12.5px] font-semibold">{t("drawer.actionLog")}</h3>
+          {(actionLog.data ?? []).length === 0 ? <Empty>{t("drawer.noActions")}</Empty> : (
+            <table className="w-full" data-testid="drawer-action-log">
+              <thead><tr className="border-b"><Th>{t("drawer.when")}</Th><Th>{t("drawer.action")}</Th><Th>{t("drawer.result")}</Th></tr></thead>
+              <tbody>
+                {(actionLog.data ?? []).slice().reverse().map((a) => (
+                  <tr key={a.id} className="border-b last:border-0">
+                    <Td>{time(a.at)}</Td>
+                    <Td>{a.action}</Td>
+                    <Td><span className={a.ok ? "text-status-ok" : "text-status-stuck"}>{a.ok ? t("drawer.ok") : t("drawer.failed")}</span> {a.result}</Td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          <p className="mt-2 text-[11px] text-muted-foreground">{t("drawer.actionLogNote")}</p>
+        </section>
+      </aside>
+
+      {confirm && <ConfirmDialog action={confirm.label} onConfirm={confirm.run} onCancel={() => setConfirm(null)} />}
+    </>
+  );
+}
