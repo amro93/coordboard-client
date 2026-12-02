@@ -43,6 +43,12 @@ public sealed class DoctorService(
                 ReadFile);
             var findings = Checks
                 .SelectMany(check => Safe(check, context))
+                // CB-542: an unreadable process list is a finding, not a silently healthy report.
+                .Concat(snapshot.Error is { } error
+                    ? [new DoctorFinding("process-list-unavailable", "process list", null, Severities.High,
+                        "The process list could not be read", error,
+                        "Restart the client; if it persists, report it on the board.", FixKinds.Manual)]
+                    : Array.Empty<DoctorFinding>())
                 .OrderBy(f => Severities.Rank(f.Severity))
                 .ThenBy(f => f.Agent, StringComparer.Ordinal)
                 .ThenBy(f => f.Id, StringComparer.Ordinal)

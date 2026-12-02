@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 
 namespace Coordboard.Client.Doctor;
@@ -23,20 +25,31 @@ public sealed class SystemProbe : ISystemProbe
         {
             return OperatingSystem.IsWindows() ? await WindowsAsync(ct).ConfigureAwait(false) : Proc();
         }
-        catch (Exception e) when (e is IOException or InvalidOperationException or JsonException or System.ComponentModel.Win32Exception)
+        catch (Exception e) when (e is IOException or InvalidOperationException or JsonException or Win32Exception)
         {
-            return SystemSnapshot.Empty;
+            // CB-542: say why, so the doctor can report "process list unavailable: <reason>" instead of a silent healthy.
+            return SystemSnapshot.Empty with { Error = e.Message };
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return SystemSnapshot.Empty;
+            return SystemSnapshot.Empty with { Error = "the process probe timed out" };
         }
     }
 
     private static async Task<SystemSnapshot> WindowsAsync(CancellationToken ct)
     {
-        var psi = new ProcessStartInfo("powershell.exe") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-        foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-Command", Script })
+        var psi = new ProcessStartInfo("powershell.exe")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            // CB-542: Windows PowerShell writes its redirect in the console code page; command lines with non-ASCII
+            // characters corrupted the JSON and the probe came back empty. Ask for UTF-8 on both sides.
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);" + Script })
         {
             psi.ArgumentList.Add(a);
         }
@@ -47,7 +60,10 @@ public sealed class SystemProbe : ISystemProbe
         try
         {
             var json = await process.StandardOutput.ReadToEndAsync(timeout.Token).ConfigureAwait(false);
+            var stderr = await process.StandardError.ReadToEndAsync(timeout.Token).ConfigureAwait(false);
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            if (process.ExitCode != 0)
+                return SystemSnapshot.Empty with { Error = string.IsNullOrWhiteSpace(stderr) ? $"the process probe exited {process.ExitCode}" : stderr.Trim() };
             return Parse(json);
         }
         finally
@@ -71,7 +87,7 @@ public sealed class SystemProbe : ISystemProbe
     {
         if (string.IsNullOrWhiteSpace(json))
         {
-            return SystemSnapshot.Empty;
+            return SystemSnapshot.Empty with { Error = "the process probe returned nothing" };
         }
 
         using var doc = JsonDocument.Parse(json);
@@ -116,7 +132,7 @@ public sealed class SystemProbe : ISystemProbe
     {
         if (!Directory.Exists("/proc"))
         {
-            return SystemSnapshot.Empty;
+            return SystemSnapshot.Empty with { Error = "this OS has no /proc process list" };
         }
 
         var list = new List<ProcessInfo>();
@@ -145,3 +161,4 @@ public sealed class SystemProbe : ISystemProbe
         return new SystemSnapshot(list, new Dictionary<int, IReadOnlyList<int>>());
     }
 }
+

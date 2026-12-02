@@ -44,7 +44,12 @@ public sealed record DoctorReport(DateTimeOffset At, int Processes, IReadOnlyLis
 public sealed record ProcessInfo(int Pid, int ParentPid, string Name, string? CommandLine, DateTimeOffset? StartedAt = null);
 
 /// <summary>What runs on this device right now: processes and the TCP ports they listen on.</summary>
-public sealed record SystemSnapshot(IReadOnlyList<ProcessInfo> Processes, IReadOnlyDictionary<int, IReadOnlyList<int>> ListenersByPort)
+public sealed record SystemSnapshot(
+    IReadOnlyList<ProcessInfo> Processes,
+    IReadOnlyDictionary<int, IReadOnlyList<int>> ListenersByPort,
+    // CB-542: why the probe could not read the process list (null when it did). The doctor shows this instead of
+    // reporting a silent "healthy" from an empty snapshot.
+    string? Error = null)
 {
     public static SystemSnapshot Empty { get; } = new([], new Dictionary<int, IReadOnlyList<int>>());
 
