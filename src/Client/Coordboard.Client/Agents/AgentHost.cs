@@ -585,31 +585,6 @@ public sealed class AgentHost : IDisposable
             roleBrief = await TryRoleBriefAsync(a.Handle, project, sessionId, ct);
         }
 
-        if (claim.CurrentCard is { } currentCard)
-        {
-            if (claim.CardClaimed && claim.TaskToken is { } claimedToken)
-            {
-                _agentTokens.SeedTaskToken(project, a.Handle, claimedToken);
-            }
-
-            if (!claim.CardClaimed || _agentTokens.CurrentTaskToken(project, a.Handle, currentCard.Key) is null)
-            {
-                try
-                {
-                    await _agentTokens.MintForTurnAsync(a.Handle, sessionId, currentCard.Key, ct);
-                }
-                catch (ServerApiException ex) when (ex.Status == 409)
-                {
-                    _log.Write(LogKinds.Wake, a.Handle, $"fenced: stopped before starting turn on {currentCard.Key} ({ex.Message})");
-                    lock (a.Gate)
-                    {
-                        a.Card = null;
-                    }
-                    return new WakeResult(WakeOutcome.Fenced);
-                }
-            }
-        }
-
         // CB-494: the supervisor moves its card to running for the turn (a fenced write); a stale fence drops the card.
         DrivenCard? driven = null;
         if (claim.CurrentCard is { } turnCard && Driver.IsSupervised(a.Handle))
@@ -626,6 +601,33 @@ public sealed class AgentHost : IDisposable
             }
 
             driven = card;
+        }
+
+        // CB-499/CB-491: only a supervised run talks to the board directly, so only it gets (and re-mints) a board
+        // task token. Any other card run keeps the local proxy and its local token, even when the claim carries one.
+        if (driven is not null && claim.CurrentCard is { } supervisedCard)
+        {
+            if (claim.CardClaimed && claim.TaskToken is { } claimedToken)
+            {
+                _agentTokens.SeedTaskToken(project, a.Handle, claimedToken);
+            }
+
+            if (_agentTokens.CurrentTaskToken(project, a.Handle, supervisedCard.Key) is null)
+            {
+                try
+                {
+                    await _agentTokens.MintForTurnAsync(a.Handle, sessionId, supervisedCard.Key, ct);
+                }
+                catch (ServerApiException ex) when (ex.Status == 409)
+                {
+                    _log.Write(LogKinds.Wake, a.Handle, $"fenced: stopped before starting turn on {supervisedCard.Key} ({ex.Message})");
+                    lock (a.Gate)
+                    {
+                        a.Card = null;
+                    }
+                    return new WakeResult(WakeOutcome.Fenced);
+                }
+            }
         }
 
         var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed);
@@ -748,7 +750,8 @@ public sealed class AgentHost : IDisposable
         var cfg = _config.Current;
         var usage = new RunUsage();
         var taskToken = run.Card is not null ? _agentTokens.CurrentTaskToken(project, a.Handle, run.Card) : null;
-        var supervised = taskToken is not null && cfg.ServerUri is not null;
+        // CB-499 review: the supervisor (driven card), not the mere presence of a token, decides the board path.
+        var supervised = driven is not null && cfg.ServerUri is not null;
         var token = supervised ? taskToken!.AccessToken : _localTokens.Issue(new AgentBinding(project, a.Handle, run.SessionId, run.RunId));
         var mcpUrl = supervised ? BoardMcpUrl(cfg.ServerUri!, project) : McpUrl;
         using var leaseCts = new CancellationTokenSource();
