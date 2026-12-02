@@ -238,6 +238,38 @@ public sealed class AgentStateStore : IDisposable
         });
     }
 
+    /// <summary>CB-370: keeps the app conversation an agent was last seen working in (one per agent and project).</summary>
+    public void SaveConversation(string project, string handle, AppConversation conversation)
+    {
+        ArgumentNullException.ThrowIfNull(conversation);
+        WithDb(db => Exec(db, null, """
+            INSERT INTO app_conversations(project, handle, app, conversation, work_dir, seen_at) VALUES ($p, $h, $a, $c, $w, $at)
+            ON CONFLICT(project, handle) DO UPDATE SET app = excluded.app, conversation = excluded.conversation,
+                work_dir = excluded.work_dir, seen_at = excluded.seen_at
+            """, ("$p", project), ("$h", handle), ("$a", conversation.App), ("$c", conversation.Id), ("$w", conversation.WorkDir),
+            ("$at", conversation.SeenAt.UtcDateTime.ToString("O"))));
+    }
+
+    /// <summary>CB-370: the app conversation an agent was last seen working in, or null.</summary>
+    public AppConversation? LoadConversation(string project, string handle)
+    {
+        AppConversation? found = null;
+        WithDb(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT app, conversation, work_dir, seen_at FROM app_conversations WHERE project = $p AND handle = $h";
+            cmd.Parameters.AddWithValue("$p", project);
+            cmd.Parameters.AddWithValue("$h", handle);
+            using var r = cmd.ExecuteReader();
+            if (r.Read() && DateTimeOffset.TryParse(r.GetString(3), System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal, out var at))
+            {
+                found = new AppConversation(r.GetString(0), r.GetString(1), r.GetString(2), at);
+            }
+        });
+        return found;
+    }
+
     // CB-414: a metric's (project, series, agent) is stored once (metric_keys), so a minute row is a few numbers.
     private readonly Dictionary<(string Project, string Series, string Agent), long> _metricKeys = [];
     private readonly Dictionary<string, long> _purgedBefore = new(StringComparer.Ordinal);
@@ -349,7 +381,7 @@ public sealed class AgentStateStore : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(project);
         WithDb(db =>
         {
-            foreach (var table in new[] { "agents", "runs", "queue", "attached_runs" })
+            foreach (var table in new[] { "agents", "runs", "queue", "attached_runs", "app_conversations" })
             {
                 Exec(db, null, $"DELETE FROM {table} WHERE project = $p", ("$p", project));
             }
@@ -411,6 +443,8 @@ public sealed class AgentStateStore : IDisposable
                 PRIMARY KEY(project, handle, seq));
             CREATE TABLE IF NOT EXISTS attached_runs(run_id TEXT PRIMARY KEY, project TEXT NOT NULL, handle TEXT NOT NULL, session_id TEXT NOT NULL,
                 token_hash TEXT NOT NULL, owner_pid INTEGER NULL, started_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS app_conversations(project TEXT NOT NULL, handle TEXT NOT NULL, app TEXT NOT NULL, conversation TEXT NOT NULL,
+                work_dir TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY(project, handle));
             CREATE TABLE IF NOT EXISTS metric_keys(id INTEGER PRIMARY KEY, project TEXT NOT NULL, series TEXT NOT NULL, agent TEXT NOT NULL,
                 UNIQUE(project, series, agent));
             CREATE TABLE IF NOT EXISTS metrics(key INTEGER NOT NULL, minute INTEGER NOT NULL,

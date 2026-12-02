@@ -153,6 +153,12 @@ public sealed class AgentLocalConfig
     /// </summary>
     public bool AttachedOnly { get; set; }
 
+    /// <summary>
+    /// CB-370: the agent's policy lets <c>doctor restart</c> stop and restart its app (on the same conversation) without
+    /// asking. Off by default: a restart then needs a person's yes.
+    /// </summary>
+    public bool AllowRestart { get; set; }
+
     /// <summary>The adapter name used for agents that only run in hand-attached sessions (a no-op command).</summary>
     public const string AttachedSessionApp = "attached-session";
 

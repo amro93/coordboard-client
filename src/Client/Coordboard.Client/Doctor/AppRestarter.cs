@@ -1,0 +1,384 @@
+using System.Diagnostics;
+using System.Text;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+
+namespace Coordboard.Client.Doctor;
+
+/// <summary>What <c>doctor restart</c> did (CB-370).</summary>
+public static class RestartOutcomes
+{
+    /// <summary>The app was started again on its conversation and attached to the board.</summary>
+    public const string Restarted = "restarted";
+
+    /// <summary>Nothing was done: the restart needs a person's yes (<c>--yes</c>) or the agent's policy (allowRestart).</summary>
+    public const string NeedsConfirm = "needs-confirm";
+
+    /// <summary>A check before the stop failed: the old app was not touched.</summary>
+    public const string Refused = "refused";
+
+    /// <summary>The old app was stopped but the new one could not be started: the detail says how to start it by hand.</summary>
+    public const string StartFailed = "start-failed";
+
+    /// <summary>The app was started on its conversation but did not attach to the board in time.</summary>
+    public const string NotVerified = "not-verified";
+}
+
+public sealed record AppRestartResult(
+    string Handle,
+    string Outcome,
+    string Detail,
+    string? App = null,
+    string? Conversation = null,
+    int? OldPid = null,
+    int? NewPid = null,
+    string? Command = null);
+
+/// <summary>The processes a restart reads, ends and starts. Swapped for a fake in tests.</summary>
+public interface IAppProcesses
+{
+    Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default);
+
+    /// <summary>Ends a process and everything it started; throws when it can't.</summary>
+    void KillTree(int pid);
+
+    /// <summary>Starts the app in its own visible console in <paramref name="workDir"/>; answers its process id.</summary>
+    int StartVisible(string fileName, IReadOnlyList<string> args, string workDir);
+}
+
+/// <summary>The real processes of this device.</summary>
+public sealed class AppProcesses(ISystemProbe probe) : IAppProcesses
+{
+    public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) => probe.SnapshotAsync(ct);
+
+    public void KillTree(int pid)
+    {
+        Process p;
+        try
+        {
+            p = Process.GetProcessById(pid);
+        }
+        catch (ArgumentException)
+        {
+            return; // already gone
+        }
+
+        using (p)
+        {
+            p.Kill(entireProcessTree: true);
+            p.WaitForExit(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    public int StartVisible(string fileName, IReadOnlyList<string> args, string workDir)
+    {
+        // Windows: shell-execute opens the console app (or npm's .cmd) in a console window of its own, like a person would.
+        var psi = OperatingSystem.IsWindows()
+            ? new ProcessStartInfo(fileName, JoinArgs(args)) { UseShellExecute = true, WorkingDirectory = workDir, WindowStyle = ProcessWindowStyle.Normal }
+            : new ProcessStartInfo(fileName, JoinArgs(args)) { UseShellExecute = false, WorkingDirectory = workDir };
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{fileName} did not start");
+        return p.Id;
+    }
+
+    /// <summary>Windows command-line quoting (CommandLineToArgvW rules). Public for tests.</summary>
+    public static string JoinArgs(IReadOnlyList<string> args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        var sb = new StringBuilder();
+        foreach (var a in args)
+        {
+            if (sb.Length > 0)
+            {
+                sb.Append(' ');
+            }
+
+            if (a.Length > 0 && a.All(c => !char.IsWhiteSpace(c) && c != '"'))
+            {
+                sb.Append(a);
+                continue;
+            }
+
+            sb.Append('"');
+            var slashes = 0;
+            foreach (var c in a)
+            {
+                if (c == '\\')
+                {
+                    slashes++;
+                    continue;
+                }
+
+                sb.Append('\\', c == '"' ? (slashes * 2) + 1 : slashes);
+                slashes = 0;
+                sb.Append(c);
+            }
+
+            sb.Append('\\', slashes * 2).Append('"');
+        }
+
+        return sb.ToString();
+    }
+}
+
+/// <summary>
+/// CB-370 (plan/client-revamp section 9, D17): restarts an agent's app on the same conversation. The conversation is the
+/// app's current one in the agent's folder (<see cref="AppConversationLocator"/>), else the one recorded at its last attach
+/// or detach. Every check runs before anything is stopped (agent folder, app, conversation, executable, which process is
+/// the app, the person's yes), so a refused restart leaves the old app untouched. Then: stop the app's process tree, start
+/// <c>claude --resume &lt;id&gt;</c> / <c>kilo --session &lt;id&gt;</c> in its folder in a visible console, and verify the new
+/// app's board connection attached (the board then shows the agent active). Confirm-kind: it runs only with the person's
+/// yes or when the agent's policy allows it (<c>agents.&lt;handle&gt;.allowRestart</c> in client.json).
+/// </summary>
+public sealed class AppRestarter(
+    ConfigStore config,
+    AgentHost host,
+    AgentStateStore store,
+    AppConversationLocator locator,
+    IAppProcesses processes,
+    TimeProvider clock,
+    ActivityLog log,
+    Func<string, string?>? find = null)
+{
+    private static readonly HashSet<string> Shells = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "conhost", "openconsole", "windowsterminal", "wt", "explorer",
+    };
+
+    private readonly Func<string, string?> _find = find ?? CommandResolver.TryFind;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
+    /// <summary>How often, and how far apart, the new app's attach is looked for (default: 30 × 2 s = 1 min).</summary>
+    public int VerifyReads { get; init; } = 30;
+
+    public TimeSpan VerifyDelay { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>Records the app conversation the agent works in now (at attach and detach); best effort.</summary>
+    public async Task RememberAsync(string handle, CancellationToken ct = default)
+    {
+        try
+        {
+            if (Target(handle) is not { } t || config.Current.Project is not { } project)
+            {
+                return;
+            }
+
+            if (await locator.LocateAsync(t.App, t.WorkDir, ct).ConfigureAwait(false) is { } id)
+            {
+                store.SaveConversation(project, handle, new AppConversation(t.App, id, t.WorkDir, clock.GetUtcNow()));
+            }
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.Write(LogKinds.Error, handle, $"could not record the app conversation: {e.Message}");
+        }
+    }
+
+    /// <param name="handle">The agent.</param>
+    /// <param name="confirmed">The person said yes (<c>--yes</c>, or the console's button).</param>
+    /// <param name="pid">The app process to restart, when the agent has more than one.</param>
+    /// <param name="ct">Cancels the wait for the attach (a stop already done is not undone).</param>
+    public async Task<AppRestartResult> RestartAsync(string handle, bool confirmed, int? pid = null, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var result = await RestartCoreAsync(handle, confirmed, pid, ct).ConfigureAwait(false);
+            log.Write(result.Outcome is RestartOutcomes.Restarted or RestartOutcomes.NeedsConfirm ? LogKinds.Info : LogKinds.Error, handle,
+                $"doctor restart: {result.Outcome}: {result.Detail}");
+            return result;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<AppRestartResult> RestartCoreAsync(string handle, bool confirmed, int? pid, CancellationToken ct)
+    {
+        AppRestartResult Refuse(string why, string? app = null, string? conversation = null) =>
+            new(handle, RestartOutcomes.Refused, why + ": nothing was stopped", app, conversation);
+
+        if (host.Find(handle) is null)
+        {
+            return Refuse($"{handle} is not homed on this device");
+        }
+
+        if (Target(handle) is not { } t)
+        {
+            return Refuse($"{handle} has no work folder in client.json (agents.{handle}.workDir)");
+        }
+
+        if (!AppConversationLocator.CanResume(t.App))
+        {
+            return Refuse($"{handle}'s app ({t.App}) can't be resumed on a conversation (Claude Code and Kilo can)", t.App);
+        }
+
+        var conversation = await locator.LocateAsync(t.App, t.WorkDir, ct).ConfigureAwait(false);
+        var recorded = config.Current.Project is { } project ? store.LoadConversation(project, handle) : null;
+        if (conversation is null && recorded is not null && recorded.App == t.App
+            && string.Equals(recorded.WorkDir, t.WorkDir, StringComparison.OrdinalIgnoreCase))
+        {
+            conversation = recorded.Id;
+        }
+
+        if (conversation is null)
+        {
+            return Refuse($"no {t.App} conversation of {handle} was found in {t.WorkDir} or recorded at its last attach (a restart would lose it)", t.App);
+        }
+
+        var command = DefaultAdapters.Resolve(config.Current, t.App).Command;
+        if (string.IsNullOrWhiteSpace(command) || _find(command) is not { } exe)
+        {
+            return Refuse($"{t.App} is not installed here ({command} was not found)", t.App, conversation);
+        }
+
+        var args = AppConversationLocator.ResumeArgs(t.App, conversation);
+        var line = $"{exe} {AppProcesses.JoinArgs(args)} (in {t.WorkDir})";
+        var snapshot = await processes.SnapshotAsync(ct).ConfigureAwait(false);
+        var apps = AppProcessesOf(snapshot, handle, exe);
+        ProcessInfo? old;
+        if (pid is { } wanted)
+        {
+            old = apps.FirstOrDefault(p => p.Pid == wanted);
+            if (old is null)
+            {
+                return Refuse($"pid {wanted} is not {handle}'s app (its app processes: {Pids(apps)})", t.App, conversation);
+            }
+        }
+        else if (apps.Count > 1)
+        {
+            return Refuse($"{handle} runs in {apps.Count} app processes ({Pids(apps)}): name the one to restart with --pid", t.App, conversation);
+        }
+        else
+        {
+            old = apps.FirstOrDefault();
+        }
+
+        var plan = old is null
+            ? $"start {line} (no running app of {handle} was found)"
+            : $"stop {old.Name} (pid {old.Pid}) and everything it started, then start {line}";
+        if (!confirmed && config.Current.Agents.GetValueOrDefault(handle)?.AllowRestart != true)
+        {
+            return new(handle, RestartOutcomes.NeedsConfirm, $"would {plan}: confirm with --yes (or set agents.{handle}.allowRestart)",
+                t.App, conversation, old?.Pid, null, line);
+        }
+
+        var before = host.AttachedFor(handle)?.RunId; // the old app's board connection: the new app must attach a new one
+        if (old is not null)
+        {
+            try
+            {
+                processes.KillTree(old.Pid);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                return new(handle, RestartOutcomes.Refused, $"could not stop {old.Name} (pid {old.Pid}): {e.Message}; nothing was started",
+                    t.App, conversation, old.Pid, null, line);
+            }
+        }
+
+        var startedAt = clock.GetUtcNow();
+        int newPid;
+        try
+        {
+            newPid = processes.StartVisible(exe, args, t.WorkDir);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return new(handle, RestartOutcomes.StartFailed,
+                $"{(old is null ? "" : $"stopped pid {old.Pid}, but ")}could not start the app: {e.Message}. Start it by hand: {line}",
+                t.App, conversation, old?.Pid, null, line);
+        }
+
+        for (var read = 0; read < Math.Max(1, VerifyReads); read++)
+        {
+            if (read > 0 && VerifyDelay > TimeSpan.Zero)
+            {
+                await Task.Delay(VerifyDelay, clock, ct).ConfigureAwait(false);
+            }
+
+            if (host.AttachedFor(handle) is { } attached && attached.RunId != before && attached.AttachedAt >= startedAt)
+            {
+                if (config.Current.Project is { } p)
+                {
+                    store.SaveConversation(p, handle, new AppConversation(t.App, conversation, t.WorkDir, clock.GetUtcNow()));
+                }
+
+                return new(handle, RestartOutcomes.Restarted,
+                    $"{(old is null ? "started" : $"stopped pid {old.Pid}, started")} pid {newPid} on conversation {conversation}; its board connection attached",
+                    t.App, conversation, old?.Pid, newPid, line);
+            }
+        }
+
+        return new(handle, RestartOutcomes.NotVerified,
+            $"started pid {newPid} on conversation {conversation}, but its board connection did not attach in time: check the app's MCP setting (coordboard-client link {handle})",
+            t.App, conversation, old?.Pid, newPid, line);
+    }
+
+    private (string App, string WorkDir)? Target(string handle)
+    {
+        var local = config.Current.Agents.GetValueOrDefault(handle);
+        if (local?.WorkDir is not { Length: > 0 } dir)
+        {
+            return null;
+        }
+
+        var app = local.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : host.Find(handle)?.App ?? "generic";
+        return (DefaultAdapters.NormalizeApp(app), dir);
+    }
+
+    /// <summary>
+    /// The agent's running app processes: the app above each <c>coordboard-client mcp &lt;handle&gt;</c> it started (the
+    /// nearest ancestor named like the app, else the nearest that is not a shell), and the app under a
+    /// <c>run &lt;handle&gt;</c> wrapper. Public for tests.
+    /// </summary>
+    public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var appName = Path.GetFileNameWithoutExtension(exe);
+        var found = new Dictionary<int, ProcessInfo>();
+        var clients = snapshot.Processes.Select(p => (Process: p, Client: ClientProcess.From(p)))
+            .Where(x => x.Client is not null && string.Equals(x.Client.Handle, handle, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        foreach (var (mcp, _) in clients.Where(x => x.Client!.Mode == "mcp"))
+        {
+            var chain = Ancestors(snapshot, mcp).TakeWhile(p => ClientProcess.From(p)?.Mode is not "run").ToList();
+            var app = chain.FirstOrDefault(p => NameIs(p, appName)) ?? chain.FirstOrDefault(p => !IsShell(p) && ClientProcess.From(p) is null);
+            if (app is not null)
+            {
+                found[app.Pid] = app;
+            }
+        }
+
+        foreach (var (wrapper, _) in clients.Where(x => x.Client!.Mode == "run"))
+        {
+            foreach (var child in snapshot.ChildrenOf(wrapper.Pid).Where(p => NameIs(p, appName)))
+            {
+                found[child.Pid] = child;
+            }
+        }
+
+        return [.. found.Values.OrderBy(p => p.Pid)];
+    }
+
+    private static IEnumerable<ProcessInfo> Ancestors(SystemSnapshot snapshot, ProcessInfo p)
+    {
+        var seen = new HashSet<int> { p.Pid };
+        while (snapshot.Find(p.ParentPid) is { } parent && seen.Add(parent.Pid))
+        {
+            yield return parent;
+            p = parent;
+        }
+    }
+
+    private static bool NameIs(ProcessInfo p, string appName) =>
+        string.Equals(Path.GetFileNameWithoutExtension(p.Name), appName, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsShell(ProcessInfo p) => Shells.Contains(Path.GetFileNameWithoutExtension(p.Name));
+
+    private static string Pids(IReadOnlyList<ProcessInfo> apps) =>
+        apps.Count == 0 ? "none" : string.Join(", ", apps.Select(p => $"{p.Name} {p.Pid}"));
+}

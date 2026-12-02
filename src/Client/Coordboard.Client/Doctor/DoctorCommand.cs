@@ -34,6 +34,11 @@ public static class DoctorCommand
         // CB-342: --project KEY checks another project this client serves; without it, the first project.
         var project = args.SkipWhile(a => a != "--project").Skip(1).FirstOrDefault();
         var prefix = project is null ? "" : "/projects/" + Uri.EscapeDataString(project);
+        if (args.FirstOrDefault() == "restart")
+        {
+            return await RestartAsync(http, prefix, args, output, error, ct).ConfigureAwait(false);
+        }
+
         var fix = args.Contains("--fix");
         string json;
         try
@@ -70,6 +75,62 @@ public static class DoctorCommand
 
         await output.WriteLineAsync(Format(json)).ConfigureAwait(false);
         return Healthy(json) ? 0 : 1;
+    }
+
+    /// <summary>
+    /// CB-370: <c>doctor restart &lt;handle&gt; [--yes] [--pid N]</c>. Exit code 0 = restarted, 2 = needs --yes (nothing
+    /// done), 1 = refused, failed or not verified, 3 = the client did not answer.
+    /// </summary>
+    private static async Task<int> RestartAsync(HttpClient http, string prefix, string[] args, TextWriter output, TextWriter error, CancellationToken ct)
+    {
+        var handle = args.Skip(1).FirstOrDefault(a => !a.StartsWith('-'));
+        if (handle is null)
+        {
+            await error.WriteLineAsync("usage: coordboard-client doctor restart <handle> [--yes] [--pid N]").ConfigureAwait(false);
+            return 1;
+        }
+
+        int? pid = args.SkipWhile(a => a != "--pid").Skip(1).FirstOrDefault() is { } p && int.TryParse(p, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : null;
+        http.Timeout = TimeSpan.FromMinutes(3); // stop, start and up to a minute of waiting for the attach
+        string json;
+        try
+        {
+            using var resp = await http.PostAsJsonAsync($"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/restart",
+                new { confirm = args.Contains("--yes"), pid }, ct).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException e)
+        {
+            await error.WriteLineAsync($"the client did not answer: {e.Message}").ConfigureAwait(false);
+            return 3;
+        }
+
+        if (args.Contains("--json"))
+        {
+            await output.WriteLineAsync(json).ConfigureAwait(false);
+        }
+        else
+        {
+            await output.WriteLineAsync(FormatRestart(json)).ConfigureAwait(false);
+        }
+
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.GetProperty("outcome").GetString() switch
+        {
+            RestartOutcomes.Restarted => 0,
+            RestartOutcomes.NeedsConfirm => 2,
+            _ => 1,
+        };
+    }
+
+    /// <summary>A restart result as text. Public for tests.</summary>
+    public static string FormatRestart(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var r = doc.RootElement;
+        string S(string name) => r.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
+        return $"doctor restart {S("handle")}: {S("outcome")}: {S("detail")}";
     }
 
     /// <summary>The doctor report after the fixes (the "after" of a fix report).</summary>

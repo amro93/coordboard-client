@@ -67,6 +67,10 @@ switch (command)
             coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection
             coordboard-client doctor --fix         also fix what the client owns (its runs, loop counters, re-sync),
                                                    each verified; everything else is only reported
+            coordboard-client doctor restart <handle> [--yes] [--pid N]
+                                                   stop the agent's app and start it again on the same conversation
+                                                   (claude --resume / kilo --session), then check it attached; without
+                                                   --yes it only says what it would do
             coordboard-client status [<handle>]    how each agent runs here (headless or attached), its run now and its last runs
             coordboard-client skills install       install the board-connect skill for Claude Code, Kilo Code, Antigravity
             Options: --config <path to client.json> (default: per-user app data folder)

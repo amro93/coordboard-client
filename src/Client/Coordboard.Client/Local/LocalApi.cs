@@ -38,6 +38,9 @@ public sealed record AttachRequest(string Handle, int? Pid = null, bool Takeover
 
 public sealed record DetachRequest(int ExitCode);
 
+/// <summary>CB-370: doctor restart. <paramref name="Confirm"/> = the person said yes; <paramref name="Pid"/> picks one app process.</summary>
+public sealed record RestartRequest(bool Confirm = false, int? Pid = null);
+
 public sealed record TestRequest(string Handle);
 
 /// <summary>The local UI API (<c>/api/local/*</c>, SOP 25), the OIDC callback and the admin-cookie link.</summary>
@@ -472,13 +475,22 @@ public static class LocalApi
             return Results.Json(fixes, Json);
         });
 
+        // CB-370: doctor restart: stop the agent's app and start it again on the same conversation, then verify it attached.
+        // Without confirm (and without the agent's allowRestart policy) it only answers what it would do.
+        api.MapPost("/agents/{handle}/restart", async (string handle, RestartRequest? req, Coordboard.Client.Doctor.AppRestarter restarter, CancellationToken ct) =>
+            Results.Json(await restarter.RestartAsync(handle, req?.Confirm == true, req?.Pid, ct), Json));
+
         // coordboard-client run <handle> -- <command>
-        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, CancellationToken ct) =>
+        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, CancellationToken ct) =>
         {
             var result = await AttachAsync(req, host, worker, server, deviceTokens, config, ct);
             if (result is IStatusCodeHttpResult { StatusCode: 409 })
             {
                 watchdog.Trigger($"attach refused: {req.Handle}"); // CB-371
+            }
+            else
+            {
+                _ = restarter.RememberAsync(req.Handle, CancellationToken.None); // CB-370: the conversation a restart resumes
             }
 
             return result;
@@ -552,14 +564,25 @@ public static class LocalApi
         api.MapPost("/setup/test", async (TestRequest req, AgentSetupService setup, CancellationToken ct) =>
             await Try(async () => Results.Json(await setup.TestAsync(req.Handle, ct), Json)));
 
-        api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host, Coordboard.Client.Doctor.DoctorWatchdog watchdog) =>
+        api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter) =>
         {
             if (req.ExitCode is { } code && code != 0)
             {
                 watchdog.Trigger($"mcp exit {code}"); // CB-371: an attached app or its mcp ended with an error
             }
 
-            return await host.DetachAsync(runId, req.ExitCode) ? Results.NoContent() : Results.NotFound();
+            var handle = host.AttachedRuns().FirstOrDefault(r => r.RunId == runId)?.Handle;
+            if (!await host.DetachAsync(runId, req.ExitCode))
+            {
+                return Results.NotFound();
+            }
+
+            if (handle is not null)
+            {
+                _ = restarter.RememberAsync(handle, CancellationToken.None); // CB-370: the conversation it ended on
+            }
+
+            return Results.NoContent();
         });
     }
 

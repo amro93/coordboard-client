@@ -279,7 +279,7 @@ public static class DoctorChecks
                         $"{handle}'s app ({app.Name}, pid {Pid(app.Pid)}) has no board tools",
                         $"started by `run {handle}` (pid {Pid(wrapper.Process.Pid)}); the MCP setting in {dir} starts `coordboard-client mcp {handle}`, "
                         + "but no such server runs under the app (it was refused or exited)",
-                        "Restart the app on its last conversation (doctor restart, CB-370); start it without the run wrapper.",
+                        $"Restart the app on its last conversation: coordboard-client doctor restart {handle} --yes (CB-370); start it without the run wrapper.",
                         FixKinds.Confirm, "CB-370");
                 }
             }
@@ -494,7 +494,7 @@ public static class DoctorChecks
                 yield return new($"waiting-for-session:{a.Handle}", "waiting-for-session", a.Handle, Severities.Medium,
                     $"{a.Handle} has work waiting and no session",
                     $"wakes waiting since {since:u} ({(int)(c.Now - since).TotalMinutes} min); nothing was claimed",
-                    $"Start {a.Handle}'s app (on its last conversation).", FixKinds.Confirm, "CB-370");
+                    $"Start {a.Handle}'s app on its last conversation: coordboard-client doctor restart {a.Handle} --yes.", FixKinds.Confirm, "CB-370");
             }
         }
     }

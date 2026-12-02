@@ -175,6 +175,10 @@ public static class ClientApp
         }));
         s.AddSingleton(sp => new Doctor.DoctorFixer(ct => sp.GetRequiredService<Doctor.DoctorService>().RunAsync(ct),
             sp.GetServices<Doctor.IDoctorFix>(), sp.GetRequiredService<TimeProvider>()));
+        // CB-370: restart an agent's app on the same conversation (doctor restart).
+        s.AddSingleton<AppConversationLocator>(_ => new AppConversationLocator());
+        s.AddSingleton<Doctor.IAppProcesses>(sp => new Doctor.AppProcesses(sp.GetRequiredService<Doctor.ISystemProbe>()));
+        s.AddSingleton<Doctor.AppRestarter>();
         s.AddSingleton<Doctor.DoctorReporter>(); // CB-371
         s.AddSingleton<Doctor.DoctorWatchdog>();
     }
@@ -260,6 +264,9 @@ public static class ClientApp
                 // CB-369: and doctor --fix, which changes only the client's own state (its runs, loop counters, re-sync).
                 var cliPath = path.StartsWithSegments("/api/local/attach") || (path.StartsWithSegments("/api/local/doctor") && HttpMethods.IsGet(ctx.Request.Method))
                               || (path.Equals("/api/local/doctor/fix", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsPost(ctx.Request.Method))
+                              // CB-370: doctor restart <handle> [--yes]: the person at this computer confirms on the command line.
+                              || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } rp && rp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
+                                  && rp.EndsWith("/restart", StringComparison.OrdinalIgnoreCase))
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } wp && wp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
                                   && wp.EndsWith("/wait", StringComparison.OrdinalIgnoreCase))
                               // CB-545: an agent's own Kilo session registration (coordboard-client kilo-session), like attach.
