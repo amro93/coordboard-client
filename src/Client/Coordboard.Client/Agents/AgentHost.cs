@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -603,10 +604,18 @@ public sealed class AgentHost : IDisposable
         }
 
         var cardChanged = claim.CurrentCard?.Key is { } key && previousCard is not null && !string.Equals(key, previousCard, StringComparison.Ordinal);
-        var fresh = preFresh || cardChanged;
+        // CB-497: a nudge resumes the same session only when the CLI is the same; a changed agent app starts fresh with
+        // the hand-over notes (the previous CLI's session id means nothing to the new one).
+        var checkpointCli = CheckpointCli(claim.CurrentCard);
+        var appChanged = checkpointCli is { } lastApp && !string.Equals(lastApp, a.App, StringComparison.OrdinalIgnoreCase);
+        var fresh = preFresh || cardChanged || appChanged;
         if (!preFresh && cardChanged)
         {
             freshReason = $"card changed {previousCard} → {claim.CurrentCard!.Key}";
+        }
+        else if (!preFresh && appChanged)
+        {
+            freshReason = $"the agent app changed {checkpointCli} → {a.App}";
         }
 
         var sessionId = fresh ? (preFresh ? claimSession : Guid.CreateVersion7()) : claimSession;
@@ -821,6 +830,42 @@ public sealed class AgentHost : IDisposable
         return left;
     }
 
+    /// <summary>CB-497 (sop-v2/13 C1): true when a run printed nothing for a whole idle window.</summary>
+    private static async Task<bool> WatchIdleAsync(Func<long> lastOutputTicks, TimeSpan every, TimeProvider clock, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            var seen = lastOutputTicks();
+            try
+            {
+                await Task.Delay(every, clock, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+
+            if (lastOutputTicks() == seen) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>CB-497: the agent app of the last run, from the card's checkpoint (null when there is none).</summary>
+    private static string? CheckpointCli(CurrentCard? card)
+    {
+        if (string.IsNullOrWhiteSpace(card?.Checkpoint)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(card.Checkpoint);
+            return doc.RootElement.TryGetProperty("cli", out var cli) ? cli.GetString() : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>CB-495: what this run has done so far, stored by the supervisor's heartbeat.</summary>
     private SupervisedCheckpoint CheckpointFor(string app, RunRecord run, string? workDir, RunUsage usage)
     {
@@ -898,10 +943,12 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var tail = new Queue<string>();
             var live = new OutputTail(); // CB-417: the console's Live sessions page shows the last lines while it runs
             a.Tail = live;
+            var lastOutputTicks = _clock.GetUtcNow().UtcTicks;
             var reader = Task.Run(async () =>
             {
                 await foreach (var line in process.Output.ReadAllAsync())
                 {
+                    Interlocked.Exchange(ref lastOutputTicks, _clock.GetUtcNow().UtcTicks);
                     adapter.ParseLine(line, usage, _clock.GetUtcNow());
                     if (!string.IsNullOrWhiteSpace(line))
                     {
@@ -918,10 +965,22 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
             using var timeoutCts = new CancellationTokenSource();
             var timeout = Task.Delay(TimeSpan.FromMinutes(cfg.MaxRunMinutes), _clock, timeoutCts.Token);
-            var first = await Task.WhenAny(process.Exit, timeout);
+            // CB-497 (sop-v2/13 C1): a supervised run that prints nothing for the idle timeout is *stalled*; a hang must
+            // not sit until the time box. Hand-started runs keep their time box only.
+            var idleEvery = TimeSpan.FromSeconds(Math.Max(1, cfg.IdleTimeoutSeconds));
+            var watch = driven is null
+                ? null
+                : WatchIdleAsync(() => Volatile.Read(ref lastOutputTicks), idleEvery, _clock, timeoutCts.Token);
+            var pending = new List<Task> { process.Exit, timeout };
+            if (watch is not null) pending.Add(watch);
+            var first = await Task.WhenAny(pending);
             if (first == timeout)
             {
                 StopRun(a, run.RunId, RunResults.Timeout, $"run exceeded {cfg.MaxRunMinutes} min");
+            }
+            else if (first == watch && await watch)
+            {
+                StopRun(a, run.RunId, RunResults.Stalled, $"no output for {idleEvery.TotalSeconds:0}s");
             }
 
             await timeoutCts.CancelAsync();
@@ -969,9 +1028,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             var facts = new TurnFacts(stop == RunResults.Loop, usage.ToolCalls, headBefore, GitWorkspaceProbe.Head(workDir),
-                run.ExitCode, stop == RunResults.Timeout, run.Error);
-            var classified = ErrorClassifier.Classify(facts, usage, _clock.GetUtcNow());
-            if (classified.Kind is RunErrorKind.RateLimited or RunErrorKind.UsageLimit or RunErrorKind.Auth)
+                run.ExitCode, stop == RunResults.Timeout, run.Error, Stalled: stop == RunResults.Stalled);
+            // CB-497 (next to CB-512's classifier): a stalled run is RunResults.Stalled, its own cause; the idle watchdog
+            // stopped it, so it is never released as a rate/usage/auth provider error whatever its tail says.
+            var classified = facts.Stalled
+                ? new ClassifiedError(RunErrorKind.None, null, "stalled")
+                : ErrorClassifier.Classify(facts, usage, _clock.GetUtcNow());
+            if (!facts.Stalled && classified.Kind is RunErrorKind.RateLimited or RunErrorKind.UsageLimit or RunErrorKind.Auth)
             {
                 if (classified.Kind == RunErrorKind.RateLimited)
                 {
@@ -2478,3 +2541,4 @@ var readOnly = a.Card?.PlanRequired ?? false;
         r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected,
         r.Card, r.Summary, r.CostUsd, r.TranscriptPath);
 }
+

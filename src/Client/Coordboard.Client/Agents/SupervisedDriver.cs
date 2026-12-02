@@ -12,7 +12,8 @@ public sealed record DrivenCard(string Key, long Fence);
 /// CB-496: what the supervisor saw of a turn that just ended: whether the loop detector stopped it, how many tool calls it
 /// made (null when the app's output doesn't show them), the commit before and after it, and how it ended.
 /// </summary>
-public sealed record TurnFacts(bool Looped, int? ToolCalls, string? HeadBefore, string? HeadAfter, int? ExitCode, bool TimedOut, string? ErrorTail);
+public sealed record TurnFacts(bool Looped, int? ToolCalls, string? HeadBefore, string? HeadAfter, int? ExitCode, bool TimedOut, string? ErrorTail,
+    bool Stalled = false, string? GateOutput = null);
 
 /// <summary>CB-496 review: where the end of a turn left the card.</summary>
 public enum AfterTurn
@@ -217,19 +218,26 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     public static string? NoProgressIn(TurnFacts facts)
     {
         ArgumentNullException.ThrowIfNull(facts);
+        if (facts.Stalled) return "the nudge turn stalled too (no output for the idle timeout)";
         if (facts.Looped) return "the loop detector stopped the nudge turn (the same call over and over)";
         return facts.ToolCalls == 0 && facts.HeadBefore == facts.HeadAfter
             ? "the nudge turn made no tool calls and no commit"
             : null;
     }
 
-    /// <summary>CB-496 (sop-v2/04 §6.3): the nudge turn's prompt, by how the last turn ended.</summary>
+    /// <summary>CB-496/CB-497 (sop-v2/04 §6.3): the nudge turn's prompt, by how the last turn ended.</summary>
     public static string NudgePromptFor(string cardKey, TurnFacts facts)
     {
         ArgumentNullException.ThrowIfNull(facts);
         var ack = "When it is done, call board_ack with outcome \"done\" and a one-line summary; if you can't finish, call board_ack with " +
                   "outcome \"blocked\" and the exact reason (no MCP: coordboard-client board-ack --outcome done|blocked --summary \"...\").";
+        // CB-497: each cause names itself; stalled before the time box (a hung CLI is stopped by the idle watchdog first).
+        if (facts.Stalled)
+            return $"## Nudge: {cardKey}\nYour last turn on {cardKey} stalled: it printed nothing for the idle timeout and was stopped. " +
+                   $"Take a smaller step (one command at a time) and say if you are stuck. {ack}";
         if (facts.TimedOut) return $"## Nudge: {cardKey}\nYour last turn on {cardKey} hit the time box. Commit what works, then continue. {ack}";
+        if (facts.GateOutput is { Length: > 0 } gate)
+            return $"## Nudge: {cardKey}\nThe verify step failed on {cardKey}:\n{GateExcerpt(gate)}\nFix what the gate reports, then continue. {ack}";
         if (facts.Looped) return $"## Nudge: {cardKey}\nYour last turn on {cardKey} repeated the same call and was stopped. Take a different approach. {ack}";
         if (facts.ExitCode is { } code && code != 0)
         {
@@ -239,6 +247,9 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
 
         return $"## Nudge: {cardKey}\n{cardKey} is not acknowledged yet. Finish it. {ack}";
     }
+
+    /// <summary>CB-497: the gate's output, capped so a huge failure log cannot flood the prompt.</summary>
+    private static string GateExcerpt(string gate) => gate.Length <= 2000 ? gate : gate[..2000].TrimEnd() + "\n…";
 
     private async Task<CheckResult> BlockAsync(string project, string handle, DrivenCard card, string reason, CancellationToken ct)
     {

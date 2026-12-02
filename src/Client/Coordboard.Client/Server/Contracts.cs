@@ -238,6 +238,8 @@ public static class RunResults
     public const string Killed = "killed";
     public const string Loop = "loop";
     public const string Timeout = "timeout";
+    /// <summary>CB-497: the run printed nothing for the idle timeout (a hung agent).</summary>
+    public const string Stalled = "stalled";
     public const string Stuck = "stuck";
 }
 

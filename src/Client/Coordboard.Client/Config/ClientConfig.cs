@@ -24,6 +24,13 @@ public sealed class ClientConfig
     /// <summary>A run longer than this is killed and reported as <c>timeout</c>.</summary>
     public int MaxRunMinutes { get; set; } = 60;
 
+    /// <summary>
+    /// CB-497 (sop-v2/15, chaos C1): a supervised run that prints nothing for this many seconds is *stalled*: it is
+    /// stopped and the next nudge turn says so. The default (20 min) is above the longest silent tool call (a long build);
+    /// the chaos test sets it low to make a hang visible.
+    /// </summary>
+    public int IdleTimeoutSeconds { get; set; } = 1200;
+
     /// <summary>Messages per claimed batch (SOP 12: at most 5).</summary>
     public int BatchSize { get; set; } = 5;
 
