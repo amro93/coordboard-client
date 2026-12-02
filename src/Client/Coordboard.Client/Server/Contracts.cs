@@ -53,12 +53,8 @@ public sealed record ClaimedMessage(
     string? Card,
     bool StillOpen);
 
-/// <summary>
-/// The agent's current card. Fence, RunStep, Supervised and SupervisorId (CB-494) describe the claim, so the supervisor
-/// drives a card it claimed (or recovers one it still holds after a restart) with fenced writes.
-/// </summary>
 public sealed record CurrentCard(string Key, string? Title, string? Status, string? Prompt,
-    long? Fence = null, string? RunStep = null, bool Supervised = false, string? SupervisorId = null);
+    long? Fence = null, string? RunStep = null, bool Supervised = false, string? SupervisorId = null, bool PlanRequired = false);
 
 public sealed record ClaimResponse(
     IReadOnlyList<ClaimedMessage> Messages,

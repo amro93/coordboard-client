@@ -108,6 +108,9 @@ public sealed class AdapterConfig
     /// <summary>Appended when the agent has a model set.</summary>
     public List<string> ModelArgs { get; set; } = [];
 
+    /// <summary>CB-362: appended when the current card requires plan approval before editing code.</summary>
+    public List<string> PlanArgs { get; set; } = [];
+
     /// <summary><c>stdin</c> (default) or <c>arg</c> (the prompt is only passed through a {prompt} placeholder).</summary>
     public string PromptVia { get; set; } = "stdin";
 
@@ -192,6 +195,7 @@ public static class DefaultAdapters
                 // A permission the run lacks becomes a board approval the PO decides (SOP 05, CB-358).
                 "--permission-prompt-tool", "mcp__coordboard__approval_request"],
             ModelArgs = ["--model", "{model}"],
+            PlanArgs = ["--permission-mode", "plan"],
             PromptVia = "stdin",
             Parser = "claude-stream-json",
         },

@@ -16,7 +16,8 @@ public sealed record RunContext(
     string? WorkDir,
     string LocalToken,
     string McpUrl,
-    bool IsSupervised = false);
+    bool IsSupervised = false,
+    bool PlanMode = false);
 
 /// <summary>A process to start. Secrets travel only in <see cref="Env"/>, never in files.</summary>
 public sealed record ProcessSpec(
@@ -122,6 +123,10 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
         if (!string.IsNullOrWhiteSpace(ctx.Model))
         {
             args.AddRange(template.ModelArgs.Select(a => Fill(a, values)));
+        }
+        if (ctx.PlanMode && template.PlanArgs.Count > 0)
+        {
+            args.AddRange(template.PlanArgs.Select(a => Fill(a, values)));
         }
 
         var env = new Dictionary<string, string>(StringComparer.Ordinal);
