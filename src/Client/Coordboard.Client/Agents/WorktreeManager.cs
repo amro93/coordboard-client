@@ -126,6 +126,7 @@ public sealed partial class WorktreeManager(
 
         if (Directory.Exists(Path.Combine(wt, ".git")) || File.Exists(Path.Combine(wt, ".git")))
         {
+            await WorktreeGuard.InstallAsync(Root, mirror, wt, ct).ConfigureAwait(false);
             await WriteMetaAsync(spec, mirror, wt, branch, "active", ct).ConfigureAwait(false);
             return wt;
         }
@@ -136,6 +137,7 @@ public sealed partial class WorktreeManager(
         {
             if (Directory.Exists(Path.Combine(wt, ".git")) || File.Exists(Path.Combine(wt, ".git")))
             {
+                await WorktreeGuard.InstallAsync(Root, mirror, wt, ct).ConfigureAwait(false);
                 await WriteMetaAsync(spec, mirror, wt, branch, "active", ct).ConfigureAwait(false);
                 return wt;
             }
@@ -155,6 +157,7 @@ public sealed partial class WorktreeManager(
                 await RunGitAsync(mirror, ct, "worktree", "add", "-b", branch, wt, startPoint).ConfigureAwait(false);
             }
 
+            await WorktreeGuard.InstallAsync(Root, mirror, wt, ct).ConfigureAwait(false);
             await WriteMetaAsync(spec, mirror, wt, branch, "active", ct).ConfigureAwait(false);
             return wt;
         }
