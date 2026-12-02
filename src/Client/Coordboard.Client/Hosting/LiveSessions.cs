@@ -87,6 +87,8 @@ public sealed class LiveSessions(AgentHost host, ConfigStore config, TimeProvide
         catch (Exception e) when (e is not OperationCanceledException)
 #pragma warning restore CA1031
         {
+            _scan = null;
+            _scannedAt = now; // a failed scan (the probe can take 30 s to time out) is retried after ScanEvery, not every 2 s
             return null;
         }
         finally

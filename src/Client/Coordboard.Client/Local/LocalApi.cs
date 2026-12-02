@@ -37,12 +37,12 @@ public sealed record TestRequest(string Handle);
 /// <summary>The local UI API (<c>/api/local/*</c>, SOP 25), the OIDC callback and the admin-cookie link.</summary>
 public static class LocalApi
 {
-    /// <summary>"tool_calls,runs" as a set; null (all series) when empty.</summary>
     /// <summary>CB-417: what changes the Live sessions page (ages excluded: the page counts them itself).</summary>
     private static string SessionsSignature(SessionsSnapshot snap) =>
         string.Join("|", snap.Live.Select(r => $"{r.Session.RunId}:{r.Session.Stale}:{r.Session.Card}:{r.Session.LastHeartbeatAt:O}:{r.Session.LastCallAt:O}:{r.Session.OutputTail.Count}:{r.Session.OutputTail.LastOrDefault()}:{r.Processes.Count}"))
         + "#" + string.Join("|", snap.Ended.Select(e => e.RunId));
 
+    /// <summary>"tool_calls,runs" as a set; null (all series) when empty.</summary>
     private static HashSet<string>? SeriesOf(string? series) =>
         string.IsNullOrWhiteSpace(series) ? null : [.. series.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
 
