@@ -39,6 +39,32 @@ public sealed class AgentHost : IDisposable
 
     /// <summary>CB-493: supervisor identity and drain state (local or per-project); drained hosts claim nothing new.</summary>
     public SupervisorState? Supervisor { get; set; }
+
+    /// <summary>CB-494: the supervisor's per-card driver (fenced run-step changes and lease renewal for supervised agents).</summary>
+    public SupervisedDriver Driver { get; }
+
+    /// <summary>
+    /// CB-494: the supervised agents of this project the supervisor may wake to claim: homed here, not running or waking, not
+    /// paused, retired, at a limit or backing off. The supervisor loop wakes them while the machine has room.
+    /// </summary>
+    public IReadOnlyList<string> IdleSupervised()
+    {
+        var now = _clock.GetUtcNow();
+        var idle = new List<string>();
+        foreach (var a in _agents.Values.OrderBy(x => x.Handle, StringComparer.Ordinal))
+        {
+            if (!Driver.IsSupervised(a.Handle)) continue;
+            lock (a.Gate)
+            {
+                if (a.Running || a.Waking || a.Paused || a.Retired || a.ServerPaused
+                    || a.LimitUntil is { } l && l > now || a.BackoffUntil is { } b && b > now) continue;
+            }
+
+            idle.Add(a.Handle);
+        }
+
+        return idle;
+    }
     private sealed class AttachedEntry(RunRecord run, string tokenHash, IDisposable loopReg, int? ownerPid, bool isMcpSession, string? mcpSessionId, DateTimeOffset lastHeartbeat,
         string? via = null, string? command = null)
     {
@@ -115,6 +141,7 @@ public sealed class AgentHost : IDisposable
         _config = config;
         _clock = clock;
         _log = log;
+        Driver = new SupervisedDriver(api, deviceTokens, config, log, clock);
         _store = store ?? AgentStateStore.InMemory();
         _project = config.Current.Project;
         _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
@@ -412,8 +439,11 @@ public sealed class AgentHost : IDisposable
         }
 
         // CB-63: the board claims the next card for a free agent in the same call (only when autoClaim is on for it; off by default, CB-543).
-        var autoClaim = !(Supervisor?.IsDraining(project) ?? false) && cfg.Agents.TryGetValue(a.Handle, out var agentConfig) && agentConfig.AutoClaim;
-        var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim), ct);
+        // CB-494: the supervisor claims a supervised agent's next card itself, as a supervised claim (fence, lease, run step).
+        var supervised = Driver.IsSupervised(a.Handle);
+        var autoClaim = !(Supervisor?.IsDraining(project) ?? false)
+                        && (supervised || (cfg.Agents.TryGetValue(a.Handle, out var agentConfig) && agentConfig.AutoClaim));
+        var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim, Supervised: supervised), ct);
         var now = _clock.GetUtcNow();
         _metrics?.Record(Hosting.MetricSeries.MessagesWaiting, a.Handle, claim.Messages.Count);
         _log.Write(LogKinds.Claim, a.Handle, claim.CardClaimed
@@ -462,7 +492,9 @@ public sealed class AgentHost : IDisposable
             // A wake by hand or a requested fresh session always runs; only automatic wakes are guarded.
             // A run cut off by a client stop is resumed even when nothing is new.
             // A card the board just claimed for the agent is new work too.
-            forced = a.ForceRun || a.ForceFresh || a.ResumeInterrupted || claim.CardClaimed;
+            // CB-494: a supervised card still at running with no run going was cut off (the client was killed): continue it.
+            forced = a.ForceRun || a.ForceFresh || a.ResumeInterrupted || claim.CardClaimed
+                     || (Driver.IsSupervised(a.Handle) && Driver.IsInterrupted(claim.CurrentCard));
             a.ForceRun = false;
             resumed = a.ResumeInterrupted ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages]) : null;
         }
@@ -570,6 +602,24 @@ public sealed class AgentHost : IDisposable
             }
         }
 
+        // CB-494: the supervisor moves its card to running for the turn (a fenced write); a stale fence drops the card.
+        DrivenCard? driven = null;
+        if (claim.CurrentCard is { } turnCard && Driver.IsSupervised(a.Handle))
+        {
+            var (start, card) = await Driver.BeforeTurnAsync(project, a.Handle, turnCard, ct);
+            if (start == TurnStart.Fenced)
+            {
+                lock (a.Gate)
+                {
+                    a.Card = null;
+                }
+
+                return new WakeResult(WakeOutcome.Fenced);
+            }
+
+            driven = card;
+        }
+
         var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed);
         string? workDir = cfg.Agents.TryGetValue(a.Handle, out var local) ? local.WorkDir : null;
 
@@ -640,7 +690,7 @@ public sealed class AgentHost : IDisposable
         }
 
         _log.Write(LogKinds.Wake, a.Handle, $"run started ({(fresh ? "fresh" : "continued")} session, {claim.Messages.Count} message(s))");
-        var task = RunAsync(a, run, app, workDir, prompt, project);
+        var task = RunAsync(a, run, app, workDir, prompt, project, driven);
         lock (a.Gate)
         {
             a.RunTask = task;
@@ -684,12 +734,14 @@ public sealed class AgentHost : IDisposable
         return left;
     }
 
-    private async Task<RunRecord> RunAsync(AgentState a, RunRecord run, string app, string? workDir, string prompt, string project)
+    private async Task<RunRecord> RunAsync(AgentState a, RunRecord run, string app, string? workDir, string prompt, string project, DrivenCard? driven = null)
     {
         await Task.Yield();
         var cfg = _config.Current;
         var usage = new RunUsage();
         var localToken = _localTokens.Issue(new AgentBinding(project, a.Handle, run.SessionId, run.RunId));
+        using var leaseCts = new CancellationTokenSource();
+        Task? lease = null;
         using var loopReg = _loops.Register(run.RunId, tool => StopRun(a, run.RunId, RunResults.Loop, $"loop: {tool} called {LoopDetector.Threshold}× with the same arguments"));
         IAgentProcess? process = null;
         try
@@ -724,6 +776,12 @@ public sealed class AgentHost : IDisposable
                 {
                     process.Kill(); // stopped while starting
                 }
+            }
+
+            // CB-494: the supervisor renews its card's lease while the turn runs; a stale fence stops the run (no zombie).
+            if (driven is not null)
+            {
+                lease = Driver.KeepLeaseAsync(project, a.Handle, driven, reason => StopRun(a, run.RunId, RunResults.Killed, reason), leaseCts.Token);
             }
 
             var tail = new Queue<string>();
@@ -783,6 +841,17 @@ public sealed class AgentHost : IDisposable
         {
             _localTokens.Revoke(localToken);
             process?.Dispose();
+            await leaseCts.CancelAsync();
+            if (lease is not null) await lease;
+        }
+
+        // CB-494: the turn ended: the card goes to checking (fenced), unless it was fenced out during the run.
+        if (driven is not null && !await Driver.AfterTurnAsync(project, a.Handle, driven, CancellationToken.None))
+        {
+            lock (a.Gate)
+            {
+                a.Card = null;
+            }
         }
 
         await FinishRunAsync(a, run, usage);

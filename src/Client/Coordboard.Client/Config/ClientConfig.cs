@@ -40,6 +40,12 @@ public sealed class ClientConfig
     public Dictionary<string, int> RunSlots { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// CB-494: how many cards the supervisor drives at once on this machine, across every project and app (0 = no cap
+    /// besides <see cref="RunSlots"/>). The supervisor claims only while fewer runs than this are going.
+    /// </summary>
+    public int MaxConcurrentTasks { get; set; }
+
+    /// <summary>
     /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
     /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its
     /// own device, keys, tokens, agents and state. Machine settings (port, adapters, run slots, limits) stay top level.
@@ -131,6 +137,14 @@ public sealed class AgentLocalConfig
 
     /// <summary>CB-63 (SOP 12): true: a wake of a free agent also claims its next card. Off by default (CB-543, PO 2026-12-01): the agent claims for itself with task_claim.</summary>
     public bool AutoClaim { get; set; }
+
+    /// <summary>
+    /// CB-494 (sop-v2/04): true: the client supervisor drives this agent. It claims the agent's next card itself while the
+    /// machine is under <see cref="ClientConfig.MaxConcurrentTasks"/> (a supervised claim: fence, lease, run step, reaped when
+    /// the lease runs out), renews the lease while a run goes, moves the run step (running, then checking), and drops the
+    /// card on a stale fence. A supervised agent is client-run only: it never claims through a hand-attached session.
+    /// </summary>
+    public bool Supervised { get; set; }
 
     /// <summary>
     /// CB-330: the agent only works in sessions a person starts and attaches (<c>run</c> or <c>mcp</c>); the client never

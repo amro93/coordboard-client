@@ -24,6 +24,9 @@ public enum WakeOutcome
 
     /// <summary>CB-342: the machine's run slots for the app are taken, or the app is paused here (a usage limit); retried later.</summary>
     SlotsBusy,
+
+    /// <summary>CB-494: the supervisor's card was fenced out (reaped, reclaimed or released): dropped, no turn.</summary>
+    Fenced,
 }
 
 public sealed record WakeResult(WakeOutcome Outcome, Task<RunRecord>? Run = null);

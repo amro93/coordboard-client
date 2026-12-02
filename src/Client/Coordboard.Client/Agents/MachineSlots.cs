@@ -47,6 +47,14 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
                 _paused.Remove(key);
             }
 
+            // CB-494: MaxConcurrentTasks caps the client's runs of every app together on this machine.
+            if (config.Current.MaxConcurrentTasks is > 0 and var max && _running.Values.Sum() >= max)
+            {
+                retryAt = now + Retry;
+                why = $"the machine runs {max} task(s) at once (maxConcurrentTasks) and all are taken";
+                return false;
+            }
+
             var running = _running.GetValueOrDefault(key);
             if (LimitOf(key) is { } limit && running >= limit)
             {
@@ -93,6 +101,15 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
         lock (_gate)
         {
             return _paused.TryGetValue(key, out var until) && until > clock.GetUtcNow() ? until : null;
+        }
+    }
+
+    /// <summary>CB-494: whether the machine is under <c>maxConcurrentTasks</c> (always, with no cap): the supervisor claims only then.</summary>
+    public bool HasRoom()
+    {
+        lock (_gate)
+        {
+            return config.Current.MaxConcurrentTasks <= 0 || _running.Values.Sum() < config.Current.MaxConcurrentTasks;
         }
     }
 

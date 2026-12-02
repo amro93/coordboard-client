@@ -120,6 +120,7 @@ public static class ClientApp
         {
             s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
             s.AddHostedService(sp => sp.GetRequiredService<Enrolments>()); // the other projects' workers
+            s.AddHostedService<SupervisorLoop>(); // CB-494: claims for supervised agents of every project, under one machine gate
         }
 
         s.ConfigureHttpJsonOptions(j => j.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase);

@@ -79,6 +79,20 @@ public interface IServerApi
     Task<SupervisorStateDto> HeartbeatSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
         Task.FromResult(new SupervisorStateDto(instance, false, null));
 
+    /// <summary>
+    /// CB-494: POST /agents/{handle}/cards/{card}/heartbeat: renews the lease of a card this supervisor drives. A stale fence
+    /// (the card was reaped or reclaimed) throws a 409 <see cref="ServerApiException"/>: the supervisor drops the card.
+    /// </summary>
+    Task<CardLease> RenewCardLeaseAsync(string deviceToken, string project, string handle, string cardKey, long fence, CancellationToken ct) =>
+        Task.FromResult(new CardLease(fence, null, null));
+
+    /// <summary>
+    /// CB-494: POST /agents/{handle}/cards/{card}/run-step: one fenced run-step change (<paramref name="from"/> to
+    /// <paramref name="to"/>), which also renews the lease. A stale fence or another step throws a 409 <see cref="ServerApiException"/>.
+    /// </summary>
+    Task<CardLease> AdvanceRunStepAsync(string deviceToken, string project, string handle, string cardKey, long fence, string from, string to, CancellationToken ct) =>
+        Task.FromResult(new CardLease(fence, null, to));
+
     /// <summary>CB-493: DELETE /devices/{deviceId}/register: releases this supervisor instance on graceful shutdown.</summary>
     Task UnregisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
         Task.CompletedTask;

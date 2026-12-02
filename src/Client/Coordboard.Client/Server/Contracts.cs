@@ -33,8 +33,15 @@ public sealed record AgentInfo(
     bool Retired,
     DateTimeOffset? LimitUntil);
 
-/// <summary>ClaimCard (CB-63): the board also claims the next card for a free agent with the task_claim rules.</summary>
-public sealed record ClaimRequest(Guid SessionId, int Max, string Mode = "prompt", bool ClaimCard = false);
+/// <summary>
+/// ClaimCard (CB-63): the board also claims the next card for a free agent with the task_claim rules. Supervised (CB-494):
+/// the claim is this client supervisor's: the board starts the card's run step, counts an attempt and reaps it when the lease
+/// runs out.
+/// </summary>
+public sealed record ClaimRequest(Guid SessionId, int Max, string Mode = "prompt", bool ClaimCard = false, bool Supervised = false);
+
+/// <summary>CB-494: a card's claim after a fenced write (heartbeat or run-step change): its fence, lease and run step.</summary>
+public sealed record CardLease(long Fence, DateTimeOffset? LeaseUntil, string? RunStep);
 
 public sealed record ClaimedMessage(
     long Number,
@@ -46,7 +53,12 @@ public sealed record ClaimedMessage(
     string? Card,
     bool StillOpen);
 
-public sealed record CurrentCard(string Key, string? Title, string? Status, string? Prompt);
+/// <summary>
+/// The agent's current card. Fence, RunStep, Supervised and SupervisorId (CB-494) describe the claim, so the supervisor
+/// drives a card it claimed (or recovers one it still holds after a restart) with fenced writes.
+/// </summary>
+public sealed record CurrentCard(string Key, string? Title, string? Status, string? Prompt,
+    long? Fence = null, string? RunStep = null, bool Supervised = false, string? SupervisorId = null);
 
 public sealed record ClaimResponse(
     IReadOnlyList<ClaimedMessage> Messages,

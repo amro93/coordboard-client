@@ -130,6 +130,12 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public Task ReportHealthAsync(string deviceToken, string project, Guid deviceId, HealthReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/health", deviceToken, report, ct);
 
+    public Task<CardLease> RenewCardLeaseAsync(string deviceToken, string project, string handle, string cardKey, long fence, CancellationToken ct) =>
+        PostAsync<CardLease>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/heartbeat", deviceToken, new { fence }, ct);
+
+    public Task<CardLease> AdvanceRunStepAsync(string deviceToken, string project, string handle, string cardKey, long fence, string from, string to, CancellationToken ct) =>
+        PostAsync<CardLease>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/run-step", deviceToken, new { fence, from, to }, ct);
+
     public Task<SupervisorStateDto> RegisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
         PostAsync<SupervisorStateDto>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/register", deviceToken, new SupervisorInstanceBody(instance), ct);
 
