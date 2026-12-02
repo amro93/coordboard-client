@@ -607,12 +607,16 @@ public sealed class AgentHost : IDisposable
         // task token. Any other card run keeps the local proxy and its local token, even when the claim carries one.
         if (driven is not null && claim.CurrentCard is { } supervisedCard)
         {
-            if (claim.CardClaimed && claim.TaskToken is { } claimedToken)
+            // The token a claim minted in this wake is fresh. Any other turn (a nudge, a resume, a recovery) mints a new one:
+            // a cached token may have too little life left for a whole turn, and the env var cannot be refreshed inside a
+            // running CLI (sop-v2 pack fix: re-mint the agent token at every turn).
+            var mintedByClaim = claim.CardClaimed && claim.TaskToken is not null;
+            if (mintedByClaim)
             {
-                _agentTokens.SeedTaskToken(project, a.Handle, claimedToken);
+                _agentTokens.SeedTaskToken(project, a.Handle, claim.TaskToken!);
             }
 
-            if (_agentTokens.CurrentTaskToken(project, a.Handle, supervisedCard.Key) is null)
+            if (!mintedByClaim || _agentTokens.CurrentTaskToken(project, a.Handle, supervisedCard.Key) is null)
             {
                 try
                 {
