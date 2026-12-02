@@ -186,6 +186,8 @@
   "projects.title": "Projects on this client",
   "projects.hint": "One client serves every project this machine works for. Each project has its own sign-in, device and agents; run slots and usage pauses are shared by the machine.",
   "projects.agents": "{{count}} agent(s)",
+  "projects.device": "device {{id}}",
+  "projects.port": "port {{port}}",
   "projects.first": "first",
   "projects.add": "Add a project",
   "projects.server": "Board address",
@@ -454,5 +456,14 @@
   "shortcuts.close": "Close the palette or this list",
   "shortcuts.goTo": "Go to a page",
   "shortcuts.goToHint": "Press {{key}}, then:",
-  "shortcuts.done": "Done"
+  "shortcuts.done": "Done",
+  "build.title": "Build and CLIs",
+  "build.version": "Client version",
+  "build.port": "Local port",
+  "build.update": "Updating",
+  "build.updateHint": "Stop the client and run the installer again to update (an update button comes with the updater).",
+  "build.clis": "Agent CLIs on this machine",
+  "build.noClis": "No agent CLI has been checked yet; they are checked at start-up.",
+  "build.found": "found",
+  "build.missing": "not found"
 }

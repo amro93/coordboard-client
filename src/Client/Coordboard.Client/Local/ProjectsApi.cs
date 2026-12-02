@@ -15,7 +15,8 @@ public static class ProjectsApi
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public sealed record ProjectView(
-        string? Project, string? Server, string? Tenant, bool First, string Path, string? DeviceStatus, IReadOnlyList<AgentView> Agents);
+        string? Project, string? Server, string? Tenant, bool First, string Path, string? DeviceStatus, Guid? DeviceId, int Port,
+        IReadOnlyList<AgentView> Agents);
 
     public sealed record AddProjectRequest(string? Server, string? Project, string? Tenant, string? Name);
 
@@ -114,6 +115,8 @@ public static class ProjectsApi
         var host = services.GetRequiredService<AgentHost>();
         var device = services.GetService<DeviceService>();
         return new ProjectView(cfg.Project, cfg.Server, cfg.Tenant, first, first ? "/" : cfg.LocalPrefix + "/", device?.Status.ToString(),
+            cfg.DeviceId, cfg.Port,
             [.. host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal)]);
     }
 }
+

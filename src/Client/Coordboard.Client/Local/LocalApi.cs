@@ -138,7 +138,7 @@ public static class LocalApi
 
         var api = app.MapGroup("/api/local");
 
-        api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialStore store, CancellationToken ct) =>
+        api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialStore store, AgentCliRegistry clis, CancellationToken ct) =>
         {
             var cfg = config.Current;
             return Results.Json(new
@@ -162,6 +162,10 @@ public static class LocalApi
                     contextLimitTokens = cfg.ContextLimitTokens,
                     maxRunMinutes = cfg.MaxRunMinutes,
                 },
+                // CB-584: the machine's build and the agent CLIs (CB-501), for the Devices and builds page.
+                version = AgentReportBuilder.ClientVersion,
+                port = cfg.Port,
+                clis = clis.Statuses,
                 agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal),
             }, Json);
         });

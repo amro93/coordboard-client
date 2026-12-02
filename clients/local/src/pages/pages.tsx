@@ -2,7 +2,7 @@
 // local page already had. CB-420: Logs (filters, search, export), Policies and Audit.
 
 import { useTranslation } from "react-i18next";
-import type { Agent, DeviceState } from "@/api/local";
+import type { Agent, CliStatus, DeviceState } from "@/api/local";
 import type { LiveMetrics } from "@/api/metrics";
 import { AgentsTable } from "@/components/agents-table";
 import { AgentDrawer } from "@/components/agent-drawer";
@@ -18,7 +18,7 @@ import { DevicePanel } from "@/components/device-panel";
 import { ProjectsPanel } from "@/components/projects-panel";
 import { SetupPanel } from "@/components/setup-panel";
 import { SettingsForm } from "@/components/settings-form";
-import { Card } from "@/components/ui";
+import { Card, Dl } from "@/components/ui";
 
 export function PageHeading({ title, subtitle }: { title: string; subtitle?: string }) {
   return (
@@ -114,12 +114,41 @@ export function AuditPage() {
   );
 }
 
-export function DevicesPage({ device, setupRequested }: { device: DeviceState | null; setupRequested: boolean }) {
+export function DevicesPage({ device, setupRequested, version, port, clis }: {
+  device: DeviceState | null; setupRequested: boolean; version: string | null; port: number | null;
+  clis: CliStatus[];
+}) {
   const { t } = useTranslation();
   return (
     <div className="grid gap-4">
       <PageHeading title={t("nav.devices")} subtitle={t("page.devices.subtitle")} />
       {device && <DevicePanel device={device} />}
+      <Card title={t("build.title")} >
+        <Dl
+          items={[
+            [t("build.version"), <code key="v" className="font-mono text-xs">{version ?? t("common.none")}</code>],
+            [t("build.port"), <code key="p" className="font-mono text-xs">{port ?? t("common.none")}</code>],
+            [t("build.update"), t("build.updateHint")],
+          ]}
+        />
+        <h3 className="mt-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("build.clis")}</h3>
+        {clis.length === 0 ? (
+          <p className="mt-1 text-xs text-muted-foreground">{t("build.noClis")}</p>
+        ) : (
+          <ul className="mt-1 grid gap-1 text-sm" data-testid="clis">
+            {clis.map((c) => (
+              <li key={c.name} className="flex flex-wrap items-center gap-2 rounded-md border px-3 py-1.5">
+                <span className="font-medium">{c.name}</span>
+                <span className="text-xs text-muted-foreground">{c.provider}</span>
+                <code className="font-mono text-xs">{c.version ?? "?"}</code>
+                <span className={c.available ? "text-status-ok-text" : "text-status-stuck-text"}>
+                  {c.available ? t("build.found") : t("build.missing")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
       {device && <SetupPanel device={device} open={setupRequested} />}
       <ProjectsPanel />
       <Card title={t("settings.title")}>
@@ -128,3 +157,4 @@ export function DevicesPage({ device, setupRequested }: { device: DeviceState | 
     </div>
   );
 }
+

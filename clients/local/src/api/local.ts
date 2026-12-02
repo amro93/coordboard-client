@@ -52,7 +52,8 @@ export type Agent = {
   runningRunId: string | null;
 };
 
-export type ClientState = { device: DeviceState; agents: Agent[] };
+/** CB-584: the machine's build and the CLIs, with the device and agents. The CLI shape is CB-420's CliStatus below. */
+export type ClientState = { device: DeviceState; version: string | null; port: number; clis: CliStatus[]; agents: Agent[] };
 
 export type Run = {
   runId: string;
@@ -164,6 +165,9 @@ export type Project = {
   first: boolean;
   path: string;
   deviceStatus: string | null;
+  /** CB-584: this enrolment's device key and the machine port its page is served on. */
+  deviceId: string | null;
+  port: number;
   agents: Agent[];
 };
 

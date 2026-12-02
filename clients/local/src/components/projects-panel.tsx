@@ -45,6 +45,10 @@ export function ProjectsPanel() {
               {p.first && <span className="text-xs text-muted-foreground">{t("projects.first")}</span>}
               <span className="text-xs text-muted-foreground">{p.server}</span>
               <span className="text-xs text-muted-foreground">{p.deviceStatus}</span>
+              <span className="text-xs text-muted-foreground" title={p.deviceId ?? undefined}>
+                {t("projects.device", { id: p.deviceId ? p.deviceId.slice(0, 8) : "—" })}
+              </span>
+              <span className="text-xs text-muted-foreground">{t("projects.port", { port: p.port })}</span>
               <span className="text-xs">{t("projects.agents", { count: p.agents.length })}</span>
               <span className="truncate text-xs text-muted-foreground">{p.agents.map((a) => `${a.handle} (${a.status})`).join(", ")}</span>
               {!p.first && p.project && (

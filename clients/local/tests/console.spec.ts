@@ -198,3 +198,33 @@ test.describe("console shell", () => {
     await expect(page.getByTestId("agent-drawer")).toHaveCount(0);
   });
 });
+test.describe("devices and builds", () => {
+  test("shows every enrolment with its device and port, the client build and the CLI check, and no update button", async ({ page }) => {
+    await mockConsole(page);
+    await page.goto("/#/devices");
+
+    await expect(page.getByRole("heading", { name: "Devices", level: 2 })).toBeVisible();
+    // The two enrolments with their state, device and the machine port.
+    const projects = page.getByTestId("projects");
+    await expect(projects).toContainText("BIM");
+    await expect(projects).toContainText("OPS");
+    await expect(projects).toContainText("approved");
+    await expect(projects).toContainText("pending");
+    await expect(projects).toContainText("device 6f7a4c5e");
+    await expect(projects).toContainText("device aa11bb22");
+    await expect(projects).toContainText("port 7788");
+
+// The build and the agent CLIs (CB-501): version, port, found and missing.
+    await expect(page.getByText("Build and CLIs", { exact: true })).toBeVisible();
+    await expect(page.getByText("1.4.2", { exact: true })).toBeVisible();
+    await expect(page.getByText("7788", { exact: true }).first()).toBeVisible();
+    await expect(page.getByTestId("clis")).toContainText("claude-code");
+    await expect(page.getByTestId("clis")).toContainText("2.1.331");
+    await expect(page.getByTestId("clis")).toContainText("kilo");
+    await expect(page.getByTestId("clis")).toContainText("not found");
+
+    // No updater yet: a "how to update" note, never an update button.
+    await expect(page.getByText(/run the installer again/i)).toBeVisible();
+    await expect(page.getByRole("button", { name: /update/i })).toHaveCount(0);
+  });
+});

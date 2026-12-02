@@ -47,10 +47,24 @@ function agent(index: number) {
 
 /** CB-415: a client state with one working agent (or more, for CB-421's 20-agent budget). */
 export function stateWith(agentCount = 1) {
-  return { device, agents: Array.from({ length: agentCount }, (_, index) => agent(index)) };
+  return {
+    device,
+    version: "1.4.2",
+    port: 7788,
+    clis: [
+      { name: "claude-code", provider: "Anthropic", available: true, path: "/usr/bin/claude", version: "2.1.331" },
+      { name: "kilo", provider: "Kilo", available: false, path: null, version: null },
+    ],
+    agents: Array.from({ length: agentCount }, (_, index) => agent(index)) };
 }
 
 export const state = stateWith(1);
+
+/** CB-584: two enrolments on this machine, each with its own device and the machine port. */
+export const projects = [
+  { project: "BIM", server: "https://localhost:7030", tenant: "acme", first: true, path: "/", deviceStatus: "approved", deviceId: "6f7a4c5e-2f0c-4c1e-9b3a-1a2b3c4d5e6f", port: 7788, agents: [agent(0)] },
+  { project: "OPS", server: "https://board.example.com", tenant: "acme", first: false, path: "/projects/OPS/", deviceStatus: "pending", deviceId: "aa11bb22-cc33-dd44-ee55-ff6677889900", port: 7788, agents: [] },
+];
 
 export type Point = { series: string; agent: string; minute: number; count: number; sum: number; min: number; max: number; average: number };
 
@@ -223,7 +237,8 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
   const points = options.empty ? [] : (options.points ?? metrics());
   await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: stateWith(options.agents ?? 1) }));
   await page.route(/\/api\/local\/metrics(\?.*)?$/, (route) => route.fulfill({ json: points }));
-  await page.route(/\/api\/local\/(issues|projects)(\?.*)?$/, (route) => route.fulfill({ json: [] }));
+  await page.route(/\/api\/local\/issues(\?.*)?$/, (route) => route.fulfill({ json: [] }));
+  await page.route(/\/api\/local\/projects(\?.*)?$/, (route) => route.fulfill({ json: projects }));
   await page.route(/\/api\/local\/runs(\?.*)?$/, (route) => route.fulfill({ json: [run] }));
   await page.route(/\/api\/local\/doctor\/fix$/, (route) => route.fulfill({ json: doctorFixReport }));
   await page.route(/\/api\/local\/agents\/([^/]+)\/restart$/, (route) => route.fulfill({ json: restartResult }));
@@ -299,3 +314,4 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
     { metrics: livePoint, sessions: sessionsSnapshot, inboxes: inboxesSnapshot, logs: logLines },
   );
 }
+
