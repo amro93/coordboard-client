@@ -53,6 +53,11 @@ public sealed record ClaimedMessage(
     string? Card,
     bool StillOpen);
 
+/// <summary>
+/// The agent's current card. Fence, RunStep, Supervised and SupervisorId (CB-494) describe the claim, so the supervisor
+/// drives a card it claimed (or recovers one it still holds after a restart) with fenced writes. PlanRequired (CB-362)
+/// is set when the card needs an approved plan first, so the next run starts read-only.
+/// </summary>
 public sealed record CurrentCard(string Key, string? Title, string? Status, string? Prompt,
     long? Fence = null, string? RunStep = null, bool Supervised = false, string? SupervisorId = null, bool PlanRequired = false);
 

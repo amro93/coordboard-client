@@ -108,8 +108,12 @@ public sealed class AdapterConfig
     /// <summary>Appended when the agent has a model set.</summary>
     public List<string> ModelArgs { get; set; } = [];
 
-    /// <summary>CB-362: appended when the current card requires plan approval before editing code.</summary>
-    public List<string> PlanArgs { get; set; } = [];
+    /// <summary>
+    /// CB-362: appended when the current card requires plan approval before editing code. Makes the run read-only
+    /// (disallowing the editing tools) while leaving the board MCP tools callable, so the agent can write the plan
+    /// and ask for its approval. Claude Code's own <c>--permission-mode plan</c> is not used: it blocks the board tools.
+    /// </summary>
+    public List<string> ReadOnlyArgs { get; set; } = [];
 
     /// <summary><c>stdin</c> (default) or <c>arg</c> (the prompt is only passed through a {prompt} placeholder).</summary>
     public string PromptVia { get; set; } = "stdin";
@@ -195,7 +199,10 @@ public static class DefaultAdapters
                 // A permission the run lacks becomes a board approval the PO decides (SOP 05, CB-358).
                 "--permission-prompt-tool", "mcp__coordboard__approval_request"],
             ModelArgs = ["--model", "{model}"],
-            PlanArgs = ["--permission-mode", "plan"],
+            // CB-362: plan-first runs stay in normal headless mode but lose the editing tools. Plan mode
+            // (--permission-mode plan) is not used: it refuses the board MCP tools, so the agent could neither
+            // write plan-<KEY> nor call approval_request. The board's hand-over gate is the real enforcement.
+            ReadOnlyArgs = ["--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash"],
             PromptVia = "stdin",
             Parser = "claude-stream-json",
         },

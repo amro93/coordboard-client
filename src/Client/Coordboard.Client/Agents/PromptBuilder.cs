@@ -57,7 +57,7 @@ public static class PromptBuilder
             {
                 sb.AppendLine()
                     .AppendLine("## Plan first (read-only)")
-                    .Append("This card requires an approved plan before you may change code (you are running in read-only `--permission-mode plan`). ")
+                    .Append("This card requires an approved plan before you may change code (this run is read-only: the editing tools are disabled). ")
                     .Append("Write the plan as a card doc named `plan-").Append(card.Key).Append("` (`doc_put`), ")
                     .Append("then call `approval_request` with `kind=\"plan\"` and `doc=\"plan-").Append(card.Key).Append("`\", ")
                     .AppendLine("and end your turn to wait for PO approval.");

@@ -771,8 +771,8 @@ public sealed class AgentHost : IDisposable
                 _log.Write(LogKinds.Error, a.Handle, $"adapters.{app}.limitPatterns: skipped invalid pattern(s): {string.Join(" | ", t.InvalidLimitPatterns)}");
             }
 
-var planMode = a.Card?.PlanRequired ?? false;
-            var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl, IsSupervised: supervised, PlanMode: planMode));
+var readOnly = a.Card?.PlanRequired ?? false;
+            var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl, IsSupervised: supervised, ReadOnly: readOnly));
             try
             {
                 process = _runner.Start(spec);
