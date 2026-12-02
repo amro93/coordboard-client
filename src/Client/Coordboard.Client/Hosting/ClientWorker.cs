@@ -25,8 +25,7 @@ public sealed class ClientWorker(
     AgentCliRegistry? clis = null,
     KiloSessionPusher? kiloPusher = null,
     Doctor.DoctorWatchdog? watchdog = null,
-    SupervisorState? supervisor = null,
-    IHostApplicationLifetime? lifetime = null) : BackgroundService
+    SupervisorState? supervisor = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -175,8 +174,12 @@ public sealed class ClientWorker(
             }
             catch (Server.ServerApiException ex) when (ex.IsConflict)
             {
-                log.Write(LogKinds.Error, null, $"supervisor conflict: {ex.Message}; exiting");
-                lifetime?.StopApplication();
+                // CB-631: a previous instance of this device can still hold the supervisor for up to its 8-minute live
+                // window. Do not exit (that took the local API and every bridge down): keep running and retry on the
+                // next tick. A clean stop already deregisters above, so a normal restart takes over at once.
+                log.Write(LogKinds.Error, null, $"supervisor conflict: {ex.Message}; retrying");
+                Console.Error.WriteLine(
+                    $"coordboard-client: supervisor conflict: {ex.Message}; retrying in {Interval.TotalSeconds:0}s (a previous instance may still be live)");
                 return;
             }
         }
