@@ -99,7 +99,12 @@ public sealed partial class AgentReportBuilder
         if (_host.KiloSession(a.Handle) is not null)
         {
             mode = AgentModes.KiloSession;
-            reason = _host.SessionPusher?.LastError(a.Handle) ?? reason;
+            if (_host.SessionPusher?.LastError(a.Handle) is { } pushError)
+            {
+                // CB-558: the board then tells a sender that the session will not see the message until it is prompted.
+                status = AgentModes.KiloPushFailed;
+                reason = pushError;
+            }
         }
 
         if (mode != AgentModes.ClientRun)

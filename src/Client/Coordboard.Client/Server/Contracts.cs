@@ -138,6 +138,9 @@ public static class AgentModes
 
     /// <summary>CB-545: an interactive Kilo session (<c>coordboard-client kilo-session</c>) the client wakes with a prompt on a board push.</summary>
     public const string KiloSession = "kilo-session";
+
+    /// <summary>CB-558: the report status of a Kilo session whose last push could not be delivered (the reason says why).</summary>
+    public const string KiloPushFailed = "push-failed";
 }
 
 /// <summary>CB-357: where an app's CLI was found.</summary>

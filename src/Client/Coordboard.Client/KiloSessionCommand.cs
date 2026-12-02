@@ -47,6 +47,14 @@ public static class KiloSessionCommand
             return 2;
         }
 
+        // CB-558: a port another server holds (Kilo Desktop's own, another agent's session) is refused before anything is
+        // registered: kilo serve could not bind it, and the TUI would attach to that other server.
+        if (PortInUse(port))
+        {
+            await error.WriteLineAsync($"port {port.ToString(CultureInfo.InvariantCulture)} is in use: pass --port with a free one").ConfigureAwait(false);
+            return 2;
+        }
+
         // CB-342: one client serves several projects; --project picks the agent's project (default: the first).
         var project = Option(args, "--project");
         var prefix = project is null || string.Equals(project, config.Current.Project, StringComparison.OrdinalIgnoreCase)
@@ -80,8 +88,15 @@ public static class KiloSessionCommand
         try
         {
             server = Start(kilo, ["serve", "--port", port.ToString(CultureInfo.InvariantCulture)], dir, reg.Password, redirect: true);
-            if (!await ReadyAsync(port, ct).ConfigureAwait(false))
+            // CB-558: kilo serve that exited (it lost the port in a race) is not ready, whatever answers on the port.
+            if (!await ReadyAsync(port, ct).ConfigureAwait(false) || server.HasExited)
             {
+                if (server.HasExited)
+                {
+                    await error.WriteLineAsync($"kilo serve ended at once (exit {server.ExitCode.ToString(CultureInfo.InvariantCulture)}): port {port.ToString(CultureInfo.InvariantCulture)} is probably in use: pass --port with a free one").ConfigureAwait(false);
+                    return 3;
+                }
+
                 await error.WriteLineAsync($"kilo serve did not answer on port {port.ToString(CultureInfo.InvariantCulture)} within 60 s").ConfigureAwait(false);
                 return 3;
             }
@@ -158,6 +173,22 @@ public static class KiloSessionCommand
         }
 
         return false;
+    }
+
+    /// <summary>CB-558: true when something already listens on 127.0.0.1:<paramref name="port"/> (public for tests).</summary>
+    public static bool PortInUse(int port)
+    {
+        try
+        {
+            var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
+            probe.Start();
+            probe.Stop();
+            return false;
+        }
+        catch (System.Net.Sockets.SocketException)
+        {
+            return true;
+        }
     }
 
     private static string? Option(string[] args, string name)
