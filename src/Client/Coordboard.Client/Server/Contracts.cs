@@ -131,6 +131,14 @@ public sealed record HealthEvent(
 
 public sealed record HealthReport(IReadOnlyList<HealthEvent> Events);
 
+/// <summary>CB-583: one console action reported to the board, matching the local action log (no secret).</summary>
+public sealed record ClientActionReport(
+    string? Agent, string Action, string Result, bool Ok, string? Who, string? Reason, DateTimeOffset? At);
+
+/// <summary>CB-583: the board's row for one action, as the Audit page reads it.</summary>
+public sealed record ClientActionDto(
+    Guid Id, Guid DeviceId, string Handle, DateTimeOffset At, string Action, string Result, bool Ok, string? Who, string? Reason);
+
 public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents, IReadOnlyList<Agents.CliStatus>? Clis = null);
 
 /// <summary>CB-357: how one agent runs on this client and where to open it (see <see cref="ClientReport"/>).</summary>

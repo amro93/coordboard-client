@@ -1,6 +1,8 @@
 using System.Text;
 using Coordboard.Client.Agents;
+using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Server;
 using Microsoft.AspNetCore.Http.HttpResults;
 
 namespace Coordboard.Client.Hosting;
@@ -42,10 +44,29 @@ public static class ConsoleAudit
             var on = target?.Invoke(ctx) is { Length: > 0 } t ? t : Device;
             var admin = services.GetService<Local.LocalAdmin>();
             var who = admin is not null && !admin.IsAdmin(http.Request) && admin.IsCli(http.Request) ? CliPerson : Person;
-            void Record(bool ok, string result) =>
-                services.GetService<AgentStateStore>()?.AddAction(services.GetService<ConfigStore>()?.Current.Project, on,
-                    services.GetService<TimeProvider>()?.GetUtcNow() ?? DateTimeOffset.UtcNow, action,
-                    result.Length > MaxResult ? result[..MaxResult] : result, ok, who);
+            async Task RecordAsync(bool ok, string result)
+            {
+                var at = services.GetService<TimeProvider>()?.GetUtcNow() ?? DateTimeOffset.UtcNow;
+                var clipped = result.Length > MaxResult ? result[..MaxResult] : result;
+                services.GetService<AgentStateStore>()?.AddAction(services.GetService<ConfigStore>()?.Current.Project, on, at, action, clipped, ok, who);
+                // CB-583: the board keeps the same row too (the Audit page reads it while online); offline keeps the local
+                // one only, so a failed report never fails the action the person asked for.
+                var api = services.GetService<IServerApi>();
+                var tokens = services.GetService<IDeviceTokenSource>();
+                var cfg = services.GetService<ConfigStore>();
+                if (api is null || tokens is null || cfg?.Current is not { Project: { } project, DeviceId: { } device }) return;
+                try
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    var token = await tokens.GetAsync(timeout.Token);
+                    await api.RecordClientActionAsync(token, project, device,
+                        new ClientActionReport(on, action, clipped, ok, who, null, at), timeout.Token);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    // the board is offline: the local action log still has the row
+                }
+            }
             object? answer;
             try
             {
@@ -53,18 +74,18 @@ public static class ConsoleAudit
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                Record(false, e.Message);
+                await RecordAsync(false, e.Message);
                 throw;
             }
 
             if (outcome?.Invoke(answer) is { } own)
             {
-                if (!own.Skip) Record(own.Ok, own.Result);
+                if (!own.Skip) await RecordAsync(own.Ok, own.Result);
                 return answer;
             }
 
             var (ok, result) = OutcomeOf(answer);
-            Record(ok, result);
+            await RecordAsync(ok, result);
             return answer;
         });
 

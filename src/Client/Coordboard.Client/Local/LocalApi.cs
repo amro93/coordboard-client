@@ -227,9 +227,13 @@ public static class LocalApi
         });
 
         // CB-420: the Audit page: the console's actions (newest first), filtered by action, result and text, and exported.
-        api.MapGet("/audit", (string? target, string? result, string? q, string? format, AgentStateStore store, ConfigStore config, AgentHost host, TimeProvider clock) =>
+        api.MapGet("/audit", async (string? target, string? result, string? q, string? format, AgentStateStore store, ConfigStore config, AgentHost host, TimeProvider clock, IServerApi server, IDeviceTokenSource deviceTokens, CancellationToken ct) =>
         {
-            var rows = store.Actions(config.Current.Project, null, AgentStateStore.KeepActions).Reverse()
+            // CB-583: the board's record is read while online (it survives a reinstall and has the other devices' rows);
+            // the local log fills in what the board has not received yet, and is all the page has when offline.
+            var local = store.Actions(config.Current.Project, null, AgentStateStore.KeepActions).Reverse().ToList();
+            var board = await BoardAuditAsync(server, deviceTokens, config, target, ct);
+            var rows = (board is null ? local : Merge(board, local))
                 .Where(a => AuditMatches(a, target, result, q, host)).ToList();
             return format == "csv"
                 ? CsvFile(clock, "coordboard-audit", [["at", "who", "action", "target", "result", "detail"],
@@ -422,7 +426,7 @@ public static class LocalApi
             return Results.Json(new { ended = true }, Json);
         });
 
-        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock) =>
+        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue) =>
         {
             var (ok, result) = action switch
             {
@@ -433,53 +437,53 @@ public static class LocalApi
                 "wake" => await WakeAsync(handle, host),
                 _ => (false, "unknown action"),
             };
-            Record(store, config, clock, handle, action, result, ok);
+            Record(store, config, clock, handle, action, result, ok, queue);
             return ok ? Results.NoContent() : Results.NotFound();
         });
 
         // CB-416: opens the agent's work folder (or the app's install folder) in the file manager; both are audited.
-        api.MapPost("/agents/{handle}/open-worktree", (string handle, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock) =>
+        api.MapPost("/agents/{handle}/open-worktree", (string handle, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue) =>
         {
             var workDir = config.Current.Agents.TryGetValue(handle, out var local) ? local.WorkDir : null;
             if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir))
             {
-                Record(store, config, clock, handle, "open-worktree", "no work folder", false);
+                Record(store, config, clock, handle, "open-worktree", "no work folder", false, queue);
                 return Results.NotFound();
             }
 
             try
             {
                 OpenFolder(workDir);
-                Record(store, config, clock, handle, "open-worktree", workDir, true);
+                Record(store, config, clock, handle, "open-worktree", workDir, true, queue);
                 return Results.NoContent();
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                Record(store, config, clock, handle, "open-worktree", e.Message, false);
+                Record(store, config, clock, handle, "open-worktree", e.Message, false, queue);
                 return Results.Problem(e.Message);
             }
         });
 
-        api.MapPost("/agents/{handle}/open-app", (string handle, AgentHost host, AgentCliRegistry clis, AgentStateStore store, ConfigStore config, TimeProvider clock) =>
+        api.MapPost("/agents/{handle}/open-app", (string handle, AgentHost host, AgentCliRegistry clis, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue) =>
         {
             var app = host.Find(handle)?.App;
             var path = app is null ? null : clis.Get(app) is { } cli ? CommandResolver.TryFind(cli.Command) : null;
             var dir = string.IsNullOrWhiteSpace(path) ? null : Path.GetDirectoryName(path);
             if (dir is null || !Directory.Exists(dir))
             {
-                Record(store, config, clock, handle, "open-app", "app not found on this machine", false);
+                Record(store, config, clock, handle, "open-app", "app not found on this machine", false, queue);
                 return Results.NotFound();
             }
 
             try
             {
                 OpenFolder(dir);
-                Record(store, config, clock, handle, "open-app", dir, true);
+                Record(store, config, clock, handle, "open-app", dir, true, queue);
                 return Results.NoContent();
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                Record(store, config, clock, handle, "open-app", e.Message, false);
+                Record(store, config, clock, handle, "open-app", e.Message, false, queue);
                 return Results.Problem(e.Message);
             }
         });
@@ -699,8 +703,16 @@ public static class LocalApi
         });
     }
 
-    private static void Record(AgentStateStore store, ConfigStore config, TimeProvider clock, string? handle, string action, string result, bool ok) =>
-        store.AddAction(config.Current.Project, handle ?? ConsoleAudit.Device, clock.GetUtcNow(), action, result, ok, ConsoleAudit.Person); // CB-420: who
+    private static void Record(AgentStateStore store, ConfigStore config, TimeProvider clock, string? handle, string action, string result, bool ok,
+        ClientActionQueue? queue = null)
+    {
+        var at = clock.GetUtcNow();
+        store.AddAction(config.Current.Project, handle ?? ConsoleAudit.Device, at, action, result, ok, ConsoleAudit.Person); // CB-420: who
+        // CB-583: the board keeps the same row too (the Audit page reads it while online); the queue never blocks the
+        // console and drops the report when the board is unreachable (the local log still has it).
+        if (queue is not null && config.Current is { Project: { } project, DeviceId: { } device })
+            queue.Enqueue(project, device, new Coordboard.Client.Server.ClientActionReport(handle, action, result, ok, ConsoleAudit.Person, null, at));
+    }
 
     private static async Task<(bool Ok, string Result)> WakeAsync(string handle, AgentHost host)
     {
@@ -733,6 +745,35 @@ public static class LocalApi
         && (string.IsNullOrEmpty(level) || level == "all" || string.Equals(e.Level, level, StringComparison.Ordinal))
         && (string.IsNullOrWhiteSpace(q) || e.Message.Contains(q, StringComparison.OrdinalIgnoreCase)
             || (e.Agent?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false) || e.Kind.Contains(q, StringComparison.OrdinalIgnoreCase));
+
+    // CB-583: the board's actions for this device (null when offline: the local log is then the audit). A board row and a
+    // local row of the same action (same handle, action, at, result, ok, who) are one row, the board's.
+    private static async Task<List<ActionRecord>?> BoardAuditAsync(IServerApi server, IDeviceTokenSource tokens, ConfigStore config,
+        string? target, CancellationToken ct)
+    {
+        var cfg = config.Current;
+        if (cfg.Project is not { } project || cfg.DeviceId is not { } device) return null;
+        try
+        {
+            var token = await tokens.GetAsync(ct);
+            var agent = target is null or "" or "all" or "agents" or "device" ? null : target;
+            var rows = await server.GetClientActionsAsync(token, project, device, agent, ClientActionLimit, ct);
+            return rows.Select((r, i) => new ActionRecord(i, project, r.Handle, r.At, r.Action, r.Result, r.Ok, r.Who)).ToList();
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private const int ClientActionLimit = 5000;
+
+    private static List<ActionRecord> Merge(IEnumerable<ActionRecord> board, IEnumerable<ActionRecord> local) =>
+        board.Concat(local)
+            .GroupBy(a => (a.Handle, a.Action, a.At, a.Result, a.Ok, a.Who))
+            .Select(g => g.First())
+            .OrderByDescending(a => a.At)
+            .ToList();
 
     // CB-420: the Audit page's filters: the target (agents = a homed agent, device = the device itself, or one handle),
     // the result (ok, failed) and a case-insensitive search of the action, target, person and result text.
@@ -805,3 +846,4 @@ public sealed class SystemBrowserLauncher : IBrowserLauncher
         using var _ = System.Diagnostics.Process.Start(psi);
     }
 }
+

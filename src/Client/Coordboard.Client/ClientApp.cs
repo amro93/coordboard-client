@@ -120,6 +120,9 @@ public static class ClientApp
         s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>()));
         AddProjectServices(s, config);
         s.AddSingleton<Enrolments>();
+        // CB-583: reports console actions to the board without blocking the console (offline drops them; the local log keeps them).
+        s.AddSingleton<ClientActionQueue>();
+        s.AddHostedService(sp => sp.GetRequiredService<ClientActionQueue>());
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         if (o.RunWorker)

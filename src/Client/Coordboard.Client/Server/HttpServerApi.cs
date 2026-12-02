@@ -133,6 +133,15 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public Task ReportHealthAsync(string deviceToken, string project, Guid deviceId, HealthReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/health", deviceToken, report, ct);
 
+    public Task RecordClientActionAsync(string deviceToken, string project, Guid deviceId, ClientActionReport action, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/actions", deviceToken, action, ct);
+
+    public async Task<IReadOnlyList<ClientActionDto>> GetClientActionsAsync(string deviceToken, string project, Guid deviceId,
+        string? agent, int max, CancellationToken ct) =>
+        await GetAsync<List<ClientActionDto>>(
+            $"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/actions?max={max}{(string.IsNullOrWhiteSpace(agent) || agent == "all" ? "" : "&agent=" + Esc(agent))}",
+            deviceToken, ct);
+
     public Task<CardLease> RenewCardLeaseAsync(string deviceToken, string project, string handle, string cardKey, long fence,
         SupervisedCheckpoint? checkpoint, CancellationToken ct) =>
         PostAsync<CardLease>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/heartbeat", deviceToken, new { fence, checkpoint }, ct);

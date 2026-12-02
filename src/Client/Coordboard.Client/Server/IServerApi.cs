@@ -72,6 +72,15 @@ public interface IServerApi
     /// <summary>CB-371: POST /devices/{deviceId}/health: the doctor's findings and fixes (agent.health).</summary>
     Task ReportHealthAsync(string deviceToken, string project, Guid deviceId, HealthReport report, CancellationToken ct);
 
+    /// <summary>CB-583: POST /devices/{deviceId}/actions: one console action, so the board's audit has it too.</summary>
+    Task RecordClientActionAsync(string deviceToken, string project, Guid deviceId, ClientActionReport action, CancellationToken ct) =>
+        Task.CompletedTask;
+
+    /// <summary>CB-583: GET /devices/{deviceId}/actions: this device's actions on the board (Audit page online).</summary>
+    Task<IReadOnlyList<ClientActionDto>> GetClientActionsAsync(string deviceToken, string project, Guid deviceId, string? agent,
+        int max, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<ClientActionDto>>([]);
+
     /// <summary>The agent's role brief, read through MCP (<c>tools/call role_brief</c>) with the agent token. Null when unavailable.</summary>
     Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct);
 
