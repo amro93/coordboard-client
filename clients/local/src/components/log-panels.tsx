@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { getIssues, LOG_STREAM, type LogEntry } from "@/api/local";
-import { Button, Card, Empty } from "@/components/ui";
+import { getIssues, LOG_STREAM, logsExportUrl, type LogEntry, type LogLevel } from "@/api/local";
+import { Chips, ExportLink, SearchBox } from "@/components/filters";
+import { Button, Card, DotText, Empty } from "@/components/ui";
 import { time } from "@/lib/format";
 import { cn } from "@/lib/cn";
 
@@ -46,12 +47,31 @@ export function IssuesPanel() {
   );
 }
 
+// CB-420: the same levels the client gives each kind (LogKinds.LevelOf), for entries from an older client.
+const errorKinds = new Set(["error", "stuck", "timeout", "loop"]);
+const levelOf = (e: LogEntry): LogLevel => e.level ?? (errorKinds.has(e.kind) ? "error" : e.kind === "backoff" || e.kind === "limit" ? "warning" : "info");
+
+const matches = (e: LogEntry, agent: string, kind: string, level: string, q: string) =>
+  (agent === "all" || e.agent === agent) &&
+  (kind === "all" || e.kind === kind) &&
+  (level === "all" || levelOf(e) === level) &&
+  (!q || [e.message, e.agent ?? "", e.kind].some((s) => s.toLowerCase().includes(q.toLowerCase())));
+
+/** CB-420: the live log with filters (agent, kind, level), a text search and a CSV export of the whole buffer. */
 export function LiveLog() {
   const { t } = useTranslation();
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [connected, setConnected] = useState(false);
   const [follow, setFollow] = useState(true);
+  const [agent, setAgent] = useState("all");
+  const [kind, setKind] = useState("all");
+  const [level, setLevel] = useState("all");
+  const [q, setQ] = useState("");
   const box = useRef<HTMLDivElement>(null);
+  const agents = useMemo(() => [...new Set(entries.map((e) => e.agent).filter((a): a is string => !!a))].sort(), [entries]);
+  const kinds = useMemo(() => [...new Set(entries.map((e) => e.kind))].sort(), [entries]);
+  const shown = useMemo(() => entries.filter((e) => matches(e, agent, kind, level, q.trim())), [entries, agent, kind, level, q]);
+  const all = { value: "all", label: t("log.filter.all") };
 
   useEffect(() => {
     const source = new EventSource(LOG_STREAM);
@@ -66,24 +86,47 @@ export function LiveLog() {
 
   useEffect(() => {
     if (follow && box.current) box.current.scrollTop = box.current.scrollHeight;
-  }, [entries, follow]);
+  }, [shown, follow]);
 
   return (
     <Card
       title={
         <span className="inline-flex items-center gap-2">
           {t("log.title")}
-          <span className={cn("text-xs font-normal", connected ? "text-status-ok" : "text-status-waiting")}>
-            {connected ? t("log.connected") : t("log.disconnected")}
+          <span className="text-xs font-normal">
+            <DotText tone={connected ? "ok" : "waiting"}>{connected ? t("log.connected") : t("log.disconnected")}</DotText>
           </span>
         </span>
       }
-      actions={<Button onClick={() => setFollow((f) => !f)}>{follow ? t("log.pause") : t("log.follow")}</Button>}
+      actions={
+        <>
+          <ExportLink href={logsExportUrl({ agent, kind, level, q: q.trim() })} label={t("log.export")} />
+          <Button onClick={() => setFollow((f) => !f)}>{follow ? t("log.pause") : t("log.follow")}</Button>
+        </>
+      }
     >
-      <div ref={box} className="h-72 overflow-auto rounded-md bg-muted/40 p-2">
-        {entries.map((e) => (
-          <Line key={e.seq} e={e} />
-        ))}
+      <div className="mb-3 grid gap-2">
+        <Chips
+          label={t("log.filter.level")}
+          value={level}
+          onChange={setLevel}
+          options={[all, ...(["error", "warning", "info"] as const).map((l) => ({ value: l, label: t(`log.level.${l}`) }))]}
+        />
+        <Chips label={t("log.filter.agent")} value={agent} onChange={setAgent} options={[all, ...agents.map((a) => ({ value: a, label: a }))]} />
+        <Chips label={t("log.filter.kind")} value={kind} onChange={setKind} options={[all, ...kinds.map((k) => ({ value: k, label: k }))]} />
+        <div className="flex items-center gap-2">
+          <SearchBox label={t("log.search")} value={q} onChange={setQ} />
+          <span className="text-xs text-muted-foreground" aria-live="polite">
+            {t("log.shown", { shown: shown.length, total: entries.length })}
+          </span>
+        </div>
+      </div>
+      <div ref={box} role="log" aria-label={t("log.title")} className="h-96 overflow-auto rounded-md bg-muted/40 p-2">
+        {shown.length === 0 ? (
+          <Empty>{entries.length === 0 ? t("log.empty") : t("log.noMatch")}</Empty>
+        ) : (
+          shown.map((e) => <Line key={e.seq} e={e} />)
+        )}
       </div>
     </Card>
   );

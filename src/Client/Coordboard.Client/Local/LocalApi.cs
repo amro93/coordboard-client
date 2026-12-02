@@ -217,6 +217,61 @@ public static class LocalApi
 
         api.MapGet("/issues", (ActivityLog log) => Results.Json(log.Snapshot(e => LogKinds.IsIssue(e.Kind), 200).Reverse(), Json));
 
+        // CB-420: the Logs page's filters and export over the whole log buffer (oldest first): agent, kind, level, text.
+        api.MapGet("/logs", (string? agent, string? kind, string? level, string? q, string? format, ActivityLog log, TimeProvider clock) =>
+        {
+            var rows = log.Snapshot(e => LogMatches(e, agent, kind, level, q), 2000);
+            return format == "csv"
+                ? CsvFile(clock, "coordboard-log", [["at", "level", "kind", "agent", "message"], .. rows.Select(e => new[] { e.At.ToString("O"), e.Level, e.Kind, e.Agent, e.Message })])
+                : Results.Json(rows, Json);
+        });
+
+        // CB-420: the Audit page: the console's actions (newest first), filtered by action, result and text, and exported.
+        api.MapGet("/audit", (string? target, string? result, string? q, string? format, AgentStateStore store, ConfigStore config, AgentHost host, TimeProvider clock) =>
+        {
+            var rows = store.Actions(config.Current.Project, null, AgentStateStore.KeepActions).Reverse()
+                .Where(a => AuditMatches(a, target, result, q, host)).ToList();
+            return format == "csv"
+                ? CsvFile(clock, "coordboard-audit", [["at", "who", "action", "target", "result", "detail"],
+                    .. rows.Select(a => new[] { a.At.ToString("O"), a.Who, a.Action, a.Handle, a.Ok ? "ok" : "failed", a.Result })])
+                : Results.Json(rows, Json);
+        });
+
+        // CB-420: the Policies page: this machine's limits, each agent's app, model, roles and local switches, and the
+        // agent CLIs' self-check (CB-501). Read-only: limits change in Settings or client.json.
+        api.MapGet("/policies", (ConfigStore config, AgentHost host, AgentCliRegistry clis) =>
+        {
+            var cfg = config.Current;
+            return Results.Json(new
+            {
+                limits = new
+                {
+                    cfg.ContextLimitTokens,
+                    cfg.MaxRunMinutes,
+                    cfg.MaxConcurrentTasks,
+                    runSlots = cfg.RunSlots.OrderBy(r => r.Key, StringComparer.OrdinalIgnoreCase).Select(r => new { app = r.Key, slots = r.Value }),
+                },
+                agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal).Select(a =>
+                {
+                    var local = cfg.Agents.GetValueOrDefault(a.Handle);
+                    var app = local?.App ?? a.App;
+                    return new
+                    {
+                        a.Handle,
+                        App = app,
+                        a.Model,
+                        a.Roles,
+                        Supervised = local?.Supervised ?? false,
+                        AutoClaim = local?.AutoClaim ?? false,
+                        AttachedOnly = local?.IsAttachedOnly ?? false,
+                        WorkDir = local?.WorkDir,
+                        CliAvailable = app is null ? (bool?)null : clis.Get(app) is null ? null : clis.IsAvailable(app),
+                    };
+                }),
+                clis = clis.Statuses,
+            }, Json);
+        });
+
         // CB-417: the console's Live sessions page: every session lease with its heartbeat, process tree and output tail,
         // and the sessions that ended lately with why. The stream sends a new snapshot when the sessions change (checked
         // every 2 s) and at least every 10 s, so the page never polls.
@@ -430,7 +485,7 @@ public static class LocalApi
         });
 
         api.MapPost("/device/rotate", async (DeviceService device, CancellationToken ct) =>
-            await Try(async () => Results.Json(new { fingerprint = await device.RotateAsync(ct) }, Json)));
+            await Try(async () => Results.Json(new { fingerprint = await device.RotateAsync(ct) }, Json))).Audited("rotate-key");
 
         api.MapPost("/device/enroll", async (DeviceService device, ClientWorker worker, CancellationToken ct) =>
             await Try(async () =>
@@ -438,19 +493,19 @@ public static class LocalApi
                 var r = await device.EnrollAsync(ct);
                 worker.Kick();
                 return Results.Json(r, Json);
-            }));
+            })).Audited("enroll");
 
         api.MapPost("/drain", (SupervisorState supervisor) =>
         {
             supervisor.LocalDraining = true;
             return Results.Json(new { draining = true }, Json);
-        });
+        }).Audited("drain");
 
         api.MapDelete("/drain", (SupervisorState supervisor) =>
         {
             supervisor.LocalDraining = false;
             return Results.Json(new { draining = false }, Json);
-        });
+        }).Audited("undrain");
 
         api.MapGet("/settings", (ConfigStore config) =>
         {
@@ -499,7 +554,7 @@ public static class LocalApi
                 }
             });
             return Results.NoContent();
-        });
+        }).Audited("settings");
 
         api.MapPost("/signin", async (SignInService signIn, IBrowserLauncher browser, CancellationToken ct) =>
             await Try(async () =>
@@ -507,13 +562,13 @@ public static class LocalApi
                 var url = await signIn.BeginAsync(ct);
                 browser.Open(url);
                 return Results.Json(new { authorizeUrl = url }, Json);
-            }));
+            })).Audited("sign-in");
 
         api.MapPost("/signout", async (SignInService signIn, CancellationToken ct) =>
         {
             await signIn.SignOutAsync(ct);
             return Results.NoContent();
-        });
+        }).Audited("sign-out");
 
         // CB-368: the doctor (read-only checks of this device's agents, launchers, bridges and connection).
         // CB-371: plus the findings whose fix waits for a person's yes (the console prompt).
@@ -530,7 +585,7 @@ public static class LocalApi
             var fixes = await fixer.FixAsync(ct);
             await reporter.ReportFixesAsync(fixes, ct);
             return Results.Json(fixes, Json);
-        });
+        }).Audited("doctor-fix");
 
         // CB-370: doctor restart: stop the agent's app and start it again on the same conversation, then verify it attached.
         // Without confirm (and without the agent's allowRestart policy) it only answers what it would do.
@@ -616,10 +671,10 @@ public static class LocalApi
                 var result = await setup.SetupAsync(req, ct);
                 worker.Kick();
                 return Results.Json(result, Json);
-            }));
+            })).Audited("setup-agent", c => c.Arg<AgentSetupRequest>()?.Handle);
 
         api.MapPost("/setup/test", async (TestRequest req, AgentSetupService setup, CancellationToken ct) =>
-            await Try(async () => Results.Json(await setup.TestAsync(req.Handle, ct), Json)));
+            await Try(async () => Results.Json(await setup.TestAsync(req.Handle, ct), Json))).Audited("setup-test", c => c.Arg<TestRequest>()?.Handle);
 
         api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter) =>
         {
@@ -644,7 +699,7 @@ public static class LocalApi
     }
 
     private static void Record(AgentStateStore store, ConfigStore config, TimeProvider clock, string? handle, string action, string result, bool ok) =>
-        store.AddAction(config.Current.Project, handle ?? "device", clock.GetUtcNow(), action, result, ok);
+        store.AddAction(config.Current.Project, handle ?? ConsoleAudit.Device, clock.GetUtcNow(), action, result, ok, ConsoleAudit.Person); // CB-420: who
 
     private static async Task<(bool Ok, string Result)> WakeAsync(string handle, AgentHost host)
     {
@@ -669,6 +724,32 @@ public static class LocalApi
             Path = "/",
             IsEssential = true,
         });
+
+    // CB-420: the Logs page's filters (each optional; "all" = no filter; q is a case-insensitive text search).
+    private static bool LogMatches(LogEntry e, string? agent, string? kind, string? level, string? q) =>
+        (string.IsNullOrEmpty(agent) || agent == "all" || string.Equals(e.Agent, agent, StringComparison.Ordinal))
+        && (string.IsNullOrEmpty(kind) || kind == "all" || string.Equals(e.Kind, kind, StringComparison.Ordinal))
+        && (string.IsNullOrEmpty(level) || level == "all" || string.Equals(e.Level, level, StringComparison.Ordinal))
+        && (string.IsNullOrWhiteSpace(q) || e.Message.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || (e.Agent?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false) || e.Kind.Contains(q, StringComparison.OrdinalIgnoreCase));
+
+    // CB-420: the Audit page's filters: the target (agents = a homed agent, device = the device itself, or one handle),
+    // the result (ok, failed) and a case-insensitive search of the action, target, person and result text.
+    private static bool AuditMatches(ActionRecord a, string? target, string? result, string? q, AgentHost host) =>
+        (target switch
+        {
+            null or "" or "all" => true,
+            "agents" => host.Find(a.Handle) is not null,
+            ConsoleAudit.Device => a.Handle == ConsoleAudit.Device,
+            _ => string.Equals(a.Handle, target, StringComparison.Ordinal),
+        })
+        && (result switch { null or "" or "all" => true, "ok" => a.Ok, "failed" => !a.Ok, _ => false })
+        && (string.IsNullOrWhiteSpace(q) || new[] { a.Action, a.Handle, a.Who, a.Result }.Any(s => s?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false));
+
+    // CB-420: an export download (UTF-8 with a BOM, so a spreadsheet opens it as UTF-8).
+    private static IResult CsvFile(TimeProvider clock, string name, IEnumerable<string?[]> rows) =>
+        Results.File(System.Text.Encoding.UTF8.GetPreamble().Concat(System.Text.Encoding.UTF8.GetBytes(Csv.Write(rows))).ToArray(),
+            "text/csv; charset=utf-8", $"{name}-{clock.GetUtcNow():yyyyMMdd-HHmm}.csv");
 
     private static async Task<IResult> Try(Func<Task<IResult>> action)
     {

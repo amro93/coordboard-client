@@ -60,8 +60,12 @@ public sealed class SavedAgents
     public Dictionary<string, SavedAgent> Agents { get; set; } = new(StringComparer.Ordinal);
 }
 
-/// <summary>CB-416: one action the local console ran, with its result. Kept per project and agent in the client's state db.</summary>
-    public sealed record ActionRecord(long Id, string Project, string Handle, DateTimeOffset At, string Action, string Result, bool Ok);
+/// <summary>
+/// CB-416: one action the local console ran, with its result. Kept per project and agent in the client's state db.
+/// CB-420: <c>Handle</c> is the target (an agent, a project key, or <c>device</c>) and <c>Who</c> the person
+/// (<c>&lt;user&gt; (console)</c> or <c>(cli)</c>; null in rows written before CB-420).
+/// </summary>
+public sealed record ActionRecord(long Id, string Project, string Handle, DateTimeOffset At, string Action, string Result, bool Ok, string? Who = null);
 
 /// <summary>
 /// The client's local database: one SQLite file next to <c>client.json</c> (<c>coordboard.db</c>), with the agents'
@@ -397,22 +401,38 @@ public sealed class AgentStateStore : IDisposable
     }
 
     /// <summary>CB-416: records one console action and its result (the local audit trail; no token or secret in it).</summary>
-    public void AddAction(string? project, string handle, DateTimeOffset at, string action, string result, bool ok)
+    public void AddAction(string? project, string handle, DateTimeOffset at, string action, string result, bool ok, string? who = null)
     {
         if (string.IsNullOrEmpty(project) || string.IsNullOrEmpty(handle)) return;
         if (_path is null)
         {
             lock (_gate)
             {
-                _memoryActions.Add(new ActionRecord(++_memoryActionId, project, handle, at, action, result, ok));
+                _memoryActions.Add(new ActionRecord(++_memoryActionId, project, handle, at, action, result, ok, who));
+                if (_memoryActions.Count(a => a.Project == project) > KeepActions)
+                {
+                    _memoryActions.Remove(_memoryActions.First(a => a.Project == project));
+                }
             }
 
             return;
         }
 
-        WithDb(db => Exec(db, null, "INSERT INTO actions(project, handle, at, action, result, ok) VALUES ($p, $h, $at, $a, $r, $ok)",
-            ("$p", project), ("$h", handle), ("$at", at.UtcDateTime.ToString("O")), ("$a", action), ("$r", result), ("$ok", ok ? 1 : 0)));
+        // CB-420: the newest KeepActions of a project are kept.
+        WithDb(db =>
+        {
+            using var tx = db.BeginTransaction();
+            Exec(db, tx, "INSERT INTO actions(project, handle, at, action, result, ok, who) VALUES ($p, $h, $at, $a, $r, $ok, $w)",
+                ("$p", project), ("$h", handle), ("$at", at.UtcDateTime.ToString("O")), ("$a", action), ("$r", result), ("$ok", ok ? 1 : 0),
+                ("$w", (object?)who ?? DBNull.Value));
+            Exec(db, tx, "DELETE FROM actions WHERE project = $p AND id <= (SELECT MAX(id) FROM actions WHERE project = $p) - $keep",
+                ("$p", project), ("$keep", KeepActions));
+            tx.Commit();
+        });
     }
+
+    /// <summary>CB-420: the console actions kept per project (the oldest go first).</summary>
+    public const int KeepActions = 5000;
 
     /// <summary>CB-416: an agent's recent console actions, oldest first (the drawer and the Audit page).</summary>
     public IReadOnlyList<ActionRecord> Actions(string? project, string? handle = null, int max = 100)
@@ -433,8 +453,8 @@ public sealed class AgentStateStore : IDisposable
         {
             using var cmd = db.CreateCommand();
             cmd.CommandText = handle is null
-                ? "SELECT id, project, handle, at, action, result, ok FROM actions WHERE project = $p ORDER BY id DESC LIMIT $n"
-                : "SELECT id, project, handle, at, action, result, ok FROM actions WHERE project = $p AND handle = $h ORDER BY id DESC LIMIT $n";
+                ? "SELECT id, project, handle, at, action, result, ok, who FROM actions WHERE project = $p ORDER BY id DESC LIMIT $n"
+                : "SELECT id, project, handle, at, action, result, ok, who FROM actions WHERE project = $p AND handle = $h ORDER BY id DESC LIMIT $n";
             cmd.Parameters.AddWithValue("$p", project);
             if (handle is not null) cmd.Parameters.AddWithValue("$h", handle);
             cmd.Parameters.AddWithValue("$n", max);
@@ -444,7 +464,8 @@ public sealed class AgentStateStore : IDisposable
                 if (DateTimeOffset.TryParse(r.GetString(3), System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.AssumeUniversal, out var at))
                 {
-                    rows.Add(new ActionRecord(r.GetInt64(0), r.GetString(1), r.GetString(2), at, r.GetString(4), r.GetString(5), r.GetInt32(6) != 0));
+                    rows.Add(new ActionRecord(r.GetInt64(0), r.GetString(1), r.GetString(2), at, r.GetString(4), r.GetString(5), r.GetInt32(6) != 0,
+                        r.IsDBNull(7) ? null : r.GetString(7)));
                 }
             }
         });
@@ -513,9 +534,19 @@ public sealed class AgentStateStore : IDisposable
                 count INTEGER NOT NULL, sum REAL NOT NULL, min REAL NOT NULL, max REAL NOT NULL,
                 PRIMARY KEY(key, minute)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS actions(id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, handle TEXT NOT NULL,
-                at TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL, ok INTEGER NOT NULL);
+                at TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL, ok INTEGER NOT NULL, who TEXT NULL);
             CREATE INDEX IF NOT EXISTS actions_agent ON actions(project, handle, id);
+            CREATE INDEX IF NOT EXISTS actions_project ON actions(project, id);
             """);
+        // CB-420: a database made before the who column gets it (SQLite has no ADD COLUMN IF NOT EXISTS).
+        using (var cols = _db.CreateCommand())
+        {
+            cols.CommandText = "SELECT COUNT(*) FROM pragma_table_info('actions') WHERE name = 'who'";
+            if ((long)cols.ExecuteScalar()! == 0)
+            {
+                Exec(_db, null, "ALTER TABLE actions ADD COLUMN who TEXT NULL");
+            }
+        }
         return _db;
     }
 

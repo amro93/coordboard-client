@@ -1,6 +1,5 @@
 // CB-415: the shell's pages. Overview is built here; the other navigation targets reuse the panels the
-// local page already had, and the pages that a later console card builds (Inboxes, Traffic, Policies,
-// Audit) say so instead of showing an empty box.
+// local page already had. CB-420: Logs (filters, search, export), Policies and Audit.
 
 import { useTranslation } from "react-i18next";
 import type { Agent, DeviceState } from "@/api/local";
@@ -11,6 +10,8 @@ import { LiveSessionsPanel } from "@/components/live-sessions-panel";
 import { InboxesPanel } from "@/components/inboxes-panel";
 import { TrafficPanel } from "@/components/traffic-panel";
 import { IssuesPanel, LiveLog } from "@/components/log-panels";
+import { AuditPanel } from "@/components/audit-panel";
+import { PoliciesPanel } from "@/components/policies-panel";
 import { DoctorPanel } from "@/components/doctor-panel";
 import { DevicePanel } from "@/components/device-panel";
 import { ProjectsPanel } from "@/components/projects-panel";
@@ -86,10 +87,28 @@ export function LogsPage() {
   return (
     <div className="grid gap-4">
       <PageHeading title={t("nav.logs")} subtitle={t("page.logs.subtitle")} />
-      <div className="grid gap-4 lg:grid-cols-2">
-        <IssuesPanel />
-        <LiveLog />
-      </div>
+      <LiveLog />
+      <IssuesPanel />
+    </div>
+  );
+}
+
+export function PoliciesPage() {
+  const { t } = useTranslation();
+  return (
+    <div className="grid gap-4">
+      <PageHeading title={t("nav.policies")} subtitle={t("page.policies.subtitle")} />
+      <PoliciesPanel />
+    </div>
+  );
+}
+
+export function AuditPage() {
+  const { t } = useTranslation();
+  return (
+    <div className="grid gap-4">
+      <PageHeading title={t("nav.audit")} subtitle={t("page.audit.subtitle")} />
+      <AuditPanel />
     </div>
   );
 }

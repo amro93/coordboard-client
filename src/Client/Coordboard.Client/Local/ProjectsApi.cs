@@ -40,7 +40,7 @@ public static class ProjectsApi
             if (Add(config, req.Server, req.Project, req.Tenant, req.Name) is { } error) return Results.Problem(detail: error, statusCode: 400);
             await enrolments.SyncAsync(ctx.RequestAborted).ConfigureAwait(false);
             return Results.Json(new { path = "/projects/" + Uri.EscapeDataString(req.Project!.Trim()) }, Json);
-        });
+        }).Audited("project-add", c => c.Arg<AddProjectRequest>()?.Project?.Trim()); // CB-420
 
         api.MapDelete("/{project}", async (string project, HttpContext ctx) =>
         {
@@ -49,7 +49,7 @@ public static class ProjectsApi
             if (Remove(config, project) is { } error) return Results.Problem(detail: error, statusCode: 400);
             await enrolments.SyncAsync(ctx.RequestAborted).ConfigureAwait(false);
             return Results.NoContent();
-        });
+        }).Audited("project-remove", c => c.HttpContext.GetRouteValue("project")?.ToString());
     }
 
     /// <summary>

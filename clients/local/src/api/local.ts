@@ -86,7 +86,9 @@ export type QueueItem = {
   state: string;
 };
 
-export type LogEntry = { seq: number; at: string; kind: string; agent: string | null; message: string };
+export type LogLevel = "error" | "warning" | "info";
+/** CB-420: `level` comes from the kind (error, stuck, timeout, loop = error; backoff, limit = warning; else info). */
+export type LogEntry = { seq: number; at: string; kind: string; agent: string | null; message: string; level?: LogLevel };
 
 export type Settings = {
   server: string | null;
@@ -300,7 +302,8 @@ export const METRICS_STREAM = `${BASE}/metrics/stream`;
 export const INBOXES_STREAM = `${BASE}/inboxes/stream`;
 
 /** CB-416: one console action from the local action log (client state db). */
-export type ActionRecord = { id: number; project: string; handle: string; at: string; action: string; result: string; ok: boolean };
+/** CB-420: `handle` is the target (an agent, a project or "device"); `who` the person (null in older rows). */
+export type ActionRecord = { id: number; project: string; handle: string; at: string; action: string; result: string; ok: boolean; who?: string | null };
 export const getActions = (handle?: string, max = 100) => {
   const q = new URLSearchParams();
   if (handle) q.set("handle", handle);
@@ -314,3 +317,40 @@ export const openWorktree = (handle: string) =>
   apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/open-worktree`, { method: "POST" });
 export const openApp = (handle: string) =>
   apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/open-app`, { method: "POST" });
+
+/** CB-420: the filters the Logs and Audit pages send (each optional; "all" or empty = no filter). */
+function query(filters: Record<string, string | undefined>, format?: "csv"): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(filters)) if (v && v !== "all") q.set(k, v);
+  if (format) q.set("format", format);
+  return q.toString() ? `?${q}` : "";
+}
+
+export type LogFilters = { agent?: string; kind?: string; level?: string; q?: string };
+/** CB-420: the whole log buffer (up to 2000 lines) as CSV, with the page's filters. */
+export const logsExportUrl = (f: LogFilters) => `${BASE}/logs${query(f, "csv")}`;
+
+/** CB-420: the Audit page reads CB-416's action log, newest first; target = all | agents | device | one handle. */
+export type AuditFilters = { target?: string; result?: string; q?: string };
+export const getAudit = (f: AuditFilters) => apiFetch<ActionRecord[]>(`${BASE}/audit${query(f)}`);
+export const auditExportUrl = (f: AuditFilters) => `${BASE}/audit${query(f, "csv")}`;
+
+/** CB-420: the Policies page: this machine's limits, each agent's app/model/roles/switches, and the agent CLIs (CB-501). */
+export type CliStatus = { name: string; provider: string; available: boolean; path: string | null; version: string | null; reason: string | null };
+export type AgentPolicy = {
+  handle: string;
+  app: string | null;
+  model: string | null;
+  roles: string[];
+  supervised: boolean;
+  autoClaim: boolean;
+  attachedOnly: boolean;
+  workDir: string | null;
+  cliAvailable: boolean | null;
+};
+export type Policies = {
+  limits: { contextLimitTokens: number; maxRunMinutes: number; maxConcurrentTasks: number; runSlots: { app: string; slots: number }[] };
+  agents: AgentPolicy[];
+  clis: CliStatus[];
+};
+export const getPolicies = () => apiFetch<Policies>(`${BASE}/policies`);

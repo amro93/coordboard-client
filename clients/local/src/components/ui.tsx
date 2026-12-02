@@ -94,3 +94,16 @@ export function Dl({ items }: { items: [ReactNode, ReactNode][] }) {
     </dl>
   );
 }
+
+/** CB-420: a state as a colored dot next to text in the normal color (status colors as text fail WCAG contrast). */
+export function DotText({ tone, children }: { tone: "ok" | "bad" | "waiting"; children: ReactNode }) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span
+        aria-hidden="true"
+        className={cn("size-2 shrink-0 rounded-full", tone === "ok" ? "bg-status-ok" : tone === "bad" ? "bg-status-stuck" : "bg-status-waiting")}
+      />
+      <span>{children}</span>
+    </span>
+  );
+}

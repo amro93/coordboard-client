@@ -1,0 +1,97 @@
+using System.Text;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Microsoft.AspNetCore.Http.HttpResults;
+
+namespace Coordboard.Client.Hosting;
+
+/// <summary>
+/// CB-420: records the console's own actions (device, settings, projects, setup, doctor) in CB-416's local action log
+/// (<see cref="AgentStateStore.AddAction"/>), the one log the Agents drawer and the Audit page read. The agent actions
+/// record themselves in their handlers.
+/// </summary>
+public static class ConsoleAudit
+{
+    /// <summary>The target of an action that has no agent or project.</summary>
+    public const string Device = "device";
+
+    private const int MaxResult = 500;
+
+    /// <summary>The person at the console: the console is reached only from this machine, by its signed-in OS user.</summary>
+    public static string Person => $"{Environment.UserName} (console)";
+
+    /// <summary>The same person through the <c>coordboard-client</c> command line (the CLI secret, not the console cookie).</summary>
+    public static string CliPerson => $"{Environment.UserName} (cli)";
+
+    /// <summary>
+    /// Records each call as <paramref name="action"/> on the target <paramref name="target"/> gives (else <see cref="Device"/>):
+    /// ok with "done", or failed with the reason (the problem's detail, else the HTTP status, or the thrown error).
+    /// </summary>
+    public static TBuilder Audited<TBuilder>(this TBuilder builder, string action, Func<EndpointFilterInvocationContext, string?>? target = null)
+        where TBuilder : IEndpointConventionBuilder =>
+        builder.AddEndpointFilter(async (ctx, next) =>
+        {
+            var http = ctx.HttpContext;
+            var services = http.RequestServices;
+            var on = target?.Invoke(ctx) is { Length: > 0 } t ? t : Device;
+            var admin = services.GetService<Local.LocalAdmin>();
+            var who = admin is not null && !admin.IsAdmin(http.Request) && admin.IsCli(http.Request) ? CliPerson : Person;
+            void Record(bool ok, string result) =>
+                services.GetService<AgentStateStore>()?.AddAction(services.GetService<ConfigStore>()?.Current.Project, on,
+                    services.GetService<TimeProvider>()?.GetUtcNow() ?? DateTimeOffset.UtcNow, action,
+                    result.Length > MaxResult ? result[..MaxResult] : result, ok, who);
+            object? answer;
+            try
+            {
+                answer = await next(ctx);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                Record(false, e.Message);
+                throw;
+            }
+
+            var (ok, result) = OutcomeOf(answer);
+            Record(ok, result);
+            return answer;
+        });
+
+    /// <summary>An endpoint's answer as an action result: a 4xx/5xx status failed, with the problem's detail.</summary>
+    public static (bool Ok, string Result) OutcomeOf(object? answer) => answer switch
+    {
+        ProblemHttpResult p => (false, p.ProblemDetails.Detail ?? p.ProblemDetails.Title ?? $"HTTP {p.StatusCode}"),
+        IStatusCodeHttpResult { StatusCode: >= 400 } s => (false, $"HTTP {s.StatusCode}"),
+        _ => (true, "done"),
+    };
+
+    /// <summary>The first argument of type <typeparamref name="T"/> the endpoint was called with (its body), else null.</summary>
+    public static T? Arg<T>(this EndpointFilterInvocationContext ctx) where T : class =>
+        ctx?.Arguments.OfType<T>().FirstOrDefault();
+}
+
+/// <summary>CB-420: CSV for the console's exports (RFC 4180 quoting; a cell that starts like a formula is prefixed with ').</summary>
+public static class Csv
+{
+    public static string Write(IEnumerable<string?[]> rows)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        var sb = new StringBuilder();
+        foreach (var row in rows)
+        {
+            sb.AppendJoin(',', row.Select(Cell)).Append("\r\n");
+        }
+
+        return sb.ToString();
+    }
+
+    private static string Cell(string? value)
+    {
+        var v = value ?? "";
+        if (v.Length > 0 && v[0] is '=' or '+' or '-' or '@' or '\t' or '\r')
+        {
+            v = "'" + v;
+        }
+
+        return v.IndexOfAny([',', '"', '\r', '\n']) >= 0 ? "\"" + v.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"" : v;
+    }
+}

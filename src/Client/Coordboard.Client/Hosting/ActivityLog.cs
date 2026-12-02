@@ -19,9 +19,21 @@ public static class LogKinds
     public const string Error = "error";
 
     public static bool IsIssue(string kind) => kind is Loop or Backoff or Stuck or Timeout or Limit or Error;
+
+    /// <summary>CB-420: a kind's level on the Logs page: error (error, stuck, timeout, loop), warning (backoff, limit), else info.</summary>
+    public static string LevelOf(string kind) => kind switch
+    {
+        Error or Stuck or Timeout or Loop => "error",
+        Backoff or Limit => "warning",
+        _ => "info",
+    };
 }
 
-public sealed record LogEntry(long Seq, DateTimeOffset At, string Kind, string? Agent, string Message);
+public sealed record LogEntry(long Seq, DateTimeOffset At, string Kind, string? Agent, string Message)
+{
+    /// <summary>CB-420: error, warning or info (from the kind).</summary>
+    public string Level => LogKinds.LevelOf(Kind);
+}
 
 /// <summary>
 /// In-memory ring buffer of client activity, streamed to the local UI (SSE). Never holds tokens or

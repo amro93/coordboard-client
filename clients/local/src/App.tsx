@@ -7,7 +7,7 @@ import { Shell } from "@/components/shell";
 import { useConsoleRoute } from "@/lib/router";
 import { currentTheme, saveTheme, type Theme } from "@/lib/theme";
 import { OverviewPage } from "@/pages/overview";
-import { AgentsPage, ComingSoon, DevicesPage, DoctorPage, InboxesPage, LogsPage, SessionsPage, TrafficPage } from "@/pages/pages";
+import { AgentsPage, AuditPage, DevicesPage, DoctorPage, InboxesPage, LogsPage, PoliciesPage, SessionsPage, TrafficPage } from "@/pages/pages";
 
 export function App() {
   const { t } = useTranslation();
@@ -56,9 +56,9 @@ export function App() {
       case "traffic":
         return <TrafficPage />;
       case "policies":
-        return <ComingSoon title={t("nav.policies")} subtitle={t("page.policies.subtitle")} card="CB-420" />;
+        return <PoliciesPage />;
       case "audit":
-        return <ComingSoon title={t("nav.audit")} subtitle={t("page.audit.subtitle")} card="CB-420" />;
+        return <AuditPage />;
       default:
         return <OverviewPage agents={agents} metrics={metrics} />;
     }

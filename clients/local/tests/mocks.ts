@@ -99,6 +99,32 @@ export const inboxesSnapshot = {
   ],
 };
 
+/** CB-420: three live log lines the fake log stream sends (an error, a back-off and an info line). */
+export const logLines = [
+  { seq: 1, at: new Date().toISOString(), kind: "error", agent: "dev-agent", message: "run failed: exit 1", level: "error" },
+  { seq: 2, at: new Date().toISOString(), kind: "backoff", agent: "dev-agent", message: "back-off 30 s", level: "warning" },
+  { seq: 3, at: new Date().toISOString(), kind: "info", agent: null, message: "signed in", level: "info" },
+];
+
+/** CB-420: three console actions from the action log (the Audit page), newest first. */
+export const auditRows = [
+  { id: 3, project: "BIM", handle: "device", at: new Date(Date.now() - 30_000).toISOString(), action: "rotate-key", result: "done", ok: true, who: "amro (console)" },
+  { id: 2, project: "BIM", handle: "ghost", at: new Date(Date.now() - 60_000).toISOString(), action: "resume", result: "resumed", ok: false, who: "amro (console)" },
+  { id: 1, project: "BIM", handle: "dev-agent", at: new Date(Date.now() - 120_000).toISOString(), action: "pause", result: "paused", ok: true, who: "amro (console)" },
+];
+
+/** CB-420: the Policies page's read. */
+export const policies = {
+  limits: { contextLimitTokens: 150_000, maxRunMinutes: 60, maxConcurrentTasks: 2, runSlots: [{ app: "kilo", slots: 3 }] },
+  agents: [
+    { handle: "dev-agent", app: "kilo", model: "deepseek", roles: ["builder_fullstack"], supervised: true, autoClaim: false, attachedOnly: false, workDir: "D:/work/dev", cliAvailable: true },
+  ],
+  clis: [
+    { name: "claude", provider: "anthropic", available: false, path: null, version: null, reason: "claude not found" },
+    { name: "kilo", provider: "kilo", available: true, path: "C:/tools/kilo.exe", version: "kilo 1.2.3", reason: null },
+  ],
+};
+
 /** One ended run, so the Agents page's run history (RunsTable) has a row. */
 export const run = {
   runId: "r-1",
@@ -142,6 +168,19 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
     route.fulfill({ json: { server: null, project: "BIM", deviceStatus: "approved", defaultFolder: "", apps: [], agents: [] } }),
   );
   await page.route(/\/api\/local\/sessions(\?.*)?$/, (route) => route.fulfill({ json: sessionsSnapshot }));
+  // CB-420: the audit answers its filters the way the client does (an action prefix, a result).
+  await page.route(/\/api\/local\/audit(\?.*)?$/, (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    const target = q.get("target");
+    const result = q.get("result");
+    const rows = auditRows.filter(
+      (r) =>
+        (!target || (target === "device" ? r.handle === "device" : target === "agents" ? r.handle === "dev-agent" : r.handle === target)) &&
+        (!result || (result === "ok") === r.ok),
+    );
+    return route.fulfill({ json: rows });
+  });
+  await page.route(/\/api\/local\/policies(\?.*)?$/, (route) => route.fulfill({ json: policies }));
 
   await page.addInitScript(
     (payload) => {
@@ -153,7 +192,9 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
         onopen: ((event: Event) => void) | null = null;
         onerror: ((event: Event) => void) | null = null;
         onmessage: ((event: MessageEvent) => void) | null = null;
+        private readonly url: string;
         constructor(url: string) {
+          this.url = url;
           const data = url.includes("/sessions/stream") ? payload.sessions : url.includes("/inboxes/stream") ? payload.inboxes : payload.metrics;
           setTimeout(() => {
             this.onopen?.(new Event("open"));
@@ -163,12 +204,18 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
         close() {
           this.readyState = 2;
         }
-        addEventListener() {}
+        // CB-420: the client log stream sends named "log" events.
+        addEventListener(type: string, listener: (event: MessageEvent) => void) {
+          if (type !== "log" || !this.url.endsWith("/log")) return;
+          setTimeout(() => {
+            for (const line of payload.logs) listener(new MessageEvent("log", { data: JSON.stringify(line) }));
+          }, 60);
+        }
         removeEventListener() {}
       }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (window as any).EventSource = FakeEventSource;
     },
-    { metrics: livePoint, sessions: sessionsSnapshot, inboxes: inboxesSnapshot },
+    { metrics: livePoint, sessions: sessionsSnapshot, inboxes: inboxesSnapshot, logs: logLines },
   );
 }
