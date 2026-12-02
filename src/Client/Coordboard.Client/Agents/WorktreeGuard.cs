@@ -92,14 +92,14 @@ public static class WorktreeGuard
     /// Installs <c>core.hooksPath</c> (pointing to the read-only <c>&lt;root&gt;/hooks</c> directory) and
     /// per-CLI deny lists into <paramref name="worktreePath"/>.
     /// </summary>
-    public static async Task InstallAsync(string worktreesRoot, string mirrorPath, string worktreePath, CancellationToken ct = default)
+    public static async Task InstallAsync(string worktreesRoot, string mirrorPath, string worktreePath, IReadOnlyDictionary<string, string>? gitEnv = null, CancellationToken ct = default)
     {
         var hooksDir = EnsureHooksDir(worktreesRoot);
         var normalizedHooks = hooksDir.Replace('\\', '/');
 
         // Every worktree of this bare mirror is an agent worktree; set core.hooksPath on the mirror
         // (avoids extensions.worktreeConfig's core.bare=true pitfall on bare repos).
-        await RunGitAsync(mirrorPath, ct, "config", "core.hooksPath", normalizedHooks).ConfigureAwait(false);
+        await RunGitDirAsync(mirrorPath, gitEnv, ct, "config", "core.hooksPath", normalizedHooks).ConfigureAwait(false);
 
         await InstallDenyListsAsync(worktreePath, ct).ConfigureAwait(false);
         ExcludeGuardFilesFromGit(mirrorPath);
@@ -235,11 +235,12 @@ public static class WorktreeGuard
         File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
     }
 
-    private static async Task RunGitAsync(string dir, CancellationToken ct, params string[] args)
+    private static async Task RunGitDirAsync(string gitDir, IReadOnlyDictionary<string, string>? gitEnv, CancellationToken ct, params string[] args)
     {
         var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-        psi.ArgumentList.Add("-C");
-        psi.ArgumentList.Add(dir);
+        psi.ArgumentList.Add("--git-dir");
+        psi.ArgumentList.Add(gitDir);
+        if (gitEnv is not null) foreach (var (key, value) in gitEnv) psi.Environment[key] = value;
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("git could not be started");
         await p.WaitForExitAsync(ct).ConfigureAwait(false);

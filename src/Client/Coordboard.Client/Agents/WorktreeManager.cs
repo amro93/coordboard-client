@@ -71,7 +71,8 @@ public sealed partial class WorktreeManager(
     TimeProvider clock,
     ActivityLog log,
     IDiskSpaceProbe? disk = null,
-    WorktreeLeftovers? leftovers = null)
+    WorktreeLeftovers? leftovers = null,
+    IReadOnlyDictionary<string, string>? gitEnv = null)
 {
     public static readonly TimeSpan OrphanAge = TimeSpan.FromHours(6);
     public static readonly TimeSpan BlockedRetention = TimeSpan.FromHours(72);
@@ -81,6 +82,7 @@ public sealed partial class WorktreeManager(
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly IDiskSpaceProbe _disk = disk ?? new SystemDiskSpaceProbe();
     private readonly WorktreeLeftovers _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
+    private readonly IReadOnlyDictionary<string, string>? _gitEnv = gitEnv;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _mirrorLocks = new(StringComparer.OrdinalIgnoreCase);
 
     [GeneratedRegex("[^a-zA-Z0-9._-]+")]
@@ -126,7 +128,7 @@ public sealed partial class WorktreeManager(
 
         if (Directory.Exists(Path.Combine(wt, ".git")) || File.Exists(Path.Combine(wt, ".git")))
         {
-            await WorktreeGuard.InstallAsync(Root, mirror, wt, ct).ConfigureAwait(false);
+            await WorktreeGuard.InstallAsync(Root, mirror, wt, _gitEnv, ct).ConfigureAwait(false);
             await WriteMetaAsync(spec, mirror, wt, branch, "active", ct).ConfigureAwait(false);
             return wt;
         }
@@ -137,7 +139,7 @@ public sealed partial class WorktreeManager(
         {
             if (Directory.Exists(Path.Combine(wt, ".git")) || File.Exists(Path.Combine(wt, ".git")))
             {
-                await WorktreeGuard.InstallAsync(Root, mirror, wt, ct).ConfigureAwait(false);
+                await WorktreeGuard.InstallAsync(Root, mirror, wt, _gitEnv, ct).ConfigureAwait(false);
                 await WriteMetaAsync(spec, mirror, wt, branch, "active", ct).ConfigureAwait(false);
                 return wt;
             }
@@ -146,18 +148,18 @@ public sealed partial class WorktreeManager(
             await PruneOtherFencesAsync(mirror, spec, ct).ConfigureAwait(false);
 
             Directory.CreateDirectory(Path.GetDirectoryName(wt)!);
-            var branchExists = await GitSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", $"refs/heads/{branch}").ConfigureAwait(false);
+            var branchExists = await GitDirSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", $"refs/heads/{branch}").ConfigureAwait(false);
             if (branchExists)
             {
-                await RunGitAsync(mirror, ct, "worktree", "add", wt, branch).ConfigureAwait(false);
+                await RunGitDirAsync(mirror, ct, "worktree", "add", wt, branch).ConfigureAwait(false);
             }
             else
             {
                 var startPoint = await ResolveStartPointAsync(mirror, spec.BaseCommit, spec.BaseRef, ct).ConfigureAwait(false);
-                await RunGitAsync(mirror, ct, "worktree", "add", "-b", branch, wt, startPoint).ConfigureAwait(false);
+                await RunGitDirAsync(mirror, ct, "worktree", "add", "-b", branch, wt, startPoint).ConfigureAwait(false);
             }
 
-            await WorktreeGuard.InstallAsync(Root, mirror, wt, ct).ConfigureAwait(false);
+            await WorktreeGuard.InstallAsync(Root, mirror, wt, _gitEnv, ct).ConfigureAwait(false);
             await WriteMetaAsync(spec, mirror, wt, branch, "active", ct).ConfigureAwait(false);
             return wt;
         }
@@ -183,7 +185,7 @@ public sealed partial class WorktreeManager(
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (!await GitSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", $"refs/heads/{branch}").ConfigureAwait(false))
+            if (!await GitDirSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", $"refs/heads/{branch}").ConfigureAwait(false))
                 return false;
             return await GitSucceedsAsync(target, ct, "fetch", mirror, $"+refs/heads/{branch}:refs/heads/{branch}").ConfigureAwait(false);
         }
@@ -314,7 +316,7 @@ public sealed partial class WorktreeManager(
                 await gate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (await GitSucceedsAsync(meta.MirrorPath, ct, "branch", "-D", meta.Branch).ConfigureAwait(false))
+                    if (await GitDirSucceedsAsync(meta.MirrorPath, ct, "branch", "-D", meta.Branch).ConfigureAwait(false))
                         prunedBranches++;
                 }
                 finally
@@ -338,7 +340,7 @@ public sealed partial class WorktreeManager(
                     await gate.WaitAsync(ct).ConfigureAwait(false);
                     try
                     {
-                        await GitSucceedsAsync(mirror, ct, "worktree", "prune").ConfigureAwait(false);
+                        await GitDirSucceedsAsync(mirror, ct, "worktree", "prune").ConfigureAwait(false);
                     }
                     finally
                     {
@@ -366,15 +368,15 @@ public sealed partial class WorktreeManager(
     {
         if (Directory.Exists(mirror))
         {
-            await RunGitAsync(mirror, ct, "fetch", "--prune", "origin").ConfigureAwait(false);
+            await RunGitDirAsync(mirror, ct, "fetch", "--prune", "origin").ConfigureAwait(false);
             return;
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(mirror)!);
         await RunGitNoDirAsync(ct, "clone", "--bare", remoteUrl, mirror).ConfigureAwait(false);
         // Ensure origin fetch refspec exists so subsequent `git fetch --prune origin` updates origin/* refs.
-        await GitSucceedsAsync(mirror, ct, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*").ConfigureAwait(false);
-        await GitSucceedsAsync(mirror, ct, "fetch", "--prune", "origin").ConfigureAwait(false);
+        await GitDirSucceedsAsync(mirror, ct, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*").ConfigureAwait(false);
+        await GitDirSucceedsAsync(mirror, ct, "fetch", "--prune", "origin").ConfigureAwait(false);
     }
 
     private async Task PruneOtherFencesAsync(string mirror, WorktreeSpec spec, CancellationToken ct)
@@ -391,7 +393,7 @@ public sealed partial class WorktreeManager(
                 }
             }
         }
-        await GitSucceedsAsync(mirror, ct, "worktree", "prune").ConfigureAwait(false);
+        await GitDirSucceedsAsync(mirror, ct, "worktree", "prune").ConfigureAwait(false);
     }
 
     private async Task PreserveAndSyncBeforeRemoveAsync(
@@ -399,14 +401,14 @@ public sealed partial class WorktreeManager(
     {
         _leftovers.Keep(wt, cardKey, null, reason);
         if (!string.IsNullOrWhiteSpace(sourceRepoDir) && Directory.Exists(sourceRepoDir) && Directory.Exists(mirror)
-            && await GitSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", $"refs/heads/{branch}").ConfigureAwait(false))
+            && await GitDirSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", $"refs/heads/{branch}").ConfigureAwait(false))
         {
             await GitSucceedsAsync(sourceRepoDir, ct, "fetch", mirror, $"+refs/heads/{branch}:refs/heads/{branch}").ConfigureAwait(false);
         }
         await RemoveWorktreeDirAsync(mirror, wt, ct).ConfigureAwait(false);
     }
 
-    private static async Task RemoveWorktreeDirAsync(string mirror, string wt, CancellationToken ct)
+    private async Task RemoveWorktreeDirAsync(string mirror, string wt, CancellationToken ct)
     {
         // CB-506 (integrator fix): `git worktree remove --force` follows a junction or directory symlink inside the
         // worktree and deletes what it points at (an agent's node_modules junction to a shared folder would empty that
@@ -414,26 +416,26 @@ public sealed partial class WorktreeManager(
         UnlinkReparsePoints(wt);
         if (Directory.Exists(mirror))
         {
-            await GitSucceedsAsync(mirror, ct, "worktree", "remove", "--force", wt).ConfigureAwait(false);
-            await GitSucceedsAsync(mirror, ct, "worktree", "prune").ConfigureAwait(false);
+            await GitDirSucceedsAsync(mirror, ct, "worktree", "remove", "--force", wt).ConfigureAwait(false);
+            await GitDirSucceedsAsync(mirror, ct, "worktree", "prune").ConfigureAwait(false);
         }
         TryDeleteDir(wt);
     }
 
-    private static async Task<string> ResolveStartPointAsync(string mirror, string? baseCommit, string? baseRef, CancellationToken ct)
+    private async Task<string> ResolveStartPointAsync(string mirror, string? baseCommit, string? baseRef, CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(baseCommit)) return baseCommit;
         if (!string.IsNullOrWhiteSpace(baseRef))
         {
             var originRef = $"origin/{baseRef}";
-            if (await GitSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", originRef).ConfigureAwait(false))
+            if (await GitDirSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", originRef).ConfigureAwait(false))
                 return originRef;
-            if (await GitSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", baseRef).ConfigureAwait(false))
+            if (await GitDirSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", baseRef).ConfigureAwait(false))
                 return baseRef;
         }
         foreach (var candidate in new[] { "origin/main", "origin/master", "main", "master", "HEAD" })
         {
-            if (await GitSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", candidate).ConfigureAwait(false))
+            if (await GitDirSucceedsAsync(mirror, ct, "rev-parse", "--verify", "--quiet", candidate).ConfigureAwait(false))
                 return candidate;
         }
         return "HEAD";
@@ -527,25 +529,52 @@ public sealed partial class WorktreeManager(
         try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); } catch { /* best effort */ }
     }
 
-    private static async Task RunGitAsync(string dir, CancellationToken ct, params string[] args)
+    private async Task RunGitAsync(string dir, CancellationToken ct, params string[] args)
     {
         var (code, _, err) = await ExecGitAsync(dir, ct, args).ConfigureAwait(false);
         if (code != 0) throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({code}): {err}");
     }
 
-    private static async Task RunGitNoDirAsync(CancellationToken ct, params string[] args)
+    private async Task RunGitNoDirAsync(CancellationToken ct, params string[] args)
     {
         var (code, _, err) = await ExecGitAsync(null, ct, args).ConfigureAwait(false);
         if (code != 0) throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({code}): {err}");
     }
 
-    private static async Task<bool> GitSucceedsAsync(string dir, CancellationToken ct, params string[] args)
+    private async Task<bool> GitSucceedsAsync(string dir, CancellationToken ct, params string[] args)
     {
         var (code, _, _) = await ExecGitAsync(dir, ct, args).ConfigureAwait(false);
         return code == 0;
     }
 
-    private static async Task<(int Code, string Out, string Err)> ExecGitAsync(string? dir, CancellationToken ct, params string[] args)
+    // CB-623: a bare mirror is addressed explicitly (--git-dir) so safe.bareRepository=explicit cannot refuse it.
+    private async Task RunGitDirAsync(string gitDir, CancellationToken ct, params string[] args)
+    {
+        var (code, _, err) = await ExecGitDirAsync(gitDir, ct, args).ConfigureAwait(false);
+        if (code != 0) throw new InvalidOperationException($"git --git-dir={gitDir} {string.Join(' ', args)} failed ({code}): {err}");
+    }
+
+    private async Task<bool> GitDirSucceedsAsync(string gitDir, CancellationToken ct, params string[] args)
+    {
+        var (code, _, _) = await ExecGitDirAsync(gitDir, ct, args).ConfigureAwait(false);
+        return code == 0;
+    }
+
+    private async Task<(int Code, string Out, string Err)> ExecGitDirAsync(string gitDir, CancellationToken ct, params string[] args)
+    {
+        var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        psi.ArgumentList.Add("--git-dir");
+        psi.ArgumentList.Add(gitDir);
+        if (_gitEnv is not null) foreach (var (key, value) in _gitEnv) psi.Environment[key] = value;
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException("git could not be started");
+        var stdout = p.StandardOutput.ReadToEndAsync(ct);
+        var stderr = p.StandardError.ReadToEndAsync(ct);
+        await p.WaitForExitAsync(ct).ConfigureAwait(false);
+        return (p.ExitCode, (await stdout.ConfigureAwait(false)).Trim(), (await stderr.ConfigureAwait(false)).Trim());
+    }
+
+    private async Task<(int Code, string Out, string Err)> ExecGitAsync(string? dir, CancellationToken ct, params string[] args)
     {
         var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         if (dir is not null)
@@ -553,6 +582,7 @@ public sealed partial class WorktreeManager(
             psi.ArgumentList.Add("-C");
             psi.ArgumentList.Add(dir);
         }
+        if (_gitEnv is not null) foreach (var (key, value) in _gitEnv) psi.Environment[key] = value;
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("git could not be started");
         var stdout = p.StandardOutput.ReadToEndAsync(ct);
