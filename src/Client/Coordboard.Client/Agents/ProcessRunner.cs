@@ -17,13 +17,26 @@ public interface IAgentProcess : IDisposable
     Task<int> Exit { get; }
 
     void Kill();
+
+    /// <summary>
+    /// CB-498: the graceful stop (polite stop, wait, terminate, wait, kill the tree; see <see cref="GracefulStop"/>).
+    /// A process that can't be signalled (a test fake) is killed.
+    /// </summary>
+    Task<StopHow> StopAsync(StopTimings timings)
+    {
+        Kill();
+        return Task.FromResult(StopHow.Killed);
+    }
 }
 
 public sealed class SystemProcessRunner : IProcessRunner
 {
     public IAgentProcess Start(ProcessSpec spec)
     {
-        var psi = new ProcessStartInfo(CommandResolver.Resolve(spec.FileName))
+        var file = CommandResolver.Resolve(spec.FileName);
+        // CB-498: the agent leads its own process group, so a graceful stop signals it and its children, not the client.
+        var setsid = GracefulStop.SetSid();
+        var psi = new ProcessStartInfo(setsid ?? file)
         {
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
@@ -32,6 +45,16 @@ public sealed class SystemProcessRunner : IProcessRunner
             CreateNoWindow = true,
             WorkingDirectory = string.IsNullOrWhiteSpace(spec.WorkDir) ? Environment.CurrentDirectory : spec.WorkDir,
         };
+        if (OperatingSystem.IsWindows())
+        {
+            psi.CreateNewProcessGroup = true;
+        }
+
+        if (setsid is not null)
+        {
+            psi.ArgumentList.Add(file);
+        }
+
         foreach (var a in spec.Args)
         {
             psi.ArgumentList.Add(a);
@@ -42,7 +65,7 @@ public sealed class SystemProcessRunner : IProcessRunner
             psi.Environment[k] = v;
         }
 
-        return new SystemAgentProcess(psi, spec.StdIn);
+        return new SystemAgentProcess(psi, spec.StdIn, ownGroup: OperatingSystem.IsWindows() || setsid is not null);
     }
 
     private sealed class SystemAgentProcess : IAgentProcess
@@ -50,9 +73,11 @@ public sealed class SystemProcessRunner : IProcessRunner
         private readonly Process _process;
         private readonly Channel<string> _output = Channel.CreateUnbounded<string>();
         private readonly TaskCompletionSource<int> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly bool _ownGroup;
 
-        public SystemAgentProcess(ProcessStartInfo psi, string? stdin)
+        public SystemAgentProcess(ProcessStartInfo psi, string? stdin, bool ownGroup)
         {
+            _ownGroup = ownGroup;
             _process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             _process.OutputDataReceived += (_, e) => Line(e.Data);
             _process.ErrorDataReceived += (_, e) => Line(e.Data);
@@ -92,6 +117,8 @@ public sealed class SystemProcessRunner : IProcessRunner
                 // already gone
             }
         }
+
+        public Task<StopHow> StopAsync(StopTimings timings) => GracefulStop.StopAsync(_process, _ownGroup, timings);
 
         public void Dispose() => _process.Dispose();
 

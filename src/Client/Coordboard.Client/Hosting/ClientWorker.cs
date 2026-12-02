@@ -57,7 +57,8 @@ public sealed class ClientWorker(
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         log.Write(LogKinds.Info, null, "client stopping: saving the agents' state");
-        await host.ShutdownAsync(TimeSpan.FromSeconds(10), cancellationToken);
+        // CB-498: room for the graceful stop (5 s polite, 10 s SIGTERM) inside the host's 20 s shutdown.
+        await host.ShutdownAsync(TimeSpan.FromSeconds(17), cancellationToken);
         if (_registered && supervisor is not null && config.Current is { Project: { } proj, DeviceId: { } did })
         {
             try

@@ -44,6 +44,9 @@ switch (command)
     case "board-context":
         // CB-499: supervised CLI helper for agents without MCP.
         return await BoardHelpersCommand.ExecuteContextAsync(rest, Console.Out, Console.Error);
+    case Coordboard.Client.Agents.GracefulStop.HelperCommand:
+        // CB-498 (hidden): Ctrl-Break to an agent's process group, from outside the client's console (Windows).
+        return Coordboard.Client.Agents.GracefulStop.RunHelper(rest);
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard-client                      run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)

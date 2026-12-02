@@ -131,6 +131,13 @@ public sealed class AdapterConfig
     public string Parser { get; set; } = "text";
 
     /// <summary>
+    /// CB-498: true: a run the client stopped (graceful stop) is resumed in the same session at the next wake; false: the
+    /// next wake starts a fresh session (the fallback for a CLI not verified to resume after a stop, CB-485). Unset: true
+    /// only for the apps the check verified (<see cref="DefaultAdapters.ResumesAfterStop"/>).
+    /// </summary>
+    public bool? ResumeAfterStop { get; set; }
+
+    /// <summary>
     /// CB-435: how a usage limit is read from this app's output. <c>auto</c> (default): the built-in phrases, on every
     /// line for the <c>text</c> parser and on error lines for JSON parsers. <c>off</c>: never from output (an app whose
     /// own text often talks about limits); limits then come only from the board.
@@ -264,6 +271,14 @@ public static class DefaultAdapters
 
         return All.TryGetValue(key, out var builtIn) ? builtIn : All["generic"];
     }
+
+    /// <summary>
+    /// CB-498: the apps verified to resume their session after a polite stop or a kill (CB-485,
+    /// docs/reference/agent-cli-resume.md): Claude Code. The others start fresh after a stop unless their adapter says
+    /// <c>resumeAfterStop</c>.
+    /// </summary>
+    public static bool ResumesAfterStop(ClientConfig config, string app) =>
+        Resolve(config, app).ResumeAfterStop ?? NormalizeApp(app) == "claude-code";
 
     /// <summary>Maps the server's app names ("Claude Code", "claude", "kilo") to adapter keys.</summary>
     public static string NormalizeApp(string app)

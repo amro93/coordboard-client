@@ -802,13 +802,16 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 throw;
             }
 
+            bool stoppedWhileStarting;
             lock (a.Gate)
             {
                 a.Process = process;
-                if (a.StopResult is not null)
-                {
-                    process.Kill(); // stopped while starting
-                }
+                stoppedWhileStarting = a.StopResult is not null;
+            }
+
+            if (stoppedWhileStarting)
+            {
+                StopProcess(a, process); // CB-498: the same graceful stop
             }
 
             // CB-494: the supervisor renews its card's lease while the turn runs; a stale fence stops the run (no zombie).
@@ -973,6 +976,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (usage.LimitHit)
             {
                 a.LimitUntil = usage.LimitUntil;
+            }
+
+            // CB-498: a run the client stopped resumes in its session only when the app is verified to resume after a stop
+            // (CB-485); any other starts fresh at the next wake (the fallback: the work on the branch carries on).
+            if (stopResult is not null && !DefaultAdapters.ResumesAfterStop(_config.Current, ProviderOf(a)))
+            {
+                a.ForceFresh = true;
             }
 
             if (stopReason == InterruptedReason)
@@ -2167,8 +2177,42 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         _log.Write(result == RunResults.Loop ? LogKinds.Loop : result == RunResults.Timeout ? LogKinds.Timeout : LogKinds.Info, a.Handle, $"stopping run: {reason}");
-        process?.Kill();
+        if (process is not null)
+        {
+            StopProcess(a, process);
+        }
     }
+
+    /// <summary>
+    /// CB-498: how long the graceful stop's steps wait (the polite stop, then SIGTERM where there is one, then the kill).
+    /// Tests shorten it.
+    /// </summary>
+    public StopTimings StopTimings { get; set; } = StopTimings.Default;
+
+    // CB-498: the one stop path (sop-v2 D12): polite stop, wait, terminate, wait, kill the tree. In the background: the run
+    // loop sees the process exit and records the run with the stop's result and reason.
+    private void StopProcess(AgentState a, IAgentProcess process) =>
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var how = await process.StopAsync(StopTimings).ConfigureAwait(false);
+                _log.Write(LogKinds.Info, a.Handle, how switch
+                {
+                    StopHow.Polite => "run stopped politely (Ctrl-Break / SIGINT)",
+                    StopHow.Terminated => "run stopped on SIGTERM",
+                    StopHow.Killed => "run did not stop on the polite stop: its process tree was killed",
+                    _ => "run had already ended",
+                });
+            }
+#pragma warning disable CA1031 // a failed stop must not crash the host: fall back to the kill
+            catch (Exception e)
+#pragma warning restore CA1031
+            {
+                _log.Write(LogKinds.Error, a.Handle, $"graceful stop failed ({e.Message}): killing the run");
+                process.Kill();
+            }
+        });
 
     private void ScheduleWake(AgentState a, DateTimeOffset at, string reason)
     {
