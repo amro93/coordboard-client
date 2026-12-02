@@ -84,8 +84,16 @@ public sealed class AgentStateStore : IDisposable
     private SqliteConnection? _db;
     private bool _disposed;
 
+    private readonly int _keepActions;
+
     /// <param name="path">The database file; null keeps nothing (tests).</param>
-    public AgentStateStore(string? path) => _path = path;
+    /// <param name="keepActions">CB-420: the console actions kept per project (tests use a small number).</param>
+    public AgentStateStore(string? path, int keepActions = KeepActions)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(keepActions, 1);
+        _path = path;
+        _keepActions = keepActions;
+    }
 
     public static AgentStateStore For(ConfigStore config) =>
         new(config.Path is { } p ? System.IO.Path.Combine(System.IO.Path.GetDirectoryName(p)!, FileName) : null);
@@ -409,7 +417,7 @@ public sealed class AgentStateStore : IDisposable
             lock (_gate)
             {
                 _memoryActions.Add(new ActionRecord(++_memoryActionId, project, handle, at, action, result, ok, who));
-                if (_memoryActions.Count(a => a.Project == project) > KeepActions)
+                if (_memoryActions.Count(a => a.Project == project) > _keepActions)
                 {
                     _memoryActions.Remove(_memoryActions.First(a => a.Project == project));
                 }
@@ -418,15 +426,16 @@ public sealed class AgentStateStore : IDisposable
             return;
         }
 
-        // CB-420: the newest KeepActions of a project are kept.
+        // CB-420: the newest _keepActions of a project are kept. By position, not by id: ids are one sequence over every
+        // project, so another project's rows sit between this project's (review r1).
         WithDb(db =>
         {
             using var tx = db.BeginTransaction();
             Exec(db, tx, "INSERT INTO actions(project, handle, at, action, result, ok, who) VALUES ($p, $h, $at, $a, $r, $ok, $w)",
                 ("$p", project), ("$h", handle), ("$at", at.UtcDateTime.ToString("O")), ("$a", action), ("$r", result), ("$ok", ok ? 1 : 0),
                 ("$w", (object?)who ?? DBNull.Value));
-            Exec(db, tx, "DELETE FROM actions WHERE project = $p AND id <= (SELECT MAX(id) FROM actions WHERE project = $p) - $keep",
-                ("$p", project), ("$keep", KeepActions));
+            Exec(db, tx, "DELETE FROM actions WHERE project = $p AND id NOT IN (SELECT id FROM actions WHERE project = $p ORDER BY id DESC LIMIT $keep)",
+                ("$p", project), ("$keep", _keepActions));
             tx.Commit();
         });
     }

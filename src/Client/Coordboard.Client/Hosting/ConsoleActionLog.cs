@@ -10,6 +10,9 @@ namespace Coordboard.Client.Hosting;
 /// (<see cref="AgentStateStore.AddAction"/>), the one log the Agents drawer and the Audit page read. The agent actions
 /// record themselves in their handlers.
 /// </summary>
+/// <summary>CB-420: how an audited call is recorded: ok or not, the result text, or not at all (<paramref name="Skip"/>).</summary>
+public sealed record AuditOutcome(bool Ok, string Result, bool Skip = false);
+
 public static class ConsoleAudit
 {
     /// <summary>The target of an action that has no agent or project.</summary>
@@ -26,8 +29,11 @@ public static class ConsoleAudit
     /// <summary>
     /// Records each call as <paramref name="action"/> on the target <paramref name="target"/> gives (else <see cref="Device"/>):
     /// ok with "done", or failed with the reason (the problem's detail, else the HTTP status, or the thrown error).
+    /// <paramref name="outcome"/> reads an answer that carries its own result (a 200 that says what happened); null from it
+    /// falls back to the status.
     /// </summary>
-    public static TBuilder Audited<TBuilder>(this TBuilder builder, string action, Func<EndpointFilterInvocationContext, string?>? target = null)
+    public static TBuilder Audited<TBuilder>(this TBuilder builder, string action, Func<EndpointFilterInvocationContext, string?>? target = null,
+        Func<object?, AuditOutcome?>? outcome = null)
         where TBuilder : IEndpointConventionBuilder =>
         builder.AddEndpointFilter(async (ctx, next) =>
         {
@@ -51,6 +57,12 @@ public static class ConsoleAudit
                 throw;
             }
 
+            if (outcome?.Invoke(answer) is { } own)
+            {
+                if (!own.Skip) Record(own.Ok, own.Result);
+                return answer;
+            }
+
             var (ok, result) = OutcomeOf(answer);
             Record(ok, result);
             return answer;
@@ -63,6 +75,15 @@ public static class ConsoleAudit
         IStatusCodeHttpResult { StatusCode: >= 400 } s => (false, $"HTTP {s.StatusCode}"),
         _ => (true, "done"),
     };
+
+    /// <summary>
+    /// CB-420 (review r1): a restart (CB-370) answers 200 with what it did: ok only when the app was restarted; a restart that
+    /// waits for a yes did nothing and is not recorded (the confirmed one is).
+    /// </summary>
+    public static AuditOutcome? RestartOutcome(object? answer) =>
+        answer is IValueHttpResult { Value: Doctor.AppRestartResult r }
+            ? new AuditOutcome(r.Outcome == Doctor.RestartOutcomes.Restarted, $"{r.Outcome}: {r.Detail}", r.Outcome == Doctor.RestartOutcomes.NeedsConfirm)
+            : null;
 
     /// <summary>The first argument of type <typeparamref name="T"/> the endpoint was called with (its body), else null.</summary>
     public static T? Arg<T>(this EndpointFilterInvocationContext ctx) where T : class =>

@@ -590,7 +590,8 @@ public static class LocalApi
         // CB-370: doctor restart: stop the agent's app and start it again on the same conversation, then verify it attached.
         // Without confirm (and without the agent's allowRestart policy) it only answers what it would do.
         api.MapPost("/agents/{handle}/restart", async (string handle, RestartRequest? req, Coordboard.Client.Doctor.AppRestarter restarter, CancellationToken ct) =>
-            Results.Json(await restarter.RestartAsync(handle, req?.Confirm == true, req?.Pid, ct), Json));
+            Results.Json(await restarter.RestartAsync(handle, req?.Confirm == true, req?.Pid, ct), Json))
+            .Audited("restart", c => c.HttpContext.GetRouteValue("handle")?.ToString(), ConsoleAudit.RestartOutcome); // CB-420 (review r1)
 
         // coordboard-client run <handle> -- <command>
         api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, CancellationToken ct) =>
