@@ -29,7 +29,7 @@ public static class KiloSessionCommand
         var handle = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
         if (string.IsNullOrWhiteSpace(handle))
         {
-            await error.WriteLineAsync("usage: coordboard-client kilo-session <agent> [--port N] [--project KEY] [--kilo PATH]").ConfigureAwait(false);
+            await error.WriteLineAsync("usage: coordboard-client kilo-session <agent> [--port N] [--project KEY] [--kilo PATH] [--new]").ConfigureAwait(false);
             return 2;
         }
 
@@ -108,7 +108,9 @@ public static class KiloSessionCommand
             // message starts it, and pushes follow it from then on).
             // No conversation in the folder yet (a new agent): start one on the server, so the board can prompt it at once
             // without anyone typing first, and the TUI opens on it.
-            var conversation = await LatestConversationAsync(port, reg.Password, dir, ct).ConfigureAwait(false)
+            // --new: always a fresh conversation (it takes the model kilo.json pins; CB-589), else the latest one.
+            var fresh = args.Contains("--new", StringComparer.Ordinal);
+            var conversation = (fresh ? null : await LatestConversationAsync(port, reg.Password, dir, ct).ConfigureAwait(false))
                                ?? await NewConversationAsync(port, reg.Password, dir, ct).ConfigureAwait(false);
             string[] attach = conversation is null ? ["attach", reg.Url, "--dir", dir] : ["attach", reg.Url, "--dir", dir, "--session", conversation];
             using var tui = Start(kilo, attach, dir, reg.Password, redirect: false);
