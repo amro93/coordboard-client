@@ -149,6 +149,24 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public Task<CardLease> AdvanceRunStepAsync(string deviceToken, string project, string handle, string cardKey, long fence, string from, string to, CancellationToken ct) =>
         PostAsync<CardLease>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/run-step", deviceToken, new { fence, from, to }, ct);
 
+    public async Task<CardRunDto?> GetCardRunAsync(string deviceToken, string project, string handle, string cardKey, CancellationToken ct)
+    {
+        try
+        {
+            return await GetAsync<CardRunDto>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/run", deviceToken, ct);
+        }
+        catch (ServerApiException e) when (e.Status == 404)
+        {
+            return null;
+        }
+    }
+
+    public async Task<string> BlockCardAsync(string deviceToken, string project, string handle, string cardKey, long fence, string reason, CancellationToken ct) =>
+        (await PostAsync<ResultText>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/block",
+            deviceToken, new { fence, reason }, ct)).Result ?? $"{cardKey} blocked";
+
+    private sealed record ResultText(string? Result);
+
     public Task<SupervisorStateDto> RegisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
         PostAsync<SupervisorStateDto>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/register", deviceToken, new SupervisorInstanceBody(instance), ct);
 

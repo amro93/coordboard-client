@@ -8,6 +8,31 @@ namespace Coordboard.Client.Agents;
 /// <summary>CB-494: a card the supervisor drives in this run: its key and the fence it holds.</summary>
 public sealed record DrivenCard(string Key, long Fence);
 
+/// <summary>
+/// CB-496: what the supervisor saw of a turn that just ended: whether the loop detector stopped it, how many tool calls it
+/// made (null when the app's output doesn't show them), the commit before and after it, and how it ended.
+/// </summary>
+public sealed record TurnFacts(bool Looped, int? ToolCalls, string? HeadBefore, string? HeadAfter, int? ExitCode, bool TimedOut, string? ErrorTail);
+
+/// <summary>CB-496: where the check step left the card.</summary>
+public enum CheckOutcome
+{
+    /// <summary>The agent acked done (with the claim's fence): the card goes to verifying (CB-497 verifies it).</summary>
+    Verifying,
+
+    /// <summary>No ack yet: the card goes to nudging, and the next wake runs a nudge turn with <see cref="CheckResult.NudgePrompt"/>.</summary>
+    Nudged,
+
+    /// <summary>The card was blocked: the agent said so, it used its nudges, or a nudge made no progress.</summary>
+    Blocked,
+
+    /// <summary>The board refused the fence, or the card is no longer this agent's: the card is dropped.</summary>
+    Fenced,
+}
+
+/// <summary>CB-496: the check step's outcome, the block reason or the next nudge's prompt.</summary>
+public sealed record CheckResult(CheckOutcome Outcome, string? Reason = null, string? NudgePrompt = null);
+
 /// <summary>What the supervisor did before a turn of a supervised agent.</summary>
 public enum TurnStart
 {
@@ -41,6 +66,12 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
 
     public const string Running = "running";
     public const string Checking = "checking";
+    public const string Nudging = "nudging";
+    public const string Verifying = "verifying";
+
+    /// <summary>CB-496: the block reasons the check step gives (sop-v2/07 §4), first in the board's "blocked: ..." note.</summary>
+    public const string MaxNudges = "max_nudges";
+    public const string NoProgress = "no_progress";
 
     /// <summary>CB-495: the configured heartbeat, defaulting to <see cref="DefaultHeartbeatEvery"/> when the config is unset.</summary>
     public TimeSpan HeartbeatEvery =>
@@ -85,6 +116,98 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     /// was killed or restarted), so the supervisor continues it (crash recovery, sop-v2/04 §8).
     /// </summary>
     public bool IsInterrupted(CurrentCard? card) => card is not null && IsMine(card) && card.RunStep == Running;
+
+    /// <summary>CB-496: a card this supervisor drives that its check step put at <c>nudging</c>: the next wake runs the nudge turn.</summary>
+    public bool IsNudging(CurrentCard? card) => card is not null && IsMine(card) && card.RunStep == Nudging;
+
+    /// <summary>
+    /// CB-496 (sop-v2/04 §6.2-6.3): the check step after a turn. Reads the card fresh from its board and trusts only an ack
+    /// carrying the claim's fence: done goes to verifying, blocked blocks the card with the agent's reason. With no ack, a
+    /// card nudged <c>MaxNudges</c> times is blocked (max_nudges); a turn that was itself a nudge and made no progress (the
+    /// loop detector stopped it, or it made no tool calls and no commit) is blocked (no_progress); otherwise the card goes
+    /// to nudging with the prompt for the next turn. A 409, a moved claim or a card no longer this agent's drops the card.
+    /// </summary>
+    public async Task<CheckResult> CheckAsync(string project, string handle, DrivenCard card, TurnFacts facts, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(card);
+        ArgumentNullException.ThrowIfNull(facts);
+        try
+        {
+            var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            var run = await api.GetCardRunAsync(token, project, handle, card.Key, ct).ConfigureAwait(false);
+            if (run is null || run.Fence != card.Fence || run.RunStep != Checking)
+            {
+                log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) moved on before its check ({run?.RunStep ?? "gone"}); dropped");
+                return new CheckResult(CheckOutcome.Fenced);
+            }
+
+            var report = run.AgentReport is { } r && r.Fence == run.Fence ? r : null;
+            if (report?.Status == "done")
+            {
+                await AdvanceAsync(project, handle, card, Checking, Verifying, ct).ConfigureAwait(false);
+                return new CheckResult(CheckOutcome.Verifying, report.Summary);
+            }
+
+            if (report?.Status == "blocked")
+            {
+                var why = string.IsNullOrWhiteSpace(report.Summary) ? "the agent reported it is blocked" : $"the agent reported: {report.Summary}";
+                return await BlockAsync(project, handle, card, why, ct).ConfigureAwait(false);
+            }
+
+            if (run.Nudges >= run.MaxNudges)
+            {
+                return await BlockAsync(project, handle, card, $"{MaxNudges}: no ack after {run.Nudges} nudges", ct).ConfigureAwait(false);
+            }
+
+            if (run.Nudges > 0 && NoProgressIn(facts) is { } stall)
+            {
+                return await BlockAsync(project, handle, card, $"{NoProgress}: {stall}", ct).ConfigureAwait(false);
+            }
+
+            await AdvanceAsync(project, handle, card, Checking, Nudging, ct).ConfigureAwait(false);
+            return new CheckResult(CheckOutcome.Nudged, NudgePrompt: NudgePromptFor(card.Key, facts));
+        }
+        catch (ServerApiException e) when (e.Status == 409)
+        {
+            log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor at its check; dropped ({e.Message})");
+            return new CheckResult(CheckOutcome.Fenced);
+        }
+    }
+
+    /// <summary>CB-496 (sop-v2/04 §6.3): why a nudge turn made no progress, or null when it did.</summary>
+    public static string? NoProgressIn(TurnFacts facts)
+    {
+        ArgumentNullException.ThrowIfNull(facts);
+        if (facts.Looped) return "the loop detector stopped the nudge turn (the same call over and over)";
+        return facts.ToolCalls == 0 && facts.HeadBefore == facts.HeadAfter
+            ? "the nudge turn made no tool calls and no commit"
+            : null;
+    }
+
+    /// <summary>CB-496 (sop-v2/04 §6.3): the nudge turn's prompt, by how the last turn ended.</summary>
+    public static string NudgePromptFor(string cardKey, TurnFacts facts)
+    {
+        ArgumentNullException.ThrowIfNull(facts);
+        var ack = "When it is done, call board_ack with outcome \"done\" and a one-line summary; if you can't finish, call board_ack with " +
+                  "outcome \"blocked\" and the exact reason (no MCP: coordboard-client board-ack --outcome done|blocked --summary \"...\").";
+        if (facts.TimedOut) return $"## Nudge: {cardKey}\nYour last turn on {cardKey} hit the time box. Commit what works, then continue. {ack}";
+        if (facts.Looped) return $"## Nudge: {cardKey}\nYour last turn on {cardKey} repeated the same call and was stopped. Take a different approach. {ack}";
+        if (facts.ExitCode is { } code && code != 0)
+        {
+            var tail = string.IsNullOrWhiteSpace(facts.ErrorTail) ? "" : $"\n{facts.ErrorTail}\n";
+            return $"## Nudge: {cardKey}\nYour last turn on {cardKey} crashed (exit code {code}).{tail}Check git status and continue. {ack}";
+        }
+
+        return $"## Nudge: {cardKey}\n{cardKey} is not acknowledged yet. Finish it. {ack}";
+    }
+
+    private async Task<CheckResult> BlockAsync(string project, string handle, DrivenCard card, string reason, CancellationToken ct)
+    {
+        var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
+        await api.BlockCardAsync(token, project, handle, card.Key, card.Fence, reason, ct).ConfigureAwait(false);
+        log.Write(LogKinds.Wake, handle, $"{card.Key}: blocked ({reason})");
+        return new CheckResult(CheckOutcome.Blocked, reason);
+    }
 
     /// <summary>Moves the card to <c>running</c> for the turn (a fenced write), or says why the turn must not go.</summary>
     public async Task<(TurnStart Outcome, DrivenCard? Card)> BeforeTurnAsync(string project, string handle, CurrentCard card, CancellationToken ct)

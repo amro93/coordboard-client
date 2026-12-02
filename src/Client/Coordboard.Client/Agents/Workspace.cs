@@ -66,6 +66,10 @@ public sealed class GitWorkspaceProbe : IWorkspaceProbe
     public string? Branch(string dir) =>
         Directory.Exists(dir) && Git(dir, "rev-parse", "--abbrev-ref", "HEAD") is { Length: > 0 } b && b != "HEAD" ? b : null;
 
+    /// <summary>CB-496: the commit checked out in <paramref name="dir"/>, or null (no folder, no repository, no commit yet).</summary>
+    public static string? Head(string? dir) =>
+        dir is not null && Directory.Exists(dir) ? Git(dir, "rev-parse", "HEAD") : null;
+
     /// <summary>Runs git in <paramref name="dir"/>; the trimmed output on success, null on any failure.</summary>
     private static string? Git(string dir, params string[] args)
     {

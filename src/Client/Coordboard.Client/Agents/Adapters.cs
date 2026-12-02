@@ -47,8 +47,11 @@ public sealed class RunUsage
 
     public HashSet<string> ToolsUsed { get; } = new(StringComparer.Ordinal);
 
-    /// <summary>CB-495: how many tool calls the run made (the checkpoint's progress counter).</summary>
-    public int ToolCalls { get; set; }
+    /// <summary>
+    /// CB-496: tool calls this run made, as the app's output shows them; null when the app's output doesn't show tool
+    /// calls (then the supervisor's no-progress guard relies on the loop detector and the commits only).
+    /// </summary>
+    public int? ToolCalls { get; set; }
     public HashSet<string> FilesWritten { get; } = new(StringComparer.Ordinal);
     public List<string> CommandsRun { get; } = [];
     public List<string> Commits { get; } = [];
@@ -231,6 +234,7 @@ public static partial class OutputParsers
         }
 
         var type = Str(root, "type");
+        usage.ToolCalls ??= 0; // CB-496: Claude Code's stream shows every tool call
         if (type == "assistant" && root.TryGetProperty("message", out var msg))
         {
             if (msg.TryGetProperty("usage", out var u))
@@ -249,7 +253,7 @@ public static partial class OutputParsers
                     else if (blockType == "tool_use" && Str(c, "name") is { Length: > 0 } toolName)
                     {
                         usage.ToolsUsed.Add(toolName);
-                        usage.ToolCalls++;
+                        usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
                         if (c.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
                         {
                             if (toolName is "Write" or "Edit" or "MultiEdit" or "NotebookEdit"

@@ -108,6 +108,20 @@ public interface IServerApi
     Task<CardLease> AdvanceRunStepAsync(string deviceToken, string project, string handle, string cardKey, long fence, string from, string to, CancellationToken ct) =>
         Task.FromResult(new CardLease(fence, null, to));
 
+    /// <summary>
+    /// CB-496: GET /agents/{handle}/cards/{card}/run: the card's run (fence, run step, nudges, the agent's ack) read fresh
+    /// for the supervisor's check step; null when the card is no longer this agent's.
+    /// </summary>
+    Task<CardRunDto?> GetCardRunAsync(string deviceToken, string project, string handle, string cardKey, CancellationToken ct) =>
+        Task.FromResult<CardRunDto?>(null);
+
+    /// <summary>
+    /// CB-496: POST /agents/{handle}/cards/{card}/block: the supervisor blocks the card it drives, with the reason (fenced:
+    /// a stale fence or a claim it no longer drives throws a 409 <see cref="ServerApiException"/>).
+    /// </summary>
+    Task<string> BlockCardAsync(string deviceToken, string project, string handle, string cardKey, long fence, string reason, CancellationToken ct) =>
+        Task.FromResult($"{cardKey} blocked: {reason}");
+
     /// <summary>CB-493: DELETE /devices/{deviceId}/register: releases this supervisor instance on graceful shutdown.</summary>
     Task UnregisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
         Task.CompletedTask;

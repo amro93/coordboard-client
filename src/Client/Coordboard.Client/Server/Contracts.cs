@@ -53,6 +53,13 @@ public sealed record SupervisedCheckpoint(string Cli, string? SessionId, string?
 /// <summary>CB-495: how the last turn ended, as the checkpoint carries it.</summary>
 public sealed record SupervisedLastRun(string Result, int? ExitCode, DateTimeOffset At);
 
+/// <summary>CB-496: the agent's ack as the board keeps it on the card (board_ack with the run's task token).</summary>
+public sealed record AgentReportDto(string Status, string Summary, long Fence, DateTimeOffset At);
+
+/// <summary>CB-496: GET /agents/{handle}/cards/{card}/run: the card's run read fresh for the supervisor's check step.</summary>
+public sealed record CardRunDto(string Card, string Status, string StatusCategory, long Fence, string? RunStep, string? SupervisorId,
+    int Nudges, int MaxNudges, AgentReportDto? AgentReport);
+
 public sealed record ClaimedMessage(
     long Number,
     Guid Id,

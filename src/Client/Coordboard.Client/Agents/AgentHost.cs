@@ -501,7 +501,9 @@ public sealed class AgentHost : IDisposable
             // A card the board just claimed for the agent is new work too.
             // CB-494: a supervised card still at running with no run going was cut off (the client was killed): continue it.
             forced = a.ForceRun || a.ForceFresh || a.ResumeInterrupted || claim.CardClaimed
-                     || (Driver.IsSupervised(a.Handle) && Driver.IsInterrupted(claim.CurrentCard));
+                     || (Driver.IsSupervised(a.Handle) && Driver.IsInterrupted(claim.CurrentCard))
+                     // CB-496: the check step put the card at nudging: the nudge turn is due.
+                     || (Driver.IsSupervised(a.Handle) && Driver.IsNudging(claim.CurrentCard));
             a.ForceRun = false;
             resumed = a.ResumeInterrupted ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages]) : null;
         }
@@ -638,6 +640,18 @@ public sealed class AgentHost : IDisposable
         }
 
         var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed);
+        // CB-496 (sop-v2/04 §6.3): a nudge turn starts with the nudge (why the last turn did not ack, and how to ack).
+        if (driven is not null && claim.CurrentCard?.RunStep == SupervisedDriver.Nudging)
+        {
+            string? nudge;
+            lock (a.Gate)
+            {
+                nudge = a.NudgePrompt;
+                a.NudgePrompt = null;
+            }
+
+            prompt = (nudge ?? SupervisedDriver.NudgePromptFor(driven.Key, new TurnFacts(false, null, null, null, null, false, null))) + "\n\n" + prompt;
+        }
         string? workDir = cfg.Agents.TryGetValue(a.Handle, out var local) ? local.WorkDir : null;
 
         // CB-363: a stopped run may have left uncommitted changes: keep them as a WIP commit and say so first.
@@ -759,7 +773,7 @@ public sealed class AgentHost : IDisposable
             dir is null ? null : _workspace.Branch(dir),
             dir,
             dir is null ? null : _workspace.Probe(dir).Head,
-            usage.ToolCalls);
+            usage.ToolCalls ?? 0);
     }
 
     private async Task<RunRecord> RunAsync(AgentState a, RunRecord run, string app, string? workDir, string prompt, string project, DrivenCard? driven = null)
@@ -767,6 +781,8 @@ public sealed class AgentHost : IDisposable
         await Task.Yield();
         var cfg = _config.Current;
         var usage = new RunUsage();
+        // CB-496: the no-progress guard compares the commit before and after a supervised turn.
+        var headBefore = driven is not null ? GitWorkspaceProbe.Head(workDir) : null;
         var taskToken = run.Card is not null ? _agentTokens.CurrentTaskToken(project, a.Handle, run.Card) : null;
         // CB-499 review: the supervisor (driven card), not the mere presence of a token, decides the board path.
         var supervised = driven is not null && cfg.ServerUri is not null;
@@ -893,6 +909,24 @@ var readOnly = a.Card?.PlanRequired ?? false;
             lock (a.Gate)
             {
                 a.Card = null;
+            }
+        }
+        else if (driven is not null)
+        {
+            // CB-496 (sop-v2/04 §6.2): the check step: trust only a same-fence ack; no ack is a nudge, within the bounds.
+            string? stop;
+            lock (a.Gate)
+            {
+                stop = a.StopResult;
+            }
+
+            var facts = new TurnFacts(stop == RunResults.Loop, usage.ToolCalls, headBefore, GitWorkspaceProbe.Head(workDir),
+                run.ExitCode, stop == RunResults.Timeout, run.Error);
+            var check = await Driver.CheckAsync(project, a.Handle, driven, facts, CancellationToken.None);
+            lock (a.Gate)
+            {
+                a.NudgePrompt = check.Outcome == CheckOutcome.Nudged ? check.NudgePrompt : null;
+                if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced) a.Card = null;
             }
         }
 
