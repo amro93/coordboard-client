@@ -102,7 +102,13 @@ public static class KiloSessionCommand
             }
 
             await output.WriteLineAsync($"{handle}: Kilo session on {reg.Url} ({dir}); the board wakes it with a prompt when there is new work. Close the TUI to end it.").ConfigureAwait(false);
-            using var tui = Start(kilo, ["attach", reg.Url, "--dir", dir], dir, reg.Password, redirect: false);
+            // CB-571: open the TUI on the conversation the pusher prompts: the latest top-level session of this folder (asked
+            // the same way as KiloSessionPusher). Not --continue: every worktree of one repository is one Kilo project, so
+            // --continue opens the newest conversation of any agent's folder. No conversation yet: a new one (the person's first
+            // message starts it, and pushes follow it from then on).
+            var conversation = await LatestConversationAsync(port, reg.Password, dir, ct).ConfigureAwait(false);
+            string[] attach = conversation is null ? ["attach", reg.Url, "--dir", dir] : ["attach", reg.Url, "--dir", dir, "--session", conversation];
+            using var tui = Start(kilo, attach, dir, reg.Password, redirect: false);
             await tui.WaitForExitAsync(ct).ConfigureAwait(false);
             return tui.ExitCode;
         }
@@ -148,6 +154,31 @@ public static class KiloSessionCommand
         }
 
         return p;
+    }
+
+    /// <summary>CB-571: the latest top-level conversation in <paramref name="dir"/> on the session's server, or null.</summary>
+    private static async Task<string?> LatestConversationAsync(int port, string password, string dir, CancellationToken ct)
+    {
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"), Timeout = TimeSpan.FromSeconds(10) };
+            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+                "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"kilo:{password}")));
+            using var res = await http.GetAsync($"/session?roots=true&limit=1&directory={Uri.EscapeDataString(dir)}", ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            return doc.RootElement.ValueKind == JsonValueKind.Array
+                ? doc.RootElement.EnumerateArray().Select(e => e.TryGetProperty("id", out var id) ? id.GetString() : null).FirstOrDefault(id => id is not null)
+                : null;
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            return null; // a new conversation then: nothing is lost
+        }
     }
 
     private static async Task<bool> ReadyAsync(int port, CancellationToken ct)
