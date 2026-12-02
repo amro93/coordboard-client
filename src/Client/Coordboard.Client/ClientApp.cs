@@ -264,7 +264,7 @@ public static class ClientApp
                 // CB-369: and doctor --fix, which changes only the client's own state (its runs, loop counters, re-sync).
                 var cliPath = path.StartsWithSegments("/api/local/attach") || (path.StartsWithSegments("/api/local/doctor") && HttpMethods.IsGet(ctx.Request.Method))
                               || (path.Equals("/api/local/doctor/fix", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsPost(ctx.Request.Method))
-                              // CB-370: doctor restart <handle> [--yes]: the person at this computer confirms on the command line.
+                              // CB-370: doctor restart <handle> [--yes]: confirm is a guard against mistakes, not proof a person agreed: any program of this OS user holds the CLI secret (SOP 25).
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } rp && rp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
                                   && rp.EndsWith("/restart", StringComparison.OrdinalIgnoreCase))
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } wp && wp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)

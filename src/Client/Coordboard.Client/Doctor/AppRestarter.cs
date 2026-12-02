@@ -145,6 +145,9 @@ public sealed class AppRestarter(
         "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "conhost", "openconsole", "windowsterminal", "wt", "explorer",
     };
 
+    /// <summary>Script runtimes an app can run in (npm's claude.cmd runs node): the only non-app-named process taken as the app.</summary>
+    private static readonly HashSet<string> ScriptRuntimes = new(StringComparer.OrdinalIgnoreCase) { "node", "bun", "deno" };
+
     private readonly Func<string, string?> _find = find ?? CommandResolver.TryFind;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -153,7 +156,11 @@ public sealed class AppRestarter(
 
     public TimeSpan VerifyDelay { get; init; } = TimeSpan.FromSeconds(2);
 
-    /// <summary>Records the app conversation the agent works in now (at attach and detach); best effort.</summary>
+    /// <summary>
+    /// Records the app conversation the agent works in now (at attach and detach); best effort. At attach a fresh Claude Code
+    /// session has no transcript yet, so this may record the previous one; that only matters for the fallback, since a
+    /// restart locates the current conversation first.
+    /// </summary>
     public async Task RememberAsync(string handle, CancellationToken ct = default)
     {
         try
@@ -237,15 +244,20 @@ public sealed class AppRestarter(
         var args = AppConversationLocator.ResumeArgs(t.App, conversation);
         var line = $"{exe} {AppProcesses.JoinArgs(args)} (in {t.WorkDir})";
         var snapshot = await processes.SnapshotAsync(ct).ConfigureAwait(false);
-        var apps = AppProcessesOf(snapshot, handle, exe);
+        var apps = AppProcessesOf(snapshot, handle, exe, out var unidentified);
         ProcessInfo? old;
         if (pid is { } wanted)
         {
-            old = apps.FirstOrDefault(p => p.Pid == wanted);
+            // --pid may name an app the client could not identify: the person chose it.
+            old = apps.FirstOrDefault(p => p.Pid == wanted) ?? unidentified.FirstOrDefault(p => p.Pid == wanted);
             if (old is null)
             {
-                return Refuse($"pid {wanted} is not {handle}'s app (its app processes: {Pids(apps)})", t.App, conversation);
+                return Refuse($"pid {wanted} is not {handle}'s app (its app processes: {Pids([.. apps, .. unidentified])})", t.App, conversation);
             }
+        }
+        else if (unidentified.Count > 0)
+        {
+            return Refuse($"the app process of {handle} could not be identified (nearest: {Pids(unidentified)}): name it with --pid", t.App, conversation);
         }
         else if (apps.Count > 1)
         {
@@ -331,14 +343,24 @@ public sealed class AppRestarter(
 
     /// <summary>
     /// The agent's running app processes: the app above each <c>coordboard-client mcp &lt;handle&gt;</c> it started (the
-    /// nearest ancestor named like the app, else the nearest that is not a shell), and the app under a
-    /// <c>run &lt;handle&gt;</c> wrapper. Public for tests.
+    /// nearest ancestor named like the app, else the nearest non-shell one when it is a script runtime that runs the app:
+    /// node, bun or deno, as npm's <c>claude.cmd</c>), and the app under a <c>run &lt;handle&gt;</c> wrapper. Public for tests.
     /// </summary>
-    public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe)
+    public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe) =>
+        AppProcessesOf(snapshot, handle, exe, out _);
+
+    /// <summary>
+    /// As <see cref="AppProcessesOf(SystemSnapshot, string, string)"/>; <paramref name="unidentified"/> gets the nearest
+    /// non-shell ancestor of each board connection whose app could not be identified (no app-named ancestor and not a script
+    /// runtime, e.g. an IDE host such as Code.exe). Those are never stopped unless named with --pid: stopping a host's
+    /// process tree is irreversible.
+    /// </summary>
+    public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe, out IReadOnlyList<ProcessInfo> unidentified)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         var appName = Path.GetFileNameWithoutExtension(exe);
         var found = new Dictionary<int, ProcessInfo>();
+        var unknown = new Dictionary<int, ProcessInfo>();
         var clients = snapshot.Processes.Select(p => (Process: p, Client: ClientProcess.From(p)))
             .Where(x => x.Client is not null && string.Equals(x.Client.Handle, handle, StringComparison.OrdinalIgnoreCase))
             .ToList();
@@ -346,12 +368,17 @@ public sealed class AppRestarter(
         foreach (var (mcp, _) in clients.Where(x => x.Client!.Mode == "mcp"))
         {
             var chain = Ancestors(snapshot, mcp).TakeWhile(p => ClientProcess.From(p)?.Mode is not "run").ToList();
-            var app = chain.FirstOrDefault(p => NameIs(p, appName)) ?? chain.FirstOrDefault(p => !IsShell(p) && ClientProcess.From(p) is null);
-            if (app is not null)
+            if (chain.FirstOrDefault(p => NameIs(p, appName)) is { } named)
             {
-                found[app.Pid] = app;
+                found[named.Pid] = named;
+            }
+            else if (chain.FirstOrDefault(p => !IsShell(p) && ClientProcess.From(p) is null) is { } nearest)
+            {
+                (ScriptRuntimes.Contains(Path.GetFileNameWithoutExtension(nearest.Name)) ? found : unknown)[nearest.Pid] = nearest;
             }
         }
+
+        unidentified = [.. unknown.Values.Where(p => !found.ContainsKey(p.Pid)).OrderBy(p => p.Pid)];
 
         foreach (var (wrapper, _) in clients.Where(x => x.Client!.Mode == "run"))
         {
