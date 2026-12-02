@@ -405,6 +405,10 @@ public sealed partial class WorktreeManager(
 
     private static async Task RemoveWorktreeDirAsync(string mirror, string wt, CancellationToken ct)
     {
+        // CB-506 (integrator fix): `git worktree remove --force` follows a junction or directory symlink inside the
+        // worktree and deletes what it points at (an agent's node_modules junction to a shared folder would empty that
+        // folder). Unlink every such link first, without following it, so only the worktree's own files are removed.
+        UnlinkReparsePoints(wt);
         if (Directory.Exists(mirror))
         {
             await GitSucceedsAsync(mirror, ct, "worktree", "remove", "--force", wt).ConfigureAwait(false);
@@ -482,6 +486,37 @@ public sealed partial class WorktreeManager(
     private static void TryDeleteFile(string path)
     {
         try { if (File.Exists(path)) File.Delete(path); } catch { /* best effort */ }
+    }
+
+    /// <summary>
+    /// CB-506: removes every junction and directory symlink under <paramref name="root"/> (the link only, never its
+    /// target) and never descends into one, so a later recursive delete or git cleanup cannot reach a shared folder.
+    /// </summary>
+    internal static void UnlinkReparsePoints(string root)
+    {
+        if (!Directory.Exists(root)) return;
+        var pending = new Stack<string>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            IEnumerable<string> children;
+            try { children = Directory.EnumerateDirectories(dir); } catch { continue; /* best effort */ }
+            foreach (var child in children)
+            {
+                FileAttributes attrs;
+                try { attrs = File.GetAttributes(child); } catch { continue; }
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    // Non-recursive delete of a reparse point removes the link itself.
+                    try { Directory.Delete(child, recursive: false); } catch { /* best effort */ }
+                }
+                else
+                {
+                    pending.Push(child);
+                }
+            }
+        }
     }
 
     private static void TryDeleteDir(string path)
