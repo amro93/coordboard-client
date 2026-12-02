@@ -937,6 +937,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 lease = Driver.KeepLeaseAsync(project, a.Handle, driven,
                     () => CheckpointFor(app, run, workDir, usage),
+                    reason => StopRun(a, run.RunId, RunResults.Killed, reason),
                     reason => StopRun(a, run.RunId, RunResults.Killed, reason), leaseCts.Token);
             }
 

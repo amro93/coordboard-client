@@ -293,8 +293,8 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     /// failures in a row the client self-fences: it calls <paramref name="fenced"/> and stops, so the agent is killed
     /// before its lease can run out and another supervisor can claim the card.
     /// </summary>
-    public async Task KeepLeaseAsync(string project, string handle, DrivenCard card, Func<SupervisedCheckpoint?>? checkpoint,
-        Action<string> fenced, CancellationToken ct)
+public async Task KeepLeaseAsync(string project, string handle, DrivenCard card, Func<SupervisedCheckpoint?>? checkpoint,
+        Action<string> fenced, Action<string>? interrupt, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(card);
         ArgumentNullException.ThrowIfNull(fenced);
@@ -304,16 +304,22 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         {
             while (!ct.IsCancellationRequested)
             {
-                // Create the delay before signalling, so a test that waits on LeaseLoopsStarted can then advance the
-                // fake clock and be sure the timer was registered at the starting time (CB-594).
-                var beat = Task.Delay(HeartbeatEvery, clock, ct);
+                // CB-594: tell a test the first delay is registered before it advances the fake clock.
                 Interlocked.Increment(ref _leaseLoopsStarted);
-                await beat.ConfigureAwait(false);
+                await Task.Delay(HeartbeatEvery, clock, ct).ConfigureAwait(false);
                 try
                 {
                     var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-                    await api.RenewCardLeaseAsync(token, project, handle, card.Key, card.Fence, checkpoint?.Invoke(), ct).ConfigureAwait(false);
+                    var lease = await api.RenewCardLeaseAsync(token, project, handle, card.Key, card.Fence, checkpoint?.Invoke(), ct).ConfigureAwait(false);
                     failures = 0;
+                    // CB-515: an urgent message (redirect/stop) is delivered now: end the turn gracefully, keep the card,
+                    // and the next turn's claim carries the message. A delivery is not a nudge.
+                    if (lease.Urgent && interrupt is not null)
+                    {
+                        log.Write(LogKinds.Wake, handle, $"urgent message for {card.Key}: stopping the turn to deliver it");
+                        interrupt($"urgent message for {card.Key}: stopping the turn so the next one carries it");
+                        return;
+                    }
                 }
                 catch (ServerApiException e) when (e.Status == 409)
                 {

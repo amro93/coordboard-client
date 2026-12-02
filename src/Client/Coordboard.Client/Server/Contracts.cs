@@ -41,7 +41,7 @@ public sealed record AgentInfo(
 public sealed record ClaimRequest(Guid SessionId, int Max, string Mode = "prompt", bool ClaimCard = false, bool Supervised = false);
 
 /// <summary>CB-494: a card's claim after a fenced write (heartbeat or run-step change): its fence, lease and run step.</summary>
-public sealed record CardLease(long Fence, DateTimeOffset? LeaseUntil, string? RunStep);
+public sealed record CardLease(long Fence, DateTimeOffset? LeaseUntil, string? RunStep, bool Urgent = false);
 
 /// <summary>
 /// CB-495 (sop-v2/02 §2): the supervisor's checkpoint for a card it drives, stored by the board on every heartbeat and
