@@ -518,6 +518,22 @@ public sealed class AgentHost : IDisposable
         var sameUnread = !forced && claim.UnreadFingerprint is not null && claim.UnreadFingerprint == a.LastRunFingerprint;
         RecordQueue(a, claim, claimSession, now, sameUnread ? "read · not run (same unread)" : "delivered · read");
 
+        // CB-496 review: a card this supervisor left at checking (its check could not run, or the client stopped between the
+        // turn and the check) is checked again now, without a turn; a nudge it asks for runs on the next wake.
+        if (!forced && claim.Messages.Count == 0 && Driver.IsSupervised(a.Handle) && Driver.IsUnchecked(claim.CurrentCard)
+            && claim.CurrentCard is { Fence: { } uncheckedFence } uncheckedCard)
+        {
+            var recheck = await Driver.CheckAsync(project, a.Handle, new DrivenCard(uncheckedCard.Key, uncheckedFence),
+                new TurnFacts(false, null, null, null, null, false, null), ct);
+            lock (a.Gate)
+            {
+                a.NudgePrompt = recheck.Outcome == CheckOutcome.Nudged ? recheck.NudgePrompt : a.NudgePrompt;
+                a.Card = recheck.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced ? null : claim.CurrentCard;
+            }
+
+            return new WakeResult(WakeOutcome.NothingNew);
+        }
+
         // Nothing new: an automatic wake has nothing to do; a wake by hand still runs ("continue your work").
         if (claim.Messages.Count == 0 && !forced)
         {
@@ -904,14 +920,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         // CB-494: the turn ended: the card goes to checking (fenced), unless it was fenced out during the run.
-        if (driven is not null && !await Driver.AfterTurnAsync(project, a.Handle, driven, CancellationToken.None))
+        var afterTurn = driven is null ? AfterTurn.Failed : await Driver.AfterTurnAsync(project, a.Handle, driven, CancellationToken.None);
+        if (driven is not null && afterTurn == AfterTurn.Fenced)
         {
             lock (a.Gate)
             {
                 a.Card = null;
             }
         }
-        else if (driven is not null)
+        else if (driven is not null && afterTurn == AfterTurn.Checking)
         {
             // CB-496 (sop-v2/04 §6.2): the check step: trust only a same-fence ack; no ack is a nudge, within the bounds.
             string? stop;

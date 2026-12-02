@@ -14,6 +14,19 @@ public sealed record DrivenCard(string Key, long Fence);
 /// </summary>
 public sealed record TurnFacts(bool Looped, int? ToolCalls, string? HeadBefore, string? HeadAfter, int? ExitCode, bool TimedOut, string? ErrorTail);
 
+/// <summary>CB-496 review: where the end of a turn left the card.</summary>
+public enum AfterTurn
+{
+    /// <summary>The card is at <c>checking</c>: the check step runs now.</summary>
+    Checking,
+
+    /// <summary>The board refused the fence (the card left this supervisor during the run): the card is dropped.</summary>
+    Fenced,
+
+    /// <summary>The write failed for another reason: the card stays at running, and the next wake continues the turn.</summary>
+    Failed,
+}
+
 /// <summary>CB-496: where the check step left the card.</summary>
 public enum CheckOutcome
 {
@@ -28,6 +41,12 @@ public enum CheckOutcome
 
     /// <summary>The board refused the fence, or the card is no longer this agent's: the card is dropped.</summary>
     Fenced,
+
+    /// <summary>
+    /// CB-496 review: the check could not run (the board was unreachable, or answered with an error other than 409): the
+    /// card stays at <c>checking</c>, and the next wake checks it again.
+    /// </summary>
+    Unchecked,
 }
 
 /// <summary>CB-496: the check step's outcome, the block reason or the next nudge's prompt.</summary>
@@ -172,7 +191,19 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor at its check; dropped ({e.Message})");
             return new CheckResult(CheckOutcome.Fenced);
         }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // CB-496 review: never let the check end the run early; the card stays at checking and the next wake checks it again.
+            log.Write(LogKinds.Error, handle, $"could not check {card.Key} (fence {card.Fence}): {e.Message}; it stays at checking for the next wake");
+            return new CheckResult(CheckOutcome.Unchecked, e.Message);
+        }
     }
+
+    /// <summary>
+    /// CB-496 review: a card this supervisor drives left at <c>checking</c> (its check could not run, or the client stopped
+    /// between the turn and the check): the next wake checks it again instead of starting a turn.
+    /// </summary>
+    public bool IsUnchecked(CurrentCard? card) => card is not null && IsMine(card) && card.RunStep == Checking;
 
     /// <summary>CB-496 (sop-v2/04 §6.3): why a nudge turn made no progress, or null when it did.</summary>
     public static string? NoProgressIn(TurnFacts facts)
@@ -289,25 +320,29 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
     }
 
-    /// <summary>The turn ended: the card goes to <c>checking</c> (a fenced write). Answers false when the card was fenced out.</summary>
-    public async Task<bool> AfterTurnAsync(string project, string handle, DrivenCard card, CancellationToken ct)
+    /// <summary>
+    /// The turn ended: the card goes to <c>checking</c> (a fenced write). <see cref="AfterTurn.Fenced"/> when the card was
+    /// fenced out; <see cref="AfterTurn.Failed"/> when the write failed otherwise (the card stays at running and the next wake
+    /// continues the turn as an interrupted one, so no check runs on a card that never reached checking).
+    /// </summary>
+    public async Task<AfterTurn> AfterTurnAsync(string project, string handle, DrivenCard card, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(card);
         try
         {
             await AdvanceAsync(project, handle, card, Running, Checking, ct).ConfigureAwait(false);
-            return true;
+            return AfterTurn.Checking;
         }
         catch (ServerApiException e) when (e.Status == 409)
         {
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor during the run; dropped ({e.Message})");
-            return false;
+            return AfterTurn.Fenced;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             // The step stays running: the next wake sees an interrupted turn and continues it, or the lease runs out.
             log.Write(LogKinds.Error, handle, $"could not move {card.Key} to checking: {e.Message}");
-            return true;
+            return AfterTurn.Failed;
         }
     }
 
