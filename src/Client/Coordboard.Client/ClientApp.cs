@@ -102,6 +102,7 @@ public static class ClientApp
         // CB-342: the machine's run slots and provider pauses, and the local database (keyed by project), are shared by
         // every project this client serves; the rest is per project (see AddProjectServices).
         s.AddSingleton(sp => new MachineSlots(config, sp.GetRequiredService<TimeProvider>()));
+        s.AddSingleton<SupervisorState>();
         s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
         s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
         s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());

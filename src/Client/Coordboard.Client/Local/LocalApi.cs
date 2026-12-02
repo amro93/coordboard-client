@@ -271,6 +271,18 @@ public static class LocalApi
                 return Results.Json(r, Json);
             }));
 
+        api.MapPost("/drain", (SupervisorState supervisor) =>
+        {
+            supervisor.LocalDraining = true;
+            return Results.Json(new { draining = true }, Json);
+        });
+
+        api.MapDelete("/drain", (SupervisorState supervisor) =>
+        {
+            supervisor.LocalDraining = false;
+            return Results.Json(new { draining = false }, Json);
+        });
+
         api.MapGet("/settings", (ConfigStore config) =>
         {
             var c = config.Current;

@@ -24,12 +24,15 @@ public sealed class ClientWorker(
     Doctor.ISystemProbe? systemProbe = null,
     AgentCliRegistry? clis = null,
     KiloSessionPusher? kiloPusher = null,
-    Doctor.DoctorWatchdog? watchdog = null) : BackgroundService
+    Doctor.DoctorWatchdog? watchdog = null,
+    SupervisorState? supervisor = null,
+    IHostApplicationLifetime? lifetime = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
     private CancellationTokenSource? _pushCts;
     private Task? _pushTask;
+    private bool _registered;
 
     /// <summary>Re-check now (after sign-in, enrolment, settings change).</summary>
     public void Kick()
@@ -55,6 +58,20 @@ public sealed class ClientWorker(
     {
         log.Write(LogKinds.Info, null, "client stopping: saving the agents' state");
         await host.ShutdownAsync(TimeSpan.FromSeconds(10), cancellationToken);
+        if (_registered && supervisor is not null && config.Current is { Project: { } proj, DeviceId: { } did })
+        {
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cts.CancelAfter(TimeSpan.FromSeconds(3));
+                var token = await deviceTokens.GetAsync(cts.Token);
+                await api.UnregisterSupervisorAsync(token, proj, did, supervisor.InstanceId, cts.Token);
+            }
+            catch
+            {
+                // Best effort on shutdown; board live window also expires silent instances.
+            }
+        }
         await base.StopAsync(cancellationToken);
     }
 
@@ -144,6 +161,25 @@ public sealed class ClientWorker(
 
         var cfg = config.Current;
         var token = await deviceTokens.GetAsync(ct);
+        host.Supervisor ??= supervisor;
+        if (supervisor is not null)
+        {
+            try
+            {
+                var supState = _registered
+                    ? await api.HeartbeatSupervisorAsync(token, cfg.Project!, cfg.DeviceId!.Value, supervisor.InstanceId, ct)
+                    : await api.RegisterSupervisorAsync(token, cfg.Project!, cfg.DeviceId!.Value, supervisor.InstanceId, ct);
+                _registered = true;
+                supervisor.SetProjectDraining(cfg.Project!, supState.Draining);
+            }
+            catch (Server.ServerApiException ex) when (ex.IsConflict)
+            {
+                log.Write(LogKinds.Error, null, $"supervisor conflict: {ex.Message}; exiting");
+                lifetime?.StopApplication();
+                return;
+            }
+        }
+
         var agents = await api.GetAgentsAsync(token, cfg.Project!, cfg.DeviceId!.Value, ct);
         foreach (var added in host.SyncAgents(agents))
         {

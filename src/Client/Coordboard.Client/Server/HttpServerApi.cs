@@ -130,6 +130,18 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
     public Task ReportHealthAsync(string deviceToken, string project, Guid deviceId, HealthReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/health", deviceToken, report, ct);
 
+    public Task<SupervisorStateDto> RegisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
+        PostAsync<SupervisorStateDto>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/register", deviceToken, new SupervisorInstanceBody(instance), ct);
+
+    public Task<SupervisorStateDto> HeartbeatSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
+        PostAsync<SupervisorStateDto>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/heartbeat", deviceToken, new SupervisorInstanceBody(instance), ct);
+
+    public async Task UnregisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct)
+    {
+        using var req = Request(HttpMethod.Delete, $"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/register?instance={instance}", deviceToken);
+        using var _ = await SendAsync(req, ct);
+    }
+
     public async Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct)
     {
         var rpc = new

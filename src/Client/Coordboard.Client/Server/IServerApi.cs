@@ -70,4 +70,16 @@ public interface IServerApi
 
     /// <summary>The agent's role brief, read through MCP (<c>tools/call role_brief</c>) with the agent token. Null when unavailable.</summary>
     Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct);
+
+    /// <summary>CB-493: POST /devices/{deviceId}/register: registers this supervisor instance (409 if another live instance holds it).</summary>
+    Task<SupervisorStateDto> RegisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
+        Task.FromResult(new SupervisorStateDto(instance, false, null));
+
+    /// <summary>CB-493: POST /devices/{deviceId}/heartbeat: updates supervisor last_seen and reads current drain flag.</summary>
+    Task<SupervisorStateDto> HeartbeatSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
+        Task.FromResult(new SupervisorStateDto(instance, false, null));
+
+    /// <summary>CB-493: DELETE /devices/{deviceId}/register: releases this supervisor instance on graceful shutdown.</summary>
+    Task UnregisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
+        Task.CompletedTask;
 }

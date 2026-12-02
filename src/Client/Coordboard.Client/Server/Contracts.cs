@@ -193,4 +193,11 @@ public sealed class ServerApiException(int status, string message) : Exception(m
     public bool IsUnauthorized => Status is 401;
 
     public bool IsForbidden => Status is 403;
+
+    public bool IsConflict => Status is 409;
 }
+
+/// <summary>CB-493: supervisor register / heartbeat body and response.</summary>
+public sealed record SupervisorInstanceBody(Guid Instance);
+
+public sealed record SupervisorStateDto(Guid? Instance, bool Draining, DateTimeOffset? LastSeenAt);

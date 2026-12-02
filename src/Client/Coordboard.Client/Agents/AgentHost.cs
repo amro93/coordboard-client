@@ -36,6 +36,9 @@ public sealed class AgentHost : IDisposable
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
+
+    /// <summary>CB-493: supervisor identity and drain state (local or per-project); drained hosts claim nothing new.</summary>
+    public SupervisorState? Supervisor { get; set; }
     private sealed class AttachedEntry(RunRecord run, string tokenHash, IDisposable loopReg, int? ownerPid, bool isMcpSession, string? mcpSessionId, DateTimeOffset lastHeartbeat,
         string? via = null, string? command = null)
     {
@@ -94,8 +97,10 @@ public sealed class AgentHost : IDisposable
         WorktreeLeftovers? leftovers = null,
         Proxy.McpSessionStore? mcpSessions = null,
         MachineSlots? slots = null,
-        Hosting.ClientMetrics? metrics = null)
+        Hosting.ClientMetrics? metrics = null,
+        SupervisorState? supervisor = null)
     {
+        Supervisor = supervisor;
         _metrics = metrics;
         _slots = slots ?? new MachineSlots(config, clock);
         _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
@@ -407,7 +412,7 @@ public sealed class AgentHost : IDisposable
         }
 
         // CB-63: the board claims the next card for a free agent in the same call (only when autoClaim is on for it; off by default, CB-543).
-        var autoClaim = cfg.Agents.TryGetValue(a.Handle, out var agentConfig) && agentConfig.AutoClaim;
+        var autoClaim = !(Supervisor?.IsDraining(project) ?? false) && cfg.Agents.TryGetValue(a.Handle, out var agentConfig) && agentConfig.AutoClaim;
         var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim), ct);
         var now = _clock.GetUtcNow();
         _metrics?.Record(Hosting.MetricSeries.MessagesWaiting, a.Handle, claim.Messages.Count);
