@@ -6,12 +6,12 @@ import { duration, shortId, time, tokens } from "@/lib/format";
 import { cn } from "@/lib/cn";
 
 const resultColor: Record<string, string> = {
-  ok: "text-status-ok",
-  error: "text-status-stuck",
-  killed: "text-status-paused",
-  loop: "text-status-stuck",
-  timeout: "text-status-stuck",
-  stuck: "text-status-stuck",
+  ok: "text-status-ok-text",
+  error: "text-status-stuck-text",
+  killed: "text-status-paused-text",
+  loop: "text-status-stuck-text",
+  timeout: "text-status-stuck-text",
+  stuck: "text-status-stuck-text",
 };
 
 export function RunsTable({ handle }: { handle: string | null }) {
@@ -58,7 +58,7 @@ export function RunsTable({ handle }: { handle: string | null }) {
                     {tokens(r.tokensIn)} / {tokens(r.tokensOut)}
                   </Td>
                   <Td>{r.loopDetected ? "⚠" : ""}</Td>
-                  <Td className="max-w-64 truncate text-status-stuck" title={r.error ?? undefined}>
+                  <Td className="max-w-64 truncate text-status-stuck-text" title={r.error ?? undefined}>
                     {r.error}
                   </Td>
                 </tr>

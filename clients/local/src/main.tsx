@@ -5,6 +5,9 @@ import "@/styles/globals.css";
 import "@/i18n";
 import { App } from "@/App";
 import { ApiRequestError } from "@/api/local";
+import { initTheme } from "@/lib/theme";
+
+initTheme();
 
 const queryClient = new QueryClient({
   defaultOptions: {

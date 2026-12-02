@@ -8,9 +8,9 @@ import { cn } from "@/lib/cn";
 /** An age (seconds) for the heartbeat colour: fresh, late, or looks dead (CB-417). */
 function ageColor(seconds: number | null): string {
   if (seconds === null) return "text-muted-foreground";
-  if (seconds < 20) return "text-status-ok";
-  if (seconds < 45) return "text-status-waiting";
-  return "text-status-stuck";
+  if (seconds < 20) return "text-status-ok-text";
+  if (seconds < 45) return "text-status-waiting-text";
+  return "text-status-stuck-text";
 }
 
 /**
@@ -54,7 +54,7 @@ export function LiveSessionsPanel() {
       title={
         <span className="inline-flex items-center gap-2">
           {t("sessions.title", { count: live.length })}
-          <span className={cn("text-xs font-normal", connected ? "text-status-ok" : "text-status-waiting")}>
+          <span className={cn("text-xs font-normal", connected ? "text-status-ok-text" : "text-status-waiting-text")}>
             {connected ? t("log.connected") : t("log.disconnected")}
           </span>
         </span>
@@ -150,7 +150,7 @@ function SessionRows({
           {s.handle}
           {s.app && <span className="ml-1 text-muted-foreground">({s.app})</span>}
           {stale && (
-            <p className="mt-0.5 font-normal text-status-stuck" data-testid="session-stale">
+            <p className="mt-0.5 font-normal text-status-stuck-text" data-testid="session-stale">
               {s.stale}
             </p>
           )}
