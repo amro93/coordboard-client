@@ -172,7 +172,6 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         log.Write(LogKinds.Wake, t.Handle, $"kilo session push: prompt posted to {session}");
     }
 
-    /// <summary>The conversation the person works in: the most recently updated top-level session in the agent's folder.</summary>
     /// <summary>CB-589: the <c>model</c> ("provider/model") in the agent folder's kilo.json, or null when none is pinned.</summary>
     internal static (string Provider, string Model)? PinnedModel(string? workDir)
     {
@@ -190,7 +189,9 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             }
 
             using var doc = JsonDocument.Parse(File.ReadAllText(path), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
-            if (!doc.RootElement.TryGetProperty("model", out var m) || m.GetString() is not { } value)
+            // A kilo.json that is not an object, or a model that is not a string, pins nothing (GetString would throw).
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("model", out var m)
+                || m.ValueKind != JsonValueKind.String || m.GetString() is not { } value)
             {
                 return null;
             }
@@ -204,6 +205,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         }
     }
 
+    /// <summary>The conversation the person works in: the most recently updated top-level session in the agent's folder.</summary>
     private static async Task<string?> LatestSessionAsync(HttpClient http, KiloSessionTarget t, CancellationToken ct)
     {
         var query = t.WorkDir is null ? "?roots=true&limit=1" : $"?roots=true&limit=1&directory={Uri.EscapeDataString(t.WorkDir)}";
