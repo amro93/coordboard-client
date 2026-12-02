@@ -27,6 +27,10 @@ public sealed class SystemProbe : ISystemProbe
         {
             return SystemSnapshot.Empty;
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return SystemSnapshot.Empty;
+        }
     }
 
     private static async Task<SystemSnapshot> WindowsAsync(CancellationToken ct)
@@ -40,9 +44,26 @@ public sealed class SystemProbe : ISystemProbe
         using var process = Process.Start(psi)!;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        var json = await process.StandardOutput.ReadToEndAsync(timeout.Token).ConfigureAwait(false);
-        await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-        return Parse(json);
+        try
+        {
+            var json = await process.StandardOutput.ReadToEndAsync(timeout.Token).ConfigureAwait(false);
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            return Parse(json);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // already exited
+                }
+            }
+        }
     }
 
     /// <summary>Parses the probe script's JSON. Public for tests.</summary>
