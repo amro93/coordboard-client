@@ -46,7 +46,7 @@ export function App() {
       case "sessions":
         return <SessionsPage />;
       case "doctor":
-        return <DoctorPage />;
+        return <DoctorPage metrics={metrics} />;
       case "logs":
         return <LogsPage />;
       case "devices":

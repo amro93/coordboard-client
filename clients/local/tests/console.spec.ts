@@ -124,6 +124,43 @@ test.describe("console shell", () => {
     expect(serious, JSON.stringify(serious.map((v) => ({ id: v.id, impact: v.impact, help: v.help })), null, 2)).toEqual([]);
   });
 
+  test("renders CB-419's Doctor page with severity groups, a trend, owned fixes and the sunset plan", async ({ page }) => {
+    await mockConsole(page);
+    await page.goto("/#/doctor");
+    await expect(page).toHaveURL(/#\/doctor$/);
+    await expect(page.getByRole("heading", { name: "Doctor", level: 2 }).first()).toBeVisible();
+
+    // Findings are grouped by severity, with their evidence and the card to follow.
+    await expect(page.getByRole("heading", { name: /critical \(1\)/i })).toBeVisible();
+    await expect(page.getByRole("heading", { name: /high \(1\)/i })).toBeVisible();
+    await expect(page.getByRole("heading", { name: /medium \(1\)/i })).toBeVisible();
+    await expect(page.getByTestId("finding-orphaned-bridge:dev-agent")).toContainText("CB-370");
+    await expect(page.getByTestId("finding-orphaned-bridge:dev-agent")).toContainText("pid 4242");
+
+    // The trend chart has an accessible name; the sunset plan from CB-378 is listed.
+    await expect(page.getByRole("img", { name: /finding count per minute/i })).toBeVisible();
+    await expect(page.getByTestId("doctor-sunset")).toContainText("CB-341");
+    await expect(page.getByTestId("doctor-sunset")).toContainText("invariant");
+
+    // Only the client-owned fix has a one-click button; it runs, verifies and shows its result.
+    await expect(page.getByTestId("fix-connection")).toBeVisible();
+    await expect(page.getByTestId("fix-not-homed")).toHaveCount(0);
+    await page.getByTestId("fix-connection").click();
+    await expect(page.getByTestId("doctor-fix-results")).toContainText("fixed");
+
+    // A disruptive fix asks first, then records its result.
+    await page.getByTestId("restart-orphaned-bridge:dev-agent").click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page.getByTestId("confirm-yes").click();
+    await expect(page.getByTestId("doctor-restart-result")).toContainText("restarted");
+
+    const results = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+      .analyze();
+    const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
+    expect(serious, JSON.stringify(serious.map((v) => ({ id: v.id, impact: v.impact, help: v.help })), null, 2)).toEqual([]);
+  });
+
   test("CB-416: the agent drawer confirms a disruptive action and records it", async ({ page }) => {
     const actions: unknown[] = [];
     await mockConsole(page);

@@ -123,6 +123,23 @@ export function agentActivity(points: MetricPoint[], agents: string[], windowMin
   });
 }
 
+export type FindingTrendPoint = { minute: number; findings: number };
+
+/**
+ * CB-419: the doctor's findings over time. A doctor run records its number of findings; when a minute had more
+ * than one run the highest count wins (the metric keeps the minute's max). A minute without a run shows 0.
+ */
+export function findingTrend(points: MetricPoint[], windowMinutes: number): FindingTrendPoint[] {
+  const now = nowMinute();
+  const buckets = new Map<number, number>();
+  for (let m = now - windowMinutes + 1; m <= now; m++) buckets.set(m, 0);
+  for (const p of points) {
+    if (p.series !== SERIES.doctorFindings || !buckets.has(p.minute)) continue;
+    buckets.set(p.minute, Math.max(buckets.get(p.minute) ?? 0, p.max));
+  }
+  return [...buckets.entries()].sort((a, b) => a[0] - b[0]).map(([minute, findings]) => ({ minute, findings }));
+}
+
 export function formatNumber(value: number): string {
   if (!Number.isFinite(value)) return "—";
   if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1)}M`;

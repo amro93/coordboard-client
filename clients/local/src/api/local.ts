@@ -265,6 +265,30 @@ export type DoctorFinding = {
 export type DoctorReport = { at: string; processes: number; findings: DoctorFinding[]; healthy: boolean; confirm?: DoctorFinding[] };
 export const getDoctor = () => apiFetch<DoctorReport>(`${BASE}/doctor`);
 
+/** CB-419: what `doctor --fix` did with one finding; `outcome` is fixed, failed or not-auto (CB-369). */
+export type DoctorFixResult = { id: string; check: string; agent: string | null; outcome: string; detail: string };
+export type DoctorFixReport = { at: string; results: DoctorFixResult[]; after: DoctorReport };
+/** CB-369: runs the client-owned (auto) fixes only, verifies each and reports the outcome. */
+export const fixDoctor = () => apiFetch<DoctorFixReport>(`${BASE}/doctor/fix`, { method: "POST" });
+
+/** CB-370: stopping and re-attaching an agent's app; `outcome` is restarted, refused, start-failed or not-verified. */
+export type AppRestartResult = {
+  handle: string;
+  outcome: string;
+  detail: string;
+  app?: string | null;
+  conversation?: string | null;
+  oldPid?: number | null;
+  newPid?: number | null;
+  command?: string | null;
+};
+/** CB-419: the confirmed fix for a disruptive finding: restart the agent's app on its conversation. */
+export const restartAgent = (handle: string) =>
+  apiFetch<AppRestartResult>(`${BASE}/agents/${encodeURIComponent(handle)}/restart`, {
+    method: "POST",
+    body: JSON.stringify({ confirm: true }),
+  });
+
 /** CB-418: one of an agent's message receipts on the board (GET /agents/{handle}/receipts). */
 export type InboxReceipt = {
   number: number;

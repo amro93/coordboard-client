@@ -71,8 +71,49 @@ export function metrics(): Point[] {
     );
   }
   rows.push(point("messages_waiting", "dev-agent", now, 1, 3, 3));
+  // CB-419: the doctor's finding count per check (the Doctor page's trend).
+  for (let i = 1; i <= 6; i++) rows.push(point("doctor_findings", "*", now - i * 5, 1, i % 3, i % 3));
   return rows;
 }
+
+/** CB-419: one finding per fix kind, so the Doctor page shows severity groups, a one-click fix and a confirm fix. */
+export const doctorFindings = [
+  {
+    id: "orphaned-bridge:dev-agent", check: "orphaned-bridge", agent: "dev-agent", severity: "critical",
+    title: "An orphaned bridge is running", evidence: "pid 4242 has no wrapper", fix: "End the orphaned bridge.",
+    fixKind: "confirm", card: "CB-370",
+  },
+  {
+    id: "connection", check: "connection", agent: null, severity: "high",
+    title: "The device is unreachable", evidence: "the last call answered 401", fix: "The client reconnects by itself.",
+    fixKind: "auto", card: "CB-351",
+  },
+  {
+    id: "not-homed", check: "not-homed", agent: "dev-agent", severity: "medium",
+    title: "An agent is not homed here", evidence: "dev-agent is homed on another device", fix: "Remove it from client.json.",
+    fixKind: "manual", card: "CB-322",
+  },
+];
+
+export const doctorReport = {
+  at: new Date().toISOString(),
+  processes: 3,
+  findings: doctorFindings,
+  healthy: false,
+};
+
+export const doctorFixReport = {
+  at: new Date().toISOString(),
+  results: [
+    { id: "connection", check: "connection", agent: null, outcome: "fixed", detail: "the connection is back" },
+  ],
+  after: { ...doctorReport, findings: doctorFindings.filter((f) => f.check !== "connection") },
+};
+
+export const restartResult = {
+  handle: "dev-agent", outcome: "restarted", detail: "started on its last conversation",
+  app: "kilo", conversation: "s-1", oldPid: 4242, newPid: 5252,
+};
 
 /** A live point the fake EventSource sends after load: five more calls this minute. */
 export const livePoint = point("tool_calls", "dev-agent", nowMinute(), 5, 500, 200);
@@ -156,9 +197,9 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
   await page.route(/\/api\/local\/metrics(\?.*)?$/, (route) => route.fulfill({ json: points }));
   await page.route(/\/api\/local\/(issues|projects)(\?.*)?$/, (route) => route.fulfill({ json: [] }));
   await page.route(/\/api\/local\/runs(\?.*)?$/, (route) => route.fulfill({ json: [run] }));
-  await page.route(/\/api\/local\/doctor(\?.*)?$/, (route) =>
-    route.fulfill({ json: { at: new Date().toISOString(), processes: 0, findings: [], healthy: true } }),
-  );
+  await page.route(/\/api\/local\/doctor\/fix$/, (route) => route.fulfill({ json: doctorFixReport }));
+  await page.route(/\/api\/local\/agents\/([^/]+)\/restart$/, (route) => route.fulfill({ json: restartResult }));
+  await page.route(/\/api\/local\/doctor(\?.*)?$/, (route) => route.fulfill({ json: doctorReport }));
   await page.route(/\/api\/local\/settings(\?.*)?$/, (route) =>
     route.fulfill({
       json: { server: "https://localhost:7030", tenant: "acme", project: "BIM", deviceName: "dev-laptop", contextLimitTokens: 150_000, maxRunMinutes: 60 },

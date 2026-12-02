@@ -3,6 +3,7 @@
 
 import { useTranslation } from "react-i18next";
 import type { Agent, DeviceState } from "@/api/local";
+import type { LiveMetrics } from "@/api/metrics";
 import { AgentsTable } from "@/components/agents-table";
 import { AgentDrawer } from "@/components/agent-drawer";
 import { RunsTable } from "@/components/runs-table";
@@ -72,12 +73,12 @@ export function TrafficPage() {
   return <TrafficPanel />;
 }
 
-export function DoctorPage() {
+export function DoctorPage({ metrics }: { metrics: LiveMetrics }) {
   const { t } = useTranslation();
   return (
     <div className="grid gap-4">
       <PageHeading title={t("nav.doctor")} subtitle={t("doctor.subtitle")} />
-      <DoctorPanel />
+      <DoctorPanel metrics={metrics} />
     </div>
   );
 }
