@@ -201,8 +201,11 @@ public static class DefaultAdapters
             ModelArgs = ["--model", "{model}"],
             // CB-362: plan-first runs stay in normal headless mode but lose the editing tools. Plan mode
             // (--permission-mode plan) is not used: it refuses the board MCP tools, so the agent could neither
-            // write plan-<KEY> nor call approval_request. The board's hand-over gate is the real enforcement.
-            ReadOnlyArgs = ["--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash"],
+            // write plan-<KEY> nor call approval_request. Headless Claude Code also needs the board MCP server
+            // allowed explicitly (a folder's settings may allow nothing), so allow mcp__coordboard and disallow the
+            // editing tools; disallow wins over a folder's own allow (spiked on 2.1.331). The board's hand-over gate
+            // is the real enforcement.
+            ReadOnlyArgs = ["--allowedTools", "mcp__coordboard", "--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash"],
             PromptVia = "stdin",
             Parser = "claude-stream-json",
         },
