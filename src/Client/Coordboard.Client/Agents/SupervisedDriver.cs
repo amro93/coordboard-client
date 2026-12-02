@@ -293,7 +293,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     /// failures in a row the client self-fences: it calls <paramref name="fenced"/> and stops, so the agent is killed
     /// before its lease can run out and another supervisor can claim the card.
     /// </summary>
-public async Task KeepLeaseAsync(string project, string handle, DrivenCard card, Func<SupervisedCheckpoint?>? checkpoint,
+    public async Task KeepLeaseAsync(string project, string handle, DrivenCard card, Func<SupervisedCheckpoint?>? checkpoint,
         Action<string> fenced, Action<string>? interrupt, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(card);
@@ -304,9 +304,11 @@ public async Task KeepLeaseAsync(string project, string handle, DrivenCard card,
         {
             while (!ct.IsCancellationRequested)
             {
-                // CB-594: tell a test the first delay is registered before it advances the fake clock.
+                // CB-594: create the beat first, then signal that it is registered, then wait for it: a test that advances the fake
+                // clock after seeing LeaseLoopsStarted cannot miss the timer.
+                var beat = Task.Delay(HeartbeatEvery, clock, ct);
                 Interlocked.Increment(ref _leaseLoopsStarted);
-                await Task.Delay(HeartbeatEvery, clock, ct).ConfigureAwait(false);
+                await beat.ConfigureAwait(false);
                 try
                 {
                     var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
