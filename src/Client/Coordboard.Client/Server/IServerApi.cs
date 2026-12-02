@@ -61,6 +61,10 @@ public interface IServerApi
 
     Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct);
 
+    /// <summary>CB-516: POST /agents/{handle}/cards/{card}/feed: best-effort live feed lines of a supervised run.</summary>
+    Task PostRunFeedAsync(string deviceToken, string project, string handle, string card, Guid runId, long fence,
+        IReadOnlyList<RunFeedLineDto> lines, CancellationToken ct) => Task.CompletedTask;
+
     Task ReportLimitAsync(string deviceToken, string project, string handle, LimitReport report, CancellationToken ct);
 
     /// <summary>CB-363: notes a WIP commit of a stopped run's leftovers on the agent's card.</summary>
@@ -138,3 +142,4 @@ public interface IServerApi
     Task UnregisterSupervisorAsync(string deviceToken, string project, Guid deviceId, Guid instance, CancellationToken ct) =>
         Task.CompletedTask;
 }
+public sealed record RunFeedLineDto(string Kind, string Text);

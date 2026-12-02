@@ -125,6 +125,11 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/runs", deviceToken, report, ct);
 
+    public Task PostRunFeedAsync(string deviceToken, string project, string handle, string card, Guid runId, long fence,
+        IReadOnlyList<RunFeedLineDto> lines, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(card)}/feed",
+            deviceToken, new { runId, fence, lines }, ct);
+
     public Task ReportLimitAsync(string deviceToken, string project, string handle, LimitReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/limit", deviceToken, report, ct);
 

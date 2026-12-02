@@ -943,6 +943,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var tail = new Queue<string>();
             var live = new OutputTail(); // CB-417: the console's Live sessions page shows the last lines while it runs
             a.Tail = live;
+            // CB-516: a supervised run feeds the card; Add never blocks the reader.
+            await using var feed = driven is null ? null : new RunFeedPublisher(_api, _deviceTokens.GetAsync, project, a.Handle, driven.Key, run.RunId, driven.Fence, _clock);
             var lastOutputTicks = _clock.GetUtcNow().UtcTicks;
             var reader = Task.Run(async () =>
             {
@@ -953,6 +955,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     if (!string.IsNullOrWhiteSpace(line))
                     {
                         live.Add(line);
+                        feed?.Add(line, line.Contains("error", StringComparison.OrdinalIgnoreCase) ? "error" : "output");
                         // Keep the last lines so a failed run says why (not just "exit code 1").
                         lock (tail)
                         {
