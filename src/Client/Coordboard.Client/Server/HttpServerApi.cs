@@ -2,15 +2,19 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Net.Sockets;
 using System.Text.Json;
 using Coordboard.Client.Config;
 
 namespace Coordboard.Client.Server;
 
 /// <summary>HTTP implementation of <see cref="IServerApi"/> against the configured server.</summary>
-public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServerApi
+public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan? retryBase = null) : IServerApi
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    // CB-514 (sop-v2/07 §4): 5 retries with jittered exponential back-off from 500 ms; never on 409 or 422.
+    private const int MaxRetries = 5;
+    private readonly TimeSpan _retryBase = retryBase ?? TimeSpan.FromMilliseconds(500);
 
     public async Task<OidcDiscovery> DiscoverAsync(CancellationToken ct)
     {
@@ -274,15 +278,87 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config) : IServer
 
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct, HttpCompletionOption option = HttpCompletionOption.ResponseContentRead)
     {
-        // The shared HttpClient has no timeout (push streams stay open); plain calls get 60 s.
-        using var timeout = option == HttpCompletionOption.ResponseContentRead ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
-        timeout?.CancelAfter(TimeSpan.FromSeconds(60));
-        var resp = await http.SendAsync(req, option, timeout?.Token ?? ct);
-        if (resp.IsSuccessStatusCode)
+        for (var attempt = 0; ; attempt++)
         {
-            return resp;
-        }
+            // The shared HttpClient has no timeout (push streams stay open); plain calls get 60 s per attempt.
+            using var timeout = option == HttpCompletionOption.ResponseContentRead ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+            timeout?.CancelAfter(TimeSpan.FromSeconds(60));
+            var request = attempt == 0 ? req : await CloneAsync(req, ct);
+            HttpResponseMessage resp;
+            try
+            {
+                resp = await http.SendAsync(request, option, timeout?.Token ?? ct);
+            }
+            catch (Exception ex) when (attempt < MaxRetries && option == HttpCompletionOption.ResponseContentRead && IsRetryableException(req.Method, ex, ct))
+            {
+                if (attempt > 0) request.Dispose();
+                await BackoffAsync(attempt, ct);
+                continue;
+            }
 
+            if (resp.IsSuccessStatusCode)
+            {
+                if (attempt > 0) request.Dispose();
+                return resp;
+            }
+
+            // 409 fenced and 422 are never retried (sop-v2/03 §2); other 4xx are not transient either.
+            if (attempt >= MaxRetries || option != HttpCompletionOption.ResponseContentRead || !IsRetryableStatus(req.Method, resp))
+            {
+                if (attempt > 0) request.Dispose();
+                return await FailAsync(req, resp, ct);
+            }
+
+            resp.Dispose();
+            if (attempt > 0) request.Dispose();
+            await BackoffAsync(attempt, ct);
+        }
+    }
+
+    private static bool IsRetryableStatus(HttpMethod method, HttpResponseMessage resp)
+    {
+        var idempotent = method == HttpMethod.Get || method == HttpMethod.Head;
+        var status = (int)resp.StatusCode;
+        if (idempotent) return status is 408 or 425 or 429 or >= 500;
+        // A non-idempotent call is only retried when the board answered without doing anything: 429/503 with Retry-After.
+        return (status is 429 or 503) && resp.Headers.RetryAfter is not null;
+    }
+
+    private static bool IsRetryableException(HttpMethod method, Exception ex, CancellationToken ct)
+    {
+        var idempotent = method == HttpMethod.Get || method == HttpMethod.Head;
+        if (idempotent) return ex is HttpRequestException || (ex is TaskCanceledException && !ct.IsCancellationRequested);
+        // POST/PUT/DELETE: only a connection that never reached the board (refused/host or network unreachable).
+        if (ex is not HttpRequestException http) return false;
+        for (Exception? inner = http; inner is not null; inner = inner.InnerException)
+            if (inner is SocketException socket && socket.SocketErrorCode is SocketError.ConnectionRefused or SocketError.HostNotFound or SocketError.NetworkUnreachable)
+                return true;
+        return false;
+    }
+
+    private async Task BackoffAsync(int attempt, CancellationToken ct)
+    {
+        // 500 ms, 1 s, 2 s, 4 s, 8 s with ±50% jitter.
+        var baseMs = _retryBase.TotalMilliseconds * Math.Pow(2, attempt);
+        var jittered = baseMs * (0.5 + Random.Shared.NextDouble());
+        await Task.Delay(TimeSpan.FromMilliseconds(jittered), ct);
+    }
+
+    private static async Task<HttpRequestMessage> CloneAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        var clone = new HttpRequestMessage(req.Method, req.RequestUri) { Version = req.Version };
+        foreach (var header in req.Headers) clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        if (req.Content is not null)
+        {
+            var bytes = await req.Content.ReadAsByteArrayAsync(ct);
+            clone.Content = new ByteArrayContent(bytes);
+            foreach (var header in req.Content.Headers) clone.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+        return clone;
+    }
+
+    private static async Task<HttpResponseMessage> FailAsync(HttpRequestMessage req, HttpResponseMessage resp, CancellationToken ct)
+    {
         string detail;
         try
         {
