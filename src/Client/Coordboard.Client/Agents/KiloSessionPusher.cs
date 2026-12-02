@@ -159,8 +159,12 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             return;
         }
 
-        using var res = await http.PostAsJsonAsync($"/session/{Uri.EscapeDataString(session)}/prompt_async",
-            new { parts = new[] { new { type = "text", text = Prompt } } }, Json, ct).ConfigureAwait(false);
+        // CB-589: name the model pinned in the agent's kilo.json, so a pushed turn never runs on the model the conversation
+        // happened to start on (kilo-dev's 00:42 conversation kept running deepseek-v4.1-flash after kilo.json pinned -1017).
+        object body = PinnedModel(t.WorkDir) is { } m
+            ? new { parts = new[] { new { type = "text", text = Prompt } }, model = new { providerID = m.Provider, modelID = m.Model } }
+            : new { parts = new[] { new { type = "text", text = Prompt } } };
+        using var res = await http.PostAsJsonAsync($"/session/{Uri.EscapeDataString(session)}/prompt_async", body, Json, ct).ConfigureAwait(false);
         Ensure(res, t);
         loop.LastPostedFingerprint = fingerprint;
         loop.LastError = null;
@@ -169,6 +173,37 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     }
 
     /// <summary>The conversation the person works in: the most recently updated top-level session in the agent's folder.</summary>
+    /// <summary>CB-589: the <c>model</c> ("provider/model") in the agent folder's kilo.json, or null when none is pinned.</summary>
+    internal static (string Provider, string Model)? PinnedModel(string? workDir)
+    {
+        if (workDir is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var path = Path.Combine(workDir, "kilo.json");
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(path), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            if (!doc.RootElement.TryGetProperty("model", out var m) || m.GetString() is not { } value)
+            {
+                return null;
+            }
+
+            var slash = value.IndexOf('/', StringComparison.Ordinal);
+            return slash > 0 && slash < value.Length - 1 ? (value[..slash], value[(slash + 1)..]) : null;
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     private static async Task<string?> LatestSessionAsync(HttpClient http, KiloSessionTarget t, CancellationToken ct)
     {
         var query = t.WorkDir is null ? "?roots=true&limit=1" : $"?roots=true&limit=1&directory={Uri.EscapeDataString(t.WorkDir)}";
