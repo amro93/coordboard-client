@@ -1100,7 +1100,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 else if (afterTurn == AfterTurn.Checking)
                 {
                     // CB-496 (sop-v2/04 §6.2): the check step: trust only a same-fence ack; no ack is a nudge, within the bounds.
-                    var check = await Driver.CheckAsync(project, a.Handle, driven, facts, CancellationToken.None);
+                    var check = await Driver.CheckAsync(project, a.Handle, driven, facts, CancellationToken.None, workDir);
                     WorktreeSpec? activeWt;
                     lock (a.Gate)
                     {

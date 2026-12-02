@@ -160,7 +160,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     /// loop detector stopped it, or it made no tool calls and no commit) is blocked (no_progress); otherwise the card goes
     /// to nudging with the prompt for the next turn. A 409, a moved claim or a card no longer this agent's drops the card.
     /// </summary>
-    public async Task<CheckResult> CheckAsync(string project, string handle, DrivenCard card, TurnFacts facts, CancellationToken ct)
+    public async Task<CheckResult> CheckAsync(string project, string handle, DrivenCard card, TurnFacts facts, CancellationToken ct, string? workDir = null)
     {
         ArgumentNullException.ThrowIfNull(card);
         ArgumentNullException.ThrowIfNull(facts);
@@ -177,6 +177,15 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
             var report = run.AgentReport is { } r && r.Fence == run.Fence ? r : null;
             if (report?.Status == "done")
             {
+                // CB-510 (sop-v2/08 §1): verify in the agent's worktree before the claim can reach verifying.
+                var failure = await VerifyGates.RunAsync(run.Spec, workDir, ct).ConfigureAwait(false);
+                if (failure is { Fatal: true })
+                    return await BlockAsync(project, handle, card, $"verify {failure.Gate}: {failure.Output}", ct).ConfigureAwait(false);
+                if (failure is not null)
+                {
+                    await AdvanceAsync(project, handle, card, Checking, Nudging, ct).ConfigureAwait(false);
+                    return new CheckResult(CheckOutcome.Nudged, NudgePromptFor(card.Key, facts with { GateOutput = $"{failure.Gate}\n{failure.Output}" }));
+                }
                 await AdvanceAsync(project, handle, card, Checking, Verifying, ct).ConfigureAwait(false);
                 return new CheckResult(CheckOutcome.Verifying, report.Summary);
             }

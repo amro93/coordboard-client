@@ -58,7 +58,7 @@ public sealed record AgentReportDto(string Status, string Summary, long Fence, D
 
 /// <summary>CB-496: GET /agents/{handle}/cards/{card}/run: the card's run read fresh for the supervisor's check step.</summary>
 public sealed record CardRunDto(string Card, string Status, string StatusCategory, long Fence, string? RunStep, string? SupervisorId,
-    int Nudges, int MaxNudges, AgentReportDto? AgentReport);
+    int Nudges, int MaxNudges, AgentReportDto? AgentReport, string? Spec = null);
 
 public sealed record ClaimedMessage(
     long Number,
