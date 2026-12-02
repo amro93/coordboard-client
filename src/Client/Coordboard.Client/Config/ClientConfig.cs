@@ -46,6 +46,17 @@ public sealed class ClientConfig
     public int MaxConcurrentTasks { get; set; }
 
     /// <summary>
+    /// CB-506: machine-wide root for bare mirrors (<c>mirrors/</c>) and per-card supervised worktrees (<c>wt/&lt;project&gt;/&lt;repo&gt;/&lt;card&gt;-f&lt;fence&gt;</c>).
+    /// Null uses <c>%LOCALAPPDATA%/coordboard/worktrees</c>.
+    /// </summary>
+    public string? WorktreesRoot { get; set; }
+
+    public string EffectiveWorktreesRoot() =>
+        !string.IsNullOrWhiteSpace(WorktreesRoot)
+            ? WorktreesRoot
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard", "worktrees");
+
+    /// <summary>
     /// CB-495: how often the supervisor renews the lease of a card a supervised agent drives (minutes, default 4), and how
     /// many renewals in a row may fail before the client self-fences (kills the agent) so its lease cannot run out under it
     /// (default 2). At startup <c>HeartbeatEveryMinutes x (MaxHeartbeatFailures + 1)</c> must be less than the 15-minute lease.

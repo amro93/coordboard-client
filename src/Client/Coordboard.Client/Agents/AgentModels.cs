@@ -226,6 +226,9 @@ public sealed class AgentState(string handle)
     /// <summary>CB-496: the prompt of the nudge turn the check step asked for (null: none, or lost in a restart).</summary>
     public string? NudgePrompt { get; set; }
 
+    /// <summary>CB-506: active per-card worktree spec for the current supervised run, if any.</summary>
+    public WorktreeSpec? ActiveWorktree { get; set; }
+
     /// <summary>CB-330: since when an attached-only agent has had wakes waiting for a session (null while one is attached).</summary>
     public DateTimeOffset? WaitingForSessionSince { get; set; }
 

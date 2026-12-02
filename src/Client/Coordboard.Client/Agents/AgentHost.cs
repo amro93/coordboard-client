@@ -30,6 +30,7 @@ public sealed class AgentHost : IDisposable
     private readonly LocalTokenRegistry _localTokens;
     private readonly LoopDetector _loops;
     private readonly WorktreeLeftovers _leftovers;
+    private readonly WorktreeManager? _worktrees;
     private readonly IWorkspaceProbe _workspace;
     private readonly ConfigStore _config;
     private readonly MachineSlots _slots;
@@ -126,13 +127,15 @@ public sealed class AgentHost : IDisposable
         MachineSlots? slots = null,
         Hosting.ClientMetrics? metrics = null,
         SupervisorState? supervisor = null,
-        IWorkspaceProbe? workspace = null)
+        IWorkspaceProbe? workspace = null,
+        WorktreeManager? worktrees = null)
     {
         Supervisor = supervisor;
         _metrics = metrics;
         _slots = slots ?? new MachineSlots(config, clock);
         _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
         _workspace = workspace ?? new GitWorkspaceProbe();
+        _worktrees = worktrees;
         _api = api;
         _mcpSessions = mcpSessions;
         _deviceTokens = deviceTokens;
@@ -161,6 +164,21 @@ public sealed class AgentHost : IDisposable
         new Uri(serverUri, $"/mcp?project={Uri.EscapeDataString(project)}").AbsoluteUri;
 
     public IReadOnlyCollection<AgentState> Agents => _agents.Values.ToList();
+
+    /// <summary>CB-506: worktree leases currently held by active supervised agents on this host.</summary>
+    public IReadOnlyList<ActiveLeaseKey> ActiveWorktreeLeases()
+    {
+        var list = new List<ActiveLeaseKey>();
+        foreach (var a in _agents.Values)
+        {
+            lock (a.Gate)
+            {
+                if (a.ActiveWorktree is { } wt && (a.Running || a.Waking || a.Card is not null))
+                    list.Add(new ActiveLeaseKey(wt.Project, wt.Repo, wt.CardKey, wt.Fence));
+            }
+        }
+        return list;
+    }
 
     public AgentState? Find(string handle) => _agents.GetValueOrDefault(handle);
 
@@ -674,6 +692,22 @@ public sealed class AgentHost : IDisposable
             prompt = (nudge ?? SupervisedDriver.NudgePromptFor(driven.Key, new TurnFacts(false, null, null, null, null, false, null))) + "\n\n" + prompt;
         }
         string? workDir = cfg.Agents.TryGetValue(a.Handle, out var local) ? local.WorkDir : null;
+        WorktreeSpec? wtSpec = null;
+        if (driven is not null && _worktrees is not null && !string.IsNullOrWhiteSpace(workDir))
+        {
+            var facts = _workspace.Probe(workDir);
+            if (facts.Repo)
+            {
+                var repoName = Path.GetFileName(workDir.TrimEnd('\\', '/'));
+                if (string.IsNullOrWhiteSpace(repoName)) repoName = "repo";
+                wtSpec = new WorktreeSpec(cfg.Tenant ?? "default", project, repoName, facts.Remote ?? workDir, driven.Key, driven.Fence, SourceRepoDir: workDir);
+                workDir = await _worktrees.EnsureAsync(wtSpec, ct);
+            }
+        }
+        lock (a.Gate)
+        {
+            a.ActiveWorktree = wtSpec;
+        }
 
         // CB-363: a stopped run may have left uncommitted changes: keep them as a WIP commit and say so first.
         if (await KeepLeftoversAsync(a, workDir, claim.CurrentCard?.Key ?? previousCard, lastRun, deviceToken, project, ct) is { } leftover)
@@ -928,9 +962,29 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var afterTurn = driven is null ? AfterTurn.Failed : await Driver.AfterTurnAsync(project, a.Handle, driven, CancellationToken.None);
         if (driven is not null && afterTurn == AfterTurn.Fenced)
         {
+            WorktreeSpec? fencedWt;
             lock (a.Gate)
             {
                 a.Card = null;
+                fencedWt = a.ActiveWorktree;
+                a.ActiveWorktree = null;
+            }
+            if (fencedWt is not null && _worktrees is not null)
+            {
+                await _worktrees.CompleteAsync(fencedWt, WorktreeOutcome.Cancelled, CancellationToken.None);
+            }
+        }
+        else if (driven is not null && afterTurn == AfterTurn.Failed)
+        {
+            WorktreeSpec? failedWt;
+            lock (a.Gate)
+            {
+                failedWt = a.ActiveWorktree;
+                if (run.Result != RunResults.Ok) a.ActiveWorktree = null;
+            }
+            if (failedWt is not null && _worktrees is not null && run.Result != RunResults.Ok)
+            {
+                await _worktrees.CompleteAsync(failedWt, WorktreeOutcome.Failed, CancellationToken.None);
             }
         }
         else if (driven is not null && afterTurn == AfterTurn.Checking)
@@ -945,10 +999,31 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var facts = new TurnFacts(stop == RunResults.Loop, usage.ToolCalls, headBefore, GitWorkspaceProbe.Head(workDir),
                 run.ExitCode, stop == RunResults.Timeout, run.Error);
             var check = await Driver.CheckAsync(project, a.Handle, driven, facts, CancellationToken.None);
+            WorktreeSpec? activeWt;
             lock (a.Gate)
             {
                 a.NudgePrompt = check.Outcome == CheckOutcome.Nudged ? check.NudgePrompt : null;
                 if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced) a.Card = null;
+                activeWt = a.ActiveWorktree;
+                if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced or CheckOutcome.Verifying) a.ActiveWorktree = null;
+            }
+            if (activeWt is not null && _worktrees is not null)
+            {
+                if (check.Outcome is CheckOutcome.Verifying or CheckOutcome.Nudged or CheckOutcome.Blocked)
+                {
+                    await _worktrees.SyncBranchToSourceAsync(activeWt, ct: CancellationToken.None);
+                }
+                var wtOutcome = check.Outcome switch
+                {
+                    CheckOutcome.Verifying => (WorktreeOutcome?)WorktreeOutcome.Done,
+                    CheckOutcome.Blocked => WorktreeOutcome.Blocked,
+                    CheckOutcome.Fenced => WorktreeOutcome.Cancelled,
+                    _ => null,
+                };
+                if (wtOutcome is { } wo)
+                {
+                    await _worktrees.CompleteAsync(activeWt, wo, CancellationToken.None);
+                }
             }
         }
 

@@ -109,6 +109,7 @@ public static class ClientApp
         // every project this client serves; the rest is per project (see AddProjectServices).
         s.AddSingleton(sp => new MachineSlots(config, sp.GetRequiredService<TimeProvider>()));
         s.AddSingleton<SupervisorState>();
+        s.AddSingleton<WorktreeManager>();
         s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
         s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
         s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
@@ -130,6 +131,7 @@ public static class ClientApp
             s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
             s.AddHostedService(sp => sp.GetRequiredService<Enrolments>()); // the other projects' workers
             s.AddHostedService<SupervisorLoop>(); // CB-494: claims for supervised agents of every project, under one machine gate
+            s.AddHostedService<WorktreeJanitorLoop>(); // CB-506: hourly machine-wide worktree janitor
         }
 
         s.ConfigureHttpJsonOptions(j => j.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase);
