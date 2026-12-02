@@ -50,8 +50,8 @@ function SettingsFields({ initial, onDone, onSaved }: { initial: Settings; onDon
         <Field label={t("settings.contextLimit")} value={String(form.contextLimitTokens ?? "")} onChange={set("contextLimitTokens")} type="number" />
         <Field label={t("settings.maxRun")} value={String(form.maxRunMinutes ?? "")} onChange={set("maxRunMinutes")} type="number" />
       </div>
-      {retarget && initial.server && <p className="text-xs text-status-waiting">{t("settings.retargetWarning")}</p>}
-      {save.error && <p className="text-xs text-status-stuck">{t("common.error", { message: save.error.message })}</p>}
+      {retarget && initial.server && <p className="text-xs text-status-waiting-text">{t("settings.retargetWarning")}</p>}
+      {save.error && <p className="text-xs text-status-stuck-text">{t("common.error", { message: save.error.message })}</p>}
       <div className="flex gap-2">
         <button type="submit" className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground">
           {t("common.save")}

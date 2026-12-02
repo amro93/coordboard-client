@@ -237,7 +237,7 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
             {t("doctor.summary", { count: data.findings.length, processes: data.processes, time: time(data.at) })}
           </p>
         )}
-        {data?.findings.length === 0 && <p className="text-sm text-status-ok">{t("doctor.healthy")}</p>}
+        {data?.findings.length === 0 && <p className="text-sm text-status-ok-text">{t("doctor.healthy")}</p>}
         {groups.map((g) => (
           <section key={g.severity} className="mb-3" aria-labelledby={`doctor-${g.severity}`}>
             <h3 id={`doctor-${g.severity}`} className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase">
@@ -258,7 +258,7 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
           </section>
         ))}
         {(fix.isError || restart.isError) && (
-          <p role="alert" className="text-sm text-status-stuck">
+          <p role="alert" className="text-sm text-status-stuck-text">
             {t("common.error", { message: (fix.error ?? restart.error)!.message })}
           </p>
         )}
@@ -284,7 +284,7 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
             </section>
           )}
         </div>
-        {report.error && <p className="text-sm text-status-stuck">{t("common.error", { message: report.error.message })}</p>}
+        {report.error && <p className="text-sm text-status-stuck-text">{t("common.error", { message: report.error.message })}</p>}
       </Card>
 
       <FindingTrend metrics={metrics} />

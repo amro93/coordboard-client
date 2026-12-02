@@ -75,9 +75,9 @@ export function DevicePanel({ device }: { device: DeviceState }) {
           ]}
         />
       )}
-      {device.status === "pending" && <p className="mt-3 text-sm text-status-waiting">{t("device.pendingHint")}</p>}
-      {device.lastError && <p className="mt-3 text-xs text-status-stuck">{device.lastError}</p>}
-      {error && <p className="mt-3 text-xs text-status-stuck">{t("common.error", { message: error.message })}</p>}
+      {device.status === "pending" && <p className="mt-3 text-sm text-status-waiting-text">{t("device.pendingHint")}</p>}
+      {device.lastError && <p className="mt-3 text-xs text-status-stuck-text">{device.lastError}</p>}
+      {error && <p className="mt-3 text-xs text-status-stuck-text">{t("common.error", { message: error.message })}</p>}
     </Card>
   );
 }

@@ -11,7 +11,7 @@ const MODE_KEYS = {
   "mcp-attached": "report.mode.mcp-attached",
 } as const satisfies Record<AgentReport["mode"], string>;
 
-const mono = (v: string | null | undefined): ReactNode => (v ? <code className="font-mono text-xs">{v}</code> : "—");
+const mono = (v: string | null | undefined, none: string): ReactNode => (v ? <code className="font-mono text-xs">{v}</code> : none);
 
 /** CB-357: the selected agent's block of the board's Connected client page: how it runs here and how to open it. */
 export function AgentReportPanel({ handle }: { handle: string }) {
@@ -22,19 +22,19 @@ export function AgentReportPanel({ handle }: { handle: string }) {
   const headless = r.mode === "client-run";
   const items: [ReactNode, ReactNode][] = [];
   if (headless) {
-    items.push([t("report.freshRun"), mono(r.command)]);
-    if (r.resumeRunCommand) items.push([t("report.resumedRun"), mono(r.resumeRunCommand)]);
-    items.push([t("report.cliFound"), r.cliFoundAt ? <>{r.cliFoundVia}: {mono(r.cliFoundAt)}</> : t("report.cliMissing")]);
+    items.push([t("report.freshRun"), mono(r.command, t("common.none"))]);
+    if (r.resumeRunCommand) items.push([t("report.resumedRun"), mono(r.resumeRunCommand, t("common.none"))]);
+    items.push([t("report.cliFound"), r.cliFoundAt ? <>{r.cliFoundVia}: {mono(r.cliFoundAt, t("common.none"))}</> : t("report.cliMissing")]);
   } else {
-    items.push([t("report.wrapper"), <>{mono(r.wrapperCommand)}{r.wrapperPid ? ` (pid ${r.wrapperPid})` : ""}</>]);
-    if (r.mode === "mcp-attached") items.push([t("report.mcpSettings"), mono(r.mcpSettingsFile)]);
+    items.push([t("report.wrapper"), <>{mono(r.wrapperCommand, t("common.none"))}{r.wrapperPid ? ` ${t("report.pid", { pid: r.wrapperPid })}` : ""}</>]);
+    if (r.mode === "mcp-attached") items.push([t("report.mcpSettings"), mono(r.mcpSettingsFile, t("common.none"))]);
     items.push([t("report.attachedSince"), time(r.attachedAt)]);
   }
   items.push([t("report.status"), `${r.status}${r.statusReason ? `: ${r.statusReason}` : ""}${r.statusSince ? ` (${time(r.statusSince)})` : ""}`]);
-  items.push([t("report.workFolder"), <>{mono(r.workDir)}{r.branch ? ` · ${r.branch}` : ""}</>]);
-  items.push([t("report.session"), <>{mono(r.sessionId)}{r.sessionStartedAt ? ` · ${time(r.sessionStartedAt)}` : ""}</>]);
-  if (r.transcriptPath) items.push([t("report.transcript"), mono(r.transcriptPath)]);
-  if (r.resumeCommand) items.push([t("report.openCommand"), mono(r.resumeCommand)]);
+  items.push([t("report.workFolder"), <>{mono(r.workDir, t("common.none"))}{r.branch ? ` · ${r.branch}` : ""}</>]);
+  items.push([t("report.session"), <>{mono(r.sessionId, t("common.none"))}{r.sessionStartedAt ? ` · ${time(r.sessionStartedAt)}` : ""}</>]);
+  if (r.transcriptPath) items.push([t("report.transcript"), mono(r.transcriptPath, t("common.none"))]);
+  if (r.resumeCommand) items.push([t("report.openCommand"), mono(r.resumeCommand, t("common.none"))]);
   items.push([t("report.nextWake"), time(r.nextWakeAt)]);
 
   return (
@@ -59,7 +59,7 @@ export function AgentReportPanel({ handle }: { handle: string }) {
               {data.runs.map((run) => (
                 <tr key={run.runId} className="border-b last:border-0">
                   <Td>{time(run.startedAt)}</Td>
-                  <Td>{duration(run.durationSeconds)}</Td>
+                  <Td>{duration(t, run.durationSeconds)}</Td>
                   <Td>{run.result ?? "…"}{run.exitCode !== null ? ` (${run.exitCode})` : ""}</Td>
                   <Td className="font-mono">{run.card ?? "—"}</Td>
                 </tr>

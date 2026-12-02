@@ -2,6 +2,7 @@
 // KPI tiles with the change over the window, calls and errors per minute, the wait-time distribution,
 // tokens per agent and a per-agent activity timeline. No polling.
 
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import type { Agent } from "@/api/local";
 import { SERIES, type LiveMetrics } from "@/api/metrics";
@@ -11,6 +12,7 @@ import {
   callsAndErrors,
   countOf,
   formatChange,
+  formatMs,
   formatNumber,
   latestGauge,
   sumOf,
@@ -21,10 +23,6 @@ import {
 } from "@/lib/metrics-view";
 
 const WINDOW_MINUTES = 60;
-
-function trendText(change: number | null): string {
-  return change === null ? "new" : formatChange(change);
-}
 
 export function OverviewPage({ agents, metrics }: { agents: Agent[]; metrics: LiveMetrics }) {
   const { t } = useTranslation();
@@ -44,12 +42,20 @@ export function OverviewPage({ agents, metrics }: { agents: Agent[]; metrics: Li
   const errorsTrend = trendOf(points, SERIES.toolErrors, WINDOW_MINUTES);
   const runsTrend = trendOf(points, SERIES.runs, WINDOW_MINUTES);
   const direction = (change: number | null): "up" | "down" | "flat" => (change === null || change === 0 ? "flat" : change > 0 ? "up" : "down");
+  const trendText = (change: number | null) => (change === null ? t("overview.kpi.new") : formatChange(change));
 
-  const callSeries = callsAndErrors(points, WINDOW_MINUTES);
-  const latencies = toolLatencies(points);
-  const tokens = tokensByAgent(points);
-  const activity = agentActivity(points, agents.map((a) => a.handle), WINDOW_MINUTES);
-  const statuses = Object.fromEntries(agents.map((a) => [a.handle, { status: a.status, detail: a.statusDetail }]));
+  // CB-421: the charts and the timeline are rebuilt only when the metrics or the agents change, not
+  // on every render (a 20-agent window must stay responsive while the live points arrive).
+  const { callSeries, latencies, tokens, activity, statuses } = useMemo(() => {
+    const handles = agents.map((a) => a.handle);
+    return {
+      callSeries: callsAndErrors(points, WINDOW_MINUTES),
+      latencies: toolLatencies(points),
+      tokens: tokensByAgent(points),
+      activity: agentActivity(points, handles, WINDOW_MINUTES),
+      statuses: Object.fromEntries(agents.map((a) => [a.handle, { status: a.status, detail: a.statusDetail }])),
+    };
+  }, [points, agents]);
 
   return (
     <div className="grid gap-4">
@@ -155,7 +161,7 @@ export function OverviewPage({ agents, metrics }: { agents: Agent[]; metrics: Li
                   <tr key={l.tool}>
                     <td>{l.tool}</td>
                     <td>{l.calls}</td>
-                    <td>{Math.round(l.averageMs)} ms</td>
+                    <td>{formatMs(l.averageMs, t)}</td>
                   </tr>
                 ))}
               </tbody>

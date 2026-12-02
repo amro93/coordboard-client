@@ -8,21 +8,34 @@ import { time } from "@/lib/format";
 import { cn } from "@/lib/cn";
 
 const kindColor: Record<string, string> = {
-  error: "text-status-stuck",
-  loop: "text-status-stuck",
-  timeout: "text-status-stuck",
-  stuck: "text-status-stuck",
-  backoff: "text-status-waiting",
-  limit: "text-status-limit",
-  push: "text-status-working",
-  run: "text-status-ok",
+  error: "text-status-stuck-text",
+  loop: "text-status-stuck-text",
+  timeout: "text-status-stuck-text",
+  stuck: "text-status-stuck-text",
+  backoff: "text-status-waiting-text",
+  limit: "text-status-limit-text",
+  push: "text-status-working-text",
+  run: "text-status-ok-text",
 };
 
+const kindKeys = {
+  error: "log.kind.error",
+  loop: "log.kind.loop",
+  timeout: "log.kind.timeout",
+  stuck: "log.kind.stuck",
+  backoff: "log.kind.backoff",
+  limit: "log.kind.limit",
+  push: "log.kind.push",
+  run: "log.kind.run",
+} as const;
+
 function Line({ e }: { e: LogEntry }) {
+  const { t } = useTranslation();
+  const key = kindKeys[e.kind as keyof typeof kindKeys];
   return (
     <div className="flex gap-2 font-mono text-xs leading-5">
       <span className="shrink-0 text-muted-foreground">{time(e.at)}</span>
-      <span className={cn("w-16 shrink-0", kindColor[e.kind])}>{e.kind}</span>
+      <span className={cn("w-16 shrink-0", kindColor[e.kind])}>{key ? t(key) : e.kind}</span>
       {e.agent && <span className="shrink-0 font-semibold">{e.agent}</span>}
       <span className="min-w-0 break-words">{e.message}</span>
     </div>
@@ -101,7 +114,7 @@ export function LiveLog() {
       actions={
         <>
           <ExportLink href={logsExportUrl({ agent, kind, level, q: q.trim() })} label={t("log.export")} />
-          <Button onClick={() => setFollow((f) => !f)}>{follow ? t("log.pause") : t("log.follow")}</Button>
+          <Button aria-pressed={!follow} onClick={() => setFollow((f) => !f)}>{follow ? t("log.pause") : t("log.follow")}</Button>
         </>
       }
     >
@@ -121,7 +134,7 @@ export function LiveLog() {
           </span>
         </div>
       </div>
-      <div ref={box} role="log" aria-label={t("log.title")} className="h-96 overflow-auto rounded-md bg-muted/40 p-2">
+      <div ref={box} role="log" aria-label={t("log.title")} aria-live="polite" aria-relevant="additions" className="h-96 overflow-auto rounded-md bg-muted/40 p-2">
         {shown.length === 0 ? (
           <Empty>{entries.length === 0 ? t("log.empty") : t("log.noMatch")}</Empty>
         ) : (

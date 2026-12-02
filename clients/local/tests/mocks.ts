@@ -1,50 +1,56 @@
 import type { Page } from "@playwright/test";
 
-/** CB-415: a client state with one working agent, as GET /api/local/state answers it. */
-export const state = {
-  device: {
-    server: "https://localhost:7030",
-    tenant: "acme",
-    project: "BIM",
-    deviceId: "6f7a4c5e-2f0c-4c1e-9b3a-1a2b3c4d5e6f",
-    name: "dev-laptop",
-    status: "approved",
-    fingerprint: "sha256:abc",
-    lastError: null,
-    push: "live",
-    pushConnectedAt: new Date().toISOString(),
-    pushReconnects: 0,
-    signedIn: true,
-    approvalUrl: null,
-    credentialStore: "os",
-    contextLimitTokens: 150_000,
-    maxRunMinutes: 60,
-  },
-  agents: [
-    {
-      handle: "dev-agent",
-      participantId: "p-dev-agent",
-      name: "Dev Agent",
-      app: "kilo",
-      model: "deepseek",
-      roles: ["builder_fullstack"],
-      status: "working",
-      statusDetail: "DEV-12",
-      currentCard: "DEV-12",
-      sessionId: "s-1",
-      sessionStartedAt: new Date().toISOString(),
-      lastWakeAt: new Date().toISOString(),
-      restartsToday: 0,
-      lastContextTokens: 12_000,
-      backoffUntil: null,
-      limitUntil: null,
-      sameUnreadRepeats: 0,
-      localPaused: false,
-      forceFresh: false,
-      runningRunId: "r-1",
-    },
-  ],
+const device = {
+  server: "https://localhost:7030",
+  tenant: "acme",
+  project: "BIM",
+  deviceId: "6f7a4c5e-2f0c-4c1e-9b3a-1a2b3c4d5e6f",
+  name: "dev-laptop",
+  status: "approved",
+  fingerprint: "sha256:abc",
+  lastError: null,
+  push: "live",
+  pushConnectedAt: new Date().toISOString(),
+  pushReconnects: 0,
+  signedIn: true,
+  approvalUrl: null,
+  credentialStore: "os",
+  contextLimitTokens: 150_000,
+  maxRunMinutes: 60,
 };
+
+function agent(index: number) {
+  const card = `DEV-${12 + index}`;
+  return {
+    handle: index === 0 ? "dev-agent" : `dev-agent-${index + 1}`,
+    participantId: `p-dev-agent-${index}`,
+    name: index === 0 ? "Dev Agent" : `Dev Agent ${index + 1}`,
+    app: "kilo",
+    model: "deepseek",
+    roles: ["builder_fullstack"],
+    status: "working",
+    statusDetail: card,
+    currentCard: card,
+    sessionId: `s-${index + 1}`,
+    sessionStartedAt: new Date().toISOString(),
+    lastWakeAt: new Date().toISOString(),
+    restartsToday: 0,
+    lastContextTokens: 12_000,
+    backoffUntil: null,
+    limitUntil: null,
+    sameUnreadRepeats: 0,
+    localPaused: false,
+    forceFresh: false,
+    runningRunId: `r-${index + 1}`,
+  };
+}
+
+/** CB-415: a client state with one working agent (or more, for CB-421's 20-agent budget). */
+export function stateWith(agentCount = 1) {
+  return { device, agents: Array.from({ length: agentCount }, (_, index) => agent(index)) };
+}
+
+export const state = stateWith(1);
 
 export type Point = { series: string; agent: string; minute: number; count: number; sum: number; min: number; max: number; average: number };
 
@@ -114,6 +120,28 @@ export const restartResult = {
   handle: "dev-agent", outcome: "restarted", detail: "started on its last conversation",
   app: "kilo", conversation: "s-1", oldPid: 4242, newPid: 5252,
 };
+/** CB-421: a full hour of metrics for any number of agents (the performance budget uses 20). */
+export function metricsForAgents(agentCount: number, minutes = 60): Point[] {
+  const now = nowMinute();
+  const rows: Point[] = [];
+  for (let a = 0; a < agentCount; a++) {
+    const handle = a === 0 ? "dev-agent" : `dev-agent-${a + 1}`;
+    for (let i = 0; i < minutes; i++) {
+      const minute = now - i;
+      rows.push(
+        point("tool_calls", handle, minute, 2, 240, 180),
+        point("tool_errors", handle, minute, i % 7 === 0 ? 1 : 0, i % 7 === 0 ? 40 : 0),
+        point("runs", handle, minute, 1, 30),
+        point("tokens_in", handle, minute, 1, 1200),
+        point("tokens_out", handle, minute, 1, 300),
+        point("tool:board_inbox", handle, minute, 2, 90),
+        point("tool:task_claim", handle, minute, 1, 210),
+      );
+    }
+  }
+  rows.push(point("messages_waiting", "dev-agent", now, 1, 3, 3));
+  return rows;
+}
 
 /** A live point the fake EventSource sends after load: five more calls this minute. */
 export const livePoint = point("tool_calls", "dev-agent", nowMinute(), 5, 500, 200);
@@ -191,9 +219,9 @@ export const run = {
  * Mocks the local API and replaces EventSource with a shim that opens and sends one live point,
  * so the Overview is exercised end to end (initial read + stream) without a client daemon.
  */
-export async function mockConsole(page: Page, options: { points?: Point[]; empty?: boolean } = {}) {
+export async function mockConsole(page: Page, options: { points?: Point[]; empty?: boolean; agents?: number } = {}) {
   const points = options.empty ? [] : (options.points ?? metrics());
-  await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: state }));
+  await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: stateWith(options.agents ?? 1) }));
   await page.route(/\/api\/local\/metrics(\?.*)?$/, (route) => route.fulfill({ json: points }));
   await page.route(/\/api\/local\/(issues|projects)(\?.*)?$/, (route) => route.fulfill({ json: [] }));
   await page.route(/\/api\/local\/runs(\?.*)?$/, (route) => route.fulfill({ json: [run] }));
@@ -229,6 +257,7 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
         static readonly CONNECTING = 0;
         static readonly OPEN = 1;
         static readonly CLOSED = 2;
+        static instances: FakeEventSource[] = [];
         readyState = 1;
         onopen: ((event: Event) => void) | null = null;
         onerror: ((event: Event) => void) | null = null;
@@ -236,6 +265,7 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
         private readonly url: string;
         constructor(url: string) {
           this.url = url;
+          FakeEventSource.instances.push(this);
           const data = url.includes("/sessions/stream") ? payload.sessions : url.includes("/inboxes/stream") ? payload.inboxes : payload.metrics;
           setTimeout(() => {
             this.onopen?.(new Event("open"));
@@ -256,6 +286,15 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
       }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (window as any).EventSource = FakeEventSource;
+      // CB-421: push one more metrics point into the page, as the real stream would.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (window as any).__pushMetric = (point: unknown) => {
+        for (const source of FakeEventSource.instances) {
+          if (source.url.includes("/metrics/stream")) {
+            source.onmessage?.(new MessageEvent("message", { data: JSON.stringify(point) }));
+          }
+        }
+      };
     },
     { metrics: livePoint, sessions: sessionsSnapshot, inboxes: inboxesSnapshot, logs: logLines },
   );

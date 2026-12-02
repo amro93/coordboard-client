@@ -77,7 +77,7 @@ export function ProjectsPanel() {
           <Button type="submit" variant="primary" disabled={!server.trim() || !project.trim() || add.isPending}>
             {t("projects.add")}
           </Button>
-          {add.error && <p className="text-xs text-status-stuck sm:col-span-4">{add.error.message}</p>}
+          {add.error && <p className="text-xs text-status-stuck-text sm:col-span-4">{add.error.message}</p>}
         </form>
       )}
     </Card>

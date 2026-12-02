@@ -44,7 +44,7 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
     <Card title={t("setup.title")}>
       <div className="grid gap-4 text-sm" data-testid="setup-panel">
         <p className="text-muted-foreground">{t("setup.intro")}</p>
-        {!ready && <p className="text-status-waiting">{t("setup.notReady", { status: device.status })}</p>}
+        {!ready && <p className="text-status-waiting-text">{t("setup.notReady", { status: device.status })}</p>}
 
         <fieldset className="grid gap-2">
           <legend className="mb-1 font-medium">{t("setup.app")}</legend>
@@ -62,7 +62,7 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
               <span className="truncate text-xs text-muted-foreground">{a.found ? a.path : t("setup.notInstalled", { command: a.key })}</span>
             </label>
           ))}
-          {found.length === 0 && <p className="text-status-stuck">{t("setup.noApps")}</p>}
+          {found.length === 0 && <p className="text-status-stuck-text">{t("setup.noApps")}</p>}
         </fieldset>
 
         <label className="grid gap-1">
@@ -84,7 +84,7 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
           >
             {run.isPending ? t("setup.working") : t("setup.connect")}
           </Button>
-          {run.error && <span className="text-xs text-status-stuck">{t("common.error", { message: run.error.message })}</span>}
+          {run.error && <span className="text-xs text-status-stuck-text">{t("common.error", { message: run.error.message })}</span>}
         </div>
 
         {result && (
@@ -92,7 +92,7 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
             <p>{t("setup.registered", { handle: result.handle, folder: result.folder })}</p>
             {result.created && <p className="text-xs text-muted-foreground">{t("setup.created")}</p>}
             <p className="text-xs text-muted-foreground">{t("setup.configWritten", { file: result.configFile })}</p>
-            <p className={result.test.ok ? "text-status-working" : "text-status-stuck"}>
+            <p className={result.test.ok ? "text-status-working-text" : "text-status-stuck-text"}>
               {result.test.ok ? t("setup.testOk") : t("setup.testFailed", { detail: result.test.detail })}
             </p>
             {!result.test.ok && (

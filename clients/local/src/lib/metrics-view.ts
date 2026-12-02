@@ -1,6 +1,7 @@
 // CB-415: turning the flat minute points into what the Overview shows (KPI tiles, series per minute,
 // a latency distribution and per-agent activity). Kept free of React so the maths is easy to read.
 
+import type { TFunction } from "i18next";
 import type { MetricPoint } from "@/api/metrics";
 import { CLIENT_AGENT, SERIES } from "@/api/metrics";
 
@@ -147,14 +148,13 @@ export function formatNumber(value: number): string {
   return Math.round(value).toLocaleString();
 }
 
-export function formatMs(ms: number): string {
-  if (!Number.isFinite(ms)) return "—";
-  if (ms >= 1000) return `${(ms / 1000).toFixed(1)} s`;
-  return `${Math.round(ms)} ms`;
+export function formatMs(ms: number, t: TFunction<"local">): string {
+  if (!Number.isFinite(ms)) return t("common.none");
+  if (ms >= 1000) return t("time.duration.seconds", { count: (ms / 1000).toFixed(1) });
+  return t("time.duration.milliseconds", { value: Math.round(ms) });
 }
 
-export function formatChange(change: number | null): string {
-  if (change === null) return "new";
+export function formatChange(change: number): string {
   const pct = Math.round(change * 100);
   return `${pct > 0 ? "+" : ""}${pct}%`;
 }

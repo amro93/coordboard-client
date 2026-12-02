@@ -47,7 +47,7 @@ export function RunsTable({ handle }: { handle: string | null }) {
                 <tr key={r.runId} className="border-b last:border-0">
                   <Td>{time(r.startedAt)}</Td>
                   {!handle && <Td>{r.handle}</Td>}
-                  <Td>{r.endedAt ? duration(r.durationSeconds) : t("runs.running")}</Td>
+                  <Td>{r.endedAt ? duration(t, r.durationSeconds) : t("runs.running")}</Td>
                   <Td className={cn("font-medium", r.result && resultColor[r.result])}>{r.result ?? t("runs.running")}</Td>
                   <Td title={r.sessionId}>
                     {r.handStarted ? t("runs.hand") : r.freshSession ? t("runs.fresh") : t("runs.continued")}{" "}

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { getMetrics, METRICS_STREAM, type MetricPoint } from "@/api/local";
 import { Card, Empty, Td, Th } from "@/components/ui";
 import { time } from "@/lib/format";
@@ -33,9 +34,9 @@ function percentile(buckets: Map<number | "inf", number>, p: number): number | "
   return "inf";
 }
 
-function ms(value: number | "inf" | null): string {
-  if (value == null) return "—";
-  return value === "inf" ? "> 10 s" : `${Math.round(value)} ms`;
+function ms(value: number | "inf" | null, t: TFunction<"local">): string {
+  if (value == null) return t("common.none");
+  return value === "inf" ? t("traffic.over10s") : t("traffic.ms", { value: Math.round(value) });
 }
 
 function toolsOf(points: MetricPoint[]): Tool[] {
@@ -105,12 +106,12 @@ export function TrafficPanel() {
   const latest = all.reduce((max, p) => (p.minute > max ? p.minute : max), 0);
 
   if (error) {
-    return <Card title={t("traffic.title")}><p className="text-[12.5px] text-[var(--color-warning)]">{t("traffic.error", { message: error.message })}</p></Card>;
+    return <Card title={t("traffic.title")}><p className="text-[12.5px] text-status-waiting-text">{t("traffic.error", { message: error.message })}</p></Card>;
   }
 
   return (
     <Card title={t("traffic.title")}>
-      <p className="mb-3 text-[12px] text-[var(--color-muted-foreground)]">{t("traffic.note")}</p>
+      <p className="mb-3 text-[12px] text-muted-foreground">{t("traffic.note")}</p>
       <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
         <Kpi label={t("traffic.calls")} value={tools.reduce((n, x) => n + x.calls, 0).toLocaleString()} />
         <Kpi label={t("traffic.errors")} value={tools.reduce((n, x) => n + x.errors, 0).toLocaleString()} />
@@ -125,6 +126,7 @@ export function TrafficPanel() {
       ) : (
         <div className="max-h-80 overflow-auto">
           <table className="w-full">
+            <caption className="sr-only">{t("traffic.title")}</caption>
             <thead>
               <tr className="border-b">
                 <Th>{t("traffic.tool")}</Th>
@@ -140,10 +142,10 @@ export function TrafficPanel() {
                 <tr key={tool.name} className="border-b last:border-0">
                   <Td className="font-mono">{tool.name}</Td>
                   <Td>{tool.calls.toLocaleString()}</Td>
-                  <Td>{ms(percentile(tool.buckets, 0.5))}</Td>
-                  <Td>{ms(percentile(tool.buckets, 0.95))}</Td>
-                  <Td className={tool.errors > 0 ? "text-[var(--color-warning)]" : undefined}>{tool.errors.toLocaleString()}</Td>
-                  <Td>{tool.calls === 0 ? "—" : `${((tool.errors / tool.calls) * 100).toFixed(1)}%`}</Td>
+                  <Td>{ms(percentile(tool.buckets, 0.5), t)}</Td>
+                  <Td>{ms(percentile(tool.buckets, 0.95), t)}</Td>
+                  <Td className={tool.errors > 0 ? "text-status-waiting-text" : undefined}>{tool.errors.toLocaleString()}</Td>
+                  <Td>{tool.calls === 0 ? t("common.none") : t("traffic.percent", { value: ((tool.errors / tool.calls) * 100).toFixed(1) })}</Td>
                 </tr>
               ))}
             </tbody>
@@ -151,7 +153,7 @@ export function TrafficPanel() {
         </div>
       )}
 
-      <p className="mt-2 text-[11.5px] text-[var(--color-muted-foreground)]">
+      <p className="mt-2 text-[11.5px] text-muted-foreground">
         {latest > 0 ? t("traffic.updated", { when: time(new Date(latest * 60_000).toISOString()) }) : t("common.loading")}
         {" · "}
         {t("traffic.wakes")}: {total("wakes").toLocaleString()} · {t("traffic.reconnects")}: {total("reconnects").toLocaleString()}
@@ -162,8 +164,8 @@ export function TrafficPanel() {
 
 function Kpi({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg border border-[var(--color-border)] px-2 py-1.5">
-      <p className="text-[11px] text-[var(--color-muted-foreground)]">{label}</p>
+    <div className="rounded-lg border border-border px-2 py-1.5">
+      <p className="text-[11px] text-muted-foreground">{label}</p>
       <p className="text-[15px] font-semibold tabular-nums">{value}</p>
     </div>
   );

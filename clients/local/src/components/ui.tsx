@@ -14,7 +14,7 @@ export function Button({ variant = "default", className, ...props }: ButtonProps
         "inline-flex items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50",
         variant === "default" && "bg-card hover:bg-muted",
         variant === "primary" && "border-transparent bg-primary text-primary-foreground hover:opacity-90",
-        variant === "danger" && "border-status-stuck/40 text-status-stuck hover:bg-status-stuck/10",
+        variant === "danger" && "border-status-stuck/40 text-status-stuck-text hover:bg-status-stuck/10",
         className,
       )}
       {...props}
@@ -66,8 +66,8 @@ export function StatusBadge({ status, detail }: { status: AgentStatus; detail?: 
   );
 }
 
-export function Th({ children, className }: { children?: ReactNode; className?: string }) {
-  return <th className={cn("px-2 py-1.5 text-left text-xs font-medium text-muted-foreground", className)}>{children}</th>;
+export function Th({ children, className, scope = "col" }: { children?: ReactNode; className?: string; scope?: "col" | "row" }) {
+  return <th scope={scope} className={cn("px-2 py-1.5 text-left text-xs font-medium text-muted-foreground", className)}>{children}</th>;
 }
 
 export function Td({ children, className, title }: { children?: ReactNode; className?: string; title?: string }) {

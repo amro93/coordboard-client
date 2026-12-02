@@ -29,7 +29,7 @@ export function QueuePanel({ handle }: { handle: string }) {
               {data.map((m, i) => (
                 <tr key={`${m.number}-${i}`} className="border-b last:border-0">
                   <Td>
-                    <span className={cn("font-mono", m.priority === "high" && "font-semibold text-primary")}>#{m.number}</span> {m.title}
+                    <span className={cn("font-mono", m.priority === "high" && "font-semibold text-primary-text")}>#{m.number}</span> {m.title}
                   </Td>
                   <Td>{m.from ?? "—"}</Td>
                   <Td className="font-mono">{m.card ?? "—"}</Td>

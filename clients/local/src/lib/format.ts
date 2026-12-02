@@ -9,13 +9,13 @@ export function ago(t: TFunction<"local">, iso: string | null, now = Date.now())
   return t("time.daysAgo", { count: Math.floor(s / 86400) });
 }
 
-export function duration(seconds: number | null): string {
-  if (seconds == null) return "—";
+export function duration(t: TFunction<"local">, seconds: number | null): string {
+  if (seconds == null) return t("common.none");
   const s = Math.round(seconds);
-  if (s < 60) return `${s}s`;
+  if (s < 60) return t("time.duration.seconds", { count: s });
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
+  if (m < 60) return t("time.duration.minutes", { minutes: m, seconds: s % 60 });
+  return t("time.duration.hours", { hours: Math.floor(m / 60), minutes: m % 60 });
 }
 
 export function tokens(n: number | null | undefined): string {

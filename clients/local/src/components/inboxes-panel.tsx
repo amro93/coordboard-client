@@ -26,7 +26,7 @@ function minutesBetween(from: string, now: number): number {
 
 function State({ r, t }: { r: InboxReceipt; t: TFunction<"local"> }) {
   const text = r.blocked ? t("inboxes.blocked") : r.held ? t("inboxes.held") : r.stillOpen ? t("inboxes.stillOpen") : r.readAt ? t("inboxes.read") : t("inboxes.unread");
-  return <span className={cn("rounded px-1.5 py-0.5 text-[11px]", r.blocked || r.held ? "bg-[var(--color-warning)]/15 text-[var(--color-warning)]" : r.readAt ? "bg-[var(--color-muted)]" : "bg-[var(--color-primary)]/15 text-[var(--color-primary)]")}>{text}</span>;
+  return <span className={cn("rounded px-1.5 py-0.5 text-[11px]", r.blocked || r.held ? "bg-status-waiting/15 text-status-waiting-text" : r.readAt ? "bg-muted" : "bg-primary/15 text-primary-text")}>{text}</span>;
 }
 
 /** One agent's inbox: open messages, a waiting-time histogram and the read/settle times of recent receipts (CB-418). */
@@ -47,47 +47,48 @@ function AgentInbox({ agent, now }: { agent: InboxAgent; now: number }) {
   const avgSettle = settleMinutes.length ? Math.round(settleMinutes.reduce((a, b) => a + b, 0) / settleMinutes.length) : null;
 
   return (
-    <section className="rounded-xl border border-[var(--color-border)] p-3" data-testid={`inbox-${agent.handle}`} aria-label={agent.handle}>
+    <section className="rounded-xl border border-border p-3" data-testid={`inbox-${agent.handle}`} aria-label={agent.handle}>
       <header className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
         <h3 className="text-[13.5px] font-semibold">{agent.handle}</h3>
-        <p className="flex flex-wrap gap-2 text-[12px] text-[var(--color-muted-foreground)]">
-          <span>{t("inboxes.open")}: <strong className="text-[var(--color-foreground)]">{open.length}</strong></span>
-          <span>{t("inboxes.unread")}: <strong className="text-[var(--color-foreground)]">{unread}</strong></span>
-          {escalated > 0 && <span className="text-[var(--color-warning)]">{t("inboxes.escalated")}: <strong>{escalated}</strong></span>}
-          {blocked > 0 && <span className="text-[var(--color-warning)]">{t("inboxes.blocked")}: <strong>{blocked}</strong></span>}
-          {open.length > 0 && <span>{t("inboxes.oldest")}: <strong className="text-[var(--color-foreground)]">{t("inboxes.minutes", { count: oldest })}</strong></span>}
-          <span>{t("inboxes.settled")}: <strong className="text-[var(--color-foreground)]">{settled.length}</strong>{avgSettle != null ? ` · ${t("inboxes.minutes", { count: avgSettle })}` : ""}</span>
+        <p className="flex flex-wrap gap-2 text-[12px] text-muted-foreground">
+          <span>{t("inboxes.open")}: <strong className="text-foreground">{open.length}</strong></span>
+          <span>{t("inboxes.unread")}: <strong className="text-foreground">{unread}</strong></span>
+          {escalated > 0 && <span className="text-status-waiting-text">{t("inboxes.escalated")}: <strong>{escalated}</strong></span>}
+          {blocked > 0 && <span className="text-status-waiting-text">{t("inboxes.blocked")}: <strong>{blocked}</strong></span>}
+          {open.length > 0 && <span>{t("inboxes.oldest")}: <strong className="text-foreground">{t("inboxes.minutes", { count: oldest })}</strong></span>}
+          <span>{t("inboxes.settled")}: <strong className="text-foreground">{settled.length}</strong>{avgSettle != null ? ` · ${t("inboxes.minutes", { count: avgSettle })}` : ""}</span>
         </p>
       </header>
 
       {agent.error ? (
-        <p className="text-[12.5px] text-[var(--color-warning)]">{t("inboxes.error", { message: agent.error })}</p>
+        <p className="text-[12.5px] text-status-waiting-text">{t("inboxes.error", { message: agent.error })}</p>
       ) : open.length === 0 ? (
         <Empty>{t("inboxes.noOpen")}</Empty>
       ) : (
         <>
-          <div className="mb-3" aria-label={t("inboxes.waitHistogram")}>
-            <p className="mb-1 text-[11.5px] font-medium text-[var(--color-muted-foreground)]">{t("inboxes.waitHistogram")}</p>
+          <div className="mb-3" role="group" aria-label={t("inboxes.waitHistogram")}>
+            <p className="mb-1 text-[11.5px] font-medium text-muted-foreground">{t("inboxes.waitHistogram")}</p>
             <div className="flex h-16 items-end gap-1">
               {BUCKETS.map((b) => {
                 const count = counts.get(b) ?? 0;
                 return (
                   <div key={b} className="flex min-w-0 flex-1 flex-col items-center gap-1" title={`${t(bucketKey(b))}: ${count}`}>
                     <div className="flex h-14 w-full items-end">
-                      <div className="w-full rounded-t bg-[var(--color-primary)]/60" style={{ height: `${count === 0 ? 0 : Math.max(4, (count / peak) * 56)}px` }} />
+                      <div className="w-full rounded-t bg-primary/60" style={{ height: `${count === 0 ? 0 : Math.max(4, (count / peak) * 56)}px` }} />
                     </div>
-                    <span className="text-[10px] text-[var(--color-muted-foreground)]">{count}</span>
+                    <span className="text-[10px] text-muted-foreground">{count}</span>
                   </div>
                 );
               })}
             </div>
-            <div className="flex gap-1 text-[10px] text-[var(--color-muted-foreground)]">
+            <div className="flex gap-1 text-[10px] text-muted-foreground">
               {BUCKETS.map((b) => <span key={b} className="min-w-0 flex-1 text-center">{t(bucketKey(b))}</span>)}
             </div>
           </div>
 
           <div className="max-h-64 overflow-auto">
             <table className="w-full">
+              <caption className="sr-only">{`${t("inboxes.title")} — ${agent.handle}`}</caption>
               <thead>
                 <tr className="border-b">
                   <Th>{t("inboxes.message")}</Th>
@@ -101,10 +102,10 @@ function AgentInbox({ agent, now }: { agent: InboxAgent; now: number }) {
                 {open.map((r) => (
                   <tr key={r.number} className="border-b last:border-0">
                     <Td title={r.title}>
-                      <span className={cn("font-mono", (r.escalated || r.priority === "high") && "font-semibold text-[var(--color-warning)]")}>#{r.number}</span> {r.title}
+                      <span className={cn("font-mono", (r.escalated || r.priority === "high") && "font-semibold text-status-waiting-text")}>#{r.number}</span> {r.title}
                     </Td>
                     <Td>{r.from}</Td>
-                    <Td className="font-mono">{r.card ?? "—"}</Td>
+                    <Td className="font-mono">{r.card ?? t("common.none")}</Td>
                     <Td><State r={r} t={t} /></Td>
                     <Td>{t("inboxes.minutes", { count: minutesBetween(r.createdAt, now) })}</Td>
                   </tr>
@@ -114,7 +115,7 @@ function AgentInbox({ agent, now }: { agent: InboxAgent; now: number }) {
           </div>
 
           {settled.length > 0 && (
-            <p className="mt-2 text-[11.5px] text-[var(--color-muted-foreground)]">
+            <p className="mt-2 text-[11.5px] text-muted-foreground">
               {settled.slice(0, 5).map((r) => `#${r.number} ${ago(t, r.doneAt)}`).join(" · ")}
             </p>
           )}
@@ -139,22 +140,22 @@ export function InboxesPanel() {
         // not a snapshot
       }
     };
-    stream.onerror = () => setStreamError("stream closed");
+    stream.onerror = () => setStreamError(t("inboxes.streamClosed"));
     return () => stream.close();
   }, []);
   const now = Date.now();
 
   if (streamError && !data) {
-    return <Card title={t("inboxes.title")}><p className="text-[12.5px] text-[var(--color-warning)]">{t("inboxes.unavailable", { message: streamError })}</p></Card>;
+    return <Card title={t("inboxes.title")}><p className="text-[12.5px] text-status-waiting-text">{t("inboxes.unavailable", { message: streamError })}</p></Card>;
   }
   if (!data) {
-    return <Card title={t("inboxes.title")}><p className="text-[12.5px] text-[var(--color-muted-foreground)]">{t("common.loading")}</p></Card>;
+    return <Card title={t("inboxes.title")}><p className="text-[12.5px] text-muted-foreground">{t("common.loading")}</p></Card>;
   }
   return (
     <Card title={t("inboxes.title")}>
-      <p className="mb-3 text-[12px] text-[var(--color-muted-foreground)]">{t("inboxes.note")}</p>
+      <p className="mb-3 text-[12px] text-muted-foreground">{t("inboxes.note")}</p>
       {data.error ? (
-        <p className="text-[12.5px] text-[var(--color-warning)]">{t("inboxes.unavailable", { message: data.error })}</p>
+        <p className="text-[12.5px] text-status-waiting-text">{t("inboxes.unavailable", { message: data.error })}</p>
       ) : data.agents.every((a) => a.receipts.length === 0) ? (
         <Empty>{t("inboxes.empty")}</Empty>
       ) : (

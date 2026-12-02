@@ -68,6 +68,7 @@ export function LiveSessionsPanel() {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full">
+              <caption className="sr-only">{t("sessions.title", { count: live.length })}</caption>
               <thead>
                 <tr className="border-b">
                   <Th>{t("sessions.agent")}</Th>
@@ -100,6 +101,15 @@ export function LiveSessionsPanel() {
           <div className="mt-4" data-testid="ended-sessions">
             <h3 className="mb-1.5 text-xs font-semibold text-muted-foreground">{t("sessions.ended")}</h3>
             <table className="w-full">
+              <caption className="sr-only">{t("sessions.ended")}</caption>
+              <thead>
+                <tr className="border-b">
+                  <Th>{t("sessions.agent")}</Th>
+                  <Th>{t("sessions.kind")}</Th>
+                  <Th>{t("sessions.endedAt")}</Th>
+                  <Th>{t("sessions.reason")}</Th>
+                </tr>
+              </thead>
               <tbody>
                 {ended.map((e) => (
                   <tr key={e.runId} className="border-t">
@@ -140,14 +150,17 @@ function SessionRows({
   const age = s.kind === "mcp-http" ? heartbeatAge : null;
   return (
     <Fragment>
-      <tr
-        className={cn("cursor-pointer border-b hover:bg-muted/40", stale && "bg-status-stuck/10")}
-        onClick={onToggle}
-        data-testid={`session-${s.handle}`}
-        aria-expanded={open}
-      >
+      <tr className={cn("border-b hover:bg-muted/40", stale && "bg-status-stuck/10")} data-testid={`session-${s.handle}`}>
         <Td className="font-medium">
-          {s.handle}
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-controls={`session-details-${s.runId}`}
+            onClick={onToggle}
+            className="rounded-sm text-left font-medium underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+          >
+            {s.handle}
+          </button>
           {s.app && <span className="ml-1 text-muted-foreground">({s.app})</span>}
           {stale && (
             <p className="mt-0.5 font-normal text-status-stuck-text" data-testid="session-stale">
@@ -162,13 +175,13 @@ function SessionRows({
         <Td>{s.card ?? t("common.none")}</Td>
         <Td>{ago(t, s.startedAt, serverNow)}</Td>
         <Td className={ageColor(age)} title={s.lastHeartbeatAt ?? undefined}>
-          {age === null ? t("common.none") : duration(age)}
+          {age === null ? t("common.none") : duration(t, age)}
         </Td>
-        <Td title={s.lastCallAt ?? undefined}>{callAge === null ? t("common.none") : duration(callAge)}</Td>
+        <Td title={s.lastCallAt ?? undefined}>{callAge === null ? t("common.none") : duration(t, callAge)}</Td>
         <Td>{s.pid ?? t("common.none")}</Td>
       </tr>
       {open && (
-        <tr className="border-b bg-muted/20">
+        <tr className="border-b bg-muted/20" id={`session-details-${s.runId}`}>
           <td colSpan={7} className="px-2 py-2 text-xs">
             <div className="grid gap-3 md:grid-cols-2">
               <div>

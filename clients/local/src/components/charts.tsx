@@ -71,10 +71,12 @@ export function ChartCard({
 }
 
 export function ChartSkeleton() {
+  const { t } = useTranslation();
   return (
-    <div aria-hidden className="flex h-[220px] items-end gap-1">
+    <div role="status" className="flex h-[220px] items-end gap-1">
+      <span className="sr-only">{t("common.loading")}</span>
       {[38, 62, 45, 78, 54, 88, 40, 66, 50, 72, 58, 84].map((h, i) => (
-        <div key={i} className="flex-1 animate-pulse rounded-sm bg-muted" style={{ height: `${h}%` }} />
+        <div key={i} className="flex-1 animate-pulse rounded-sm bg-muted motion-reduce:animate-none" style={{ height: `${h}%` }} />
       ))}
     </div>
   );
@@ -167,15 +169,15 @@ export function CallsErrorsChart({ data }: { data: { minute: number; calls: numb
 
 export function LatencyChart({ data }: { data: ToolLatency[] }) {
   const { t } = useTranslation();
-  const rows = data.map((d) => ({ ...d, label: formatMs(d.averageMs) }));
+  const rows = data.map((d) => ({ ...d, label: formatMs(d.averageMs, t) }));
   return (
     <div role="img" aria-label={t("overview.charts.latencyAria")}>
       <ResponsiveContainer width="100%" height={Math.max(160, rows.length * 30)}>
         <BarChart data={rows} layout="vertical" margin={{ top: 0, right: 12, bottom: 0, left: 8 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" horizontal={false} />
-          <XAxis type="number" tickFormatter={(v) => formatMs(Number(v))} tickLine={false} axisLine={{ stroke: "var(--border)" }} {...AXIS} />
+          <XAxis type="number" tickFormatter={(v) => formatMs(Number(v), t)} tickLine={false} axisLine={{ stroke: "var(--border)" }} {...AXIS} />
           <YAxis type="category" dataKey="tool" width={104} tickLine={false} axisLine={false} {...AXIS} />
-          <Tooltip formatter={(value) => formatMs(Number(value))} contentStyle={tooltipStyle} />
+          <Tooltip formatter={(value) => formatMs(Number(value), t)} contentStyle={tooltipStyle} />
           <Bar dataKey="averageMs" name={t("overview.charts.latency")} fill="var(--chart-2)" radius={[0, 4, 4, 0]} isAnimationActive={false} />
         </BarChart>
       </ResponsiveContainer>
@@ -239,7 +241,7 @@ export function AgentTimeline({
                   <span
                     key={cell.minute}
                     className={cn("min-w-[2px] flex-1 rounded-[1px]", cellTone(cell.calls))}
-                    title={`${row.agent} · ${clockLabel(cell.minute)} · ${cell.calls} call(s)`}
+                    title={t("overview.timeline.cell", { agent: row.agent, time: clockLabel(cell.minute), count: cell.calls })}
                   />
                 ))}
               </div>

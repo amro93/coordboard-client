@@ -36,6 +36,20 @@ export const NAV_ITEMS: NavItem[] = [
 const ROUTES = new Set<string>(NAV_ITEMS.map((i) => i.key));
 export const DEFAULT_ROUTE: ConsoleRoute = "overview";
 
+/** CB-421: press `g` then one of these letters to jump to a page. */
+export const PAGE_SHORTCUTS: Record<string, ConsoleRoute> = {
+  o: "overview",
+  a: "agents",
+  s: "sessions",
+  i: "inboxes",
+  t: "traffic",
+  d: "doctor",
+  l: "logs",
+  v: "devices",
+  p: "policies",
+  u: "audit",
+};
+
 export function routeFromHash(hash: string): ConsoleRoute {
   const key = /^#\/([a-z-]+)/.exec(hash)?.[1] ?? "";
   return ROUTES.has(key) ? (key as ConsoleRoute) : DEFAULT_ROUTE;

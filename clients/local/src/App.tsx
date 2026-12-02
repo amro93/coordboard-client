@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ApiRequestError, getState } from "@/api/local";
 import { useLiveMetrics } from "@/api/metrics";
+import { CommandPalette, ShortcutsDialog, type PaletteAction } from "@/components/command-palette";
 import { Shell } from "@/components/shell";
-import { useConsoleRoute } from "@/lib/router";
+import { NAV_ITEMS, PAGE_SHORTCUTS, goToRoute, useConsoleRoute } from "@/lib/router";
 import { currentTheme, saveTheme, type Theme } from "@/lib/theme";
 import { OverviewPage } from "@/pages/overview";
 import { AgentsPage, AuditPage, DevicesPage, DoctorPage, InboxesPage, LogsPage, PoliciesPage, SessionsPage, TrafficPage } from "@/pages/pages";
@@ -14,14 +15,97 @@ export function App() {
   const route = useConsoleRoute();
   const [theme, setTheme] = useState<Theme>(currentTheme);
   const [selected, setSelected] = useState<string | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const sequence = useRef<{ at: number } | null>(null);
   const state = useQuery({ queryKey: ["state"], queryFn: getState, refetchInterval: 5_000 });
   const metrics = useLiveMetrics(60);
 
-  const toggleTheme = () => {
-    const next: Theme = theme === "dark" ? "light" : "dark";
-    saveTheme(next);
-    setTheme(next);
-  };
+  const toggleTheme = useCallback(() => {
+    setTheme((current) => {
+      const next: Theme = current === "dark" ? "light" : "dark";
+      saveTheme(next);
+      return next;
+    });
+  }, []);
+
+  // CB-421: Ctrl/Cmd+K opens the command palette, ? opens the shortcut list, and `g` + a letter
+  // jumps to a page. Typing in a field never triggers a shortcut.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setHelpOpen(false);
+        setPaletteOpen((open) => !open);
+        return;
+      }
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const typing =
+        target !== null &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (typing || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === "Escape") {
+        setPaletteOpen(false);
+        setHelpOpen(false);
+        return;
+      }
+      if (paletteOpen || helpOpen) return;
+      if (event.key === "?") {
+        event.preventDefault();
+        setHelpOpen(true);
+        return;
+      }
+      if (event.key.toLowerCase() === "g") {
+        sequence.current = { at: Date.now() };
+        return;
+      }
+      if (sequence.current && Date.now() - sequence.current.at <= 1_500) {
+        const next = PAGE_SHORTCUTS[event.key.toLowerCase()];
+        sequence.current = null;
+        if (next) {
+          event.preventDefault();
+          goToRoute(next);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [paletteOpen, helpOpen]);
+
+  useEffect(() => {
+    const current = NAV_ITEMS.find((item) => item.key === route);
+    document.title = `${current ? t(current.labelKey) : t("shell.title")} · ${t("shell.title")}`;
+  }, [route, t]);
+
+  const actions = useMemo<PaletteAction[]>(() => {
+    const pages: PaletteAction[] = NAV_ITEMS.map((item) => ({
+      id: `page-${item.key}`,
+      label: t(item.labelKey),
+      hint: `#/${item.key}`,
+      keywords: `${item.key} page`,
+      run: () => goToRoute(item.key),
+    }));
+    return [
+      ...pages,
+      {
+        id: "theme",
+        label: t("palette.theme"),
+        hint: theme === "dark" ? t("shell.theme.light") : t("shell.theme.dark"),
+        keywords: "theme dark light appearance",
+        run: toggleTheme,
+      },
+      {
+        id: "shortcuts",
+        label: t("shortcuts.title"),
+        hint: "?",
+        keywords: "keyboard help shortcuts",
+        run: () => setHelpOpen(true),
+      },
+    ];
+  }, [t, theme, toggleTheme]);
 
   if (state.error instanceof ApiRequestError && state.error.status === 401) {
     return (
@@ -65,15 +149,21 @@ export function App() {
   })();
 
   return (
-    <Shell
-      route={route}
-      device={device}
-      agentCount={agents.length}
-      metricsLive={metrics.live}
-      theme={theme}
-      onToggleTheme={toggleTheme}
-    >
-      {page}
-    </Shell>
+    <>
+      <Shell
+        route={route}
+        device={device}
+        agentCount={agents.length}
+        metricsLive={metrics.live}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenHelp={() => setHelpOpen(true)}
+      >
+        {page}
+      </Shell>
+      {paletteOpen && <CommandPalette actions={actions} onClose={() => setPaletteOpen(false)} />}
+      {helpOpen && <ShortcutsDialog onClose={() => setHelpOpen(false)} />}
+    </>
   );
 }

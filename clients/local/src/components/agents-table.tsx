@@ -33,7 +33,18 @@ export function AgentsTable({ agents, selected, onSelect }: { agents: Agent[]; s
                   onClick={() => onSelect(a.handle)}
                 >
                   <Td>
-                    <div className="font-medium">{a.handle}</div>
+                    <button
+                      type="button"
+                      aria-expanded={selected === a.handle}
+                      aria-controls={selected === a.handle ? "agent-drawer" : undefined}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSelect(a.handle);
+                      }}
+                      className="rounded-sm text-left font-medium underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                    >
+                      {a.handle}
+                    </button>
                     <div className="text-muted-foreground">{[a.app, a.model].filter(Boolean).join(" · ")}</div>
                   </Td>
                   <Td>
@@ -42,7 +53,7 @@ export function AgentsTable({ agents, selected, onSelect }: { agents: Agent[]; s
                   <Td className="font-mono">{a.currentCard ?? t("common.none")}</Td>
                   <Td title={a.sessionId ?? undefined}>
                     {ago(t, a.sessionStartedAt)}
-                    {a.forceFresh && <span className="ml-1 text-status-waiting">({t("agents.freshPending")})</span>}
+                    {a.forceFresh && <span className="ml-1 text-status-waiting-text">({t("agents.freshPending")})</span>}
                   </Td>
                   <Td>{ago(t, a.lastWakeAt)}</Td>
                   <Td>{a.restartsToday}</Td>

@@ -41,6 +41,8 @@ export function Shell({
   metricsLive,
   theme,
   onToggleTheme,
+  onOpenPalette,
+  onOpenHelp,
   children,
 }: {
   route: ConsoleRoute;
@@ -49,6 +51,8 @@ export function Shell({
   metricsLive: boolean;
   theme: Theme;
   onToggleTheme: () => void;
+  onOpenPalette: () => void;
+  onOpenHelp: () => void;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -59,7 +63,7 @@ export function Shell({
     <div className="min-h-dvh bg-background text-foreground">
       <a
         href="#console-main"
-        className="sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-50 focus:rounded-md focus:bg-card focus:px-3 focus:py-2 focus:shadow"
+        className="sr-only rounded-md focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-50 focus:bg-card focus:px-3 focus:py-2 focus:shadow"
       >
         {t("shell.skipToContent")}
       </a>
@@ -103,15 +107,36 @@ export function Shell({
                   </span>
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                aria-label={theme === "dark" ? t("shell.theme.toLight") : t("shell.theme.toDark")}
-                className="inline-flex items-center gap-2 rounded-md border bg-card px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-              >
-                <span aria-hidden>{theme === "dark" ? "☀" : "☾"}</span>
-                <span>{theme === "dark" ? t("shell.theme.light") : t("shell.theme.dark")}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenPalette}
+                  title={t("shortcuts.palette")}
+                  aria-keyshortcuts="Control+K Meta+K"
+                  className="inline-flex items-center gap-2 rounded-md border bg-card px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                >
+                  <span aria-hidden className="font-mono text-[11px]">⌘K</span>
+                  <span>{t("shell.paletteShort")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenHelp}
+                  aria-label={t("shell.shortcuts")}
+                  aria-keyshortcuts="Shift+/"
+                  className="inline-flex size-7 items-center justify-center rounded-md border bg-card text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                >
+                  <span aria-hidden>?</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onToggleTheme}
+                  aria-label={theme === "dark" ? t("shell.theme.toLight") : t("shell.theme.toDark")}
+                  className="inline-flex items-center gap-2 rounded-md border bg-card px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                >
+                  <span aria-hidden>{theme === "dark" ? "☀" : "☾"}</span>
+                  <span>{theme === "dark" ? t("shell.theme.light") : t("shell.theme.dark")}</span>
+                </button>
+              </div>
             </div>
 
             <nav aria-label={t("shell.nav.aria")} className="mt-2 flex gap-1 overflow-x-auto md:hidden">
@@ -131,7 +156,7 @@ export function Shell({
             </nav>
           </header>
 
-          <main id="console-main" className="min-w-0 flex-1 px-4 py-5 md:px-6">
+          <main id="console-main" tabIndex={-1} className="min-w-0 flex-1 px-4 py-5 outline-none md:px-6">
             {children}
           </main>
         </div>

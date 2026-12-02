@@ -5,15 +5,17 @@ import {
   agentAction, getActions, getAgentLog, getRuns, getSessions, getSettings,
   openApp, openWorktree, type Agent,
 } from "@/api/local";
-import { Button, Empty, Td, Th } from "@/components/ui";
+import { Button, Empty, StatusBadge, Td, Th } from "@/components/ui";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { cn } from "@/lib/cn";
 import { duration, time } from "@/lib/format";
+import { useDialog } from "@/lib/use-dialog";
 
 /** CB-416: the selected agent's drawer: current card, context, session timeline (runs and detach reasons), last tool
  * calls, the actions that exist today (each disruptively confirmed where it changes the session) and their local log. */
 export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => void }) {
   const { t } = useTranslation();
+  const drawer = useDialog<HTMLElement>(onClose);
   const queryClient = useQueryClient();
   const sessions = useQuery({ queryKey: ["sessions"], queryFn: getSessions, refetchInterval: 5_000 });
   const runs = useQuery({ queryKey: ["runs", agent.handle], queryFn: () => getRuns(agent.handle), refetchInterval: 5_000 });
@@ -58,9 +60,9 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
   const live = sessions.data?.live.filter((l) => l.session.handle === agent.handle) ?? [];
   const ended = sessions.data?.ended.filter((e) => e.handle === agent.handle).slice(-10).reverse() ?? [];
   const timeline = [
-    ...live.map((l) => ({ key: `live-${l.session.runId}`, at: l.session.startedAt, kind: t("drawer.live"), what: `${l.session.kind} · ${l.session.app ?? ""}`, note: l.session.stale ?? `${l.heartbeatAgeSeconds ?? "?"}s`, ok: !l.session.stale })),
+    ...live.map((l) => ({ key: `live-${l.session.runId}`, at: l.session.startedAt, kind: t("drawer.live"), what: `${l.session.kind} · ${l.session.app ?? ""}`, note: l.session.stale ?? (l.heartbeatAgeSeconds != null ? duration(t, l.heartbeatAgeSeconds) : t("common.none")), ok: !l.session.stale })),
     ...ended.map((e) => ({ key: `ended-${e.runId}`, at: e.startedAt, kind: t("drawer.ended"), what: e.kind, note: e.reason, ok: false })),
-    ...(runs.data ?? []).slice(-10).map((r) => ({ key: r.runId, at: r.startedAt, kind: t("drawer.run"), what: r.card ?? "—", note: `${duration(r.durationSeconds)} · ${r.result ?? "—"}`, ok: !r.error })),
+    ...(runs.data ?? []).slice(-10).map((r) => ({ key: r.runId, at: r.startedAt, kind: t("drawer.run"), what: r.card ?? t("common.none"), note: `${duration(t, r.durationSeconds)} · ${r.result ?? t("common.none")}`, ok: !r.error })),
   ].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()).slice(0, 20);
 
   const context = agent.lastContextTokens != null ? `${agent.lastContextTokens.toLocaleString()}${settings.data?.contextLimitTokens ? ` / ${settings.data.contextLimitTokens.toLocaleString()}` : ""}` : t("common.none");
@@ -69,9 +71,12 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
     <>
       <div className="fixed inset-0 z-40 bg-black/30" role="presentation" onClick={onClose} />
       <aside
+        ref={drawer}
+        id="agent-drawer"
         role="dialog"
         aria-modal="true"
         aria-labelledby="agent-drawer-title"
+        tabIndex={-1}
         data-testid="agent-drawer"
         className="fixed inset-y-0 right-0 z-50 w-full max-w-xl overflow-y-auto border-l bg-background p-4 shadow-2xl"
       >
@@ -86,7 +91,7 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
         </header>
 
         <dl className="mb-4 grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1 text-[12.5px]">
-          <dt className="text-muted-foreground">{t("agents.status")}</dt><dd>{agent.status}{agent.statusDetail ? `: ${agent.statusDetail}` : ""}</dd>
+          <dt className="text-muted-foreground">{t("agents.status")}</dt><dd><StatusBadge status={agent.status} detail={agent.statusDetail} /></dd>
           <dt className="text-muted-foreground">{t("drawer.currentCard")}</dt><dd className="font-mono">{agent.currentCard ?? t("common.none")}</dd>
           <dt className="text-muted-foreground">{t("drawer.context")}</dt><dd className="tabular-nums">{context}</dd>
           <dt className="text-muted-foreground">{t("drawer.session")}</dt><dd className="font-mono">{agent.sessionId ?? t("common.none")}</dd>
@@ -147,7 +152,7 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
                   <tr key={a.id} className="border-b last:border-0">
                     <Td>{time(a.at)}</Td>
                     <Td>{a.action}</Td>
-                    <Td><span className={a.ok ? "text-status-ok" : "text-status-stuck"}>{a.ok ? t("drawer.ok") : t("drawer.failed")}</span> {a.result}</Td>
+                    <Td><span className={a.ok ? "text-status-ok-text" : "text-status-stuck-text"}>{a.ok ? t("drawer.ok") : t("drawer.failed")}</span> {a.result}</Td>
                   </tr>
                 ))}
               </tbody>
