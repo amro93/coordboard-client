@@ -106,6 +106,11 @@ public static class ClientApp
         s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
         s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
         s.AddSingleton(o.SystemProbe ?? new Doctor.SystemProbe());
+        // CB-557: the agent CLIs are the machine's: one registry and one self-check for every project (CB-501), each
+        // enrolment's report reads the shared statuses.
+        s.AddSingleton<IAgentCli, ClaudeCodeCli>();
+        s.AddSingleton<IAgentCli, KiloCli>();
+        s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>()));
         AddProjectServices(s, config);
         s.AddSingleton<Enrolments>();
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
@@ -141,9 +146,6 @@ public static class ClientApp
         s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
-        s.AddSingleton<IAgentCli, ClaudeCodeCli>();
-        s.AddSingleton<IAgentCli, KiloCli>();
-        s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>()));
         s.AddSingleton<AgentHost>();
         s.AddSingleton<AgentWaiter>(); // CB-428
         s.AddSingleton<KiloSessionPusher>(sp => new KiloSessionPusher(sp.GetRequiredService<ICredentialStore>(), sp.GetRequiredService<ActivityLog>(),

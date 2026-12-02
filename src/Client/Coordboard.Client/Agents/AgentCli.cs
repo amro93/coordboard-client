@@ -484,6 +484,26 @@ public sealed class AgentCliRegistry
     public bool IsAvailable(string name) =>
         _statuses.TryGetValue(DefaultAdapters.NormalizeApp(name), out var s) && s.Available;
 
+    private readonly object _checkGate = new();
+    private Task<IReadOnlyList<CliStatus>>? _check;
+
+    /// <summary>
+    /// CB-557: the machine's self-check, run once whoever asks first (every project's worker asks; one check runs). A
+    /// failed or cancelled check is run again on the next call.
+    /// </summary>
+    public Task<IReadOnlyList<CliStatus>> EnsureCheckedAsync(CancellationToken ct = default)
+    {
+        lock (_checkGate)
+        {
+            if (_check is null || _check.IsFaulted || _check.IsCanceled)
+            {
+                _check = Task.Run(() => CheckAllAsync(ct), CancellationToken.None);
+            }
+
+            return _check;
+        }
+    }
+
     public async Task<IReadOnlyList<CliStatus>> CheckAllAsync(CancellationToken ct = default)
     {
         foreach (var cli in _clis.Values)

@@ -73,9 +73,11 @@ public sealed class ClientWorker(
             Kick();
         };
         config.Changed += _ => Kick();
+        // CB-557: the CLI self-check runs once per machine in the background: the first sync never waits for it (a CLI
+        // that hangs on --version would otherwise hold claims and wakes back).
         if (clis is not null)
         {
-            await clis.CheckAllAsync(stoppingToken);
+            _ = clis.EnsureCheckedAsync(stoppingToken);
         }
 
         // CB-371: the doctor every minute and on triggers; its findings and fixes go to the board (agent.health).

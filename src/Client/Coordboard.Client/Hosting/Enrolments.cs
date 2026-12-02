@@ -115,6 +115,7 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         Share<IProcessRunner>(s);
         Share<HttpClient>(s);
         Share<MachineSlots>(s);
+        Share<AgentCliRegistry>(s); // CB-557: one CLI registry and self-check per machine
         Share<AgentStateStore>(s);
         Share<IWorkspaceProbe>(s);
         Share<Setup.IAppLocator>(s);
