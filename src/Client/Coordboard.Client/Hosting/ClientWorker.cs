@@ -180,9 +180,25 @@ public sealed class ClientWorker(
             }
             catch (Server.ServerApiException ex) when (ex.IsConflict)
             {
-                // CB-631: a previous instance of this device can still hold the supervisor for up to its 8-minute live
-                // window. Do not exit (that took the local API and every bridge down): keep running and retry on the
-                // next tick. A clean stop already deregisters above, so a normal restart takes over at once.
+                // CB-631: a previous instance can hold the device for ~75 s, a new one takes it over after that. If this
+                // instance was the holder, another one has taken the device over: stop the agents it is still running
+                // (two supervisors must not drive the same cards) and go back to registering. Otherwise keep the local
+                // API up and retry the registration; a clean stop already deregisters above.
+                if (_registered)
+                {
+                    _registered = false;
+                    host.StopAll("supervisor taken over by another instance");
+                    host.SyncAgents([]);
+                    log.Write(LogKinds.Error, null, $"supervisor taken over: {ex.Message}; agents stopped");
+                    if (!_conflictShown)
+                    {
+                        _conflictShown = true;
+                        Console.Error.WriteLine(
+                            "coordboard-client: another instance has taken over this device; its agents were stopped and this instance will register again when the device is free");
+                    }
+                    return;
+                }
+
                 log.Write(LogKinds.Error, null, $"supervisor conflict: {ex.Message}; retrying");
                 if (!_conflictShown)
                 {
