@@ -14,6 +14,8 @@ export default defineConfig({
   reporter: process.env.CI ? [["github"], ["html", { open: "never" }]] : "list",
   use: {
     baseURL: "http://localhost:5177",
+    // CB-634: no transitions in the tests; a colour scan must never race a theme transition.
+    reducedMotion: "reduce",
     trace: "on-first-retry",
     actionTimeout: 10_000,
     navigationTimeout: 15_000,

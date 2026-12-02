@@ -5,6 +5,8 @@ import { mockConsole } from "./mocks";
 // CB-420: the console's Logs (filters, search, export), Audit and Policies pages.
 
 async function open(page: Page, name: string) {
+  // CB-634: the axe scans below run in the light theme explicitly; a previous test must not decide it.
+  await page.addInitScript(() => localStorage.setItem("coordboard.console.theme", "light"));
   await mockConsole(page);
   await page.goto("/");
   await page.getByRole("navigation", { name: "Console pages" }).first().getByRole("link", { name }).first().click();
@@ -73,7 +75,10 @@ test.describe("console logs, audit and policies (CB-420)", () => {
     await expect(table.getByRole("row")).toHaveCount(2);
     await expect(table).toContainText("rotate-key");
     await page.getByRole("group", { name: "Target" }).getByRole("button", { name: "Agents" }).click();
-    await page.getByRole("group", { name: "Result" }).getByRole("button", { name: "Failed" }).click();
+    const failed = page.getByRole("group", { name: "Result" }).getByRole("button", { name: "Failed" });
+    await failed.click();
+    // CB-634: the chip transitions its colours; axe must see the final theme value, not a mid-transition frame.
+    await expect(failed).toHaveCSS("color", "rgb(255, 255, 255)");
     await expect(page.getByText("No console actions yet.")).toBeVisible();
     await expectAccessible(page);
   });
