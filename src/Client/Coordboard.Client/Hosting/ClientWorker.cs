@@ -32,6 +32,7 @@ public sealed class ClientWorker(
     private CancellationTokenSource? _pushCts;
     private Task? _pushTask;
     private bool _registered;
+    private bool _conflictShown;
 
     /// <summary>Re-check now (after sign-in, enrolment, settings change).</summary>
     public void Kick()
@@ -170,6 +171,11 @@ public sealed class ClientWorker(
                     ? await api.HeartbeatSupervisorAsync(token, cfg.Project!, cfg.DeviceId!.Value, supervisor.InstanceId, ct)
                     : await api.RegisterSupervisorAsync(token, cfg.Project!, cfg.DeviceId!.Value, supervisor.InstanceId, ct);
                 _registered = true;
+                if (_conflictShown)
+                {
+                    Console.Error.WriteLine("coordboard-client: supervisor conflict cleared; this instance now holds the device");
+                    _conflictShown = false;
+                }
                 supervisor.SetProjectDraining(cfg.Project!, supState.Draining);
             }
             catch (Server.ServerApiException ex) when (ex.IsConflict)
@@ -178,8 +184,12 @@ public sealed class ClientWorker(
                 // window. Do not exit (that took the local API and every bridge down): keep running and retry on the
                 // next tick. A clean stop already deregisters above, so a normal restart takes over at once.
                 log.Write(LogKinds.Error, null, $"supervisor conflict: {ex.Message}; retrying");
-                Console.Error.WriteLine(
-                    $"coordboard-client: supervisor conflict: {ex.Message}; retrying in {Interval.TotalSeconds:0}s (a previous instance may still be live)");
+                if (!_conflictShown)
+                {
+                    _conflictShown = true;
+                    Console.Error.WriteLine(
+                        $"coordboard-client: supervisor conflict: {ex.Message}; retrying every {Interval.TotalSeconds:0}s until the device is free");
+                }
                 return;
             }
         }
