@@ -384,7 +384,7 @@ public sealed class AgentStateStore : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(project);
         WithDb(db =>
         {
-foreach (var table in new[] { "agents", "runs", "queue", "attached_runs", "app_conversations", "actions" })
+            foreach (var table in new[] { "agents", "runs", "queue", "attached_runs", "app_conversations", "actions" })
             {
                 Exec(db, null, $"DELETE FROM {table} WHERE project = $p", ("$p", project));
             }
