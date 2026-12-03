@@ -1564,7 +1564,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     /// <summary>CB-330: the client never starts or claims for this agent; only hand-attached sessions work it.</summary>
     public bool IsAttachedOnly(string handle) =>
-        _config.Current.Agents.TryGetValue(handle, out var local) && local.IsAttachedOnly;
+        (_config.Current.Agents.TryGetValue(handle, out var local) && local.IsAttachedOnly)
+        // The server-reported app is how a hand-attached agent is usually configured (the client's Agents map may have
+        // no entry); CB-349: without this the wake path ran the attached-session adapter's no-op and counted a restart.
+        || string.Equals(Find(handle)?.App, AgentLocalConfig.AttachedSessionApp, StringComparison.OrdinalIgnoreCase);
 
     /// <summary><c>coordboard-client run &lt;handle&gt; -- cmd</c>: a local token for a hand-started agent.</summary>
     /// <param name="handle">The agent homed on this device.</param>
