@@ -56,7 +56,7 @@ public static class CliInstallCatalog
         new("antigravity", "google", "agy", "Antigravity", CliInstallKind.Winget, "Google.AntigravityCLI", null, "winget",
             "winget Google.AntigravityCLI --exact (or the official installer on macOS/Linux)", ["agy"],
             WindowsScript: AntigravityInstallerUrl, UnixScript: AntigravityInstallerUrlUnix,
-            InstallNote: "winget accepts the source agreements; the package agreements are yours to accept (the client does not pass --accept-package-agreements)."),
+            InstallNote: "Approving this install accepts the package agreements (the license) and the winget source agreements for you (the client passes --accept-package-agreements and --accept-source-agreements: winget runs without a console, so it cannot ask)."),
     ];
 
     private static readonly Dictionary<string, CliInstallRecipe> ByCli =
@@ -130,8 +130,8 @@ public static class CliInstallCatalog
         CliInstallKind.Npm => recipe.Version is { Length: > 0 }
             ? ["install", "-g", $"{recipe.Package}@{recipe.Version}"]
             : ["install", "-g", recipe.Package!],
-        // The source agreements are accepted; the package agreements stay the user's call (named in the approval text).
-        CliInstallKind.Winget => Pinned(recipe, ["install", "--id", recipe.Package!, "--exact", "--accept-source-agreements"]),
+        // Review fix: winget runs without a console, so it cannot ask; the PO's approval (whose text names the agreements) is the acceptance.
+        CliInstallKind.Winget => Pinned(recipe, ["install", "--id", recipe.Package!, "--exact", "--accept-source-agreements", "--accept-package-agreements"]),
         CliInstallKind.Homebrew => recipe.Version is { Length: > 0 } ? ["install", $"{recipe.Package}@{recipe.Version}"] : ["install", recipe.Package!],
         _ => [],
     };
