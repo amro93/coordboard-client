@@ -47,6 +47,18 @@ public sealed class RunUsage
     /// <summary>The agent's last message text (used as its progress note in the next hand-over).</summary>
     public string? LastText { get; set; }
 
+    /// <summary>
+    /// CB-670: the tools this run's config denies (Kilo: kilo.json), so the Kilo parser can read a "no such tool" answer
+    /// as a permission denial. Set once per run from the run's work folder.
+    /// </summary>
+    public IReadOnlyCollection<string>? DeniedTools { get; set; }
+
+    /// <summary>CB-670: the output said the run has no such tool and the config denied it.</summary>
+    public bool PermissionDenied { get; set; }
+
+    /// <summary>CB-670: which denied tool the output said it did not have.</summary>
+    public string? DeniedTool { get; set; }
+
     public HashSet<string> ToolsUsed { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -409,6 +421,14 @@ public static partial class OutputParsers
         if (type == "text" && root.TryGetProperty("part", out var textPart) && Str(textPart, "text") is { Length: > 0 } text)
         {
             usage.LastText = text;
+            // CB-670: 7.8.40 removes a denied tool, so there is no tool_use to flag; a "no such tool" answer the run's
+            // config denied is a permission denial.
+            if (KiloCli.ExplainsMissingTool(text, usage.DeniedTools))
+            {
+                usage.PermissionDenied = true;
+                usage.DeniedTool ??= usage.DeniedTools?.FirstOrDefault(d => text.Contains(d, StringComparison.OrdinalIgnoreCase));
+                usage.LastErrorMessage = text;
+            }
         }
         else if (type == "tool_use" && root.TryGetProperty("part", out var part))
         {

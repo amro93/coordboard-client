@@ -40,6 +40,12 @@ public sealed record CliEvent(
     long? TokensOut = null,
     string? AckStatus = null); // CB-500: the agent acked the task (done, blocked) in its stream (the fake agent's board_ack line)
 
+/// <summary>
+/// CB-670: what a run's CLI configuration allows, so the parser can read a "no such tool" answer as a denial. Kilo
+/// 7.8.40 removes a denied tool instead of failing a tool call, and the model then says it has no such tool.
+/// </summary>
+public sealed record CliRunContext(string? Workdir = null, IReadOnlyCollection<string>? DeniedTools = null);
+
 public sealed record CliCandidate(string Path, string Source, string? Version, bool Runs, bool InUse);
 
 public sealed record CliStatus(
@@ -61,7 +67,7 @@ public interface IAgentCli
 
     CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null);
 
-    CliEvent? Parse(string line);
+    CliEvent? Parse(string line, CliRunContext? context = null);
 
     CliFailureKind ClassifyStderr(string line);
 }
@@ -100,7 +106,7 @@ public sealed class ClaudeCodeCli : IAgentCli
         return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
     }
 
-    public CliEvent? Parse(string line)
+    public CliEvent? Parse(string line, CliRunContext? context = null)
     {
         if (string.IsNullOrWhiteSpace(line))
         {
@@ -233,7 +239,7 @@ public sealed class KiloCli : IAgentCli
         return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
     }
 
-    public CliEvent? Parse(string line)
+    public CliEvent? Parse(string line, CliRunContext? context = null)
     {
         if (string.IsNullOrWhiteSpace(line))
         {
@@ -263,7 +269,12 @@ public sealed class KiloCli : IAgentCli
 
             if (type == "text" && root.TryGetProperty("part", out var textPart))
             {
-                return new CliEvent(SessionId: sessionId, Text: Str(textPart, "text"));
+                var text = Str(textPart, "text");
+                // CB-670: on 7.8.40 a denied tool is removed, so there is no tool_use to flag; the model just says it
+                // has no such tool. When the run's config denied a tool the text names, that is a permission denial.
+                var denied = ExplainsMissingTool(text, context?.DeniedTools);
+                return new CliEvent(SessionId: sessionId, Text: text, PermissionDenied: denied,
+                    FailureKind: denied ? CliFailureKind.PermissionDenied : CliFailureKind.None);
             }
 
             if (type == "tool_use" && root.TryGetProperty("part", out var part))
@@ -333,6 +344,67 @@ public sealed class KiloCli : IAgentCli
 
     private static long Num(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+
+    /// <summary>
+    /// CB-670: the run context from the project's own config (kilo.json or .kilo/kilo.json): permission/permissions
+    /// entries set to deny/never/off/false are the tools this run does not have.
+    /// </summary>
+    public static CliRunContext ContextFromProject(string workdir)
+    {
+        var denied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in new[] { Path.Combine(workdir, "kilo.json"), Path.Combine(workdir, ".kilo", "kilo.json") })
+        {
+            if (!File.Exists(file)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(file),
+                    new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) continue;
+                foreach (var section in new[] { "permission", "permissions" })
+                {
+                    if (!doc.RootElement.TryGetProperty(section, out var perms) || perms.ValueKind != JsonValueKind.Object) continue;
+                    foreach (var p in perms.EnumerateObject())
+                    {
+                        if (IsDenied(p.Value)) denied.Add(p.Name);
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
+            {
+                // A config the client cannot read is treated as nothing denied; the run's own output still shows the failure.
+            }
+        }
+
+        return new CliRunContext(workdir, denied);
+    }
+
+    private static bool IsDenied(JsonElement v) => v.ValueKind switch
+    {
+        JsonValueKind.False => true,
+        JsonValueKind.Object => v.EnumerateObject().Any(p => IsDenied(p.Value)),
+        JsonValueKind.String => v.GetString()?.Trim().ToLowerInvariant() is "deny" or "never" or "off" or "false" or "disabled",
+        _ => false,
+    };
+
+    /// <summary>
+    /// CB-670: "I don't have a Bash tool available" (or cannot use / no access to / unavailable) about a tool the run's
+    /// config denied. A missing-tool sentence about a tool that was NOT denied is not a permission denial.
+    /// </summary>
+    internal static bool ExplainsMissingTool(string? text, IReadOnlyCollection<string>? deniedTools)
+    {
+        if (string.IsNullOrWhiteSpace(text) || deniedTools is not { Count: > 0 }) return false;
+        var t = text.ToLowerInvariant();
+        var explains = t.Contains("don't have", StringComparison.Ordinal)
+            || t.Contains("do not have", StringComparison.Ordinal)
+            || t.Contains("no access to", StringComparison.Ordinal)
+            || t.Contains("not available", StringComparison.Ordinal)
+            || t.Contains("unavailable", StringComparison.Ordinal)
+            || t.Contains("can't use", StringComparison.Ordinal)
+            || t.Contains("cannot use", StringComparison.Ordinal)
+            || t.Contains("denies", StringComparison.Ordinal)
+            || t.Contains("denied", StringComparison.Ordinal);
+        return explains && deniedTools.Any(d => !string.IsNullOrWhiteSpace(d) && t.Contains(d.ToLowerInvariant(), StringComparison.Ordinal));
+    }
 }
 
 /// <summary>
@@ -385,11 +457,11 @@ public sealed class FakeAgentCli(string? command = null) : IAgentCli
         return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
     }
 
-    public CliEvent? Parse(string line)
+    public CliEvent? Parse(string line, CliRunContext? context = null)
     {
         if (string.IsNullOrWhiteSpace(line) || !line.Contains("\"board_ack\"", StringComparison.Ordinal))
         {
-            return Stream.Parse(line);
+            return Stream.Parse(line, context);
         }
 
         try
@@ -407,7 +479,7 @@ public sealed class FakeAgentCli(string? command = null) : IAgentCli
             return null;
         }
 
-        return Stream.Parse(line);
+        return Stream.Parse(line, context);
     }
 
     public CliFailureKind ClassifyStderr(string line) => AgentCliClassifier.ClassifyText(line);

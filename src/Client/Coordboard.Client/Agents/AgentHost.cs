@@ -913,6 +913,9 @@ public sealed class AgentHost : IDisposable
         await Task.Yield();
         var cfg = _config.Current;
         var usage = new RunUsage();
+        // CB-670: the run's denied tools, read once from its work folder, let the Kilo parser read "I have no Bash tool"
+        // as a permission denial (7.8.40 removes a denied tool instead of failing the call).
+        usage.DeniedTools = string.IsNullOrWhiteSpace(workDir) ? null : KiloCli.ContextFromProject(workDir).DeniedTools;
         // CB-680: a supervised attempt is one trace, and its traceparent goes to the child (sop-v2/09 §2).
         using var attempt = driven is not null ? SupervisorMetrics.BeginAttempt(project, driven.Key, driven.Fence) : null;
         // CB-496: the no-progress guard compares the commit before and after a supervised turn.
@@ -1072,12 +1075,18 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var classified = facts.Stalled
                 ? new ClassifiedError(RunErrorKind.None, null, "stalled")
                 : ErrorClassifier.Classify(facts, usage, _clock.GetUtcNow());
-            if (!facts.Stalled && classified.Kind is RunErrorKind.RateLimited or RunErrorKind.UsageLimit or RunErrorKind.Auth)
+            if (!facts.Stalled && classified.Kind is RunErrorKind.RateLimited or RunErrorKind.UsageLimit or RunErrorKind.Auth or RunErrorKind.PermissionDenied)
             {
                 if (classified.Kind == RunErrorKind.RateLimited)
                 {
                     await Driver.ReleaseForErrorAsync(project, a.Handle, driven, "rate_limited",
                         classified.RetryAt ?? _clock.GetUtcNow().AddMinutes(2), classified.Reason, CancellationToken.None);
+                }
+                else if (classified.Kind == RunErrorKind.PermissionDenied)
+                {
+                    // CB-670: the work folder's config denies a tool the card needs; release so a person can fix the
+                    // config, without tripping the app's breaker (the CLI itself is fine).
+                    await Driver.ReleaseForErrorAsync(project, a.Handle, driven, "permission_denied", null, classified.Reason, CancellationToken.None);
                 }
                 else
                 {
@@ -1213,6 +1222,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
             run.TranscriptPath = usage.TranscriptPath;
             run.LoopDetected = stopResult == RunResults.Loop;
             run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
+            // CB-670: the run's config denied a tool it said it did not have; that is not a successful turn.
+            if (usage.PermissionDenied && run.Result == RunResults.Ok)
+            {
+                run.Result = RunResults.Error;
+                run.Error ??= $"permission denied: the run's config denies {usage.DeniedTool ?? "a tool"}";
+            }
+
             run.Summary = RunSummaryBuilder.Build(run.Result, usage);
 
             // CB-434: a run that ended well was not stopped by a usage limit, whatever its text said (a text-parser app's

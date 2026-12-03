@@ -10,6 +10,7 @@ public enum RunErrorKind
     RateLimited,
     UsageLimit,
     Auth,
+    PermissionDenied,
     Hung,
     AgentFailure,
     Unknown,
@@ -29,6 +30,12 @@ public static partial class ErrorClassifier
         ArgumentNullException.ThrowIfNull(usage);
 
         var errText = facts.ErrorTail;
+
+        // CB-670: the run's own config denied a tool the output said it did not have; that is its own cause.
+        if (usage.PermissionDenied)
+        {
+            return new ClassifiedError(RunErrorKind.PermissionDenied, null, "permission_denied");
+        }
 
         // Pack fix (sop-v2/07 §5): a timeout during a recognised rate-limit wait is RateLimited, not Hung.
         if (!string.IsNullOrWhiteSpace(errText) && RateLimitRegex().IsMatch(errText))
