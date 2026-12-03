@@ -345,8 +345,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             return;
         }
 
-        // CB-613: the post names the open work, from the peek the pusher makes here. A push with nothing new posts no prompt,
-        // so it must not replace the conversation either.
+        // CB-613: the early peek is a no-op guard: with nothing new there is no reason to wait for a turn. It is made again
+        // after the wait, because the turn may settle work or raise more.
         var peek = await push.OpenWork(ct).ConfigureAwait(false);
         if (peek is null || peek.Fingerprint == loop.LastPostedFingerprint)
         {
@@ -355,9 +355,36 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             return;
         }
 
+        // Wait for the turn going on to end: a prompt is posted only to an idle session. The reset is decided after this
+        // (review r2): replacing the conversation while its turn still runs would prompt a fresh one alongside it, two
+        // turns in the same worktree. The turn also adds tokens, so the latest conversation is read again after it.
+        var waitedFrom = clock.GetUtcNow();
+        while (await BusyAsync(http, latest.Id, ct).ConfigureAwait(false))
+        {
+            if (clock.GetUtcNow() - waitedFrom > MaxBusyWait)
+            {
+                loop.LastError = $"the Kilo session stayed busy for {MaxBusyWait.TotalMinutes:0} min: no prompt posted";
+                log.Write(LogKinds.Wake, t.Handle, $"kilo session push: {loop.LastError}");
+                return;
+            }
+
+            await Task.Delay(PollEvery, clock, ct).ConfigureAwait(false);
+        }
+
+        var current = await LatestConversationAsync(http, t, ct).ConfigureAwait(false) ?? latest;
+
+        // Peek again: a long turn may have settled the work it was given, or raised more of it.
+        peek = await push.OpenWork(ct).ConfigureAwait(false);
+        if (peek is null || peek.Fingerprint == loop.LastPostedFingerprint)
+        {
+            loop.LastError = null;
+            log.Write(LogKinds.Wake, t.Handle, "kilo session push: nothing new open for the agent after its turn, no prompt");
+            return;
+        }
+
         // CB-675: the conversation that filled up (or belongs to a card the agent finished) is replaced before the push,
         // so the turn starts in a fresh context instead of hitting the model's input limit later.
-        var session = latest.Id;
+        var session = current.Id;
         var cardKnown = push.CardInProgress is not null;
         var card = cardKnown ? await push.CardInProgress!(ct).ConfigureAwait(false) : null;
         // CB-675 (review r1): "the card is finished" is a transition, not "no card right now". An agent that never had
@@ -369,7 +396,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             loop.LastCard = card;
         }
 
-        if (ResetReason(latest, finishedCard, push.ContextBudgetTokens) is { } reason
+        if (ResetReason(current, finishedCard, push.ContextBudgetTokens) is { } reason
             && await NewConversationAsync(http, t, ct).ConfigureAwait(false) is { } fresh)
         {
             session = fresh;
@@ -378,20 +405,6 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             {
                 await report(reason, card ?? finishedCard, ct).ConfigureAwait(false);
             }
-        }
-
-        // Wait for the turn going on to end: a prompt is posted only to an idle session.
-        var waitedFrom = clock.GetUtcNow();
-        while (await BusyAsync(http, session, ct).ConfigureAwait(false))
-        {
-            if (clock.GetUtcNow() - waitedFrom > MaxBusyWait)
-            {
-                loop.LastError = $"the Kilo session stayed busy for {MaxBusyWait.TotalMinutes:0} min: no prompt posted";
-                log.Write(LogKinds.Wake, t.Handle, $"kilo session push: {loop.LastError}");
-                return;
-            }
-
-            await Task.Delay(PollEvery, clock, ct).ConfigureAwait(false);
         }
 
         var text = WakePrompt.Build(peek);
