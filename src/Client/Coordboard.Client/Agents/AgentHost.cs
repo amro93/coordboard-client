@@ -372,8 +372,16 @@ public sealed class AgentHost : IDisposable
             // CB-545: an agent with a live Kilo session gets the push as a prompt in that session (once it is idle).
             if (SessionPusher is { } pusher && KiloSession(handle) is { } kilo)
             {
-                _ = pusher.NotifyAsync(kilo, c => OpenWorkAsync(handle, c), CancellationToken.None);
-                pusher.Watch(kilo, c => CardInProgressAsync(handle, c), (card, error, c) => ReportErroredAsync(handle, card, error, c));
+                // CB-675: a conversation that filled up, or that finished its card, is replaced; 60% of the configured
+                // context limit is the budget (the headless runs use the whole limit for a fresh session).
+                var budget = (long)(_config.Current.ContextLimitTokens * 0.6);
+                _ = pusher.NotifyAsync(kilo, new KiloPushContext(
+                    c => OpenWorkAsync(handle, c),
+                    c => CardInProgressAsync(handle, c),
+                    budget,
+                    (reason, card, c) => ReportContextRestartAsync(handle, reason, card, c)), CancellationToken.None);
+                pusher.Watch(kilo, c => CardInProgressAsync(handle, c), (card, error, c) => ReportErroredAsync(handle, card, error, c),
+                    (reason, card, c) => ReportContextRestartAsync(handle, reason, card, c));
                 return new WakeResult(WakeOutcome.Pushed);
             }
 
@@ -1526,6 +1534,22 @@ var readOnly = a.Card?.PlanRequired ?? false;
         // CB-644 review: a max-0 claim is a read-only peek; it never claims, so CardClaimed is always false here. The
         // peek's CurrentCard is the card the agent has in progress.
         return peek.CurrentCard?.Key;
+    }
+
+    /// <summary>CB-675: tell the board the Kilo session got a fresh conversation after its context filled up.</summary>
+    private async Task ReportContextRestartAsync(string handle, string reason, string? card, CancellationToken ct)
+    {
+        try
+        {
+            var token = await _agentTokens.GetAsync(handle, Guid.Empty, ct).ConfigureAwait(false);
+            var text = reason.Length <= 200 ? reason : reason[..200];
+            await _api.CallToolAsync(token, _config.Current.Project!, "board_status",
+                new { text = $"context reset{(card is null ? "" : $" on {card}")}: {text}; a fresh conversation was started" }, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"report context restart failed: {e.Message}");
+        }
     }
 
     /// <summary>CB-644: tell the board the session is errored after three resumes did not start.</summary>

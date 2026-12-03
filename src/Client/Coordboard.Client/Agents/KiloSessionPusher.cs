@@ -17,6 +17,26 @@ namespace Coordboard.Client.Agents;
 public sealed record KiloSessionTarget(string Handle, int Port, string? WorkDir, string PasswordKey);
 
 /// <summary>
+/// CB-675: what a push knows beyond the open work: the card the agent has in progress, the token budget at which a
+/// conversation is replaced, and where a context restart is reported. All optional: a push with none of them behaves
+/// as before.
+/// </summary>
+/// <param name="OpenWork">The board peek: the agent's open work, or null when nothing is open.</param>
+/// <param name="CardInProgress">The card the agent holds now, or null when it has none (it just finished one).</param>
+/// <param name="ContextBudgetTokens">A conversation at or past this many context tokens is replaced (0 = never).</param>
+/// <param name="ReportContextRestart">Tells the board a conversation was replaced because it was full.</param>
+public sealed record KiloPushContext(
+    Func<CancellationToken, Task<WakePeek?>> OpenWork,
+    Func<CancellationToken, Task<string?>>? CardInProgress = null,
+    long ContextBudgetTokens = 0,
+    Func<string, string?, CancellationToken, Task>? ReportContextRestart = null);
+
+/// <summary>CB-675: the conversation the pusher prompts, with the context tokens Kilo reports for it.</summary>
+/// <param name="Id">The Kilo session id.</param>
+/// <param name="ContextTokens">Input + cached input + output of its last turn: what fills the model's window.</param>
+public sealed record KiloConversation(string Id, long ContextTokens);
+
+/// <summary>
 /// CB-545: pushes the board's new work into a live interactive Kilo session (<c>kilo serve</c> with the TUI attached) as a
 /// prompt, so the session starts a turn at once instead of looping <c>board_wait</c>. One loop per agent: a push while the
 /// session is busy waits for its turn to end and is posted once (pushes in between are combined). Before posting it asks
@@ -65,14 +85,16 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     public void StopWatches() => _watchStop.Cancel();
 
     public void Watch(KiloSessionTarget target, Func<CancellationToken, Task<string?>> cardInProgress,
-        Func<string, string, CancellationToken, Task> reportError)
+        Func<string, string, CancellationToken, Task> reportError,
+        Func<string, string?, CancellationToken, Task>? reportContextRestart = null)
     {
         ArgumentNullException.ThrowIfNull(target);
-        _watches.GetOrAdd(target.Handle, _ => Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, _watchStop.Token), CancellationToken.None));
+        _watches.GetOrAdd(target.Handle, _ => Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, _watchStop.Token), CancellationToken.None));
     }
 
     private async Task WatchLoopAsync(KiloSessionTarget t, Func<CancellationToken, Task<string?>> cardInProgress,
-        Func<string, string, CancellationToken, Task> reportError, CancellationToken stop)
+        Func<string, string, CancellationToken, Task> reportError,
+        Func<string, string?, CancellationToken, Task>? reportContextRestart, CancellationToken stop)
     {
         string? lastFailure = null;
         while (!stop.IsCancellationRequested)
@@ -98,18 +120,43 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                     // MUST 3: one resume cycle per failure.
                     if (key == lastFailure) continue;
                     lastFailure = key;
-                    var session = await LatestSessionAsync(http, t, stop).ConfigureAwait(false);
-                    if (session is null || (sessionId is not null && sessionId != session)) continue;
+                    var session = await LatestConversationAsync(http, t, stop).ConfigureAwait(false);
+                    if (session is null || (sessionId is not null && sessionId != session.Id)) continue;
                     var card = await cardInProgress(stop).ConfigureAwait(false);
+
+                    // CB-675: a context-overflow turn can never succeed in the same conversation; retrying it is what
+                    // filled the client's log and kept the agent stuck. Start a fresh conversation and prompt the card.
+                    if (IsContextOverflow(error))
+                    {
+                        var reason = $"the conversation reached the model's input limit ({Short(error)})";
+                        if (await NewConversationAsync(http, t, stop).ConfigureAwait(false) is { } fresh)
+                        {
+                            await TryPromptToAsync(http, t, fresh, ContextResetPrompt(card, t.WorkDir), stop).ConfigureAwait(false);
+                            log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; fresh conversation {fresh} started");
+                        }
+                        else
+                        {
+                            log.Write(LogKinds.Error, t.Handle, $"kilo session: {reason}; could not start a fresh conversation");
+                        }
+
+                        if (reportContextRestart is { } report)
+                        {
+                            await report(reason, card, stop).ConfigureAwait(false);
+                        }
+
+                        lastFailure = key;
+                        continue;
+                    }
+
                     if (card is null) continue;
                     var resumed = false;
                     foreach (var delay in RetryDelays)
                     {
                         await Task.Delay(delay, clock, stop).ConfigureAwait(false);
-                        var latest = await LatestSessionAsync(http, t, stop).ConfigureAwait(false);
-                        if (latest is null || (sessionId is not null && sessionId != latest)) { resumed = true; break; }
+                        var latest = await LatestConversationAsync(http, t, stop).ConfigureAwait(false);
+                        if (latest is null || (sessionId is not null && sessionId != latest.Id)) { resumed = true; break; }
                         // MUST 2: the person/Kilo may have continued it; only an idle session gets a prompt.
-                        if (await BusyAsync(http, latest, stop).ConfigureAwait(false)) { resumed = true; break; }
+                        if (await BusyAsync(http, latest.Id, stop).ConfigureAwait(false)) { resumed = true; break; }
                         if (await TryPromptAsync(http, t, $"continue {card}: your last turn failed with {Short(error)}", stop).ConfigureAwait(false))
                         {
                             resumed = true;
@@ -143,21 +190,25 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
 
     private async Task<bool> TryPromptAsync(HttpClient http, KiloSessionTarget t, string text, CancellationToken ct)
     {
+        var session = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
+        return session is not null && await TryPromptToAsync(http, t, session.Id, text, ct).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryPromptToAsync(HttpClient http, KiloSessionTarget t, string session, string text, CancellationToken ct)
+    {
         try
         {
-            var session = await LatestSessionAsync(http, t, ct).ConfigureAwait(false);
-            if (session is null) return false;
             object body = PinnedModel(t.WorkDir) is { } m
                 ? new { parts = new[] { new { type = "text", text } }, model = new { providerID = m.Provider, modelID = m.Model } }
                 : new { parts = new[] { new { type = "text", text } } };
             using var res = await http.PostAsJsonAsync($"/session/{Uri.EscapeDataString(session)}/prompt_async", body, Json, ct).ConfigureAwait(false);
             Ensure(res, t);
-            log.Write(LogKinds.Wake, t.Handle, $"kilo session: resumed {session} after an error");
+            log.Write(LogKinds.Wake, t.Handle, $"kilo session: prompt posted to {session}");
             return true;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            log.Write(LogKinds.Wake, t.Handle, $"kilo session: resume failed: {e.Message}");
+            log.Write(LogKinds.Wake, t.Handle, $"kilo session: prompt to {session} failed: {e.Message}");
             return false;
         }
     }
@@ -208,9 +259,14 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     /// A push for the agent: posts one prompt once the session is idle. <paramref name="openWork"/> peeks the board and returns
     /// the agent's open-messages fingerprint, or null when nothing is open.
     /// </summary>
-    public Task NotifyAsync(KiloSessionTarget target, Func<CancellationToken, Task<WakePeek?>> openWork, CancellationToken ct = default)
+    public Task NotifyAsync(KiloSessionTarget target, Func<CancellationToken, Task<WakePeek?>> openWork, CancellationToken ct = default) =>
+        NotifyAsync(target, new KiloPushContext(openWork), ct);
+
+    /// <summary>CB-675: a push that may also replace a full conversation and report the restart.</summary>
+    public Task NotifyAsync(KiloSessionTarget target, KiloPushContext push, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(push);
         var loop = _loops.GetOrAdd(target.Handle, _ => new Loop());
         lock (loop.Gate)
         {
@@ -221,12 +277,12 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             }
 
             loop.Running = true;
-            loop.Task = Task.Run(() => RunAsync(loop, target, openWork, ct), CancellationToken.None);
+            loop.Task = Task.Run(() => RunAsync(loop, target, push, ct), CancellationToken.None);
             return loop.Task;
         }
     }
 
-    private async Task RunAsync(Loop loop, KiloSessionTarget target, Func<CancellationToken, Task<WakePeek?>> openWork, CancellationToken ct)
+    private async Task RunAsync(Loop loop, KiloSessionTarget target, KiloPushContext push, CancellationToken ct)
     {
         try
         {
@@ -245,7 +301,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
 
                 try
                 {
-                    await DeliverAsync(loop, target, openWork, ct).ConfigureAwait(false);
+                    await DeliverAsync(loop, target, push, ct).ConfigureAwait(false);
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
@@ -263,7 +319,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         }
     }
 
-    private async Task DeliverAsync(Loop loop, KiloSessionTarget t, Func<CancellationToken, Task<WakePeek?>> openWork, CancellationToken ct)
+    private async Task DeliverAsync(Loop loop, KiloSessionTarget t, KiloPushContext push, CancellationToken ct)
     {
         var password = await credentials.GetStringAsync(t.PasswordKey, ct).ConfigureAwait(false);
         if (string.IsNullOrEmpty(password))
@@ -280,12 +336,38 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"kilo:{password}")));
 
-        var session = await LatestSessionAsync(http, t, ct).ConfigureAwait(false);
-        if (session is null)
+        var latest = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
+        if (latest is null)
         {
             loop.LastError = "the Kilo session has no conversation open yet: type in it once, then pushes start its turns";
             log.Write(LogKinds.Wake, t.Handle, $"kilo session push: {loop.LastError}");
             return;
+        }
+
+        // CB-613: the post names the open work, from the peek the pusher makes here. A push with nothing new posts no prompt,
+        // so it must not replace the conversation either.
+        var peek = await push.OpenWork(ct).ConfigureAwait(false);
+        if (peek is null || peek.Fingerprint == loop.LastPostedFingerprint)
+        {
+            loop.LastError = null;
+            log.Write(LogKinds.Wake, t.Handle, "kilo session push: nothing new open for the agent, no prompt");
+            return;
+        }
+
+        // CB-675: the conversation that filled up (or belongs to a card the agent finished) is replaced before the push,
+        // so the turn starts in a fresh context instead of hitting the model's input limit later.
+        var session = latest.Id;
+        var cardKnown = push.CardInProgress is not null;
+        var card = cardKnown ? await push.CardInProgress!(ct).ConfigureAwait(false) : null;
+        if (ResetReason(latest, card, cardKnown, push.ContextBudgetTokens) is { } reason
+            && await NewConversationAsync(http, t, ct).ConfigureAwait(false) is { } fresh)
+        {
+            session = fresh;
+            log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; fresh conversation {fresh} started");
+            if (push.ReportContextRestart is { } report)
+            {
+                await report(reason, card, ct).ConfigureAwait(false);
+            }
         }
 
         // Wait for the turn going on to end: a prompt is posted only to an idle session.
@@ -300,15 +382,6 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             }
 
             await Task.Delay(PollEvery, clock, ct).ConfigureAwait(false);
-        }
-
-        // CB-613: the post names the open work, from the peek the pusher already made.
-        var peek = await openWork(ct).ConfigureAwait(false);
-        if (peek is null || peek.Fingerprint == loop.LastPostedFingerprint)
-        {
-            loop.LastError = null;
-            log.Write(LogKinds.Wake, t.Handle, "kilo session push: nothing new open for the agent, no prompt");
-            return;
         }
 
         var text = WakePrompt.Build(peek);
@@ -360,16 +433,113 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         }
     }
 
-    /// <summary>The conversation the person works in: the most recently updated top-level session in the agent's folder.</summary>
-    private static async Task<string?> LatestSessionAsync(HttpClient http, KiloSessionTarget t, CancellationToken ct)
+    /// <summary>
+    /// The conversation the person works in: the most recently updated top-level session in the agent's folder, with its
+    /// context size (CB-675).
+    /// </summary>
+    private static async Task<KiloConversation?> LatestConversationAsync(HttpClient http, KiloSessionTarget t, CancellationToken ct)
     {
         var query = t.WorkDir is null ? "?roots=true&limit=1" : $"?roots=true&limit=1&directory={Uri.EscapeDataString(t.WorkDir)}";
         using var res = await http.GetAsync("/session" + query, ct).ConfigureAwait(false);
         Ensure(res, t);
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        return doc.RootElement.ValueKind == JsonValueKind.Array
-            ? doc.RootElement.EnumerateArray().Select(s => s.TryGetProperty("id", out var id) ? id.GetString() : null).FirstOrDefault(id => id is not null)
-            : null;
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        foreach (var session in doc.RootElement.EnumerateArray())
+        {
+            if (session.ValueKind == JsonValueKind.Object
+                && session.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() is { } sid)
+            {
+                return new KiloConversation(sid, ContextTokensOf(session));
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>CB-675: Kilo's per-session <c>tokens</c> as the context size (input + cached input + output).</summary>
+    internal static long ContextTokensOf(JsonElement session)
+    {
+        if (!session.TryGetProperty("tokens", out var tokens) || tokens.ValueKind != JsonValueKind.Object)
+        {
+            return 0;
+        }
+
+        var input = Number(tokens, "input");
+        var output = Number(tokens, "output");
+        var cacheRead = tokens.TryGetProperty("cache", out var cache) && cache.ValueKind == JsonValueKind.Object ? Number(cache, "read") : 0;
+        return input + cacheRead + output;
+    }
+
+    private static long Number(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+
+    /// <summary>CB-675: start an empty top-level conversation in the agent's folder, or null when Kilo refuses.</summary>
+    private static async Task<string?> NewConversationAsync(HttpClient http, KiloSessionTarget t, CancellationToken ct)
+    {
+        try
+        {
+            var query = t.WorkDir is null ? "" : $"?directory={Uri.EscapeDataString(t.WorkDir)}";
+            using var body = new StringContent("{}", Encoding.UTF8, "application/json");
+            using var res = await http.PostAsync("/session" + query, body, ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            return doc.RootElement.TryGetProperty("id", out var id) ? id.GetString() : null;
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// CB-675: why the conversation should be replaced before the push: it passed the budget, or the agent finished its
+    /// card and holds none now. Null keeps it.
+    /// </summary>
+    internal static string? ResetReason(KiloConversation conversation, string? cardInProgress, bool cardKnown, long budgetTokens)
+    {
+        if (budgetTokens > 0 && conversation.ContextTokens >= budgetTokens)
+        {
+            return $"the conversation reached {conversation.ContextTokens} context tokens (budget {budgetTokens})";
+        }
+
+        // A conversation with no turns yet (tokens 0) is already fresh: replacing it would only churn. Without the card
+        // delegate the push does not know a card is finished, so it never resets for that.
+        if (cardKnown && cardInProgress is null && conversation.ContextTokens > 0)
+        {
+            return $"the card is finished and no card is in progress (context {conversation.ContextTokens} tokens)";
+        }
+
+        return null;
+    }
+
+    /// <summary>CB-675: the model's input window will not take this conversation, whatever is retried.</summary>
+    internal static bool IsContextOverflow(string error)
+    {
+        string[] phrases =
+        [
+            "input length", "context length", "context window", "maximum context", "context size",
+            "too many tokens", "token limit", "prompt is too long", "reduce the length", "exceeds the maximum",
+        ];
+        return phrases.Any(p => error.Contains(p, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>CB-675: what a fresh conversation is told: the card, the worktree to inspect, and where to start.</summary>
+    internal static string ContextResetPrompt(string? card, string? workDir)
+    {
+        var on = card is null ? "the work you were doing" : $"card {card}";
+        var where = string.IsNullOrWhiteSpace(workDir) ? "its work folder" : workDir;
+        return $"[coordboard] context reset: the previous conversation reached the model's input limit, so this is a fresh conversation. " +
+               $"You were working on {on} in {where}. Its worktree state is still on disk: run `git status` and `git log --oneline -5` in that folder " +
+               "before you continue (uncommitted work stays there; nothing is lost). Then run board_inbox and settle each item; " +
+               "with no card in progress, run task_claim.";
     }
 
     private static async Task<bool> BusyAsync(HttpClient http, string session, CancellationToken ct)
