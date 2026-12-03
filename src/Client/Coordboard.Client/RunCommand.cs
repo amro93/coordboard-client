@@ -46,7 +46,6 @@ public static class RunCommand
         if (!attach.IsSuccessStatusCode)
         {
             var refusal = await attach.Content.ReadAsStringAsync();
-            attach.Dispose();
             // CB-528: a takeover of a headless run asks before it stops that run (non-interactive: --force).
             if (takeover && !force && refusal.Contains("run headless by this client", StringComparison.Ordinal) && !Console.IsInputRedirected)
             {
@@ -54,17 +53,21 @@ public static class RunCommand
                 Console.Error.Write("Stop that headless run and take the agent over here? [y/N] ");
                 if (Console.ReadLine()?.Trim().ToLowerInvariant() is "y" or "yes")
                 {
+                    attach.Dispose();
                     attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, true, AttachVia.Run, command, Force: true));
+                    refusal = await attach.Content.ReadAsStringAsync();
                 }
                 else
                 {
+                    attach.Dispose();
                     return 4;
                 }
             }
 
             if (!attach.IsSuccessStatusCode)
             {
-                Console.Error.WriteLine($"attach refused: {await attach.Content.ReadAsStringAsync()}");
+                // CB-665: print the reason read before the dispose; never touch Content after it.
+                Console.Error.WriteLine($"attach refused: {refusal}");
                 attach.Dispose();
                 return 4;
             }
