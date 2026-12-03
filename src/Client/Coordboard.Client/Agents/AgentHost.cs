@@ -88,7 +88,8 @@ public sealed class AgentHost : IDisposable
         /// <summary>CB-357: the launcher's command line, secrets masked (<see cref="ReportRedactor"/>).</summary>
         public string? Command { get; } = command;
 
-        public string TokenHash { get; } = tokenHash;
+        /// <summary>CB-664: replaced when the same process re-attaches after the client restart restored its own run.</summary>
+        public string TokenHash { get; set; } = tokenHash;
 
         public IDisposable LoopReg { get; } = loopReg;
 
@@ -1719,6 +1720,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         await ReleaseLostRunsAsync().ConfigureAwait(false);
 
         // CB-331: take over the attached run of an earlier session (at most twice, in case another attach races us).
+        (string Token, Guid SessionId, Guid RunId, DateTimeOffset StartedAt)? resumed = null;
         for (var attempt = 0; attempt < 2; attempt++)
         {
             Guid? previous = null;
@@ -1776,13 +1778,36 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
                 if (!takeover)
                 {
-                    throw new InvalidOperationException(
-                        $"Agent '{handle}' is already running: attached by process {entry.OwnerPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"} since {entry.Run.StartedAt:u}. Attach with takeover to replace that session.");
+                    // CB-664: after a client restart the service restores a still-live run (a run wrapper or an MCP
+                    // server, keeping its saved token). When that same process re-attaches without takeover it is the
+                    // owner coming back, not a second session: re-issue its local token for the same run instead of
+                    // refusing it "already running".
+                    if (ownerPid is { } caller && entry.OwnerPid == caller)
+                    {
+                        _localTokens.RevokeHash(entry.TokenHash); // the process is asking again: its old token is out
+                        var reissued = _localTokens.Issue(new AgentBinding(_project!, handle, entry.Run.SessionId, entry.Run.RunId));
+                        entry.TokenHash = LocalTokenRegistry.HashOf(reissued);
+                        resumed = (reissued, entry.Run.SessionId, entry.Run.RunId, entry.Run.StartedAt);
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException(
+                            $"Agent '{handle}' is already running: attached by process {entry.OwnerPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"} since {entry.Run.StartedAt:u}. Attach with takeover to replace that session.");
+                    }
                 }
 
                 previous = id;
                 previousPid = entry.OwnerPid;
                 a.PendingWake = false; // the new session reads the inbox itself; no wake between the two sessions
+            }
+
+            if (resumed is { } r)
+            {
+                // The same process came back to its own restored run: keep the run, save the new token hash, hand the
+                // token back. Do not take over or create a second run.
+                _store.SaveAttached(new AttachedRunRow(r.RunId, _project!, handle, r.SessionId, LocalTokenRegistry.HashOf(r.Token), ownerPid, r.StartedAt));
+                _log.Write(LogKinds.Wake, handle, $"local token re-issued to the same process after the client restart (process {ownerPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"})");
+                return (r.Token, r.SessionId, r.RunId);
             }
 
             if (await DetachAsync(previous.Value, TakenOverExitCode).ConfigureAwait(false))
