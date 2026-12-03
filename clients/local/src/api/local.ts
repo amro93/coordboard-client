@@ -368,7 +368,8 @@ export const getAudit = (f: AuditFilters) => apiFetch<ActionRecord[]>(`${BASE}/a
 export const auditExportUrl = (f: AuditFilters) => `${BASE}/audit${query(f, "csv")}`;
 
 /** CB-420: the Policies page: this machine's limits, each agent's app/model/roles/switches, and the agent CLIs (CB-501). */
-export type CliStatus = { name: string; provider: string; available: boolean; path: string | null; version: string | null; reason: string | null; source?: string | null };
+export type CliCandidate = { path: string; source: string; version: string | null; runs: boolean; inUse: boolean };
+export type CliStatus = { name: string; provider: string; available: boolean; path: string | null; version: string | null; reason: string | null; source?: string | null; candidates?: CliCandidate[] | null };
 export type AgentPolicy = {
   handle: string;
   app: string | null;

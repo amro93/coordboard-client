@@ -40,6 +40,8 @@ public sealed record CliEvent(
     long? TokensOut = null,
     string? AckStatus = null); // CB-500: the agent acked the task (done, blocked) in its stream (the fake agent's board_ack line)
 
+public sealed record CliCandidate(string Path, string Source, string? Version, bool Runs, bool InUse);
+
 public sealed record CliStatus(
     string Name,
     string Provider,
@@ -47,7 +49,8 @@ public sealed record CliStatus(
     string? Path,
     string? Version,
     string? Reason,
-    string? Source = null);
+    string? Source = null,
+    IReadOnlyList<CliCandidate>? Candidates = null);
 
 /// <summary>Vendor-neutral contract for supervised spawn-per-turn agent CLIs (CB-501, sop-v2/05).</summary>
 public interface IAgentCli
@@ -478,15 +481,18 @@ public sealed class AgentCliRegistry
     private readonly IProcessRunner _runner;
     private readonly Func<string, string?> _find;
     private readonly Func<string, string?>? _configuredPath;
+    private readonly Func<IAgentCli, CancellationToken, Task<IReadOnlyList<CliInstall>>> _installs;
     private readonly TimeSpan _checkTimeout;
     private readonly ConcurrentDictionary<string, CliStatus> _statuses = new(StringComparer.OrdinalIgnoreCase);
 
-    public AgentCliRegistry(IEnumerable<IAgentCli> clis, IProcessRunner? runner = null, Func<string, string?>? find = null, TimeSpan? checkTimeout = null, Func<string, string?>? configuredPath = null)
+    public AgentCliRegistry(IEnumerable<IAgentCli> clis, IProcessRunner? runner = null, Func<string, string?>? find = null, TimeSpan? checkTimeout = null, Func<string, string?>? configuredPath = null,
+        Func<IAgentCli, CancellationToken, Task<IReadOnlyList<CliInstall>>>? installs = null)
     {
         _configuredPath = configuredPath;
         _clis = clis.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
         _runner = runner ?? new SystemProcessRunner();
         _find = find ?? CommandResolver.TryFind;
+        _installs = installs ?? ((cli, ct) => CliDetection.FindAsync(cli, _runner, ct));
         _checkTimeout = checkTimeout ?? TimeSpan.FromSeconds(10);
         // CB-655 MUST: every start/lookup resolves through CommandResolver, so seed the setting here (a run must use
         // the same path the status shows, not the bare name on PATH).
@@ -532,24 +538,63 @@ public sealed class AgentCliRegistry
 
     private async Task<CliStatus> CheckOneAsync(IAgentCli cli, CancellationToken ct)
     {
-        // CB-655: the machine setting first (if it runs --version), then PATH; the status says which one is used.
+        // CB-654: every candidate, in the order the status uses: the setting, PATH, then the known install places.
+        var paths = new List<(string Path, string Source)>();
+        void Add(string? path, string source)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            if (!paths.Any(p => string.Equals(p.Path, path, StringComparison.OrdinalIgnoreCase))) paths.Add((path, source));
+        }
+
         var configured = _configuredPath?.Invoke(cli.Name);
-        if (!string.IsNullOrWhiteSpace(configured))
+        Add(configured, "setting");
+        Add(_find(cli.Command), "PATH");
+        try
         {
-            var setting = await CheckPathAsync(cli, configured.Trim(), "setting", ct).ConfigureAwait(false);
-            if (setting.Available) return setting;
+            foreach (var install in await _installs(cli, ct).ConfigureAwait(false)) Add(install.Path, install.Source);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // A missing npm or desktop folder never hides the other candidates.
         }
 
-        var path = _find(cli.Command);
-        if (string.IsNullOrWhiteSpace(path))
+        var checkedCandidates = new List<CliCandidate>();
+        var checkedStatuses = new List<CliStatus>();
+        foreach (var (path, source) in paths)
         {
+            var status = await CheckPathAsync(cli, path, source, ct).ConfigureAwait(false);
+            checkedStatuses.Add(status);
+            checkedCandidates.Add(new CliCandidate(path, source, status.Version, status.Available, false));
+        }
+
+        var chosen = checkedCandidates.FirstOrDefault(c => c.Runs && c.Source == "setting")
+            ?? checkedCandidates.FirstOrDefault(c => c.Runs && c.Source == "PATH")
+            ?? checkedCandidates.Where(c => c.Runs).OrderByDescending(c => VersionRank(c.Version)).FirstOrDefault();
+
+        if (chosen is null)
+        {
+            CommandResolver.SetConfigured(cli.Command, null);
+            // A single failed candidate (a timeout, a wrong setting) keeps that exact reason.
+            if (checkedStatuses.Count == 1) return checkedStatuses[0] with { Candidates = checkedCandidates };
             return new CliStatus(cli.Name, cli.Provider, Available: false, Path: null, Version: null,
-                Reason: $"{cli.Command} not found", Source: configured is { Length: > 0 } ? "setting" : null);
+                Reason: $"{cli.Command} not found; looked at {string.Join(", ", CliDetection.KnownPlaces(cli).Concat(paths.Select(p => p.Source)).Distinct(StringComparer.Ordinal))}",
+                Source: configured is { Length: > 0 } ? "setting" : null, Candidates: checkedCandidates);
         }
 
-        return await CheckPathAsync(cli, path, "PATH", ct).ConfigureAwait(false);
+        // MUST 1: whatever the source, a run starts exactly the path the status shows.
+        CommandResolver.SetConfigured(cli.Command, chosen.Path);
+        var used = checkedCandidates.Select(c => c with { InUse = string.Equals(c.Path, chosen.Path, StringComparison.OrdinalIgnoreCase) }).ToList();
+        var usedSource = chosen.Source is "setting" or "PATH" ? chosen.Source : $"detected at {chosen.Source}";
+        return new CliStatus(cli.Name, cli.Provider, Available: true, Path: chosen.Path, Version: chosen.Version,
+            Reason: null, Source: usedSource, Candidates: used);
     }
 
+    private static int VersionRank(string? version)
+    {
+        if (version is null) return 0;
+        var match = System.Text.RegularExpressions.Regex.Match(version, @"\d+(?:\.\d+)+");
+        return Version.TryParse(match.Value, out var v) ? (v.Major * 10000) + (v.Minor * 100) + Math.Min(v.Build, 99) : 0;
+    }
     /// <summary>CB-655: validate a path the user set (a wrong one is refused with the --version error, never saved).</summary>
     public async Task<CliStatus> CheckAsync(string name, string path, CancellationToken ct = default)
     {

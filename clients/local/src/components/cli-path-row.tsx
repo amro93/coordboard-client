@@ -23,6 +23,11 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
     },
     onError: (e) => setError((e as Error).message),
   });
+  const choose = useMutation({
+    mutationFn: (path: string) => setCliPath(cli.name, path),
+    onSuccess: () => { setError(null); invalidate(); },
+    onError: (e) => setError((e as Error).message),
+  });
   const clear = useMutation({
     mutationFn: () => clearCliPath(cli.name),
     onSuccess: () => {
@@ -62,6 +67,26 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
           </Button>
         )}
       </div>
+      {cli.candidates && cli.candidates.length > 0 && (
+        <ul className="space-y-1 border-t pt-1.5" data-testid={`cli-candidates-${cli.name}`}>
+          {cli.candidates.map((candidate) => (
+            <li key={candidate.path} className="flex flex-wrap items-center gap-2 text-[11.5px]">
+              <code className="min-w-0 flex-1 break-all font-mono">{candidate.path}</code>
+              <span className="text-muted-foreground">{candidate.version ?? "?"}</span>
+              <span className="text-muted-foreground">{candidate.source}</span>
+              {candidate.inUse ? (
+                <span className="text-status-ok-text">{t("build.inUse")}</span>
+              ) : candidate.runs ? (
+                <Button onClick={() => choose.mutate(candidate.path)} disabled={choose.isPending} data-testid={`cli-use-${cli.name}-${candidate.source}`}>
+                  {t("build.use")}
+                </Button>
+              ) : (
+                <span className="text-status-stuck-text">{t("build.candidateFailed")}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
       {error && <p className="text-[11.5px] text-status-stuck-text" role="alert">{error}</p>}
     </li>
   );

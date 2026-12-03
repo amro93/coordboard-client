@@ -52,8 +52,11 @@ export function stateWith(agentCount = 1) {
     version: "1.4.2",
     port: 7788,
     clis: [
-      { name: "claude-code", provider: "Anthropic", available: true, path: "/usr/bin/claude", version: "2.1.331" },
-      { name: "kilo", provider: "Kilo", available: false, path: null, version: null },
+      { name: "claude-code", provider: "Anthropic", available: true, path: "C:/Users/me/.local/bin/claude.exe", version: "2.1.331", source: "detected at ~/.local/bin", candidates: [{ path: "C:/Users/me/.local/bin/claude.exe", source: "~/.local/bin", version: "2.1.331", runs: true, inUse: true }] },
+      { name: "kilo", provider: "Kilo", available: true, path: "C:/Program Files/nodejs/kilo.cmd", version: "kilo 1.0.0", source: "PATH", candidates: [
+        { path: "C:/Program Files/nodejs/kilo.cmd", source: "npm global", version: "1.0.0", runs: true, inUse: true },
+        { path: "C:/Users/me/AppData/Local/KiloDesktop/app-1.2/resources/kilo/win/bin/kilo.exe", source: "Kilo Desktop", version: "2.0.0", runs: true, inUse: false },
+      ] },
     ],
     agents: Array.from({ length: agentCount }, (_, index) => agent(index)) };
 }

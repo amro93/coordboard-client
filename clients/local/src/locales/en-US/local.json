@@ -477,7 +477,10 @@
   "build.pathHint": "PATH, or a full path to the executable",
   "build.checkAndSave": "Check & save",
   "build.clear": "Clear",
-  "build.source": "using {{source}}"
+  "build.source": "using {{source}}",
+  "build.inUse": "in use",
+  "build.use": "Use",
+  "build.candidateFailed": "did not run"
 }
 
 

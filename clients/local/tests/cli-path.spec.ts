@@ -4,6 +4,20 @@ import { auditRows as seededActions, mockConsole } from "./mocks";
 // CB-655: each agent CLI on the Devices and builds page has a path setting. Check & save validates it with --version
 // (the server refuses a bad one with the reason) and the change lands in the Audit log.
 
+
+test("the console lists every detected install and marks the one in use", async ({ page }) => {
+  await mockConsole(page);
+  await page.goto("/#/devices");
+
+  const candidates = page.getByTestId("cli-candidates-kilo");
+  await expect(candidates).toBeVisible();
+  await expect(candidates).toContainText("npm global");
+  await expect(candidates).toContainText("Kilo Desktop");
+  await expect(candidates).toContainText("2.0.0");
+  await expect(candidates).toContainText("in use");
+  const claude = page.getByTestId("cli-candidates-claude-code");
+  await expect(claude).toContainText("~/.local/bin");
+});
 test("a CLI path can be edited, checked and saved, a bad one is refused, and the change is audited", async ({ page }) => {
   await mockConsole(page);
   const posts: string[] = [];
