@@ -213,6 +213,19 @@ export const clearCliPath = (cli: string) =>
   apiFetch<void>(`${BASE}/clis/${encodeURIComponent(cli)}/path`, { method: "DELETE" });
 /** CB-89: the outcome of one console action (a wake answers Started, Paused, AtLimit, NothingNew, ...). */
 export type AgentActionResult = { ok: boolean; result: string };
+/** CB-656: install a missing CLI; the client asks the PO on the board first and installs only after Approve. */
+export type CliInstallResult = {
+  cli: string;
+  outcome: "installed" | "already-available" | "refused" | "approval-pending" | "missing-prerequisite" | "failed";
+  detail: string;
+  ok: boolean;
+  path?: string | null;
+  version?: string | null;
+  signIn?: string | null;
+  output?: string[] | null;
+};
+export const installCli = (cli: string) =>
+  apiFetch<CliInstallResult>(`${BASE}/clis/${encodeURIComponent(cli)}/install`, { method: "POST" });
 export const agentAction = (handle: string, action: AgentAction, message?: string) =>
   apiFetch<AgentActionResult>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}${message ? `?message=${encodeURIComponent(message)}` : ""}`, { method: "POST" });
 export const rotateKey = () => apiFetch<{ fingerprint: string }>(`${BASE}/device/rotate`, { method: "POST" });

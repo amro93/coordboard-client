@@ -40,6 +40,11 @@ public sealed class ClientOverrides
     /// <summary>Processes and ports for the doctor (CB-368); tests replace it.</summary>
     public Doctor.ISystemProbe? SystemProbe { get; init; }
 
+    /// <summary>CB-654/CB-656: where the CLI self-check looks on PATH and its install places; tests replace both so no real CLI is probed.</summary>
+    public Func<string, string?>? CliFind { get; init; }
+
+    public Func<Agents.IAgentCli, CancellationToken, Task<IReadOnlyList<Agents.CliInstall>>>? CliInstalls { get; init; }
+
     public bool RunWorker { get; init; } = true;
 
     /// <summary>
@@ -119,12 +124,12 @@ public static class ClientApp
         s.AddSingleton<IAgentCli, ClaudeCodeCli>();
         s.AddSingleton<IAgentCli, KiloCli>();
         s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
+            find: o.CliFind, installs: o.CliInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null));
         AddProjectServices(s, config);
         s.AddSingleton<Enrolments>();
         // CB-583: reports console actions to the board without blocking the console (offline drops them; the local log keeps them).
         s.AddSingleton<ClientActionQueue>();
-        s.AddSingleton<CliPathService>();
         s.AddHostedService(sp => sp.GetRequiredService<ClientActionQueue>());
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
@@ -162,6 +167,10 @@ public static class ClientApp
         s.AddSingleton<LoopDetector>();
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
         s.AddSingleton<AgentHost>();
+        // CB-655/CB-656: the machine's path setting and installer, per project (each enrolment has its own board and agents).
+        s.AddSingleton<CliPathService>();
+        s.AddSingleton<IInstallApproval, BoardInstallApproval>();
+        s.AddSingleton<CliInstallService>();
         s.AddSingleton<AgentWaiter>(); // CB-428
         s.AddSingleton<LiveSessions>(); // CB-417: the console's Live sessions page
         s.AddSingleton<KiloSessionPusher>(sp => new KiloSessionPusher(sp.GetRequiredService<ICredentialStore>(), sp.GetRequiredService<ActivityLog>(),
@@ -288,7 +297,11 @@ public static class ClientApp
                                   && kp.EndsWith("/kilo-session", StringComparison.OrdinalIgnoreCase))
                               // CB-559: coordboard-client status reads the agent list, an agent's report and its runs. Read-only,
                               // like the doctor report: none of them carries a secret (the report redacts its commands).
-                              || (HttpMethods.IsGet(ctx.Request.Method) && IsStatusRead(path.Value));
+                              || (HttpMethods.IsGet(ctx.Request.Method) && IsStatusRead(path.Value))
+                              // CB-656: coordboard-client cli install asks the running client, which still takes the PO's approval first.
+                              || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } ip
+                                  && ip.StartsWith("/api/local/clis/", StringComparison.OrdinalIgnoreCase)
+                                  && ip.EndsWith("/install", StringComparison.OrdinalIgnoreCase));
                 var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request));
                 if (!ok && HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } pv
                     && pv.StartsWith("/api/local/attach/", StringComparison.OrdinalIgnoreCase)

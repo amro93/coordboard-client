@@ -1,24 +1,36 @@
+using System.Globalization;
+using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
+using Coordboard.Client.Local;
+using Coordboard.Client.Security;
 
 namespace Coordboard.Client;
 
 /// <summary>
 /// CB-655: <c>coordboard-client cli set-path &lt;cli&gt; &lt;path&gt;</c>, <c>cli clear-path &lt;cli&gt;</c> and <c>cli
-/// status</c>. A path is saved only after it runs <c>--version</c>; clearing it falls back to PATH.
+/// status</c>. A path is saved only after it runs <c>--version</c>; clearing it falls back to PATH. CB-656 adds
+/// <c>cli install &lt;cli&gt;</c>, which the running client does after the PO approves on the board.
 /// </summary>
 public static class CliCommand
 {
+    private const string Usage = "usage: coordboard-client cli set-path <cli> <path> | cli clear-path <cli> | cli install <cli> | cli status";
+
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error)
     {
         if (args.Length < 2)
         {
-            error.WriteLine("usage: coordboard-client cli set-path <cli> <path> | cli clear-path <cli> | cli status");
+            error.WriteLine(Usage);
             return 2;
         }
 
         var action = args[0].Trim().ToLowerInvariant();
         var name = args[1].Trim();
+        if (action == "install")
+        {
+            return await InstallAsync(name, config, output, error).ConfigureAwait(false);
+        }
+
         var registry = new AgentCliRegistry([new ClaudeCodeCli(), new KiloCli()],
             configuredPath: n => config.Current.AgentClis.TryGetValue(n, out var p) ? p.Path : null);
         var paths = new CliPathService(config, registry);
@@ -57,8 +69,45 @@ public static class CliCommand
                 return 0;
 
             default:
-                error.WriteLine("usage: coordboard-client cli set-path <cli> <path> | cli clear-path <cli> | cli status");
+                error.WriteLine(Usage);
                 return 2;
         }
+    }
+
+    /// <summary>CB-656: the running client installs it (it holds the board connection and asks the PO's approval).</summary>
+    private static async Task<int> InstallAsync(string name, ConfigStore config, TextWriter output, TextWriter error)
+    {
+        var port = config.Current.Port;
+        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
+        if (secret is null)
+        {
+            await error.WriteLineAsync($"coordboard-client is not running on port {port.ToString(CultureInfo.InvariantCulture)}: start it first (the PO's approval and the install run through it).").ConfigureAwait(false);
+            return 3;
+        }
+
+        using var http = new HttpClient
+        {
+            BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"),
+            Timeout = TimeSpan.FromMinutes(15),
+        };
+        http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
+        using var resp = await http.PostAsync($"/api/local/clis/{Uri.EscapeDataString(name)}/install", null).ConfigureAwait(false);
+        var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            await error.WriteLineAsync($"install could not start: {body}").ConfigureAwait(false);
+            return 1;
+        }
+
+        using var doc = JsonDocument.Parse(body);
+        var root = doc.RootElement;
+        var outcome = root.TryGetProperty("outcome", out var o) ? o.GetString() : null;
+        await output.WriteLineAsync(root.TryGetProperty("detail", out var d) ? d.GetString() ?? "" : "").ConfigureAwait(false);
+        if (root.TryGetProperty("signIn", out var s) && s.ValueKind == JsonValueKind.String && s.GetString() is { Length: > 0 } hint)
+        {
+            await output.WriteLineAsync(hint).ConfigureAwait(false);
+        }
+
+        return outcome is "installed" or "already-available" ? 0 : 1;
     }
 }

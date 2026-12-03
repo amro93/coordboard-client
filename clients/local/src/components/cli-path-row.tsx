@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { clearCliPath, setCliPath, type CliStatus } from "@/api/local";
+import { clearCliPath, installCli, setCliPath, type CliInstallResult, type CliStatus } from "@/api/local";
 import { Button } from "@/components/ui";
 
 /** CB-655: one agent CLI in the Devices and builds card: its self-check and a path setting validated by --version. */
@@ -10,6 +10,7 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
   const queryClient = useQueryClient();
   const [path, setPath] = useState(cli.path ?? "");
   const [error, setError] = useState<string | null>(null);
+  const [install, setInstall] = useState<CliInstallResult | null>(null);
 
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ["state"] });
@@ -36,6 +37,18 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
       invalidate();
     },
     onError: (e) => setError((e as Error).message),
+  });
+  const installMutation = useMutation({
+    mutationFn: () => installCli(cli.name),
+    onSuccess: (result) => {
+      setError(null);
+      setInstall(result);
+      invalidate();
+    },
+    onError: (e) => {
+      setInstall(null);
+      setError((e as Error).message);
+    },
   });
 
   return (
@@ -66,6 +79,17 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
             {t("build.clear")}
           </Button>
         )}
+        {!cli.available && (
+          <Button
+            onClick={() => {
+              if (window.confirm(t("build.installConfirm", { cli: cli.name }))) installMutation.mutate();
+            }}
+            disabled={installMutation.isPending}
+            data-testid={`cli-install-${cli.name}`}
+          >
+            {installMutation.isPending ? t("build.installing") : t("build.install")}
+          </Button>
+        )}
       </div>
       {cli.candidates && cli.candidates.length > 0 && (
         <ul className="space-y-1 border-t pt-1.5" data-testid={`cli-candidates-${cli.name}`}>
@@ -88,6 +112,12 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
         </ul>
       )}
       {error && <p className="text-[11.5px] text-status-stuck-text" role="alert">{error}</p>}
+      {install && (
+        <div className="text-[11.5px]" role={install.ok ? "status" : "alert"}>
+          <p className={install.ok ? "text-status-ok-text" : "text-status-stuck-text"} data-testid={`cli-install-result-${cli.name}`}>{install.detail}</p>
+          {install.signIn && <p className="text-muted-foreground">{install.signIn}</p>}
+        </div>
+      )}
     </li>
   );
 }

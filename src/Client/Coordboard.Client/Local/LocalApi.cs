@@ -414,6 +414,20 @@ public static class LocalApi
             Record(store, config, clock, $"cli:{cli}", "clear-path", oldPath ?? "(none)", true, queue);
             return Results.NoContent();
         });
+        // CB-656: install a missing CLI. It asks the PO on the board first and installs only after Approve; the call stays
+        // open while the request waits (the project's approval wait), then reports what happened.
+        api.MapPost("/clis/{cli}/install", async (HttpContext http, string cli, CliInstallService installs, LocalAdmin admin, CancellationToken ct) =>
+        {
+            try
+            {
+                var who = admin.IsCli(http.Request) ? ConsoleAudit.CliPerson : ConsoleAudit.Person;
+                return Results.Json(await installs.InstallAsync(cli, who, ct), Json);
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                return Results.Problem(e.Message);
+            }
+        });
 
         api.MapPost("/agents/{handle}/wait", async (string handle, int? seconds, AgentWaiter waiter, CancellationToken ct) =>
             Results.Json(await waiter.WaitAsync(handle, seconds, ct), Json));

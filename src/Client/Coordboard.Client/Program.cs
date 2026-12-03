@@ -81,6 +81,7 @@ switch (command)
                                                    set a CLI's executable path after checking it runs --version
             coordboard-client cli clear-path <cli>
                                                    drop the setting and fall back to PATH/detection
+            coordboard-client cli install <cli>    install a missing CLI after the PO approves on the board (needs the client running)
             coordboard-client cli status           which path each agent CLI uses on this machine
             coordboard-client board-ack --outcome done|blocked --summary "..."
                                                    acknowledge the supervised turn (for CLIs without MCP)
