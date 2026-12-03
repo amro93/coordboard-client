@@ -73,9 +73,13 @@ public static class AlertsCommand
             var evidence = Text(x, "evidence");
             var age = Age(x);
             var runbook = Text(x, "runbookUrl");
+            // CB-681 review fix: without a boardWebUrl there is no link to print, so print the section to work by.
+            var runbookLine = runbook is { Length: > 0 }
+                ? runbook
+                : $"{Text(x, "runbookLabel")} (set boardWebUrl in client.json to open it)";
             await output.WriteLineAsync($"{severity.ToUpperInvariant(),-8} {rule,-3} {title} ({age})").ConfigureAwait(false);
             await output.WriteLineAsync($"         {evidence}").ConfigureAwait(false);
-            await output.WriteLineAsync($"         runbook: {runbook}").ConfigureAwait(false);
+            await output.WriteLineAsync($"         runbook: {runbookLine}").ConfigureAwait(false);
         }
 
         return HasFiring(body) ? 1 : 0;

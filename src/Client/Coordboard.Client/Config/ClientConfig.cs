@@ -18,6 +18,15 @@ public sealed class ClientConfig
     public string? Fingerprint { get; set; }
     public int Port { get; set; } = 7788;
 
+    /// <summary>
+    /// CB-681: the board's web app (the dashboard), where its docs and runbooks are read: <c>boardWebUrl</c> in
+    /// client.json, <c>https://board.example.com</c>. The API server is not the web app (on this machine the server is
+    /// http://localhost:8080 while the dashboard is http://localhost:8082), so the alerts' runbook links need this to
+    /// open; when it is unset the console shows the runbook section's name instead of a link. Machine-level, like the
+    /// other connection settings.
+    /// </summary>
+    public string? BoardWebUrl { get; set; }
+
     /// <summary>A run whose context passed this many tokens makes the next wake start a fresh session.</summary>
     public int ContextLimitTokens { get; set; } = 150_000;
 
@@ -110,6 +119,11 @@ public sealed class ClientConfig
 
     [JsonIgnore]
     public Uri? ServerUri => Uri.TryCreate(Server?.TrimEnd('/'), UriKind.Absolute, out var u) ? u : null;
+
+    /// <summary>CB-681: the board web app's origin, with a trailing slash so a relative doc path resolves under it.</summary>
+    [JsonIgnore]
+    public Uri? BoardWebUri => Uri.TryCreate(
+        BoardWebUrl is { Length: > 0 } url ? url.TrimEnd('/') + "/" : null, UriKind.Absolute, out var u) ? u : null;
 
     public ClientConfig Clone() =>
         JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(this, ConfigStore.Json), ConfigStore.Json)!;

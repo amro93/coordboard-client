@@ -98,6 +98,8 @@ export type Settings = {
   deviceName: string | null;
   contextLimitTokens: number | null;
   maxRunMinutes: number | null;
+  /** CB-681: the board web app, where the alert runbooks are read; null means the console shows the section only. */
+  boardWebUrl: string | null;
 };
 
 export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "stop" | "kill" | "interrupt" | "send-message";

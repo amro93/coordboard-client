@@ -49,7 +49,9 @@ function SettingsFields({ initial, onDone, onSaved }: { initial: Settings; onDon
         <Field label={t("settings.deviceName")} value={form.deviceName ?? ""} onChange={set("deviceName")} />
         <Field label={t("settings.contextLimit")} value={String(form.contextLimitTokens ?? "")} onChange={set("contextLimitTokens")} type="number" />
         <Field label={t("settings.maxRun")} value={String(form.maxRunMinutes ?? "")} onChange={set("maxRunMinutes")} type="number" />
+        <Field label={t("settings.boardWebUrl")} value={form.boardWebUrl ?? ""} onChange={set("boardWebUrl")} type="url" />
       </div>
+      <p className="text-xs text-muted-foreground">{t("settings.boardWebUrlHint")}</p>
       {retarget && initial.server && <p className="text-xs text-status-waiting-text">{t("settings.retargetWarning")}</p>}
       {save.error && <p className="text-xs text-status-stuck-text">{t("common.error", { message: save.error.message })}</p>}
       <div className="flex gap-2">

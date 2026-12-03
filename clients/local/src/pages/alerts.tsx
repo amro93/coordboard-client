@@ -39,15 +39,23 @@ function Rule({ alert }: { alert: AlertView }) {
       <Td>{alert.evidence}</Td>
       <Td className="whitespace-nowrap tabular-nums">{alert.firing ? t("alerts.age", { value: alert.ageSeconds === null ? "—" : alert.ageSeconds < 60 ? `${alert.ageSeconds}s` : alert.ageSeconds < 3600 ? `${Math.floor(alert.ageSeconds / 60)} min` : `${(alert.ageSeconds / 3600).toFixed(1)} h` }) : "—"}</Td>
       <Td>
-        <a
-          href={alert.runbookUrl}
-          target="_blank"
-          rel="noreferrer"
-          className="font-medium text-primary-text underline-offset-2 hover:underline"
-          data-testid={`alert-runbook-${alert.runbook.toLowerCase()}`}
-        >
-          {t("alerts.runbook", { rule: alert.runbook })}
-        </a>
+        {/* CB-681 review fix: a link only when the machine has the board's web address; otherwise the section name. */}
+        {alert.runbookUrl ? (
+          <a
+            href={alert.runbookUrl}
+            target="_blank"
+            rel="noreferrer"
+            title={alert.runbookLabel}
+            className="font-medium text-primary-text underline-offset-2 hover:underline"
+            data-testid={`alert-runbook-${alert.runbook.toLowerCase()}`}
+          >
+            {t("alerts.runbook", { rule: alert.runbook })}
+          </a>
+        ) : (
+          <span className="font-medium" title={t("alerts.runbookNoLink")} data-testid={`alert-runbook-${alert.runbook.toLowerCase()}`}>
+            {alert.runbookLabel}
+          </span>
+        )}
       </Td>
     </tr>
   );
@@ -114,7 +122,12 @@ export function AlertsPage() {
               </div>
             )}
           </Card>
-          {alerts.data && <p className="text-xs text-muted-foreground">{t("alerts.evaluated", { when: new Date(alerts.data.evaluatedAt).toLocaleTimeString() })}</p>}
+          {alerts.data && (
+            <p className="text-xs text-muted-foreground">
+              {t("alerts.evaluated", { when: new Date(alerts.data.evaluatedAt).toLocaleTimeString() })}{" "}
+              {alerts.data.scope === "machine" && <span data-testid="alerts-scope">{t("alerts.scope")}</span>}
+            </p>
+          )}
         </>
       )}
     </div>

@@ -119,12 +119,21 @@ public static class SupervisorAlerts
         ];
     }
 
-    /// <summary>The runbook URL for a rule: the board's doc page (CB-683) and the R section in it.</summary>
-    public static string RunbookUrl(Uri? server, string runbook)
+    /// <summary>
+    /// CB-681 review fix: the runbook URL for a rule, on the board's <em>web app</em> (CB-683's doc page), or null when
+    /// the machine has no <c>boardWebUrl</c>: the API server does not serve that page (it answers 401 for a doc), so a
+    /// link built from it would not open. No fragment: the Markdown renderer gives headings no ids, so the console
+    /// shows the section name beside the link instead of pretending <c>#r6</c> lands.
+    /// </summary>
+    public static string? RunbookUrl(Uri? boardWeb)
     {
-        var path = $"knowledge/docs/{Uri.EscapeDataString(RunbookDoc)}#{runbook.ToLowerInvariant()}";
-        return server is null ? $"/{path}" : new Uri(server, path).ToString();
+        if (boardWeb is null) return null;
+        var path = $"knowledge/docs/{Uri.EscapeDataString(RunbookDoc)}";
+        return new Uri(boardWeb, path).ToString();
     }
+
+    /// <summary>The section to work a rule by, shown when there is no board web address to link to (or beside the link).</summary>
+    public static string RunbookLabel(string runbook) => $"{RunbookDoc} §4 · {runbook}";
 
     private static string Describe(TimeSpan span) =>
         span.TotalHours >= 1 ? $"{span.TotalHours:0.#} h" : $"{span.TotalMinutes:0} min";
@@ -192,6 +201,8 @@ public static class SupervisorAlertEvents
             Leases.Clear();
             Claims.Clear();
             Auths.Clear();
+            // CB-681 review fix: a block from an earlier test used to leak into the next (and BlockedCardsSince counted it).
+            Blocks.Clear();
             _secretFoundAt = null;
             _boardDownSince = null;
             LastFenceRejection = null;

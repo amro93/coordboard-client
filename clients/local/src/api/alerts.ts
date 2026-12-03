@@ -19,7 +19,10 @@ export type AlertView = {
   firing: boolean;
   evidence: string;
   since: string | null;
-  runbookUrl: string;
+  /** CB-681: absolute URL on the board web app, or null when this machine has no boardWebUrl (the label still names the section). */
+  runbookUrl: string | null;
+  /** The runbook section to work the rule by, e.g. "sop-v2/12-sop-operations §4 · R6". */
+  runbookLabel: string;
   ageSeconds: number | null;
 };
 
@@ -27,6 +30,8 @@ export type AlertSnapshot = {
   evaluatedAt: string;
   project: string | null;
   deviceId: string | null;
+  /** "machine": the counters are this client process's view, shared by every project it serves (CB-342). */
+  scope: string;
   alerts: AlertView[];
 };
 

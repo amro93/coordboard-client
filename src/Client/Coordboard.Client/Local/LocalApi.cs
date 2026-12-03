@@ -9,7 +9,7 @@ using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Local;
 
-public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes);
+public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes, string? BoardWebUrl);
 
 /// <summary>CB-418: one homed agent's board receipts for the console's Inboxes page.</summary>
 public sealed record InboxAgentDto(string Handle, IReadOnlyList<ReceiptStateDto> Receipts, string? Error);
@@ -603,7 +603,7 @@ public static class LocalApi
         api.MapGet("/settings", (ConfigStore config) =>
         {
             var c = config.Current;
-            return Results.Json(new SettingsDto(c.Server, c.Tenant, c.Project, c.DeviceName, c.ContextLimitTokens, c.MaxRunMinutes), Json);
+            return Results.Json(new SettingsDto(c.Server, c.Tenant, c.Project, c.DeviceName, c.ContextLimitTokens, c.MaxRunMinutes, c.BoardWebUrl), Json);
         });
 
         api.MapPut("/settings", async (SettingsDto dto, ConfigStore config, DeviceService device, AgentHost host, CancellationToken ct) =>
@@ -611,6 +611,11 @@ public static class LocalApi
             if (dto.Server is { Length: > 0 } s && !Uri.TryCreate(s, UriKind.Absolute, out _))
             {
                 return Results.Problem(detail: "Server must be an absolute URL.", statusCode: 400);
+            }
+
+            if (dto.BoardWebUrl is { Length: > 0 } web && !Uri.TryCreate(web, UriKind.Absolute, out _))
+            {
+                return Results.Problem(detail: "The board web address must be an absolute URL.", statusCode: 400);
             }
 
             var before = config.Current;
@@ -636,6 +641,7 @@ public static class LocalApi
                 c.Tenant = dto.Tenant;
                 c.Project = dto.Project;
                 c.DeviceName = dto.DeviceName;
+                c.BoardWebUrl = dto.BoardWebUrl?.TrimEnd('/');
                 if (dto.ContextLimitTokens is > 0)
                 {
                     c.ContextLimitTokens = dto.ContextLimitTokens.Value;

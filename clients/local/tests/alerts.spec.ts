@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { mockConsole } from "./mocks";
+import { alertsSnapshot, mockConsole, runbookLabel, RUNBOOK_URL } from "./mocks";
 
 // CB-681 (sop-v2/09 §4-5, 12 §4): the Alerts page shows R1-R10 with severity, evidence, age and the runbook link; the
 // Dashboards page groups the CB-680 meters into Fleet, Quality, Reliability and Cost.
@@ -23,13 +23,27 @@ test("the Alerts page shows every rule and the firing ones first, each with its 
   await expect(zombie).toContainText("Zombie activity");
   await expect(zombie).toContainText("2 fence rejection(s)");
   await expect(zombie).toContainText("15 min");
-  await expect(zombie.getByTestId("alert-runbook-r6")).toHaveAttribute(
-    "href",
-    "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r6",
-  );
+  // CB-681 review: the link opens the board's web app (boardWebUrl), not its API server, and has no dead #fragment.
+  await expect(zombie.getByTestId("alert-runbook-r6")).toHaveAttribute("href", RUNBOOK_URL);
+  await expect(zombie.getByTestId("alert-runbook-r6")).toHaveAttribute("title", runbookLabel("R6"));
+  await expect(page.getByTestId("alerts-scope")).toBeVisible();
 
   await expect(page.getByTestId("alert-r2")).toContainText("clear");
   await expect(page.getByTestId("alert-r10").getByTestId("alert-runbook-r10")).toBeVisible();
+});
+
+test("without a board web address the runbook section is shown and is not a link", async ({ page }) => {
+  await mockConsole(page);
+  const noLinks = {
+    ...alertsSnapshot,
+    alerts: alertsSnapshot.alerts.map((a) => ({ ...a, runbookUrl: null })),
+  };
+  await page.route(/\/api\/local\/alerts(\?.*)?$/, (route) => route.fulfill({ json: noLinks }));
+  await page.goto("/#/alerts");
+
+  const zombie = page.getByTestId("alert-r1").getByTestId("alert-runbook-r6");
+  await expect(zombie).toHaveText(runbookLabel("R6"));
+  await expect(zombie).not.toHaveAttribute("href");
 });
 
 test("the Dashboards page groups the meters into fleet, quality, reliability and cost", async ({ page }) => {

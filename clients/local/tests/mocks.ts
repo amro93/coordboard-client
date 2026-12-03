@@ -240,21 +240,30 @@ export const run = {
  */
 /** CB-681: R1-R10 as the client returns them (two firing, the rest clear) and the CB-680 meter snapshot. */
 const nowIso = new Date().toISOString();
+// CB-681 review fix: links point at the board web app (boardWebUrl), never the API server, and carry no #fragment.
+export const RUNBOOK_URL = "https://board.test/knowledge/docs/sop-v2%2F12-sop-operations";
+export const runbookLabel = (section: string) => `sop-v2/12-sop-operations §4 · ${section}`;
+const alertRow = (
+  id: string, title: string, rule: string, severity: string, runbook: string, firing: boolean,
+  evidence: string, since: string | null, ageSeconds: number | null,
+) => ({ id, title, rule, severity, runbook, firing, evidence, since, runbookUrl: RUNBOOK_URL, runbookLabel: runbookLabel(runbook), ageSeconds });
+
 export const alertsSnapshot = {
   evaluatedAt: nowIso,
   project: "BIM",
   deviceId: "6f7a4c5e-2f0c-4c1e-9b3a-1a2b3c4d5e6f",
+  scope: "machine",
   alerts: [
-    { id: "zombie", title: "Zombie activity", rule: "R1", severity: "warning", runbook: "R6", firing: true, evidence: "2 fence rejection(s) in the last 15 min", since: nowIso, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r6", ageSeconds: 900 },
-    { id: "lease-churn", title: "Lease churn", rule: "R2", severity: "warning", runbook: "R5", firing: false, evidence: "1 lease expiration(s) in the last hour (threshold: more than 3)", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r5", ageSeconds: null },
-    { id: "stuck-task", title: "Stuck task", rule: "R3", severity: "critical", runbook: "R1", firing: true, evidence: "CB-681: client-run for 2.4 h", since: nowIso, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r1", ageSeconds: 5400 },
-    { id: "blocked-pile-up", title: "Blocked pile-up", rule: "R4", severity: "warning", runbook: "R2", firing: false, evidence: "2 blocked card(s) (threshold: more than 10)", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r2", ageSeconds: null },
-    { id: "provider-paused", title: "Provider paused", rule: "R5", severity: "info", runbook: "R3", firing: false, evidence: "no provider breaker is open on this machine", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r3", ageSeconds: null },
-    { id: "auth-failure", title: "Auth failure", rule: "R6", severity: "critical", runbook: "R4", firing: false, evidence: "no auth failure in the last day", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r4", ageSeconds: null },
-    { id: "board-unreachable", title: "Board unreachable", rule: "R7", severity: "critical", runbook: "R7", firing: false, evidence: "the board link is live", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r7", ageSeconds: null },
-    { id: "disk", title: "Disk pressure", rule: "R8", severity: "warning", runbook: "R8", firing: false, evidence: "worktree volume 42.0% used (threshold: more than 80%)", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r8", ageSeconds: null },
-    { id: "secret-found", title: "Secret found", rule: "R9", severity: "critical", runbook: "R9", firing: false, evidence: "no secret found in a diff", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r9", ageSeconds: null },
-    { id: "queue-starvation", title: "Queue starvation", rule: "R10", severity: "critical", runbook: "R10", firing: false, evidence: "no queued work for this client", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r10", ageSeconds: null },
+    alertRow("zombie", "Zombie activity", "R1", "warning", "R6", true, "2 fence rejection(s) in the last 15 min", nowIso, 900),
+    alertRow("lease-churn", "Lease churn", "R2", "warning", "R5", false, "1 lease expiration(s) in the last hour (threshold: more than 3)", null, null),
+    alertRow("stuck-task", "Stuck task", "R3", "critical", "R1", true, "CB-681: client-run for 2.4 h", nowIso, 5400),
+    alertRow("blocked-pile-up", "Blocked pile-up", "R4", "warning", "R2", false, "2 blocked card(s) (threshold: more than 10)", null, null),
+    alertRow("provider-paused", "Provider paused", "R5", "info", "R3", false, "no provider breaker is open on this machine", null, null),
+    alertRow("auth-failure", "Auth failure", "R6", "critical", "R4", false, "no auth failure in the last day", null, null),
+    alertRow("board-unreachable", "Board unreachable", "R7", "critical", "R7", false, "the board link is live", null, null),
+    alertRow("disk", "Disk pressure", "R8", "warning", "R8", false, "worktree volume 42.0% used (threshold: more than 80%)", null, null),
+    alertRow("secret-found", "Secret found", "R9", "critical", "R9", false, "no secret found in a diff", null, null),
+    alertRow("queue-starvation", "Queue starvation", "R10", "critical", "R10", false, "no queued work for this client", null, null),
   ],
 };
 
@@ -299,7 +308,7 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
   await page.route(/\/api\/local\/doctor(\?.*)?$/, (route) => route.fulfill({ json: doctorReport }));
   await page.route(/\/api\/local\/settings(\?.*)?$/, (route) =>
     route.fulfill({
-      json: { server: "https://localhost:7030", tenant: "acme", project: "BIM", deviceName: "dev-laptop", contextLimitTokens: 150_000, maxRunMinutes: 60 },
+      json: { server: "https://localhost:7030", tenant: "acme", project: "BIM", deviceName: "dev-laptop", contextLimitTokens: 150_000, maxRunMinutes: 60, boardWebUrl: "https://board.test" },
     }),
   );
   await page.route(/\/api\/local\/setup(\?.*)?$/, (route) =>
