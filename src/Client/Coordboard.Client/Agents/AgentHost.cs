@@ -1429,7 +1429,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
     {
         var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
         var peek = await _api.ClaimAsync(token, _config.Current.Project!, handle, new ClaimRequest(Guid.NewGuid(), 0), ct).ConfigureAwait(false);
-        return peek.CardClaimed ? peek.CurrentCard?.Key : null;
+        // CB-644 review: a max-0 claim is a read-only peek; it never claims, so CardClaimed is always false here. The
+        // peek's CurrentCard is the card the agent has in progress.
+        return peek.CurrentCard?.Key;
     }
 
     /// <summary>CB-644: tell the board the session is errored after three resumes did not start.</summary>
