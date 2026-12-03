@@ -474,8 +474,39 @@ public static class LocalApi
             return Results.Json(new { ended = true }, Json);
         });
 
-        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, string? message, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue, CancellationToken ct) =>
+        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, HttpRequest request, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue, CancellationToken ct) =>
         {
+            // CB-669: the operator's text travels in a small JSON body (never in the URL, where it would sit in history and
+            // request logs and hit URL limits). The other actions take no body.
+            string? message = null;
+            if (action is "interrupt" or "send-message")
+            {
+                try
+                {
+                    using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: ct);
+                    if (body.RootElement.ValueKind == JsonValueKind.Object
+                        && body.RootElement.TryGetProperty("message", out var value)
+                        && value.ValueKind == JsonValueKind.String)
+                    {
+                        message = value.GetString();
+                    }
+                }
+                catch (JsonException)
+                {
+                    return Results.Problem("interrupt and send-message take a JSON body: { \"message\": \"...\" }", statusCode: 400);
+                }
+
+                if (string.IsNullOrWhiteSpace(message))
+                {
+                    return Results.Problem("the message is empty", statusCode: 400);
+                }
+
+                if (message.Length > 4000)
+                {
+                    return Results.Problem($"the message is {message.Length} characters; shorten it to 4000 or fewer", statusCode: 400);
+                }
+            }
+
             var (ok, result) = action switch
             {
                 "pause" => (host.Pause(handle), "paused"),
@@ -484,8 +515,8 @@ public static class LocalApi
                 "revoke-token" => (host.RevokeToken(handle), "token revoked"),
                 "stop" => (host.StopAgent(handle, kill: false), "stopped"),
                 "kill" => (host.StopAgent(handle, kill: true), "killed"),
-                "interrupt" => (host.Interrupt(handle, message ?? ""), "interrupted; the next turn starts with the message"),
-                "send-message" => (await host.SendMessageAsync(handle, message ?? "", ct), "message sent (next turn, or the inbox for an assist session)"),
+                "interrupt" => (host.Interrupt(handle, message!), "interrupted; the next turn starts with the message"),
+                "send-message" => (await host.SendMessageAsync(handle, message!, ct), "message sent (next turn, or the inbox for an assist session)"),
                 "wake" => await WakeAsync(handle, host),
                 _ => (false, "unknown action"),
             };

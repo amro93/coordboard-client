@@ -6,10 +6,14 @@ import { mockConsole, state } from "./mocks";
 
 test("stop, kill, interrupt and send a message each ask and call the local action API", async ({ page }) => {
   await mockConsole(page);
-  const calls: { action: string; url: string }[] = [];
+  const calls: { action: string; url: string; body: string | null }[] = [];
   await page.route(/\/api\/local\/agents\/dev-agent\/(stop|kill|interrupt|send-message)(\?.*)?$/, async (route) => {
-    calls.push({ action: route.request().url().split("?")[0].split("/").pop()!, url: route.request().url() });
-    await route.fulfill({ status: 204, body: "" });
+    calls.push({
+      action: route.request().url().split("?")[0].split("/").pop()!,
+      url: route.request().url(),
+      body: route.request().postData(),
+    });
+    await route.fulfill({ json: { ok: true, result: "ok" } });
   });
   await page.goto("/#/agents");
   await page.getByRole("button", { name: "dev-agent" }).click();
@@ -27,19 +31,23 @@ test("stop, kill, interrupt and send a message each ask and call the local actio
   await page.getByTestId("confirm-yes").click();
   await expect.poll(() => calls.map((c) => c.action)).toContain("kill");
 
-  // Interrupt collects the message and sends it with the action.
+  // CB-669: interrupt collects the message and carries it in the JSON body; the URL has no message.
   await drawer.getByTestId("action-interrupt").click();
   await page.getByTestId("action-message").fill("use the other file");
   await page.getByTestId("message-send").click();
-  await expect.poll(() => new URL(calls.find((c) => c.action === "interrupt")!.url).searchParams.get("message"))
-    .toBe("use the other file");
+  await expect.poll(() => calls.find((c) => c.action === "interrupt")?.body).not.toBeNull();
+  const interrupt = calls.find((c) => c.action === "interrupt")!;
+  expect(new URL(interrupt.url).searchParams.has("message")).toBe(false);
+  expect(JSON.parse(interrupt.body!)).toEqual({ message: "use the other file" });
 
-  // Send message queues one for the next turn.
+  // Send message queues one for the next turn, the same way.
   await drawer.getByTestId("action-send-message").click();
   await page.getByTestId("action-message").fill("after the build");
   await page.getByTestId("message-send").click();
-  await expect.poll(() => new URL(calls.find((c) => c.action === "send-message")!.url).searchParams.get("message"))
-    .toBe("after the build");
+  await expect.poll(() => calls.find((c) => c.action === "send-message")?.body).not.toBeNull();
+  const sent = calls.find((c) => c.action === "send-message")!;
+  expect(new URL(sent.url).searchParams.has("message")).toBe(false);
+  expect(JSON.parse(sent.body!)).toEqual({ message: "after the build" });
 });
 
 // CB-89: the console shows what the action did, not just that the button worked (a wake can start, be queued, or be

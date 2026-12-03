@@ -226,8 +226,12 @@ export type CliInstallResult = {
 };
 export const installCli = (cli: string) =>
   apiFetch<CliInstallResult>(`${BASE}/clis/${encodeURIComponent(cli)}/install`, { method: "POST" });
+/** CB-669: the operator's text goes in the request body, never the URL. */
 export const agentAction = (handle: string, action: AgentAction, message?: string) =>
-  apiFetch<AgentActionResult>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}${message ? `?message=${encodeURIComponent(message)}` : ""}`, { method: "POST" });
+  apiFetch<AgentActionResult>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}`, {
+    method: "POST",
+    ...(message === undefined ? {} : { body: JSON.stringify({ message }) }),
+  });
 export const rotateKey = () => apiFetch<{ fingerprint: string }>(`${BASE}/device/rotate`, { method: "POST" });
 export const enrollDevice = () => apiFetch<unknown>(`${BASE}/device/enroll`, { method: "POST" });
 export const signIn = () => apiFetch<{ authorizeUrl: string }>(`${BASE}/signin`, { method: "POST" });
