@@ -207,6 +207,10 @@ export type AgentReport = {
 export const getAgentReport = (handle: string) =>
   apiFetch<{ report: AgentReport; runs: Run[] }>(`${BASE}/agents/${encodeURIComponent(handle)}/report`);
 export const getIssues = () => apiFetch<LogEntry[]>(`${BASE}/issues`);
+export const setCliPath = (cli: string, path: string) =>
+  apiFetch<CliStatus>(`${BASE}/clis/${encodeURIComponent(cli)}/path`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) });
+export const clearCliPath = (cli: string) =>
+  apiFetch<void>(`${BASE}/clis/${encodeURIComponent(cli)}/path`, { method: "DELETE" });
 export const agentAction = (handle: string, action: AgentAction, message?: string) =>
   apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}${message ? `?message=${encodeURIComponent(message)}` : ""}`, { method: "POST" });
 export const rotateKey = () => apiFetch<{ fingerprint: string }>(`${BASE}/device/rotate`, { method: "POST" });
@@ -364,7 +368,7 @@ export const getAudit = (f: AuditFilters) => apiFetch<ActionRecord[]>(`${BASE}/a
 export const auditExportUrl = (f: AuditFilters) => `${BASE}/audit${query(f, "csv")}`;
 
 /** CB-420: the Policies page: this machine's limits, each agent's app/model/roles/switches, and the agent CLIs (CB-501). */
-export type CliStatus = { name: string; provider: string; available: boolean; path: string | null; version: string | null; reason: string | null };
+export type CliStatus = { name: string; provider: string; available: boolean; path: string | null; version: string | null; reason: string | null; source?: string | null };
 export type AgentPolicy = {
   handle: string;
   app: string | null;
@@ -382,5 +386,6 @@ export type Policies = {
   clis: CliStatus[];
 };
 export const getPolicies = () => apiFetch<Policies>(`${BASE}/policies`);
+
 
 

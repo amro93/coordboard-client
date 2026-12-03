@@ -19,6 +19,7 @@ import { ProjectsPanel } from "@/components/projects-panel";
 import { SetupPanel } from "@/components/setup-panel";
 import { SettingsForm } from "@/components/settings-form";
 import { Card, Dl } from "@/components/ui";
+import { CliPathRow } from "@/components/cli-path-row";
 
 export function PageHeading({ title, subtitle }: { title: string; subtitle?: string }) {
   return (
@@ -137,14 +138,7 @@ export function DevicesPage({ device, setupRequested, version, port, clis }: {
         ) : (
           <ul className="mt-1 grid gap-1 text-sm" data-testid="clis">
             {clis.map((c) => (
-              <li key={c.name} className="flex flex-wrap items-center gap-2 rounded-md border px-3 py-1.5">
-                <span className="font-medium">{c.name}</span>
-                <span className="text-xs text-muted-foreground">{c.provider}</span>
-                <code className="font-mono text-xs">{c.version ?? "?"}</code>
-                <span className={c.available ? "text-status-ok-text" : "text-status-stuck-text"}>
-                  {c.available ? t("build.found") : t("build.missing")}
-                </span>
-              </li>
+              <CliPathRow key={c.name} cli={c} />
             ))}
           </ul>
         )}
@@ -157,4 +151,5 @@ export function DevicesPage({ device, setupRequested, version, port, clis }: {
     </div>
   );
 }
+
 

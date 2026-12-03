@@ -41,6 +41,12 @@ public sealed class ClientConfig
     public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// CB-655: a per-CLI path on this machine (<c>agentClis.claude-code.path</c>): tried before PATH. Machine-level, like
+    /// the CLIs themselves (decision #69), so it belongs at the top level of client.json.
+    /// </summary>
+    public Dictionary<string, AgentCliPath> AgentClis { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// CB-342: the machine's run slots per agent app (<c>claude-code</c>: 3), shared by every project this client serves.
     /// An app not listed has no cap. Belongs to the machine, so it is read from the top level of client.json.
     /// </summary>
@@ -113,7 +119,7 @@ public sealed class EnrolmentConfig
     public string? DeviceName { get; set; }
     public string? Fingerprint { get; set; }
 
-    /// <summary>This project's agents (handles repeat across projects).</summary>
+/// <summary>This project's agents (handles repeat across projects).</summary>
     public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>"server/tenant/project": names the enrolment's credentials.</summary>
@@ -169,6 +175,12 @@ public sealed class AdapterConfig
     public List<string> LimitPatterns { get; set; } = [];
 
     public Dictionary<string, string> Env { get; set; } = new(StringComparer.Ordinal);
+}
+
+public sealed class AgentCliPath
+{
+    /// <summary>The executable to run; null or empty means PATH/detection.</summary>
+    public string? Path { get; set; }
 }
 
 public sealed class AgentLocalConfig
@@ -319,3 +331,4 @@ public static class DefaultAdapters
         };
     }
 }
+

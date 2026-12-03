@@ -118,11 +118,13 @@ public static class ClientApp
         // enrolment's report reads the shared statuses.
         s.AddSingleton<IAgentCli, ClaudeCodeCli>();
         s.AddSingleton<IAgentCli, KiloCli>();
-        s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>()));
+        s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null));
         AddProjectServices(s, config);
         s.AddSingleton<Enrolments>();
         // CB-583: reports console actions to the board without blocking the console (offline drops them; the local log keeps them).
         s.AddSingleton<ClientActionQueue>();
+        s.AddSingleton<CliPathService>();
         s.AddHostedService(sp => sp.GetRequiredService<ClientActionQueue>());
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
@@ -340,3 +342,5 @@ public static class ClientApp
         });
     }
 }
+
+

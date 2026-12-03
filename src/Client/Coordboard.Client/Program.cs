@@ -47,6 +47,9 @@ switch (command)
     case Coordboard.Client.Agents.GracefulStop.HelperCommand:
         // CB-498 (hidden): Ctrl-Break to an agent's process group, from outside the client's console (Windows).
         return Coordboard.Client.Agents.GracefulStop.RunHelper(rest);
+    case "cli":
+        // CB-655: the per-CLI path setting (validated with --version before it is saved).
+        return await CliCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard-client                      run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
@@ -74,6 +77,11 @@ switch (command)
                                                    run an interactive Kilo session (kilo serve + attach here) that the
                                                    board wakes with a prompt when there is new work (no board_wait loop)
             coordboard-client board-context        read the current card context (for supervised CLIs without MCP)
+            coordboard-client cli set-path <cli> <path>
+                                                   set a CLI's executable path after checking it runs --version
+            coordboard-client cli clear-path <cli>
+                                                   drop the setting and fall back to PATH/detection
+            coordboard-client cli status           which path each agent CLI uses on this machine
             coordboard-client board-ack --outcome done|blocked --summary "..."
                                                    acknowledge the supervised turn (for CLIs without MCP)
             coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection
@@ -276,3 +284,4 @@ static string? Option(string[] a, string name)
     var i = Array.IndexOf(a, name);
     return i >= 0 && i + 1 < a.Length ? a[i + 1] : null;
 }
+

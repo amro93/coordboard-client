@@ -43,6 +43,9 @@ public sealed record RestartRequest(bool Confirm = false, int? Pid = null);
 
 public sealed record TestRequest(string Handle);
 
+/// <summary>CB-655: the path a user set for a CLI.</summary>
+public sealed record CliPathRequest(string? Path);
+
 
 /// <summary>The local UI API (<c>/api/local/*</c>, SOP 25), the OIDC callback and the admin-cookie link.</summary>
 public static class LocalApi
@@ -386,6 +389,29 @@ public static class LocalApi
         });
 
         // CB-428: block until new work for the agent (coordboard-client wait); a newer wait for the agent replaces this one.
+        api.MapPost("/clis/{cli}/path", async (string cli, CliPathRequest? req, CliPathService paths, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue, CancellationToken ct) =>
+        {
+            var oldPath = paths.Get(cli);
+            try
+            {
+                var status = await paths.SetAsync(cli, req?.Path ?? "", ct);
+                Record(store, config, clock, $"cli:{cli}", "set-path", $"{oldPath ?? "(none)"} -> {status.Path}", true, queue);
+                return Results.Ok(status);
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                Record(store, config, clock, $"cli:{cli}", "set-path", e.Message, false, queue);
+                return Results.Problem(e.Message);
+            }
+        });
+        api.MapDelete("/clis/{cli}/path", (string cli, CliPathService paths, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue) =>
+        {
+            var oldPath = paths.Get(cli);
+            paths.Clear(cli);
+            Record(store, config, clock, $"cli:{cli}", "clear-path", oldPath ?? "(none)", true, queue);
+            return Results.NoContent();
+        });
+
         api.MapPost("/agents/{handle}/wait", async (string handle, int? seconds, AgentWaiter waiter, CancellationToken ct) =>
             Results.Json(await waiter.WaitAsync(handle, seconds, ct), Json));
 
@@ -855,6 +881,7 @@ public sealed class SystemBrowserLauncher : IBrowserLauncher
         using var _ = System.Diagnostics.Process.Start(psi);
     }
 }
+
 
 
 

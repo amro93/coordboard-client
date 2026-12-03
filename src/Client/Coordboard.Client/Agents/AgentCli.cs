@@ -46,7 +46,8 @@ public sealed record CliStatus(
     bool Available,
     string? Path,
     string? Version,
-    string? Reason);
+    string? Reason,
+    string? Source = null);
 
 /// <summary>Vendor-neutral contract for supervised spawn-per-turn agent CLIs (CB-501, sop-v2/05).</summary>
 public interface IAgentCli
@@ -476,11 +477,13 @@ public sealed class AgentCliRegistry
     private readonly Dictionary<string, IAgentCli> _clis;
     private readonly IProcessRunner _runner;
     private readonly Func<string, string?> _find;
+    private readonly Func<string, string?>? _configuredPath;
     private readonly TimeSpan _checkTimeout;
     private readonly ConcurrentDictionary<string, CliStatus> _statuses = new(StringComparer.OrdinalIgnoreCase);
 
-    public AgentCliRegistry(IEnumerable<IAgentCli> clis, IProcessRunner? runner = null, Func<string, string?>? find = null, TimeSpan? checkTimeout = null)
-    {
+    public AgentCliRegistry(IEnumerable<IAgentCli> clis, IProcessRunner? runner = null, Func<string, string?>? find = null, TimeSpan? checkTimeout = null, Func<string, string?>? configuredPath = null)
+{
+        _configuredPath = configuredPath;
         _clis = clis.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
         _runner = runner ?? new SystemProcessRunner();
         _find = find ?? CommandResolver.TryFind;
@@ -526,12 +529,42 @@ public sealed class AgentCliRegistry
 
     private async Task<CliStatus> CheckOneAsync(IAgentCli cli, CancellationToken ct)
     {
+        // CB-655: the machine setting first (if it runs --version), then PATH; the status says which one is used.
+        var configured = _configuredPath?.Invoke(cli.Name);
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            var setting = await CheckPathAsync(cli, configured.Trim(), "setting", ct).ConfigureAwait(false);
+            if (setting.Available) return setting;
+        }
+
         var path = _find(cli.Command);
         if (string.IsNullOrWhiteSpace(path))
         {
-            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: null, Version: null, Reason: $"{cli.Command} not found");
+            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: null, Version: null,
+                Reason: $"{cli.Command} not found", Source: configured is { Length: > 0 } ? "setting" : null);
         }
 
+        return await CheckPathAsync(cli, path, "PATH", ct).ConfigureAwait(false);
+    }
+
+    /// <summary>CB-655: validate a path the user set (a wrong one is refused with the --version error, never saved).</summary>
+    public async Task<CliStatus> CheckAsync(string name, string path, CancellationToken ct = default)
+    {
+        var cli = Get(name) ?? throw new InvalidOperationException($"unknown agent CLI {name}");
+        var status = await CheckPathAsync(cli, path, "setting", ct).ConfigureAwait(false);
+        _statuses[cli.Name] = status;
+        return status;
+    }
+
+    /// <summary>CB-655: a path change invalidates the cached self-check, so the next status uses it.</summary>
+    public void Invalidate()
+    {
+        lock (_checkGate) { _check = null; }
+        _statuses.Clear();
+    }
+
+    private async Task<CliStatus> CheckPathAsync(IAgentCli cli, string path, string source, CancellationToken ct)
+    {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(_checkTimeout);
         IAgentProcess? proc = null;
@@ -550,15 +583,15 @@ public sealed class AgentCliRegistry
             var code = await proc.Exit.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
             if (code != 0)
             {
-                return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: firstLine, Reason: $"--version exited {code}");
+                return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: firstLine, Reason: $"--version exited {code}", Source: source);
             }
 
             if (cli.ClassifyStderr(firstLine ?? "") == CliFailureKind.Auth)
             {
-                return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: firstLine, Reason: "signed out");
+                return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: firstLine, Reason: "signed out", Source: source);
             }
 
-            return new CliStatus(cli.Name, cli.Provider, Available: true, Path: path, Version: firstLine, Reason: null);
+            return new CliStatus(cli.Name, cli.Provider, Available: true, Path: path, Version: firstLine, Reason: null, Source: source);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -571,11 +604,11 @@ public sealed class AgentCliRegistry
                 // Best effort kill on timed-out --version check.
             }
 
-            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: null, Reason: "--version timed out");
+            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: null, Reason: "--version timed out", Source: source);
         }
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
         {
-            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: null, Reason: e.Message);
+            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: null, Reason: e.Message, Source: source);
         }
         finally
         {
@@ -583,3 +616,4 @@ public sealed class AgentCliRegistry
         }
     }
 }
+

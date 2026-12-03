@@ -472,6 +472,12 @@
   "build.clis": "Agent CLIs on this machine",
   "build.noClis": "No agent CLI has been checked yet; they are checked at start-up.",
   "build.found": "found",
-  "build.missing": "not found"
+  "build.missing": "not found",
+  "build.path": "{{cli}} path",
+  "build.pathHint": "PATH, or a full path to the executable",
+  "build.checkAndSave": "Check & save",
+  "build.clear": "Clear",
+  "build.source": "using {{source}}"
 }
+
 
