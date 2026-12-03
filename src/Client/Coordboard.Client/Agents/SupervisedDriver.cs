@@ -180,7 +180,11 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
                 // CB-510 (sop-v2/08 §1): verify in the agent's worktree before the claim can reach verifying.
                 var failure = await VerifyGates.RunAsync(run.Spec, workDir, ct).ConfigureAwait(false);
                 if (failure is { Fatal: true })
+                {
+                    // CB-681: the secrets gate is the security alert R9; the fatal block itself is unchanged.
+                    if (failure.Gate == "secrets") SupervisorAlertEvents.SecretFound(DateTimeOffset.UtcNow);
                     return await BlockAsync(project, handle, card, $"verify {failure.Gate}: {failure.Output}", ct).ConfigureAwait(false);
+                }
                 if (failure is not null)
                 {
                     await AdvanceAsync(project, handle, card, Checking, Nudging, ct).ConfigureAwait(false);
@@ -279,6 +283,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     {
         var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
         await api.BlockCardAsync(token, project, handle, card.Key, card.Fence, reason, ct).ConfigureAwait(false);
+        SupervisorAlertEvents.CardBlocked(card.Key, DateTimeOffset.UtcNow); // CB-681: the blocked pile-up alert
         log.Write(LogKinds.Wake, handle, $"{card.Key}: blocked ({reason})");
         return new CheckResult(CheckOutcome.Blocked, reason);
     }

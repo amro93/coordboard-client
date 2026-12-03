@@ -77,6 +77,7 @@ public static class SupervisorMetrics
     {
         Claims.Add(1, new KeyValuePair<string, object?>("project", project), new("cli", cli));
         Add("task_claims_total", project, 1, ("cli", cli), ("supervised", supervised ? "true" : "false"));
+        SupervisorAlertEvents.Claimed(DateTimeOffset.UtcNow);
     }
 
     /// <summary>The board refused a stale fence (a zombie write): should stay at zero.</summary>
@@ -84,6 +85,7 @@ public static class SupervisorMetrics
     {
         FenceRejections.Add(1, new("project", project), new("operation", operation));
         Add("fence_rejections_total", project, 1, ("operation", operation));
+        SupervisorAlertEvents.FenceRejected(DateTimeOffset.UtcNow);
     }
 
     /// <summary>The reaper took a claim whose lease ran out.</summary>
@@ -91,6 +93,7 @@ public static class SupervisorMetrics
     {
         LeaseExpirations.Add(1, new[] { new KeyValuePair<string, object?>("project", project) });
         Add("lease_expirations_total", project, 1);
+        SupervisorAlertEvents.LeaseExpired(DateTimeOffset.UtcNow);
     }
 
     /// <summary>An agent was nudged (reason: no_ack, stalled, crashed, verify_failed).</summary>

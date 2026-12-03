@@ -103,6 +103,9 @@ public sealed partial class WorktreeManager(
 
     public string Root => config.Current.EffectiveWorktreesRoot();
 
+    /// <summary>CB-681: the worktree volume's used percentage (the disk alert), read on demand.</summary>
+    public double DiskUsedPercent => _disk.UsedPercent(Root) ?? 0.0;
+
     public string MirrorPath(string tenant, string repo, string remoteUrl)
     {
         var t = Safe(string.IsNullOrWhiteSpace(tenant) ? "default" : tenant);

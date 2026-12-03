@@ -238,6 +238,55 @@ export const run = {
  * Mocks the local API and replaces EventSource with a shim that opens and sends one live point,
  * so the Overview is exercised end to end (initial read + stream) without a client daemon.
  */
+/** CB-681: R1-R10 as the client returns them (two firing, the rest clear) and the CB-680 meter snapshot. */
+const nowIso = new Date().toISOString();
+export const alertsSnapshot = {
+  evaluatedAt: nowIso,
+  project: "BIM",
+  deviceId: "6f7a4c5e-2f0c-4c1e-9b3a-1a2b3c4d5e6f",
+  alerts: [
+    { id: "zombie", title: "Zombie activity", rule: "R1", severity: "warning", runbook: "R6", firing: true, evidence: "2 fence rejection(s) in the last 15 min", since: nowIso, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r6", ageSeconds: 900 },
+    { id: "lease-churn", title: "Lease churn", rule: "R2", severity: "warning", runbook: "R5", firing: false, evidence: "1 lease expiration(s) in the last hour (threshold: more than 3)", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r5", ageSeconds: null },
+    { id: "stuck-task", title: "Stuck task", rule: "R3", severity: "critical", runbook: "R1", firing: true, evidence: "CB-681: client-run for 2.4 h", since: nowIso, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r1", ageSeconds: 5400 },
+    { id: "blocked-pile-up", title: "Blocked pile-up", rule: "R4", severity: "warning", runbook: "R2", firing: false, evidence: "2 blocked card(s) (threshold: more than 10)", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r2", ageSeconds: null },
+    { id: "provider-paused", title: "Provider paused", rule: "R5", severity: "info", runbook: "R3", firing: false, evidence: "no provider breaker is open on this machine", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r3", ageSeconds: null },
+    { id: "auth-failure", title: "Auth failure", rule: "R6", severity: "critical", runbook: "R4", firing: false, evidence: "no auth failure in the last day", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r4", ageSeconds: null },
+    { id: "board-unreachable", title: "Board unreachable", rule: "R7", severity: "critical", runbook: "R7", firing: false, evidence: "the board link is live", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r7", ageSeconds: null },
+    { id: "disk", title: "Disk pressure", rule: "R8", severity: "warning", runbook: "R8", firing: false, evidence: "worktree volume 42.0% used (threshold: more than 80%)", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r8", ageSeconds: null },
+    { id: "secret-found", title: "Secret found", rule: "R9", severity: "critical", runbook: "R9", firing: false, evidence: "no secret found in a diff", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r9", ageSeconds: null },
+    { id: "queue-starvation", title: "Queue starvation", rule: "R10", severity: "critical", runbook: "R10", firing: false, evidence: "no queued work for this client", since: null, runbookUrl: "https://localhost:7030/knowledge/docs/sop-v2%2F12-sop-operations#r10", ageSeconds: null },
+  ],
+};
+
+export const otelSnapshot = {
+  meter: "CoordBoard.Supervisor",
+  gauges: [
+    { name: "provider_slots_in_use", label: "kilo", value: 2 },
+    { name: "provider_paused", label: "kilo", value: 0 },
+    { name: "worktrees_on_disk", label: "host", value: 3 },
+  ],
+  projects: {
+    BIM: [
+      { name: "task_claims_total", project: "BIM", labels: "cli=kilo,supervised=true", count: 1, sum: 4 },
+      { name: "nudges_total", project: "BIM", labels: "cli=kilo,reason=no_ack", count: 1, sum: 2 },
+      { name: "verify_failures_total", project: "BIM", labels: "gate=test", count: 1, sum: 1 },
+      { name: "blocked_total", project: "BIM", labels: "cli=kilo,reason=max_nudges", count: 1, sum: 1 },
+      { name: "fence_rejections_total", project: "BIM", labels: "operation=check", count: 1, sum: 2 },
+      { name: "lease_expirations_total", project: "BIM", labels: "", count: 1, sum: 1 },
+      { name: "agent_idle_kills_total", project: "*", labels: "cli=kilo", count: 1, sum: 1 },
+      { name: "heartbeat_latency_ms_count", project: "BIM", labels: "", count: 1, sum: 2 },
+      { name: "heartbeat_latency_ms_sum", project: "BIM", labels: "", count: 1, sum: 240 },
+      { name: "agent_tokens_total", project: "BIM", labels: "cli=kilo", count: 1, sum: 15200 },
+      { name: "agent_cost_usd_total", project: "BIM", labels: "cli=kilo", count: 1, sum: 0.42 },
+    ],
+  },
+};
+
+export async function installCoordinatorAlerts(page: Page) {
+  await page.route(/\/api\/local\/alerts(\?.*)?$/, (route) => route.fulfill({ json: alertsSnapshot }));
+  await page.route(/\/api\/local\/otel-metrics(\?.*)?$/, (route) => route.fulfill({ json: otelSnapshot }));
+}
+
 export async function mockConsole(page: Page, options: { points?: Point[]; empty?: boolean; agents?: number } = {}) {
   const points = options.empty ? [] : (options.points ?? metrics());
   await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: stateWith(options.agents ?? 1) }));
@@ -270,6 +319,7 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
     return route.fulfill({ json: rows });
   });
   await page.route(/\/api\/local\/policies(\?.*)?$/, (route) => route.fulfill({ json: policies }));
+  await installCoordinatorAlerts(page);
 
   await page.addInitScript(
     (payload) => {

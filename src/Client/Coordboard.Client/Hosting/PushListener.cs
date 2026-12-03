@@ -33,6 +33,9 @@ public sealed class PushListener(
 
     public int Reconnects { get; private set; }
 
+    /// <summary>CB-681: when the board link first dropped, until it is live again (the board-unreachable alert).</summary>
+    public DateTimeOffset? UnreachableSince { get; private set; }
+
     /// <summary>Raised when the server says the device is revoked (the worker then stops everything).</summary>
     public event Action? DeviceRevoked;
 
@@ -67,6 +70,8 @@ public sealed class PushListener(
                     {
                         State = "live";
                         ConnectedAt = clock.GetUtcNow();
+                        UnreachableSince = null;
+                        SupervisorAlertEvents.BoardUp();
                         log.Write(LogKinds.Push, null, "push connected");
                         if (Reconnects > 0)
                         {
@@ -132,6 +137,8 @@ public sealed class PushListener(
                 Dropped?.Invoke(e is ServerApiException { IsUnauthorized: true } ? "push refused: 401" : "push dropped");
             }
 
+            UnreachableSince ??= clock.GetUtcNow();
+            SupervisorAlertEvents.BoardLost(UnreachableSince.Value);
             var delay = ReconnectDelay(attempt++);
             var wait = Task.Delay(delay, clock, ct);
             State = $"reconnecting in {delay.TotalSeconds:0}s";

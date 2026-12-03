@@ -28,6 +28,9 @@ switch (command)
     case "status":
         // CB-528: how each agent runs here, the run going now and its last runs.
         return await StatusCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
+    case "alerts":
+        // CB-681: R1-R10 from the running client, with runbook links; exit 1 when one is firing.
+        return await AlertsCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "skills":
         return Coordboard.Client.Setup.LinkCommand.InstallSkills(rest);
     case "remove":
@@ -105,6 +108,8 @@ switch (command)
                                                    (claude --resume / kilo --session), then check it attached; without
                                                    --yes it only says what it would do
             coordboard-client status [<handle>]    how each agent runs here (headless or attached), its run now and its last runs
+            coordboard-client alerts [--all] [--json]
+                                              the supervisor alerts R1-R10 with their runbook links (exit 1 when one fires)
             coordboard-client skills install       install the board-connect skill for Claude Code, Kilo Code, Antigravity
             Options: --config <path to client.json> (default: per-user app data folder)
             """);

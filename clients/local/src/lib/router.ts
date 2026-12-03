@@ -15,6 +15,8 @@ export type ConsoleRoute =
   | "logs"
   | "devices"
   | "policies"
+  | "alerts"
+  | "dashboards"
   | "audit";
 
 export type NavItem = { key: ConsoleRoute; labelKey: ParseKeys<"local"> };
@@ -22,6 +24,8 @@ export type NavItem = { key: ConsoleRoute; labelKey: ParseKeys<"local"> };
 /** The left navigation, in reading order (D22: Overview, Agents, Sessions, Inboxes, Traffic, Doctor, Logs, Devices, Policies, Audit). */
 export const NAV_ITEMS: NavItem[] = [
   { key: "overview", labelKey: "nav.overview" },
+  { key: "alerts", labelKey: "nav.alerts" },
+  { key: "dashboards", labelKey: "nav.dashboards" },
   { key: "agents", labelKey: "nav.agents" },
   { key: "sessions", labelKey: "nav.sessions" },
   { key: "inboxes", labelKey: "nav.inboxes" },
@@ -47,6 +51,8 @@ export const PAGE_SHORTCUTS: Record<string, ConsoleRoute> = {
   l: "logs",
   v: "devices",
   p: "policies",
+  r: "alerts",
+  b: "dashboards",
   u: "audit",
 };
 

@@ -4,7 +4,7 @@ import { expect, test } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { mockConsole } from "./mocks";
 
-const NAV = ["overview", "agents", "sessions", "inboxes", "traffic", "doctor", "logs", "devices", "policies", "audit"];
+const NAV = ["overview", "alerts", "dashboards", "agents", "sessions", "inboxes", "traffic", "doctor", "logs", "devices", "policies", "audit"];
 
 test.describe("keyboard and the command palette (CB-421)", () => {
   test("Ctrl+K opens the palette, filters and runs a page", async ({ page }) => {

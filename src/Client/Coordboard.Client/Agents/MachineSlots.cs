@@ -18,6 +18,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
     private readonly Lock _gate = new();
     private readonly Dictionary<string, int> _running = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _paused = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTimeOffset> _pausedSince = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The app's slot count (null = no cap).</summary>
     public int? LimitOf(string app)
@@ -46,6 +47,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
                 }
 
                 _paused.Remove(key);
+                _pausedSince.Remove(key);
                 SupervisorMetrics.ProviderPaused(key, false);
             }
 
@@ -94,7 +96,11 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
         var key = DefaultAdapters.NormalizeApp(app);
         lock (_gate)
         {
-            if (!_paused.TryGetValue(key, out var have) || have < until) _paused[key] = until;
+            if (!_paused.TryGetValue(key, out var have) || have < until)
+            {
+                _paused[key] = until;
+                _pausedSince[key] = clock.GetUtcNow();
+            }
             SupervisorMetrics.ProviderPaused(key, true);
         }
     }
@@ -115,6 +121,22 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
         lock (_gate)
         {
             return config.Current.MaxConcurrentTasks <= 0 || _running.Values.Sum() < config.Current.MaxConcurrentTasks;
+        }
+    }
+
+    /// <summary>CB-681: the apps paused on this machine now, with when the pause began and when it ends.</summary>
+    public IReadOnlyList<SupervisorAlerts.PausedProvider> Paused()
+    {
+        var now = clock.GetUtcNow();
+        lock (_gate)
+        {
+            return
+            [
+                .. _paused
+                    .Where(p => p.Value > now)
+                    .Select(p => new SupervisorAlerts.PausedProvider(p.Key, _pausedSince.GetValueOrDefault(p.Key, now), p.Value))
+                    .OrderBy(p => p.Provider, StringComparer.OrdinalIgnoreCase),
+            ];
         }
     }
 

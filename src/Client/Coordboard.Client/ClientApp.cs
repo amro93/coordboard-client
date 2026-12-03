@@ -192,6 +192,7 @@ public static class ClientApp
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
         s.AddSingleton<PushListener>();
+        s.AddSingleton<SupervisorAlertService>(); // CB-681: R1-R10 alerts, read by the console and the CLI
         s.AddSingleton<ClientWorker>();
         s.AddSingleton<Setup.AgentSetupService>();
         s.AddSingleton<Doctor.DoctorService>();
@@ -306,6 +307,8 @@ public static class ClientApp
                               // CB-559: coordboard-client status reads the agent list, an agent's report and its runs. Read-only,
                               // like the doctor report: none of them carries a secret (the report redacts its commands).
                               || (HttpMethods.IsGet(ctx.Request.Method) && IsStatusRead(path.Value))
+                              // CB-681: the alerts read for `coordboard-client alerts` (read-only).
+                              || (HttpMethods.IsGet(ctx.Request.Method) && path.Equals("/api/local/alerts", StringComparison.OrdinalIgnoreCase))
                               // CB-656: coordboard-client cli install asks the running client, which still takes the PO's approval first.
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } ip
                                   && ip.StartsWith("/api/local/clis/", StringComparison.OrdinalIgnoreCase)

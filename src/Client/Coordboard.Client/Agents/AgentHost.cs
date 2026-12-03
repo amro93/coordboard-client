@@ -1099,6 +1099,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 else
                 {
                     var until = classified.RetryAt ?? _clock.GetUtcNow().AddHours(classified.Kind == RunErrorKind.Auth ? 24 : 1);
+                    if (classified.Kind == RunErrorKind.Auth) SupervisorAlertEvents.AuthFailed(_clock.GetUtcNow());
                     var kind = classified.Kind == RunErrorKind.Auth ? "auth" : "usage_limit";
                     _slots.Pause(app, until);
                     await Driver.TripBreakerAsync(project, a.Handle, app, kind, until, classified.Reason, CancellationToken.None);

@@ -9,6 +9,8 @@ import { NAV_ITEMS, PAGE_SHORTCUTS, goToRoute, useConsoleRoute } from "@/lib/rou
 import { currentTheme, saveTheme, type Theme } from "@/lib/theme";
 import { OverviewPage } from "@/pages/overview";
 import { AgentsPage, AuditPage, DevicesPage, DoctorPage, InboxesPage, LogsPage, PoliciesPage, SessionsPage, TrafficPage } from "@/pages/pages";
+import { AlertsPage } from "@/pages/alerts";
+import { DashboardsPage } from "@/pages/dashboards";
 
 export function App() {
   const { t } = useTranslation();
@@ -129,6 +131,10 @@ export function App() {
         return <AgentsPage agents={agents} selected={handle} onSelect={(h) => setSelected((cur) => (cur === h ? null : h))} />;
       case "sessions":
         return <SessionsPage />;
+      case "alerts":
+        return <AlertsPage />;
+      case "dashboards":
+        return <DashboardsPage />;
       case "doctor":
         return <DoctorPage metrics={metrics} />;
       case "logs":

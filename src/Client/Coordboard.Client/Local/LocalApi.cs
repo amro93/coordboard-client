@@ -360,6 +360,10 @@ public static class LocalApi
         // CB-680: the supervisor's OTel meters as a snapshot (the meter itself is exported to any collector that listens).
         api.MapGet("/otel-metrics", () => Results.Json(SupervisorMetrics.Snapshot(), Json));
 
+        // CB-681: R1-R10 from the client and board data the supervisor holds, with each rule's runbook and evidence.
+        // The console's Alerts page and `coordboard-client alerts` read it; the Dashboards page reads /otel-metrics.
+        api.MapGet("/alerts", (SupervisorAlertService alerts) => Results.Json(alerts.Take(), Json));
+
         api.MapGet("/metrics/stream", async (HttpContext ctx, string? series, ClientMetrics metrics, IHostApplicationLifetime lifetime) =>
         {
             ctx.Response.Headers.ContentType = "text/event-stream";
