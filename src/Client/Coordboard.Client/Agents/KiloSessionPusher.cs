@@ -67,6 +67,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public bool Pending;
         public bool Running;
         public string? LastPostedFingerprint;
+        public string? LastCard; // CB-675: the card in progress at the last push, to reset once when it leaves
         public string? LastError;
         public DateTimeOffset? LastPushedAt;
         public Task Task = Task.CompletedTask;
@@ -359,14 +360,23 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         var session = latest.Id;
         var cardKnown = push.CardInProgress is not null;
         var card = cardKnown ? await push.CardInProgress!(ct).ConfigureAwait(false) : null;
-        if (ResetReason(latest, card, cardKnown, push.ContextBudgetTokens) is { } reason
+        // CB-675 (review r1): "the card is finished" is a transition, not "no card right now". An agent that never had
+        // a card (a PM, a reviewer answering a question) keeps its conversation; it only resets once, after a card that
+        // was in progress at the last push is gone.
+        var finishedCard = cardKnown && loop.LastCard is { } previous && card is null ? previous : null;
+        if (cardKnown)
+        {
+            loop.LastCard = card;
+        }
+
+        if (ResetReason(latest, finishedCard, push.ContextBudgetTokens) is { } reason
             && await NewConversationAsync(http, t, ct).ConfigureAwait(false) is { } fresh)
         {
             session = fresh;
             log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; fresh conversation {fresh} started");
             if (push.ReportContextRestart is { } report)
             {
-                await report(reason, card, ct).ConfigureAwait(false);
+                await report(reason, card ?? finishedCard, ct).ConfigureAwait(false);
             }
         }
 
@@ -500,21 +510,20 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     }
 
     /// <summary>
-    /// CB-675: why the conversation should be replaced before the push: it passed the budget, or the agent finished its
-    /// card and holds none now. Null keeps it.
+    /// CB-675: why the conversation should be replaced before the push: it passed the budget, or the card that was in
+    /// progress at the last push has left it (the agent finished the card). Null keeps it.
     /// </summary>
-    internal static string? ResetReason(KiloConversation conversation, string? cardInProgress, bool cardKnown, long budgetTokens)
+    internal static string? ResetReason(KiloConversation conversation, string? finishedCard, long budgetTokens)
     {
         if (budgetTokens > 0 && conversation.ContextTokens >= budgetTokens)
         {
             return $"the conversation reached {conversation.ContextTokens} context tokens (budget {budgetTokens})";
         }
 
-        // A conversation with no turns yet (tokens 0) is already fresh: replacing it would only churn. Without the card
-        // delegate the push does not know a card is finished, so it never resets for that.
-        if (cardKnown && cardInProgress is null && conversation.ContextTokens > 0)
+        // A conversation with no turns yet (tokens 0) is already fresh: replacing it would only churn.
+        if (finishedCard is not null && conversation.ContextTokens > 0)
         {
-            return $"the card is finished and no card is in progress (context {conversation.ContextTokens} tokens)";
+            return $"card {finishedCard} is finished and no card is in progress (context {conversation.ContextTokens} tokens)";
         }
 
         return null;
