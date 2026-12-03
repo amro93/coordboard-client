@@ -13,8 +13,8 @@ public enum CliInstallKind
 
 /// <summary>
 /// CB-656: one agent CLI the client can install. A package manager with a pinned version is preferred; the vendor's
-/// official script is used only when the CLI has no package (Claude Code), never a third-party one. The version is the
-/// one pinned in <c>docs/dev/cli-versions.md</c>.
+/// official script is used only when the CLI has no package on this OS, never a third-party one. The version is the one
+/// pinned in <c>docs/dev/cli-versions.md</c>; a script takes the version as its argument so the pin holds too.
 /// </summary>
 public sealed record CliInstallRecipe(
     string Cli,
@@ -26,27 +26,37 @@ public sealed record CliInstallRecipe(
     string? Version,
     string? Prerequisite,
     string Source,
-    IReadOnlyList<string> SignIn);
+    IReadOnlyList<string> SignIn,
+    string? WindowsScript = null,
+    string? UnixScript = null,
+    string? InstallNote = null);
 
 /// <summary>
 /// CB-656: the install recipes and where each installer puts the binary. One entry per CLI (data, not scattered code), so
-/// a new adapter's CLI is installed by adding its recipe. Only the CLIs the client has an adapter for (CB-501) are here:
-/// the Antigravity and Codex adapters are backlog (CB-504, CB-502), and installing a CLI the client cannot run would be
-/// meaningless.
+/// a CLI is installed by adding its recipe. Antigravity is here before its adapter (CB-504) because the PO asked for it
+/// and CB-639 needs it installed to pin it; the client installs it and saves its path, and the run adapter follows.
 /// </summary>
 public static class CliInstallCatalog
 {
     public const string ClaudeInstallerUrl = "https://claude.ai/install.ps1";
     public const string ClaudeInstallerUrlUnix = "https://claude.ai/install.sh";
+    public const string AntigravityInstallerUrl = "https://antigravity.google/cli/install.ps1";
+    public const string AntigravityInstallerUrlUnix = "https://antigravity.google/cli/install.sh";
 
     private static readonly IReadOnlyList<CliInstallRecipe> Recipes =
     [
-        // docs/dev/cli-versions.md: Claude Code 2.1.332, the native installer (no npm package for the CLI).
+        // docs/dev/cli-versions.md: Claude Code 2.1.332; the native installer takes the version, so the pin holds.
         new("claude-code", "anthropic", "claude", "Claude Code", CliInstallKind.Script, null, "2.1.332", null,
-            "the official installer https://claude.ai/install.ps1 (or install.sh)", ["claude"]),
+            "the official installer (Windows https://claude.ai/install.ps1, macOS/Linux https://claude.ai/install.sh), pinned to 2.1.332",
+            ["claude"], WindowsScript: ClaudeInstallerUrl, UnixScript: ClaudeInstallerUrlUnix),
         // docs/dev/cli-versions.md: Kilo Code 7.8.40, npm @kilocode/cli (needs Node.js 18+).
         new("kilo-code", "kilo", "kilo", "Kilo Code", CliInstallKind.Npm, "@kilocode/cli", "7.8.40", "npm",
             "npm install -g @kilocode/cli@7.8.40", ["kilo"]),
+        // Antigravity (agy): winget on Windows, the official installer elsewhere. Not pinned yet (cli-versions.md: CB-639).
+        new("antigravity", "google", "agy", "Antigravity", CliInstallKind.Winget, "Google.AntigravityCLI", null, "winget",
+            "winget Google.AntigravityCLI --exact (or the official installer on macOS/Linux)", ["agy"],
+            WindowsScript: AntigravityInstallerUrl, UnixScript: AntigravityInstallerUrlUnix,
+            InstallNote: "winget accepts the source agreements; the package agreements are yours to accept (the client does not pass --accept-package-agreements)."),
     ];
 
     private static readonly Dictionary<string, CliInstallRecipe> ByCli =
@@ -54,7 +64,7 @@ public static class CliInstallCatalog
 
     public static IReadOnlyList<CliInstallRecipe> All => Recipes;
 
-    /// <summary>The recipe for a CLI name ("kilo", "kilo-code", "claude", "claude-code"), or null.</summary>
+    /// <summary>The recipe for a CLI name ("kilo", "kilo-code", "claude", "claude-code", "agy", "antigravity"), or null.</summary>
     public static CliInstallRecipe? TryGet(string cli) =>
         ByCli.GetValueOrDefault(DefaultAdapters.NormalizeApp(cli));
 
@@ -66,36 +76,85 @@ public static class CliInstallCatalog
         return recipe.Kind switch
         {
             CliInstallKind.Npm => new("npm", InstallArgs(recipe), null, env, null),
-            CliInstallKind.Winget => new("winget", InstallArgs(recipe), null, env, null),
+            CliInstallKind.Winget when OperatingSystem.IsWindows() => new("winget", InstallArgs(recipe), null, env, null),
+            // Winget has no macOS/Linux build here: the vendor's official script installs the same CLI.
+            CliInstallKind.Winget => ScriptSpec(recipe),
             CliInstallKind.Homebrew => new("brew", InstallArgs(recipe), null, env, null),
-            CliInstallKind.Script when OperatingSystem.IsWindows() => new("powershell",
-                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $"irm {ClaudeInstallerUrl} | iex"], null, env, null),
-            CliInstallKind.Script => new("bash", ["-lc", $"curl -fsSL {ClaudeInstallerUrlUnix} | bash"], null, env, null),
+            CliInstallKind.Script => ScriptSpec(recipe),
             _ => throw new InvalidOperationException($"no installer for {recipe.Cli}"),
         };
     }
 
-    /// <summary>The package manager the install needs, checked before anything is asked or run.</summary>
-    public static ProcessSpec? PrerequisiteSpec(CliInstallRecipe recipe) => recipe.Prerequisite switch
+    /// <summary>The package manager the install needs, checked before anything is asked or run (winget only on Windows).</summary>
+    public static ProcessSpec? PrerequisiteSpec(CliInstallRecipe recipe)
     {
-        "npm" => new("npm", ["--version"], null, new Dictionary<string, string>(StringComparer.Ordinal), null),
-        "winget" => new("winget", ["--version"], null, new Dictionary<string, string>(StringComparer.Ordinal), null),
-        "brew" => new("brew", ["--version"], null, new Dictionary<string, string>(StringComparer.Ordinal), null),
-        _ => null,
-    };
+        if (recipe.Kind == CliInstallKind.Winget && !OperatingSystem.IsWindows()) return null;
+        return recipe.Prerequisite switch
+        {
+            "npm" => new("npm", ["--version"], null, new Dictionary<string, string>(StringComparer.Ordinal), null),
+            "winget" => new("winget", ["--version"], null, new Dictionary<string, string>(StringComparer.Ordinal), null),
+            "brew" => new("brew", ["--version"], null, new Dictionary<string, string>(StringComparer.Ordinal), null),
+            _ => null,
+        };
+    }
+
+    private static ProcessSpec ScriptSpec(CliInstallRecipe recipe)
+    {
+        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        var windows = OperatingSystem.IsWindows();
+        var url = windows ? recipe.WindowsScript : recipe.UnixScript;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            throw new InvalidOperationException($"{recipe.DisplayName} has no official installer script for this OS");
+        }
+
+        var version = string.IsNullOrWhiteSpace(recipe.Version) ? "" : " " + recipe.Version;
+        if (windows)
+        {
+            // The pinned version is the script's argument; Windows PowerShell needs -ExecutionPolicy Bypass to run an irm
+            // script (named in the approval request).
+            var command = string.IsNullOrWhiteSpace(recipe.Version)
+                ? $"irm {url} | iex"
+                : $"& ([scriptblock]::Create((irm {url}))){version}";
+            return new("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], null, env, null);
+        }
+
+        var unix = string.IsNullOrWhiteSpace(recipe.Version)
+            ? $"curl -fsSL {url} | bash"
+            : $"curl -fsSL {url} | bash -s {recipe.Version}";
+        return new("bash", ["-lc", unix], null, env, null);
+    }
 
     private static IReadOnlyList<string> InstallArgs(CliInstallRecipe recipe) => recipe.Kind switch
     {
         CliInstallKind.Npm => recipe.Version is { Length: > 0 }
             ? ["install", "-g", $"{recipe.Package}@{recipe.Version}"]
             : ["install", "-g", recipe.Package!],
-        CliInstallKind.Winget => Pinned(recipe, ["install", "--id", recipe.Package!, "--exact", "--accept-package-agreements", "--accept-source-agreements"]),
+        // The source agreements are accepted; the package agreements stay the user's call (named in the approval text).
+        CliInstallKind.Winget => Pinned(recipe, ["install", "--id", recipe.Package!, "--exact", "--accept-source-agreements"]),
         CliInstallKind.Homebrew => recipe.Version is { Length: > 0 } ? ["install", $"{recipe.Package}@{recipe.Version}"] : ["install", recipe.Package!],
         _ => [],
     };
 
     private static IReadOnlyList<string> Pinned(CliInstallRecipe recipe, IReadOnlyList<string> args) =>
         recipe.Version is { Length: > 0 } ? [.. args, "--version", recipe.Version] : args;
+
+    /// <summary>
+    /// The exact installer the PO is asked to approve, one line: the program and its arguments (so a Windows script shows
+    /// its <c>-ExecutionPolicy Bypass</c>), the source and any note about agreements. The version is in the arguments.
+    /// </summary>
+    public static string InstallerText(CliInstallRecipe recipe)
+    {
+        ArgumentNullException.ThrowIfNull(recipe);
+        var spec = InstallSpec(recipe);
+        var command = string.Join(' ', new[] { spec.FileName }.Concat(spec.Args.Select(Quote)));
+        // The winget note only applies where winget is used; elsewhere the official script runs.
+        var installNote = recipe.Kind == CliInstallKind.Winget && !OperatingSystem.IsWindows() ? null : recipe.InstallNote;
+        return command + (installNote is { Length: > 0 } note ? " — " + note : "");
+    }
+
+    private static string Quote(string arg) =>
+        arg.Contains(' ') || arg.Contains('|') ? "\"" + arg.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"" : arg;
 
     /// <summary>
     /// Where the installer puts the binary, most likely first, plus whatever PATH/detection already finds. A script and a
@@ -131,9 +190,13 @@ public static class CliInstallCatalog
             case CliInstallKind.Script:
                 paths.Add(Path.Combine(profile, ".local", "bin", recipe.Command + exe));
                 break;
-            case CliInstallKind.Winget:
+            case CliInstallKind.Winget when OperatingSystem.IsWindows():
                 paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "Microsoft", "WinGet", "Links", recipe.Command + ".exe"));
+                break;
+            case CliInstallKind.Winget:
+                // macOS/Linux: the official installer's folder.
+                paths.Add(Path.Combine(profile, ".local", "bin", recipe.Command));
                 break;
             case CliInstallKind.Homebrew:
                 paths.Add(Path.Combine("/opt/homebrew/bin", recipe.Command));

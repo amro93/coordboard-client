@@ -26,8 +26,11 @@ public sealed class CliInstallService(
     AgentStateStore store,
     ConfigStore config,
     TimeProvider clock,
-    ClientActionQueue? queue = null)
+    ClientActionQueue? queue = null,
+    Func<CliInstallRecipe, CancellationToken, Task<IReadOnlyList<string>>>? locations = null)
 {
+    private readonly Func<CliInstallRecipe, CancellationToken, Task<IReadOnlyList<string>>> _locations =
+        locations ?? ((recipe, ct) => CliInstallCatalog.LocationsAsync(recipe, runner, ct));
     public const string Installed = "installed";
     public const string AlreadyAvailable = "already-available";
     public const string Refused = "refused";
@@ -126,11 +129,24 @@ public sealed class CliInstallService(
         return new(name, Installed, installed, path, version, SignIn(recipe, refreshed), tail);
     }
 
-    /// <summary>The CLI's current status, after one shared self-check (it is not run again while it is valid).</summary>
+    /// <summary>
+    /// The CLI's current status, after one shared self-check (it is not run again while it is valid). A CLI with no run
+    /// adapter yet (Antigravity, CB-504) is not in the registry: its saved path is validated directly.
+    /// </summary>
     private async Task<CliStatus?> CurrentAsync(string cli, CancellationToken ct)
     {
         await clis.EnsureCheckedAsync(ct).ConfigureAwait(false);
-        return clis.Statuses.FirstOrDefault(s => Same(s.Name, cli));
+        var status = clis.Statuses.FirstOrDefault(s => Same(s.Name, cli));
+        if (status is not null) return status;
+        if (paths.Get(cli) is not { Length: > 0 } saved || !File.Exists(saved)) return null;
+        try
+        {
+            return await paths.CheckAsync(cli, saved, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     /// <summary>The path the installer produced: the status first (PATH/detection), then the installer's own places, each saved only when --version runs.</summary>
@@ -144,7 +160,7 @@ public sealed class CliInstallService(
             return (await SaveAsync(recipe.Cli, found, ct).ConfigureAwait(false), found);
         }
 
-        foreach (var candidate in await CliInstallCatalog.LocationsAsync(recipe, runner, ct).ConfigureAwait(false))
+        foreach (var candidate in await _locations(recipe, ct).ConfigureAwait(false))
         {
             if (!File.Exists(candidate)) continue;
             var saved = await SaveAsync(recipe.Cli, candidate, ct).ConfigureAwait(false);

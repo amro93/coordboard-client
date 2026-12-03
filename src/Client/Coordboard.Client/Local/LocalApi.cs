@@ -142,7 +142,7 @@ public static class LocalApi
 
         var api = app.MapGroup("/api/local");
 
-        api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialStore store, AgentCliRegistry clis, CancellationToken ct) =>
+        api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialStore store, AgentCliRegistry clis, CliPathService paths, CancellationToken ct) =>
         {
             var cfg = config.Current;
             return Results.Json(new
@@ -169,7 +169,7 @@ public static class LocalApi
                 // CB-584: the machine's build and the agent CLIs (CB-501), for the Devices and builds page.
                 version = AgentReportBuilder.ClientVersion,
                 port = cfg.Port,
-                clis = clis.Statuses,
+                clis = await CliStatusesAsync(clis, paths, ct),
                 agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal),
             }, Json);
         });
@@ -755,6 +755,36 @@ public static class LocalApi
 
             return Results.NoContent();
         });
+    }
+
+    /// <summary>
+    /// CB-656: the registry's CLI statuses plus every installable recipe the client has no run adapter for yet (Antigravity),
+    /// so its row and Install button show before CB-504. A saved path is validated with --version; a missing one is "not installed".
+    /// </summary>
+    private static async Task<IReadOnlyList<CliStatus>> CliStatusesAsync(AgentCliRegistry clis, CliPathService paths, CancellationToken ct)
+    {
+        var list = clis.Statuses.ToList();
+        foreach (var recipe in CliInstallCatalog.All)
+        {
+            if (list.Any(s => string.Equals(DefaultAdapters.NormalizeApp(s.Name), recipe.Cli, StringComparison.OrdinalIgnoreCase))) continue;
+            CliStatus? saved = null;
+            if (paths.Get(recipe.Cli) is { Length: > 0 } path)
+            {
+                try
+                {
+                    saved = await paths.CheckAsync(recipe.Cli, path, ct);
+                }
+                catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+                {
+                    // the saved binary no longer runs: show it as not installed
+                }
+            }
+
+            list.Add(saved ?? new CliStatus(recipe.Cli, recipe.Provider, Available: false, Path: null, Version: null,
+                Reason: "not installed", Source: null));
+        }
+
+        return [.. list.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase)];
     }
 
     private static void Record(AgentStateStore store, ConfigStore config, TimeProvider clock, string? handle, string action, string result, bool ok,

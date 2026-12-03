@@ -45,6 +45,7 @@ public sealed class BoardInstallApproval(IServerApi api, IAgentTokenSource token
                 command = recipe.Command,
                 source = recipe.Source,
                 version = recipe.Version,
+                installer = CliInstallCatalog.InstallerText(recipe),
                 // "every time": a fresh stamp makes each request distinct, so no earlier "always"/"card" approval
                 // (which the board matches by tool + arguments) can silently auto-approve a later install.
                 requestedAt = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),

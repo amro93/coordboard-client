@@ -33,7 +33,7 @@ public static class CliCommand
 
         var registry = new AgentCliRegistry([new ClaudeCodeCli(), new KiloCli()],
             configuredPath: n => config.Current.AgentClis.TryGetValue(n, out var p) ? p.Path : null);
-        var paths = new CliPathService(config, registry);
+        var paths = new CliPathService(config, registry, new SystemProcessRunner());
         switch (action)
         {
             case "set-path":
