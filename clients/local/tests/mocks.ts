@@ -57,6 +57,8 @@ export function stateWith(agentCount = 1) {
         { path: "C:/Program Files/nodejs/kilo.cmd", source: "npm global", version: "1.0.0", runs: true, inUse: true },
         { path: "C:/Users/me/AppData/Local/KiloDesktop/app-1.2/resources/kilo/win/bin/kilo.exe", source: "Kilo Desktop", version: "2.0.0", runs: true, inUse: false },
       ] },
+      // CB-654 review: keep one CLI that is not found, so the Devices and builds test (CB-584) still sees that state.
+      { name: "antigravity", provider: "Google", available: false, path: null, version: null, candidates: [] },
     ],
     agents: Array.from({ length: agentCount }, (_, index) => agent(index)) };
 }
