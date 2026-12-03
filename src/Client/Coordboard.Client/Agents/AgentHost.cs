@@ -1222,8 +1222,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             run.TranscriptPath = usage.TranscriptPath;
             run.LoopDetected = stopResult == RunResults.Loop;
             run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
-            // CB-670: the run's config denied a tool it said it did not have; that is not a successful turn.
-            if (usage.PermissionDenied && run.Result == RunResults.Ok)
+            // CB-670 review: only a run that answered "I do not have that tool" without doing anything is a denial; a healthy
+            // turn that mentions a denied rule (and may have progressed) stays Ok.
+            if (usage.PermissionDenied && run.Result == RunResults.Ok && (usage.ToolCalls ?? 0) == 0 && usage.Commits.Count == 0)
             {
                 run.Result = RunResults.Error;
                 run.Error ??= $"permission denied: the run's config denies {usage.DeniedTool ?? "a tool"}";

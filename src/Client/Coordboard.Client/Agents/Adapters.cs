@@ -423,17 +423,20 @@ public static partial class OutputParsers
             usage.LastText = text;
             // CB-670: 7.8.40 removes a denied tool, so there is no tool_use to flag; a "no such tool" answer the run's
             // config denied is a permission denial.
-            if (KiloCli.ExplainsMissingTool(text, usage.DeniedTools))
-            {
-                usage.PermissionDenied = true;
-                usage.DeniedTool ??= usage.DeniedTools?.FirstOrDefault(d => text.Contains(d, StringComparison.OrdinalIgnoreCase));
-                usage.LastErrorMessage = text;
-            }
+            // The flag follows the latest text (a later "done" clears it) and a tool call clears it too (below).
+            usage.PermissionDenied = KiloCli.ExplainsMissingTool(text, usage.DeniedTools);
+            usage.DeniedTool = usage.PermissionDenied
+                ? usage.DeniedTools?.FirstOrDefault(d => text.Contains(d, StringComparison.OrdinalIgnoreCase))
+                : null;
+            if (usage.PermissionDenied) usage.LastErrorMessage = text;
         }
         else if (type == "tool_use" && root.TryGetProperty("part", out var part))
         {
             if (Str(part, "tool") is { Length: > 0 } toolName)
             {
+                // CB-670 review: a tool call after the "no such tool" answer means the run carried on, not a denial.
+                usage.PermissionDenied = false;
+                usage.DeniedTool = null;
                 usage.ToolsUsed.Add(toolName);
                 usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
                 if (part.TryGetProperty("state", out var state) && state.ValueKind == JsonValueKind.Object)

@@ -381,29 +381,33 @@ public sealed class KiloCli : IAgentCli
     private static bool IsDenied(JsonElement v) => v.ValueKind switch
     {
         JsonValueKind.False => true,
-        JsonValueKind.Object => v.EnumerateObject().Any(p => IsDenied(p.Value)),
+        JsonValueKind.True => false,
+        // A granular tool config denies the tool only through its catch-all: "bash": {"git push *": "deny", "*": "allow"}
+        // still lets bash run, so bash is not a denied tool.
+        JsonValueKind.Object => v.TryGetProperty("*", out var any) && IsDenied(any),
         JsonValueKind.String => v.GetString()?.Trim().ToLowerInvariant() is "deny" or "never" or "off" or "false" or "disabled",
         _ => false,
     };
 
     /// <summary>
-    /// CB-670: "I don't have a Bash tool available" (or cannot use / no access to / unavailable) about a tool the run's
-    /// config denied. A missing-tool sentence about a tool that was NOT denied is not a permission denial.
+    /// CB-670: only the "I do not have a &lt;tool&gt; tool" / "there is no &lt;tool&gt; tool" answer at the start of a
+    /// sentence counts. Talk about a denied rule ("git push is denied here, so I stopped at the commit") is not a denial.
     /// </summary>
     internal static bool ExplainsMissingTool(string? text, IReadOnlyCollection<string>? deniedTools)
     {
         if (string.IsNullOrWhiteSpace(text) || deniedTools is not { Count: > 0 }) return false;
-        var t = text.ToLowerInvariant();
-        var explains = t.Contains("don't have", StringComparison.Ordinal)
-            || t.Contains("do not have", StringComparison.Ordinal)
-            || t.Contains("no access to", StringComparison.Ordinal)
-            || t.Contains("not available", StringComparison.Ordinal)
-            || t.Contains("unavailable", StringComparison.Ordinal)
-            || t.Contains("can't use", StringComparison.Ordinal)
-            || t.Contains("cannot use", StringComparison.Ordinal)
-            || t.Contains("denies", StringComparison.Ordinal)
-            || t.Contains("denied", StringComparison.Ordinal);
-        return explains && deniedTools.Any(d => !string.IsNullOrWhiteSpace(d) && t.Contains(d.ToLowerInvariant(), StringComparison.Ordinal));
+        foreach (var tool in deniedTools.Where(d => !string.IsNullOrWhiteSpace(d)))
+        {
+            var name = System.Text.RegularExpressions.Regex.Escape(tool);
+            var pattern = $@"(?:^|[\.\!\?\n])\s*(?:sorry[, ]*|unfortunately[, ]*)?(?:i\s+(?:do\s+not|don't)\s+have\s+(?:a|an|the|any)\s+{name}(?:\s+tool)?|there\s+is\s+no\s+{name}(?:\s+tool)?)";
+            if (System.Text.RegularExpressions.Regex.IsMatch(text, pattern,
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
 
