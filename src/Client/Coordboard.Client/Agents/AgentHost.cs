@@ -39,6 +39,15 @@ public sealed class AgentHost : IDisposable
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
+    private readonly ConcurrentQueue<PendingReport> _pendingReports = new();
+    private readonly CancellationTokenSource _reportRetryCts = new();
+    private int _reportRetryRunning;
+
+    /// <summary>CB-85: background report retry waits; the last one repeats until the board accepts the report.</summary>
+    private static readonly TimeSpan[] ReportRetryDelays =
+        [TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30)];
+
+    private sealed record PendingReport(string Handle, string What, Func<Task> Send, Action? Sent);
 
     /// <summary>CB-493: supervisor identity and drain state (local or per-project); drained hosts claim nothing new.</summary>
     public SupervisorState? Supervisor { get; set; }
@@ -1281,14 +1290,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
         if (usage.LimitHit)
         {
             _log.Write(LogKinds.Limit, a.Handle, $"usage limit until {usage.LimitUntil:u} ({usage.LimitWindow})");
-            try
+            var limit = new LimitReport(usage.LimitUntil!.Value, usage.LimitWindow);
+            Task SendLimitAsync()
             {
-                var token = await _deviceTokens.GetAsync(CancellationToken.None);
-                await _api.ReportLimitAsync(token, _config.Current.Project!, a.Handle, new LimitReport(usage.LimitUntil!.Value, usage.LimitWindow), CancellationToken.None);
+                return SendLimitReportAsync(a.Handle, limit);
             }
-            catch (Exception e)
+
+            if (!await TrySendAsync(a.Handle, "limit report", SendLimitAsync))
             {
-                _log.Write(LogKinds.Error, a.Handle, $"limit report failed: {e.Message}");
+                QueueReportRetry(new PendingReport(a.Handle, "limit report", SendLimitAsync, null));
             }
         }
 
@@ -1521,16 +1531,22 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>CB-644: tell the board the session is errored after three resumes did not start.</summary>
     private async Task ReportErroredAsync(string handle, string card, string error, CancellationToken ct)
     {
-        try
+        var text = error.Length <= 200 ? error : error[..200];
+        Task SendAsync()
         {
-            var token = await _agentTokens.GetAsync(handle, Guid.Empty, ct).ConfigureAwait(false);
-            var text = error.Length <= 200 ? error : error[..200];
-            await _api.CallToolAsync(token, _config.Current.Project!, "board_status", new { text = $"errored on {card}: {text}" }, ct).ConfigureAwait(false);
+            return SendErroredStatusAsync(handle, card, text);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+
+        if (!await TrySendAsync(handle, "errored report", SendAsync))
         {
-            _log.Write(LogKinds.Error, handle, $"report errored failed: {e.Message}");
+            QueueReportRetry(new PendingReport(handle, "errored report", SendAsync, null));
         }
+    }
+
+    private async Task SendErroredStatusAsync(string handle, string card, string text)
+    {
+        var token = await _agentTokens.GetAsync(handle, Guid.Empty, CancellationToken.None).ConfigureAwait(false);
+        await _api.CallToolAsync(token, _config.Current.Project!, "board_status", new { text = $"errored on {card}: {text}" }, CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>CB-613: the wake summary for a headless run, from what the claim handed the agent.</summary>
@@ -2417,25 +2433,111 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
-    /// <summary>Reports a run once: marked reported (and saved) only when the board accepted it.</summary>
+    /// <summary>Reports a run once: marked reported (and saved) only when the board accepted it (CB-85: retried in the background).</summary>
     private async Task ReportAsync(RunRecord run)
     {
-        if (await TryReportAsync(run.Handle, ToReport(run), CancellationToken.None))
+        var report = ToReport(run);
+        if (await TrySendAsync(run.Handle, "run report", () => SendRunReportAsync(run.Handle, report)))
         {
-            var a = Find(run.Handle) ?? _detached.GetValueOrDefault(run.Handle);
-            if (a is not null)
-            {
-                lock (a.Gate)
-                {
-                    run.Reported = true;
-                }
-            }
-            else
+            MarkReported(run);
+            return;
+        }
+
+        QueueReportRetry(new PendingReport(run.Handle, "run report", () => SendRunReportAsync(run.Handle, report), () => MarkReported(run)));
+    }
+
+    private void MarkReported(RunRecord run)
+    {
+        var a = Find(run.Handle) ?? _detached.GetValueOrDefault(run.Handle);
+        if (a is not null)
+        {
+            lock (a.Gate)
             {
                 run.Reported = true;
             }
+        }
+        else
+        {
+            run.Reported = true;
+        }
 
-            Save();
+        Save();
+    }
+
+    private async Task SendRunReportAsync(string handle, RunReport report)
+    {
+        var token = await _deviceTokens.GetAsync(CancellationToken.None);
+        await _api.ReportRunAsync(token, _config.Current.Project!, handle, report, CancellationToken.None);
+    }
+
+    private async Task SendLimitReportAsync(string handle, LimitReport report)
+    {
+        var token = await _deviceTokens.GetAsync(CancellationToken.None);
+        await _api.ReportLimitAsync(token, _config.Current.Project!, handle, report, CancellationToken.None);
+    }
+
+    private async Task<bool> TrySendAsync(string handle, string what, Func<Task> send)
+    {
+        try
+        {
+            await send().ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"{what} failed: {e.Message}");
+            return false;
+        }
+    }
+
+    private void QueueReportRetry(PendingReport report)
+    {
+        _pendingReports.Enqueue(report);
+        StartReportRetry();
+    }
+
+    private void StartReportRetry()
+    {
+        if (_reportRetryCts.IsCancellationRequested || Interlocked.CompareExchange(ref _reportRetryRunning, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(RetryReportsAsync);
+    }
+
+    /// <summary>CB-85: retries each pending report with back-off until the board accepts it (or the host stops).</summary>
+    private async Task RetryReportsAsync()
+    {
+        var delay = 0;
+        try
+        {
+            while (!_pendingReports.IsEmpty && !_reportRetryCts.IsCancellationRequested)
+            {
+                await Task.Delay(ReportRetryDelays[Math.Min(delay++, ReportRetryDelays.Length - 1)], _reportRetryCts.Token).ConfigureAwait(false);
+                var count = _pendingReports.Count;
+                for (var i = 0; i < count && !_reportRetryCts.IsCancellationRequested; i++)
+                {
+                    if (!_pendingReports.TryDequeue(out var pending)) break;
+                    if (await TrySendAsync(pending.Handle, pending.What, pending.Send).ConfigureAwait(false))
+                    {
+                        pending.Sent?.Invoke();
+                    }
+                    else
+                    {
+                        _pendingReports.Enqueue(pending);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // host stopped
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _reportRetryRunning, 0);
+            if (!_pendingReports.IsEmpty) StartReportRetry();
         }
     }
 
@@ -2538,6 +2640,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     public void Dispose()
     {
+        _reportRetryCts.Cancel();
         foreach (var a in _agents.Values)
         {
             a.WakeTimer?.Dispose();
@@ -2695,17 +2798,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     private async Task<bool> TryReportAsync(string handle, RunReport report, CancellationToken ct)
     {
-        try
+        if (await TrySendAsync(handle, "run report", () => SendRunReportAsync(handle, report)))
         {
-            var token = await _deviceTokens.GetAsync(ct);
-            await _api.ReportRunAsync(token, _config.Current.Project!, handle, report, ct);
             return true;
         }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            _log.Write(LogKinds.Error, handle, $"run report failed: {e.Message}");
-            return false;
-        }
+
+        QueueReportRetry(new PendingReport(handle, "run report", () => SendRunReportAsync(handle, report), null));
+        return false;
     }
 
     private static RunReport ToReport(RunRecord r) => new(

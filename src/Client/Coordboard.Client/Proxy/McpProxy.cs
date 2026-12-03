@@ -38,6 +38,13 @@ public sealed class McpProxy(
     /// <summary>CB-404: SSE heartbeat comment interval on <c>GET /agents/{handle}/mcp</c>.</summary>
     public TimeSpan SseHeartbeatInterval { get; set; } = TimeSpan.FromSeconds(15);
 
+    /// <summary>
+    /// CB-85: waits before retrying an upstream call while the API restarts. Their sum is about 30 s. A non-tools call
+    /// retries on 502/503/504; a tools/call only when the connection was refused or a 503 carries Retry-After.
+    /// </summary>
+    public TimeSpan[] RetryDelays { get; set; } =
+        [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(15)];
+
     private static readonly string[] ForwardedRequestHeaders = ["Accept", "Mcp-Session-Id", "Mcp-Protocol-Version", "Last-Event-ID"];
 
     private static readonly HashSet<string> HopByHop = new(StringComparer.OrdinalIgnoreCase)
@@ -416,6 +423,61 @@ public sealed class McpProxy(
         return names;
     }
 
+    /// <summary>
+    /// CB-85: sends to the board, refreshing the agent JWT once on a 401 and retrying with back-off. A non-tools call
+    /// (initialize, tools/list) is safe to repeat after 502/503/504 or a refused connection. A tools/call is not
+    /// replay-safe (the board has no idempotency dedupe): it retries only when the request never reached the board — a
+    /// refused/unreachable connection — or on a 503 with Retry-After (the API saying it has not started yet). A 502,
+    /// 504 or a timeout after the board may have run it is returned, never repeated (CB-514).
+    /// </summary>
+    private async Task<HttpResponseMessage> SendUpstreamAsync(
+        HttpRequest request, Uri target, byte[] body, string? traceparent, string? idempotencyKey,
+        string handle, Guid sessionId, bool toolCall, CancellationToken ct)
+    {
+        var authRetried = false;
+        var retry = 0;
+        while (true)
+        {
+            var agentJwt = await agentTokens.GetAsync(handle, sessionId, ct);
+            using var forward = BuildForward(request, target, body, agentJwt, traceparent);
+            if (idempotencyKey is not null)
+            {
+                forward.Headers.TryAddWithoutValidation(IdempotencyHeader, idempotencyKey);
+            }
+
+            try
+            {
+                var response = await http.SendAsync(forward, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized && !authRetried)
+                {
+                    authRetried = true;
+                    response.Dispose();
+                    agentTokens.Invalidate(handle, sessionId);
+                    continue;
+                }
+
+                if (Retryable(response, toolCall) && retry < RetryDelays.Length)
+                {
+                    response.Dispose();
+                    await Task.Delay(RetryDelays[retry++], ct);
+                    continue;
+                }
+
+                return response;
+            }
+            catch (HttpRequestException) when (retry < RetryDelays.Length)
+            {
+                // Refused or unreachable: the request never reached the board, so even a tools/call may be sent again.
+                await Task.Delay(RetryDelays[retry++], ct);
+            }
+        }
+    }
+
+    private static bool Retryable(HttpResponseMessage response, bool toolCall) => toolCall
+        ? response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable
+          && response.Headers.TryGetValues("Retry-After", out var values) && values.Any(v => !string.IsNullOrWhiteSpace(v))
+        : response.StatusCode is System.Net.HttpStatusCode.BadGateway or System.Net.HttpStatusCode.ServiceUnavailable or System.Net.HttpStatusCode.GatewayTimeout;
+
     private async Task<CachedMcpResponse?> ExecuteSessionForwardCoreAsync(
         HttpContext ctx,
         AgentBinding binding,
@@ -468,25 +530,9 @@ public sealed class McpProxy(
         HttpResponseMessage? response = null;
         try
         {
-            for (var attempt = 0; attempt < 2; attempt++)
-            {
-                var agentJwt = await agentTokens.GetAsync(binding.Handle, binding.SessionId, upstreamCt);
-                using var forward = BuildForward(ctx.Request, target, body, agentJwt);
-                if (idempotencyKey is not null)
-                {
-                    forward.Headers.TryAddWithoutValidation(IdempotencyHeader, idempotencyKey);
-                }
-
-                response = await http.SendAsync(forward, HttpCompletionOption.ResponseHeadersRead, upstreamCt);
-                if (response.StatusCode != System.Net.HttpStatusCode.Unauthorized || attempt == 1)
-                {
-                    break;
-                }
-
-                response.Dispose();
-                response = null;
-                agentTokens.Invalidate(binding.Handle, binding.SessionId);
-            }
+            var toolCall = ToolNames(body).Count > 0;
+            response = await SendUpstreamAsync(ctx.Request, target, body, traceparent: null, idempotencyKey,
+                binding.Handle, binding.SessionId, toolCall, upstreamCt);
 
             string? serverSessionId = null;
             if (response!.Headers.TryGetValues("Mcp-Session-Id", out var ids))
@@ -752,21 +798,11 @@ public sealed class McpProxy(
         HttpResponseMessage? response = null;
         try
         {
-            for (var attempt = 0; attempt < 2; attempt++)
-            {
-                var agentJwt = await agentTokens.GetAsync(binding.Handle, binding.SessionId, ct);
-                using var forward = BuildForward(ctx.Request, target, tracedBody, agentJwt, traceparent);
-                response = await http.SendAsync(forward, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (response.StatusCode != System.Net.HttpStatusCode.Unauthorized || attempt == 1)
-                {
-                    break;
-                }
-
-                // The agent JWT may have been revoked/rotated server-side: fetch a new one once.
-                response.Dispose();
-                response = null;
-                agentTokens.Invalidate(binding.Handle, binding.SessionId);
-            }
+            var clientKey = ctx.Request.Headers[IdempotencyHeader].ToString();
+            if (string.IsNullOrWhiteSpace(clientKey)) clientKey = null;
+            var toolCall = ToolNames(body).Count > 0;
+            response = await SendUpstreamAsync(ctx.Request, target, tracedBody, traceparent, clientKey,
+                binding.Handle, binding.SessionId, toolCall, ct);
 
             string? responseSessionId = null;
             if (response!.Headers.TryGetValues("Mcp-Session-Id", out var ids))
