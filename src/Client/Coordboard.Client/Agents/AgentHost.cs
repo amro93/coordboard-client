@@ -2571,5 +2571,5 @@ var readOnly = a.Card?.PlanRequired ?? false;
     private static RunReport ToReport(RunRecord r) => new(
         r.SessionId, r.StartedAt, r.EndedAt ?? r.StartedAt, r.Result ?? RunResults.Error, r.ExitCode, r.FreshSession,
         r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected,
-        r.Card, r.Summary, r.CostUsd, r.TranscriptPath);
+        r.Card, r.Summary, r.CostUsd, r.TranscriptPath, r.HandStarted);
 }

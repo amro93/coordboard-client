@@ -137,7 +137,8 @@ public sealed record RunReport(
     string? CardKey = null,
     string? Summary = null,
     decimal? CostUsd = null,
-    string? TranscriptPath = null);
+    string? TranscriptPath = null,
+    bool HandStarted = false);
 
 /// <summary>
 /// CB-357: what the client reports about itself and each agent homed on it, on every sync (replaced on the board each
