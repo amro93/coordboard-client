@@ -234,12 +234,20 @@ public sealed class AgentHost : IDisposable
                 // lifted by a project admin) is cleared here too, so the agent is woken again.
                 a.LimitUntil = info.LimitUntil;
             }
+
+            // CB-644: a paused or retired agent has no turn to resume: end its Kilo event watcher (a resume wake starts a new one).
+            if (info.Paused || info.Retired)
+            {
+                SessionPusher?.StopWatch(info.Handle);
+            }
         }
 
         foreach (var gone in _agents.Keys.Except(agents.Select(a => a.Handle), StringComparer.Ordinal).ToList())
         {
             if (_agents.TryRemove(gone, out var removed))
             {
+                // CB-644: the agent is no longer homed here; its Kilo event watcher must not keep streaming.
+                SessionPusher?.StopWatch(gone);
                 // Kept, not dropped: its run's end and its session are still saved, and it comes back with them.
                 _detached[gone] = removed;
                 Stop(removed, RunResults.Killed, "agent no longer homed on this device");
@@ -295,6 +303,7 @@ public sealed class AgentHost : IDisposable
             foreach (var h in _agents.Keys.Concat(_detached.Keys))
             {
                 _agentTokens.Revoke(h);
+                SessionPusher?.StopWatch(h); // CB-644: the old project's sessions are not watched
             }
 
             _agents.Clear();
@@ -381,8 +390,7 @@ public sealed class AgentHost : IDisposable
                     c => CardInProgressAsync(handle, c),
                     budget,
                     (reason, card, c) => ReportContextRestartAsync(handle, reason, card, c)), CancellationToken.None);
-                pusher.Watch(kilo, c => CardInProgressAsync(handle, c), (card, error, c) => ReportErroredAsync(handle, card, error, c),
-                    (reason, card, c) => ReportContextRestartAsync(handle, reason, card, c));
+                WatchKiloSession(kilo);
                 return new WakeResult(WakeOutcome.Pushed);
             }
 
@@ -1371,7 +1379,17 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     // ───────────────────────── controls ─────────────────────────
 
-    public bool Pause(string handle) => Update(handle, a => a.LocalPaused = true, "paused");
+    public bool Pause(string handle)
+    {
+        var ok = Update(handle, a => a.LocalPaused = true, "paused");
+        if (ok)
+        {
+            // CB-644: nothing to resume while paused; the resume wake starts a new watcher.
+            SessionPusher?.StopWatch(handle);
+        }
+
+        return ok;
+    }
 
     public bool Resume(string handle)
     {
@@ -1451,6 +1469,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 }
 
                 _log.Write(LogKinds.Push, target.Handle, "paused by the board");
+                SessionPusher?.StopWatch(target.Handle); // CB-644: no resume prompts while paused
                 Save();
                 break;
             case "resume" when target is not null:
@@ -1581,13 +1600,22 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         foreach (var a in _agents.Values)
         {
-            if (KiloSession(a.Handle) is { } kilo)
+            // CB-644: a sync must not restart a paused, retired or removed agent's watcher.
+            if (WatchActive(a.Handle) && KiloSession(a.Handle) is { } kilo)
             {
-                pusher.Watch(kilo, c => CardInProgressAsync(a.Handle, c), (card, error, c) => ReportErroredAsync(a.Handle, card, error, c),
-                    (reason, card, c) => ReportContextRestartAsync(a.Handle, reason, card, c));
+                WatchKiloSession(kilo);
             }
         }
     }
+
+    /// <summary>
+    /// CB-644/CB-693: (re)start an agent's Kilo error-recovery watch with the pause/retire check, so neither a board
+    /// push nor the periodic client sync can resume a paused, retired or removed agent.
+    /// </summary>
+    private void WatchKiloSession(KiloSessionTarget kilo) =>
+        SessionPusher?.Watch(kilo, c => CardInProgressAsync(kilo.Handle, c), (card, error, c) => ReportErroredAsync(kilo.Handle, card, error, c),
+            (reason, card, c) => ReportContextRestartAsync(kilo.Handle, reason, card, c),
+            _ => Task.FromResult(WatchActive(kilo.Handle)));
 
     /// <summary>
     /// CB-545/CB-613: a peek at the board (nothing claimed or marked): what is open for the agent (the wake prompt's
@@ -1612,6 +1640,29 @@ var readOnly = a.Card?.PlanRequired ?? false;
         // CB-644 review: a max-0 claim is a read-only peek; it never claims, so CardClaimed is always false here. The
         // peek's CurrentCard is the card the agent has in progress.
         return peek.CurrentCard?.Key;
+    }
+
+    /// <summary>
+    /// CB-644: whether the agent may still be resumed: homed here, not paused (locally or by the board) or retired, and
+    /// its Kilo session still registered. The same state a wake and the pusher's open work consult, so a provider error
+    /// that arrives after a pause posts no continue prompt.
+    /// </summary>
+    private bool WatchActive(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return false;
+        }
+
+        lock (a.Gate)
+        {
+            if (a.Paused || a.Retired)
+            {
+                return false;
+            }
+        }
+
+        return KiloSession(handle) is not null;
     }
 
     /// <summary>CB-675: tell the board the Kilo session got a fresh conversation after its context filled up.</summary>
