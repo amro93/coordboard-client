@@ -23,6 +23,7 @@ public sealed partial class AgentReportBuilder
     private readonly Func<string, string?> _find;
     private readonly string _userProfile;
     private readonly AgentCliRegistry? _clis;
+    private readonly Func<string, bool?>? _kiloBusy;
     private readonly ConcurrentDictionary<string, (string Status, string? Reason, DateTimeOffset Since)> _since = new(StringComparer.Ordinal);
 
     /// <param name="host">The agents homed here and their attached sessions.</param>
@@ -32,7 +33,9 @@ public sealed partial class AgentReportBuilder
     /// <param name="find">Finds a command (tests replace it): <see cref="CommandResolver.TryFind"/>.</param>
     /// <param name="userProfile">The user's home folder, where Claude Code keeps its transcripts (tests replace it).</param>
     /// <param name="clis">Optional per-machine CLI registry (CB-501).</param>
-    public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null, AgentCliRegistry? clis = null)
+    /// <param name="kiloBusy">CB-693: whether a turn is running in the agent's live Kilo session; null when unknown.</param>
+    public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null, AgentCliRegistry? clis = null,
+        Func<string, bool?>? kiloBusy = null)
     {
         _host = host;
         _config = config;
@@ -41,6 +44,7 @@ public sealed partial class AgentReportBuilder
         _find = find ?? CommandResolver.TryFind;
         _userProfile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         _clis = clis;
+        _kiloBusy = kiloBusy;
     }
 
     /// <summary>The client's version (the informational version without the build metadata).</summary>
@@ -104,6 +108,13 @@ public sealed partial class AgentReportBuilder
                 // CB-558: the board then tells a sender that the session will not see the message until it is prompted.
                 status = AgentModes.KiloPushFailed;
                 reason = pushError;
+            }
+            else if (status is "idle" or "working" or "listening")
+            {
+                // CB-693: the client reads the live conversation, so "working" means a turn is running and otherwise the
+                // session is between turns. Paused, at limit and other guards keep their own status.
+                status = _kiloBusy?.Invoke(a.Handle) == true ? "working" : "listening";
+                reason = status == "working" ? "a turn is running in its Kilo session" : null;
             }
         }
 

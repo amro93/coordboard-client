@@ -163,6 +163,10 @@ public sealed class ClientWorker(
         var cfg = config.Current;
         var token = await deviceTokens.GetAsync(ct);
         host.Supervisor ??= supervisor;
+        // CB-693: wire the Kilo pusher before the agents are woken. On a client restart every restored agent is "added"
+        // and woken below; with no pusher yet that wake became "waiting for a session" and the running Kilo sessions
+        // heard nothing until a fresh board push happened to arrive.
+        host.SessionPusher ??= kiloPusher;
         if (supervisor is not null)
         {
             try
@@ -211,10 +215,12 @@ public sealed class ClientWorker(
         }
 
         var agents = await api.GetAgentsAsync(token, cfg.Project!, cfg.DeviceId!.Value, ct);
-        foreach (var added in host.SyncAgents(agents))
+        var added = host.SyncAgents(agents);
+        host.SubscribeKiloSessions(); // CB-693: re-subscribe after a client restart, before any new push
+        foreach (var handle in added)
         {
-            log.Write(LogKinds.Info, added, "agent homed on this device");
-            _ = host.WakeAsync(added, "client start", ct);
+            log.Write(LogKinds.Info, handle, "agent homed on this device");
+            _ = host.WakeAsync(handle, "client start", ct);
         }
 
         // The agents' workspaces, so the board offers merges only to agents that can merge (SOP 17, CB-97).
@@ -225,8 +231,14 @@ public sealed class ClientWorker(
 
         // Hand-started runs whose wrapper was killed (never ended): release them so the agent can attach and wake again.
         host.SystemProbe ??= systemProbe; // CB-366: the sweep also ends a dead wrapper's children
-        host.SessionPusher ??= kiloPusher; // CB-545: pushes into live Kilo sessions
         await host.ReleaseLostRunsAsync();
+
+        // CB-693: read each live Kilo conversation before reporting, so the page shows a running turn as working and a
+        // session between turns as listening, instead of guessing from a card in hand.
+        if (host.SessionPusher is { } pusher)
+        {
+            await pusher.RefreshAsync(host.KiloSessionTargets(), ct);
+        }
 
         // CB-357: how this client and each agent run (the board's Connected client page).
         await reports.ReportAsync(ct);

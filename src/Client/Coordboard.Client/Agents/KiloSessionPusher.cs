@@ -70,6 +70,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public string? LastCard; // CB-675: the card in progress at the last push, to reset once when it leaves
         public string? LastError;
         public DateTimeOffset? LastPushedAt;
+        public bool? Busy; // CB-693: what the last status read saw (null: not read, or the session did not answer)
         public Task Task = Task.CompletedTask;
     }
 
@@ -77,6 +78,61 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     public string? LastError(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastError : null;
 
     public DateTimeOffset? LastPushedAt(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastPushedAt : null;
+
+    /// <summary>
+    /// CB-693: whether a turn is running in the agent's live Kilo conversation, as last read by <see cref="RefreshAsync"/>;
+    /// null when it has not been read or the session did not answer. Kept for the client report, not for delivery.
+    /// </summary>
+    public bool? IsBusy(string handle) => _loops.TryGetValue(handle, out var l) ? l.Busy : null;
+
+    /// <summary>
+    /// CB-693: reads each registered session's real state for the client report. A session the read cannot reach (closed,
+    /// wrong password, no conversation yet) leaves the state unknown, which the report shows as listening; it is never
+    /// recorded as a push failure, because only an actual push knows the session could not be reached.
+    /// </summary>
+    public async Task RefreshAsync(IEnumerable<KiloSessionTarget> targets, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
+        foreach (var t in targets)
+        {
+            var loop = _loops.GetOrAdd(t.Handle, _ => new Loop());
+            string? password;
+            try
+            {
+                password = await credentials.GetStringAsync(t.PasswordKey, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                loop.Busy = null;
+                continue; // the credential store failed: no state, nothing to report
+            }
+
+            if (string.IsNullOrEmpty(password))
+            {
+                loop.Busy = null;
+                continue;
+            }
+
+            try
+            {
+                using var http = Client(t, password);
+                var latest = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
+                loop.Busy = latest is not null && await BusyAsync(http, latest.Id, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception e) when (e is HttpRequestException or InvalidOperationException or TaskCanceledException or JsonException)
+            {
+                loop.Busy = null;
+            }
+        }
+    }
 
     /// <summary>
     /// CB-644: watch the session's events for a turn that ended on a provider/network error while the agent has a card

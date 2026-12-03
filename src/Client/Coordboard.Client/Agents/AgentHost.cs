@@ -1564,6 +1564,31 @@ var readOnly = a.Card?.PlanRequired ?? false;
             ? new KiloSessionTarget(handle, port, string.IsNullOrWhiteSpace(local.WorkDir) ? null : local.WorkDir, Security.CredentialKeys.KiloSessionPassword(project, handle))
             : null;
 
+    /// <summary>CB-693: every registered Kilo session, for the client's periodic state read.</summary>
+    public IReadOnlyList<KiloSessionTarget> KiloSessionTargets() =>
+        _agents.Keys.Select(KiloSession).OfType<KiloSessionTarget>().ToList();
+
+    /// <summary>
+    /// CB-693: (re)starts the error-recovery watch of every registered Kilo session, so a client restart resumes it
+    /// without waiting for the next board push (<see cref="KiloSessionPusher.Watch"/> keeps one watch per agent).
+    /// </summary>
+    public void SubscribeKiloSessions()
+    {
+        if (SessionPusher is not { } pusher)
+        {
+            return;
+        }
+
+        foreach (var a in _agents.Values)
+        {
+            if (KiloSession(a.Handle) is { } kilo)
+            {
+                pusher.Watch(kilo, c => CardInProgressAsync(a.Handle, c), (card, error, c) => ReportErroredAsync(a.Handle, card, error, c),
+                    (reason, card, c) => ReportContextRestartAsync(a.Handle, reason, card, c));
+            }
+        }
+    }
+
     /// <summary>
     /// CB-545/CB-613: a peek at the board (nothing claimed or marked): what is open for the agent (the wake prompt's
     /// items and the open-messages fingerprint), or null when nothing is open for it.
