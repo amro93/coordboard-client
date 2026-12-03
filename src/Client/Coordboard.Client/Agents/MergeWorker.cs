@@ -47,6 +47,11 @@ public sealed class MergeWorker
             return new MergeResult(MergeOutcome.LockedOut, null, $"another merge holds {lockKey} for over {LockTimeout.TotalMinutes:0} min");
         try
         {
+            // CB-662: the in-process semaphore does not stop a second client process on the same machine, so every merge
+            // also takes the OS file lock for its repository and target branch and holds it until the merge ends.
+            await using var fileLock = await AcquireFileLockAsync(spec, ct).ConfigureAwait(false);
+            if (fileLock is null)
+                return new MergeResult(MergeOutcome.LockedOut, null, $"another client process holds {lockKey} for over {LockTimeout.TotalMinutes:0} min");
             return await MergeLockedAsync(spec, ct).ConfigureAwait(false);
         }
         finally
@@ -55,12 +60,17 @@ public sealed class MergeWorker
         }
     }
 
+    /// <summary>CB-662: the lock file a merge of this repository and target branch takes (also what a second process opens).</summary>
+    internal static string LockFilePath(MergeSpec spec)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{spec.Repo}:{spec.TargetBranch}")))[..32];
+        return Path.Combine(Path.GetTempPath(), "coordboard-merge-locks", hash + ".lock");
+    }
+
     private async Task<FileStream?> AcquireFileLockAsync(MergeSpec spec, CancellationToken ct)
     {
-        var root = Path.Combine(Path.GetTempPath(), "coordboard-merge-locks");
-        Directory.CreateDirectory(root);
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{spec.Repo}:{spec.TargetBranch}")))[..32];
-        var path = Path.Combine(root, hash + ".lock");
+        var path = LockFilePath(spec);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var deadline = DateTime.UtcNow + LockTimeout;
         while (DateTime.UtcNow < deadline)
         {
