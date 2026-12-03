@@ -85,13 +85,16 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     /// </summary>
     public static readonly TimeSpan PushIdleTimeout = TimeSpan.FromSeconds(45);
 
-    public async IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, [EnumeratorCancellation] CancellationToken ct)
+    public async IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, long? lastSeq,
+        [EnumeratorCancellation] CancellationToken ct)
     {
-        using var req = Request(HttpMethod.Get, $"/api/v1/coord/projects/{Esc(project)}/push", deviceToken);
+        // CB-352: resume from the last sequence the client applied; absent = a new client starts at the board's head.
+        var query = lastSeq is { } seq ? $"?lastSeq={seq}" : "";
+        using var req = Request(HttpMethod.Get, $"/api/v1/coord/projects/{Esc(project)}/push{query}", deviceToken);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
         using var resp = await SendAsync(req, ct, HttpCompletionOption.ResponseHeadersRead);
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        await foreach (var (name, data) in SseReader.ReadAsync(stream, ct, PushIdleTimeout))
+        await foreach (var (name, id, data) in SseReader.ReadAsync(stream, ct, PushIdleTimeout))
         {
             JsonElement payload;
             try
@@ -103,7 +106,7 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
                 continue;
             }
 
-            yield return new PushEvent(name, payload);
+            yield return new PushEvent(name, payload, long.TryParse(id, out var idSeq) ? idSeq : null);
         }
     }
 

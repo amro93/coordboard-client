@@ -222,8 +222,11 @@ public sealed record RegisterAgentRequest(string Handle, string? Name, string? A
 
 public sealed record RegisteredAgent(Guid ParticipantId, string Handle, string? Name, string? App, string? Model, Guid? HomeDeviceId);
 
-/// <summary>One server-sent event from the device push stream (§8).</summary>
-public sealed record PushEvent(string Event, JsonElement Data)
+/// <summary>
+/// One server-sent event from the device push stream (§8). <paramref name="Seq"/> is the project's push sequence (the
+/// SSE id, CB-352): the client keeps it per project, resumes from it on reconnect, and ignores an event it already applied.
+/// </summary>
+public sealed record PushEvent(string Event, JsonElement Data, long? Seq = null)
 {
     public Guid? ParticipantId =>
         Data.ValueKind == JsonValueKind.Object && Data.TryGetProperty("participantId", out var p) && p.TryGetGuid(out var g) ? g : null;

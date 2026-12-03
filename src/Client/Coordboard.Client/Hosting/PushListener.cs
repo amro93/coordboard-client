@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
@@ -8,6 +9,11 @@ namespace Coordboard.Client.Hosting;
 /// <summary>
 /// Keeps the device push stream (SSE, CLIENT-API §8) open and turns events into wakes and controls.
 /// Reconnects with back-off 1, 2, 4 … 60 s; the back-off resets once an event arrives.
+/// <para>
+/// CB-352: the client keeps the last project sequence it applied in its state database, sends it on reconnect (the board
+/// replays what it missed), ignores an event it already applied, and reloads its state when the board answers
+/// <c>resync</c> (too far behind retention).
+/// </para>
 /// </summary>
 public sealed class PushListener(
     IServerApi api,
@@ -16,7 +22,8 @@ public sealed class PushListener(
     ConfigStore config,
     TimeProvider clock,
     ActivityLog log,
-    ClientMetrics? metrics = null)
+    ClientMetrics? metrics = null,
+    AgentStateStore? state = null)
 {
     public static readonly TimeSpan MaxReconnectDelay = TimeSpan.FromSeconds(60);
 
@@ -52,7 +59,9 @@ public sealed class PushListener(
             {
                 State = "connecting";
                 var token = await deviceTokens.GetAsync(ct);
-                await foreach (var e in api.PushAsync(token, config.Current.Project!, ct))
+                var project = config.Current.Project!;
+                var saved = state?.LastSeq(project) ?? 0;
+                await foreach (var e in api.PushAsync(token, project, saved > 0 ? saved : null, ct))
                 {
                     if (State != "live")
                     {
@@ -62,14 +71,47 @@ public sealed class PushListener(
                         if (Reconnects > 0)
                         {
                             // Events sent while the stream was down (the board restarting, a network blip) were not
-                            // pushed: wake every agent once to catch up. A wake with nothing new does nothing.
+                            // pushed: wake every agent once to catch up. A wake with nothing new does nothing. The
+                            // board also replays them (CB-352), so a sequence already applied is skipped below.
                             CatchUp(ct);
                         }
                     }
 
                     attempt = 0;
                     metrics?.Record(MetricSeries.HubEvents); // CB-414
+
+                    // CB-352: a new client takes the stream's head as its baseline, so the first live event after it can
+                    // be checked for a gap even before any event has been applied.
+                    if (e.Event == "ready" && e.Seq is null && saved == 0 && state is not null
+                        && e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("head", out var headElement)
+                        && headElement.TryGetInt64(out var headSeq))
+                    {
+                        state.SaveLastSeq(project, headSeq);
+                    }
+
+                    if (e.Event == "resync")
+                    {
+                        // Past retention: the missed events cannot be replayed, so reload the board's state (CB-352).
+                        log.Write(LogKinds.Push, null, $"push resync at {e.Seq?.ToString() ?? "?"}: reloading state");
+                        if (e.Seq is { } head) state?.SaveLastSeq(project, head);
+                        CatchUp(ct);
+                        continue;
+                    }
+
+                    var applied = state?.LastSeq(project) ?? 0;
+                    if (e.Seq is { } seq)
+                    {
+                        if (seq <= applied) continue; // already applied (a replay or a duplicate delivery)
+                        if (applied > 0 && seq > applied + 1)
+                        {
+                            // The live channel dropped events (it is bounded): reconnect so the board replays the gap.
+                            log.Write(LogKinds.Push, null, $"push gap {applied}->{seq}: reconnecting");
+                            break;
+                        }
+                    }
+
                     await DispatchAsync(e, ct);
+                    if (e.Seq is { } reached) state?.SaveLastSeq(project, reached);
                 }
 
                 log.Write(LogKinds.Push, null, "push stream closed by the server");

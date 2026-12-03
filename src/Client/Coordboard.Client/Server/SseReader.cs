@@ -3,21 +3,23 @@ using System.Text;
 
 namespace Coordboard.Client.Server;
 
-/// <summary>Minimal text/event-stream reader: <c>event:</c>, <c>data:</c> (multi-line), comments (<c>:</c>) ignored.</summary>
+/// <summary>Minimal text/event-stream reader: <c>id:</c>, <c>event:</c>, <c>data:</c> (multi-line), comments (<c>:</c>) ignored.</summary>
 public static class SseReader
 {
     /// <summary>
     /// Reads the stream until it closes. <paramref name="idleTimeout"/> (CB-89) fails the read when no complete line
     /// arrives for that long, so a half-open connection cannot look connected while nothing is delivered; the server
-    /// sends a heartbeat comment every 15 s, so 45 s is a dead stream.
+    /// sends a heartbeat comment every 15 s, so 45 s is a dead stream. <c>Id</c> is the event's SSE id (CB-352: the
+    /// project's push sequence).
     /// </summary>
-    public static async IAsyncEnumerable<(string Event, string Data)> ReadAsync(
+    public static async IAsyncEnumerable<(string Event, string? Id, string Data)> ReadAsync(
         Stream stream,
         [EnumeratorCancellation] CancellationToken ct,
         TimeSpan? idleTimeout = null)
     {
         using var reader = new StreamReader(stream, Encoding.UTF8);
         string? name = null;
+        string? id = null;
         var data = new StringBuilder();
         while (true)
         {
@@ -31,10 +33,11 @@ public static class SseReader
             {
                 if (data.Length > 0)
                 {
-                    yield return (name ?? "message", data.ToString());
+                    yield return (name ?? "message", id, data.ToString());
                 }
 
                 name = null;
+                id = null;
                 data.Clear();
                 continue;
             }
@@ -57,6 +60,9 @@ public static class SseReader
                 case "event":
                     name = value;
                     break;
+                case "id":
+                    id = value;
+                    break;
                 case "data":
                     if (data.Length > 0)
                     {
@@ -66,7 +72,7 @@ public static class SseReader
                     data.Append(value);
                     break;
                 default:
-                    break; // id / retry: not used
+                    break; // retry: not used
             }
         }
     }

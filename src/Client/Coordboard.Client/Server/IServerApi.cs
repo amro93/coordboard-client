@@ -39,8 +39,8 @@ public interface IServerApi
     /// <summary>CB-491: mints a per-task agent token for the card at turn start (409 when fenced).</summary>
     Task<TaskToken> GetTaskTokenAsync(string deviceToken, string project, string handle, string cardKey, Guid sessionId, CancellationToken ct);
 
-    // §8 push
-    IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, CancellationToken ct);
+    // §8 push (CB-352: lastSeq resumes from the device's last applied project sequence)
+    IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, long? lastSeq, CancellationToken ct);
 
     // §9 claim, §10 sessions/runs/limit
     Task<ClaimResponse> ClaimAsync(string deviceToken, string project, string handle, ClaimRequest request, CancellationToken ct);

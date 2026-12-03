@@ -84,6 +84,7 @@ public sealed class AgentStateStore : IDisposable
     private readonly Lock _gate = new();
     private SqliteConnection? _db;
     private bool _disposed;
+    private readonly Dictionary<string, long> _memoryLastSeq = new(StringComparer.Ordinal);
 
     private readonly int _keepActions;
 
@@ -266,6 +267,64 @@ public sealed class AgentStateStore : IDisposable
             ("$at", conversation.SeenAt.UtcDateTime.ToString("O"))));
     }
 
+    /// <summary>
+    /// CB-352: the last push sequence this client applied for a project (0 when it has none). Kept in the state database so
+    /// a restart or a dropped stream resumes exactly where it stopped instead of loading everything again.
+    /// </summary>
+    public long LastSeq(string? project)
+    {
+        if (string.IsNullOrEmpty(project))
+        {
+            return 0;
+        }
+
+        if (_path is null)
+        {
+            lock (_gate)
+            {
+                return _memoryLastSeq.TryGetValue(project, out var seq) ? seq : 0;
+            }
+        }
+
+        long value = 0;
+        WithDb(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT last_seq FROM push_state WHERE project = $p";
+            cmd.Parameters.AddWithValue("$p", project);
+            using var r = cmd.ExecuteReader();
+            if (r.Read())
+            {
+                value = r.GetInt64(0);
+            }
+        });
+        return value;
+    }
+
+    /// <summary>CB-352: keeps the last push sequence applied for a project (never moves backwards).</summary>
+    public void SaveLastSeq(string? project, long seq)
+    {
+        if (string.IsNullOrEmpty(project) || seq < 0)
+        {
+            return;
+        }
+
+        if (_path is null)
+        {
+            lock (_gate)
+            {
+                if (seq > (_memoryLastSeq.TryGetValue(project, out var old) ? old : 0)) _memoryLastSeq[project] = seq;
+            }
+
+            return;
+        }
+
+        WithDb(db => Exec(db, null, """
+            INSERT INTO push_state(project, last_seq, updated_at) VALUES ($p, $s, $u)
+            ON CONFLICT(project) DO UPDATE SET last_seq = MAX(push_state.last_seq, excluded.last_seq), updated_at = excluded.updated_at
+            """, ("$p", project), ("$s", seq), ("$u", DateTimeOffset.UtcNow.ToString("O"))));
+    }
+
     /// <summary>CB-370: the app conversation an agent was last seen working in, or null.</summary>
     public AppConversation? LoadConversation(string project, string handle)
     {
@@ -395,9 +454,10 @@ public sealed class AgentStateStore : IDisposable
     public void DeleteProject(string project)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(project);
+        lock (_gate) _memoryLastSeq.Remove(project);
         WithDb(db =>
         {
-            foreach (var table in new[] { "agents", "runs", "queue", "attached_runs", "app_conversations", "actions" })
+            foreach (var table in new[] { "agents", "runs", "queue", "attached_runs", "app_conversations", "actions", "push_state" })
             {
                 Exec(db, null, $"DELETE FROM {table} WHERE project = $p", ("$p", project));
             }
@@ -547,6 +607,7 @@ public sealed class AgentStateStore : IDisposable
                 at TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL, ok INTEGER NOT NULL, who TEXT NULL);
             CREATE INDEX IF NOT EXISTS actions_agent ON actions(project, handle, id);
             CREATE INDEX IF NOT EXISTS actions_project ON actions(project, id);
+            CREATE TABLE IF NOT EXISTS push_state(project TEXT PRIMARY KEY, last_seq INTEGER NOT NULL, updated_at TEXT NOT NULL);
             """);
         // CB-420: a database made before the who column gets it (SQLite has no ADD COLUMN IF NOT EXISTS).
         using (var cols = _db.CreateCommand())
