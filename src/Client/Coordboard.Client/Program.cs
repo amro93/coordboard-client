@@ -50,6 +50,9 @@ switch (command)
     case "cli":
         // CB-655: the per-CLI path setting (validated with --version before it is saved).
         return await CliCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
+    case "merge-key":
+        // CB-676: the client merge worker's push credential and off-by-default switch (off unless the board names this device).
+        return await MergeKeyCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard-client                      run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
@@ -83,6 +86,15 @@ switch (command)
                                                    drop the setting and fall back to PATH/detection
             coordboard-client cli install <cli>    install a missing CLI after the PO approves on the board (needs the client running)
             coordboard-client cli status           which path each agent CLI uses on this machine
+            coordboard-client merge-key generate [--project KEY] [--handle NAME]
+                                                   create the merge push credential in the OS store and print the token once
+            coordboard-client merge-key set-handle --handle NAME [--project KEY]
+                                                   use the handle the project admin registered on the board
+            coordboard-client merge-key enable|disable [--project KEY]
+                                                   turn the client merge worker on or off (off by default)
+            coordboard-client merge-key set-workdir --dir DIR [--project KEY]
+                                                   the project checkout merges run in (default: the first agent folder)
+            coordboard-client merge-key status [--project KEY]
             coordboard-client board-ack --outcome done|blocked --summary "..."
                                                    acknowledge the supervised turn (for CLIs without MCP)
             coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection

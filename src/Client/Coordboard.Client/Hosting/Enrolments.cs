@@ -23,13 +23,17 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
     private CancellationTokenSource? _stopping;
 
     /// <summary>One running project: its container and worker.</summary>
-    public sealed class Enrolment(string key, string project, ConfigStore view, ServiceProvider services, ClientWorker worker)
+    public sealed class Enrolment(string key, string project, ConfigStore view, ServiceProvider services, ClientWorker worker,
+        Agents.MergeLoop mergeLoop)
     {
         public string Key { get; } = key;
         public string Project { get; } = project;
         public ConfigStore Config { get; } = view;
         public ServiceProvider Services { get; } = services;
         public ClientWorker Worker { get; } = worker;
+
+        /// <summary>CB-676: this project's client merge worker (does nothing unless mergeWorker.enabled is on).</summary>
+        public Agents.MergeLoop MergeLoop { get; } = mergeLoop;
     }
 
     /// <summary>The running projects other than the first.</summary>
@@ -93,7 +97,11 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
             {
                 var started = Build(e);
                 _running[e.Key] = started;
-                if (overrides.RunWorker) await started.Worker.StartAsync(ct).ConfigureAwait(false); // tests drive the projects themselves
+                if (overrides.RunWorker)
+                {
+                    await started.Worker.StartAsync(ct).ConfigureAwait(false);
+                    await started.MergeLoop.StartAsync(ct).ConfigureAwait(false);
+                } // tests drive the projects themselves
             }
         }
         finally
@@ -128,7 +136,8 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         s.AddSingleton<IServerApi>(sp => overrides.EnrolmentServerApi?.Invoke(e.Key) ?? new HttpServerApi(sp.GetRequiredService<HttpClient>(), view));
         ClientApp.AddProjectServices(s, view);
         var services = s.BuildServiceProvider();
-        return new Enrolment(e.Key, e.Project!, view, services, services.GetRequiredService<ClientWorker>());
+        return new Enrolment(e.Key, e.Project!, view, services, services.GetRequiredService<ClientWorker>(),
+            services.GetRequiredService<Agents.MergeLoop>());
     }
 
     // The machine's own instance, never disposed by the project's container.
@@ -141,7 +150,11 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
     {
         try
         {
-            if (overrides.RunWorker) await e.Worker.StopAsync(ct).ConfigureAwait(false);
+            if (overrides.RunWorker)
+            {
+                await e.MergeLoop.StopAsync(ct).ConfigureAwait(false);
+                await e.Worker.StopAsync(ct).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -184,3 +197,4 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         if (entry.Project is { } p) store.DeleteProject(p);
     }
 }
+

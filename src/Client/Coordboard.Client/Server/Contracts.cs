@@ -222,6 +222,22 @@ public sealed record RegisterAgentRequest(string Handle, string? Name, string? A
 
 public sealed record RegisteredAgent(Guid ParticipantId, string Handle, string? Name, string? App, string? Model, Guid? HomeDeviceId);
 
+/// <summary>CB-676: the merge queue as the client worker sees it (no secret).</summary>
+public sealed record MergeWorkerQueue(string? Card, string? Title, bool CanClaim, string? Reason, string? Repo, string? TargetBranch);
+
+/// <summary>CB-676: one claimed merge turn. <see cref="CredentialHandle"/> names a secret in the OS store, not the secret.</summary>
+public sealed record MergeWorkerTurn(
+    string TurnId,
+    string Card,
+    string Title,
+    string Repo,
+    string TargetBranch,
+    string SourceBranch,
+    IReadOnlyList<string> ApprovedRange,
+    IReadOnlyList<string> VerifyCommands,
+    string CredentialHandle,
+    DateTimeOffset CredentialExpiresAt);
+
 /// <summary>
 /// One server-sent event from the device push stream (§8). <paramref name="Seq"/> is the project's push sequence (the
 /// SSE id, CB-352): the client keeps it per project, resumes from it on reconnect, and ignores an event it already applied.

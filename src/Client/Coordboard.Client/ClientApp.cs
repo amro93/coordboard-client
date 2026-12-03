@@ -139,6 +139,7 @@ public static class ClientApp
             s.AddHostedService(sp => sp.GetRequiredService<Enrolments>()); // the other projects' workers
             s.AddHostedService<SupervisorLoop>(); // CB-494: claims for supervised agents of every project, under one machine gate
             s.AddHostedService<WorktreeJanitorLoop>(); // CB-506: hourly machine-wide worktree janitor
+            s.AddHostedService(sp => sp.GetRequiredService<MergeLoop>()); // CB-676: off by default (mergeWorker.enabled)
         }
 
         s.ConfigureHttpJsonOptions(j => j.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase);
@@ -178,6 +179,12 @@ public static class ClientApp
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
         s.AddSingleton<TrunkVerifier>();
+        // CB-676: the client takes a merge turn only when mergeWorker.enabled is on and the board names this device.
+        s.AddSingleton<MergeWorker>();
+        s.AddSingleton<MergeCoordinator>();
+        s.AddSingleton(sp => new MergeBoardApi(sp.GetRequiredService<IServerApi>(), sp.GetRequiredService<IDeviceTokenSource>(),
+            config, sp.GetRequiredService<ICredentialStore>()));
+        s.AddSingleton<MergeLoop>();
         // CB-357: how each agent runs here (the board's Connected client page and the local page).
         s.AddSingleton(sp => new AgentReportBuilder(sp.GetRequiredService<AgentHost>(), config, sp.GetRequiredService<IWorkspaceProbe>(), sp.GetRequiredService<TimeProvider>(),
             clis: sp.GetRequiredService<AgentCliRegistry>(), kiloBusy: sp.GetRequiredService<KiloSessionPusher>().IsBusy));

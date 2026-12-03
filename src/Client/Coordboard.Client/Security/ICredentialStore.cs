@@ -40,6 +40,12 @@ public static class CredentialKeys
 
     public static string DeviceKey(Uri server, string project) => $"coordboard/{server.Authority}/{project}/device-key";
 
+    /// <summary>
+    /// CB-676: a client merge credential (the push token) for one project handle. The board stores only the handle; this
+    /// secret never leaves the device, is never in client.json, argv or an agent's environment.
+    /// </summary>
+    public static string MergeCredential(string project, string handle) => $"merge-cred:{project.ToUpperInvariant()}:{handle}";
+
     public static string CliSecret(int port) => $"coordboard/local/{port}/cli-secret";
 
     /// <summary>CB-545: the server password of an agent's live Kilo session (per project, since handles repeat across projects).</summary>

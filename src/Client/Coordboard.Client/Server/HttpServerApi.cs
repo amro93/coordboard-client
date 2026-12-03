@@ -113,6 +113,35 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task<ClaimResponse> ClaimAsync(string deviceToken, string project, string handle, ClaimRequest request, CancellationToken ct) =>
         PostAsync<ClaimResponse>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/claim", deviceToken, request, ct);
 
+    // CB-676: the client merge worker. The device token only; the board stores the credential handle, never the secret.
+    public Task<MergeWorkerQueue?> GetMergeQueueAsync(string deviceToken, string project, CancellationToken ct) =>
+        GetAsync<MergeWorkerQueue?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/queue", deviceToken, ct);
+
+    public Task<MergeWorkerTurn?> ClaimMergeAsync(string deviceToken, string project, string credentialHandle, CancellationToken ct) =>
+        PostAsync<MergeWorkerTurn?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/claim", deviceToken, new { credentialHandle }, ct);
+
+    public Task ReportMergeDoneAsync(string deviceToken, string project, string card, string mergeCommit, string rebased, string? gate,
+        string? migrations, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/{Esc(card)}/done", deviceToken,
+            new { mergeCommit, rebased, gate, migrations }, ct);
+
+    public Task ReportMergeAlreadyAsync(string deviceToken, string project, string card, string? mergeCommit, string? rebased,
+        CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/{Esc(card)}/already", deviceToken,
+            new { mergeCommit, rebased }, ct);
+
+    public Task ReportMergeConflictAsync(string deviceToken, string project, string card, string detail, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/{Esc(card)}/conflict", deviceToken,
+            new { detail }, ct);
+
+    public Task ReportMergeVerifyFailedAsync(string deviceToken, string project, string card, string detail, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/{Esc(card)}/verify_failed", deviceToken,
+            new { detail }, ct);
+
+    public Task ReportMergeReleaseAsync(string deviceToken, string project, string card, string reason, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/{Esc(card)}/release", deviceToken,
+            new { reason }, ct);
+
     public Task ReportWorkspaceAsync(string deviceToken, string project, string handle, WorkspaceReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/workspace", deviceToken, report, ct);
 

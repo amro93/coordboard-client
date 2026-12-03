@@ -42,6 +42,28 @@ public interface IServerApi
     // §8 push (CB-352: lastSeq resumes from the device's last applied project sequence)
     IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, long? lastSeq, CancellationToken ct);
 
+    // CB-676: the client merge worker (device token; the board names this device and never sends a secret).
+    Task<MergeWorkerQueue?> GetMergeQueueAsync(string deviceToken, string project, CancellationToken ct) =>
+        Task.FromResult<MergeWorkerQueue?>(null);
+
+    Task<MergeWorkerTurn?> ClaimMergeAsync(string deviceToken, string project, string credentialHandle, CancellationToken ct) =>
+        Task.FromResult<MergeWorkerTurn?>(null);
+
+    Task ReportMergeDoneAsync(string deviceToken, string project, string card, string mergeCommit, string rebased, string? gate,
+        string? migrations, CancellationToken ct) => Task.CompletedTask;
+
+    Task ReportMergeAlreadyAsync(string deviceToken, string project, string card, string? mergeCommit, string? rebased,
+        CancellationToken ct) => Task.CompletedTask;
+
+    Task ReportMergeConflictAsync(string deviceToken, string project, string card, string detail, CancellationToken ct) =>
+        Task.CompletedTask;
+
+    Task ReportMergeVerifyFailedAsync(string deviceToken, string project, string card, string detail, CancellationToken ct) =>
+        Task.CompletedTask;
+
+    Task ReportMergeReleaseAsync(string deviceToken, string project, string card, string reason, CancellationToken ct) =>
+        Task.CompletedTask;
+
     // §9 claim, §10 sessions/runs/limit
     Task<ClaimResponse> ClaimAsync(string deviceToken, string project, string handle, ClaimRequest request, CancellationToken ct);
 

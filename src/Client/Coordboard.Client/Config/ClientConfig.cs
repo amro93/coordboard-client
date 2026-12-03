@@ -79,6 +79,12 @@ public sealed class ClientConfig
     public int MaxHeartbeatFailures { get; set; } = 2;
 
     /// <summary>
+    /// CB-676: the client merge worker. Off by default on every machine; the PO turns it on for a client, and the board
+    /// must also name this device as the project's merge worker. The push credential is kept in the OS store, never here.
+    /// </summary>
+    public MergeWorkerConfig MergeWorker { get; set; } = new();
+
+    /// <summary>
     /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
     /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its
     /// own device, keys, tokens, agents and state. Machine settings (port, adapters, run slots, limits) stay top level.
@@ -107,6 +113,25 @@ public sealed class ClientConfig
 
     public ClientConfig Clone() =>
         JsonSerializer.Deserialize<ClientConfig>(JsonSerializer.Serialize(this, ConfigStore.Json), ConfigStore.Json)!;
+}
+
+/// <summary>
+/// CB-676: one project's client merge worker. <see cref="Enabled"/> is off by default (the PO turns it on for a machine);
+/// <see cref="CredentialHandle"/> is the name the project admin registered on the board, and the secret under it lives in
+/// the OS credential store (<c>merge-cred:&lt;project&gt;:&lt;handle&gt;</c>), never in this file.
+/// </summary>
+public sealed class MergeWorkerConfig
+{
+    public bool Enabled { get; set; }
+
+    /// <summary>The project checkout the merge runs in (on, or able to fetch, the target branch). Null: the first agent's folder.</summary>
+    public string? WorkDir { get; set; }
+
+    /// <summary>The handle the board's merge worker settings name for this project.</summary>
+    public string? CredentialHandle { get; set; }
+
+    /// <summary>How often the client looks for a merge turn while enabled (seconds; the board's event is the fast path).</summary>
+    public int PollSeconds { get; set; } = 30;
 }
 
 /// <summary>CB-342: one more project this client serves (the first one is the top level of client.json).</summary>

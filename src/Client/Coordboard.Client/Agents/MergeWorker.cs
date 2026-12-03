@@ -19,7 +19,13 @@ public sealed record MergeSpec(
     MergeCredential? Credential = null);
 
 /// <summary>CB-662: merge-only credentials, for the one push process only (environment, never a file or argv).</summary>
-public sealed record MergeCredential(string Header);
+public sealed class MergeCredential(string header)
+{
+    public string Header { get; } = header;
+
+    /// <summary>A record's ToString would print the header; the credential never appears in logs, errors or diagnostics.</summary>
+    public override string ToString() => "MergeCredential(redacted)";
+}
 
 public enum MergeOutcome { Merged, AlreadyMerged, Conflict, VerifyFailed, PushFailed, LockedOut }
 
@@ -85,8 +91,8 @@ public sealed class MergeWorker
         var trailer = $"Board-Task: {spec.Card}:";
         var fetch = await GitAsync(spec.WorkDir, ct, "fetch", "origin").ConfigureAwait(false);
         if (fetch.Code != 0) return new MergeResult(MergeOutcome.PushFailed, null, $"fetch failed: {fetch.Err}");
-        if (await HasTrailerAsync(spec, trailer, ct).ConfigureAwait(false))
-            return new MergeResult(MergeOutcome.AlreadyMerged, null, "the card's Board-Task trailer is already on the target");
+        if (await TrailerCommitAsync(spec, trailer, ct).ConfigureAwait(false) is { } existingCommit)
+            return new MergeResult(MergeOutcome.AlreadyMerged, existingCommit, "the card's Board-Task trailer is already on the target");
 
         var worktree = Path.Combine(Path.GetTempPath(), "coord-merge-" + Guid.NewGuid().ToString("N")[..12]);
         try
@@ -141,11 +147,12 @@ public sealed class MergeWorker
         return raw.Length == 0 ? $"{spec.Card}: merge {spec.SourceBranch}" : $"{spec.Card}: {raw}";
     }
 
-    private async Task<bool> HasTrailerAsync(MergeSpec spec, string trailer, CancellationToken ct)
+    private async Task<string?> TrailerCommitAsync(MergeSpec spec, string trailer, CancellationToken ct)
     {
         // Ask the remote first when possible; a local origin's main is what the push fast-forwards.
-        var log = await GitAsync(spec.WorkDir, ct, "log", "--format=%B", "-n", "80", $"origin/{spec.TargetBranch}", "--grep", trailer).ConfigureAwait(false);
-        return log.Code == 0 && log.Out.Contains(trailer, StringComparison.Ordinal);
+        var log = await GitAsync(spec.WorkDir, ct, "log", "--format=%H", "-n", "1", $"origin/{spec.TargetBranch}", "--grep", trailer).ConfigureAwait(false);
+        var hash = log.Out.Trim();
+        return log.Code == 0 && hash.Length > 0 ? hash : null;
     }
 
     private Task<(int Code, string Out, string Err)> GitAsync(string dir, CancellationToken ct, params string[] args) =>
