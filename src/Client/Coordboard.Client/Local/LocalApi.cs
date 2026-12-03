@@ -357,6 +357,9 @@ public static class LocalApi
             return Results.Json(metrics.Read(start, to ?? now, SeriesOf(series)), Json);
         });
 
+        // CB-680: the supervisor's OTel meters as a snapshot (the meter itself is exported to any collector that listens).
+        api.MapGet("/otel-metrics", () => Results.Json(SupervisorMetrics.Snapshot(), Json));
+
         api.MapGet("/metrics/stream", async (HttpContext ctx, string? series, ClientMetrics metrics, IHostApplicationLifetime lifetime) =>
         {
             ctx.Response.Headers.ContentType = "text/event-stream";

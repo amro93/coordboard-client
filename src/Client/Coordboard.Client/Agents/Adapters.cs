@@ -18,7 +18,8 @@ public sealed record RunContext(
     string McpUrl,
     bool IsSupervised = false,
     bool ReadOnly = false,
-    string? CliSessionId = null);
+    string? CliSessionId = null,
+    string? TraceParent = null);
 
 /// <summary>A process to start. Secrets travel only in <see cref="Env"/>, never in files.</summary>
 public sealed record ProcessSpec(
@@ -162,6 +163,11 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
         env["COORDBOARD_PROJECT"] = ctx.Project;
         env["COORDBOARD_AGENT"] = ctx.Handle;
         env["COORDBOARD_SESSION_ID"] = ctx.SessionId.ToString();
+        // CB-680: the child's board calls join this attempt's trace.
+        if (ctx.IsSupervised && !string.IsNullOrWhiteSpace(ctx.TraceParent))
+        {
+            env["TRACEPARENT"] = ctx.TraceParent;
+        }
 
         var stdin = string.Equals(template.PromptVia, "stdin", StringComparison.OrdinalIgnoreCase) ? ctx.Prompt : null;
         return new ProcessSpec(template.Command, args, ctx.WorkDir, env, stdin);

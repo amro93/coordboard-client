@@ -4,8 +4,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
+using Coordboard.Client.Config;
 
 namespace Coordboard.Client.Agents;
 
@@ -351,6 +351,8 @@ public sealed partial class WorktreeManager(
         }
 
         var usedPct = _disk.UsedPercent(Root) ?? 0.0;
+        // CB-680: the janitor's health as machine gauges (one report per machine).
+        SupervisorMetrics.WorktreesOnDisk(CountWorktrees(wtRoot), VolumeUsedBytes(Root));
         var alert = usedPct > DiskAlertThresholdPercent;
         if (alert)
         {
@@ -362,6 +364,38 @@ public sealed partial class WorktreeManager(
         }
 
         return new JanitorReport(removed, prunedBranches, usedPct, alert);
+    }
+
+    /// <summary>CB-680: the worktrees on disk (wt/project/repo/card-fence), for the machine gauge.</summary>
+    private static int CountWorktrees(string wtRoot)
+    {
+        try
+        {
+            return Directory.Exists(wtRoot)
+                ? Directory.EnumerateDirectories(wtRoot)
+                    .SelectMany(Directory.EnumerateDirectories)
+                    .SelectMany(Directory.EnumerateDirectories)
+                    .Count()
+                : 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>CB-680: bytes used on the volume that holds the worktrees (the janitor's disk gauge).</summary>
+    private static long VolumeUsedBytes(string root)
+    {
+        try
+        {
+            var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(root))!);
+            return drive.IsReady ? drive.TotalSize - drive.AvailableFreeSpace : 0;
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
     }
 
     private async Task EnsureMirrorAsync(string mirror, string remoteUrl, CancellationToken ct)

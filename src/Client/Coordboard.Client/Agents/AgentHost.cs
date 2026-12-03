@@ -489,6 +489,12 @@ public sealed class AgentHost : IDisposable
         var autoClaim = !(Supervisor?.IsDraining(project) ?? false)
                         && (supervised || (cfg.Agents.TryGetValue(a.Handle, out var agentConfig) && agentConfig.AutoClaim));
         var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim, Supervised: supervised), ct);
+        if (claim.CardClaimed)
+        {
+            // CB-680 (sop-v2/09 §1): the claims meter carries the project and the agent's app (the CLI).
+            SupervisorMetrics.Claimed(project, cfg.Agents.TryGetValue(a.Handle, out var claimedCfg) ? claimedCfg.App ?? "unknown" : "unknown", supervised);
+        }
+
         var now = _clock.GetUtcNow();
         _metrics?.Record(Hosting.MetricSeries.MessagesWaiting, a.Handle, claim.Messages.Count);
         _log.Write(LogKinds.Claim, a.Handle, claim.CardClaimed
@@ -907,6 +913,8 @@ public sealed class AgentHost : IDisposable
         await Task.Yield();
         var cfg = _config.Current;
         var usage = new RunUsage();
+        // CB-680: a supervised attempt is one trace, and its traceparent goes to the child (sop-v2/09 §2).
+        using var attempt = driven is not null ? SupervisorMetrics.BeginAttempt(project, driven.Key, driven.Fence) : null;
         // CB-496: the no-progress guard compares the commit before and after a supervised turn.
         var headBefore = driven is not null ? GitWorkspaceProbe.Head(workDir) : null;
         var taskToken = run.Card is not null ? _agentTokens.CurrentTaskToken(project, a.Handle, run.Card) : null;
@@ -928,7 +936,8 @@ public sealed class AgentHost : IDisposable
             }
 
 var readOnly = a.Card?.PlanRequired ?? false;
-            var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl, IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId));
+            var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl,
+                IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId, TraceParent: attempt?.TraceParent));
             try
             {
                 process = _runner.Start(spec);
@@ -1126,6 +1135,16 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 {
                     // CB-496 (sop-v2/04 §6.2): the check step: trust only a same-fence ack; no ack is a nudge, within the bounds.
                     var check = await Driver.CheckAsync(project, a.Handle, driven, facts, CancellationToken.None, workDir);
+                    // CB-680: nudges and blocks by reason (sop-v2/09 §1).
+                    if (check.Outcome == CheckOutcome.Nudged)
+                    {
+                        SupervisorMetrics.Nudged(project, app, "no_ack");
+                    }
+                    else if (check.Outcome == CheckOutcome.Blocked)
+                    {
+                        SupervisorMetrics.CardBlocked(project, app, BlockReasonOf(check.Reason));
+                    }
+
                     WorktreeSpec? activeWt;
                     lock (a.Gate)
                     {
@@ -1156,11 +1175,23 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
-        await FinishRunAsync(a, run, usage);
+        await FinishRunAsync(a, run, app, usage);
         return run;
     }
 
-    private async Task FinishRunAsync(AgentState a, RunRecord run, RunUsage usage)
+    /// <summary>CB-680: the meter's block reason from the board note ("max_nudges: ..." -> "max_nudges").</summary>
+    private static string BlockReasonOf(string? note)
+    {
+        if (string.IsNullOrWhiteSpace(note))
+        {
+            return "agent";
+        }
+
+        var cut = note.IndexOfAny([':', ' ']);
+        return cut > 0 ? note[..cut] : note;
+    }
+
+    private async Task FinishRunAsync(AgentState a, RunRecord run, string app, RunUsage usage)
     {
         var end = _clock.GetUtcNow();
         string? stopResult;
@@ -1285,6 +1316,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (run.TokensIn is { } tin) m.Record(Hosting.MetricSeries.TokensIn, a.Handle, tin);
             if (run.TokensOut is { } tout) m.Record(Hosting.MetricSeries.TokensOut, a.Handle, tout);
         }
+
+        // CB-680 (sop-v2/09 §1): the run's duration, outcome, tokens and cost per project and app.
+        SupervisorMetrics.RunEnded(_config.Current.Project ?? SupervisorMetrics.Machine, app, run.Result ?? RunResults.Error,
+            duration.TotalSeconds, run.TokensIn ?? 0, run.TokensOut ?? 0, run.CostUsd);
         if (backoffUntil is not null)
         {
             _log.Write(LogKinds.Backoff, a.Handle, $"fast failure: next try not before {backoffUntil:HH:mm:ss} UTC (level {a.BackoffLevel})");

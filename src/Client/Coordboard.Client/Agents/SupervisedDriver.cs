@@ -220,6 +220,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
         catch (ServerApiException e) when (e.Status == 409)
         {
+            SupervisorMetrics.FenceRejected(project, "check");
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor at its check; dropped ({e.Message})");
             return new CheckResult(CheckOutcome.Fenced);
         }
@@ -304,6 +305,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
         catch (ServerApiException e) when (e.Status == 409)
         {
+            SupervisorMetrics.FenceRejected(project, "turn");
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {driven.Fence}) is no longer this supervisor's; dropped, no turn ({e.Message})");
             return (TurnStart.Fenced, null);
         }
@@ -360,6 +362,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
                 }
                 catch (ServerApiException e) when (e.Status == 409)
                 {
+                    SupervisorMetrics.FenceRejected(project, "lease");
                     log.Write(LogKinds.Error, handle, $"fenced: lost {card.Key} (fence {card.Fence}) during the run; stopping it ({e.Message})");
                     fenced($"fenced: {card.Key} is no longer this supervisor's (fence {card.Fence})");
                     return;
@@ -401,6 +404,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
         catch (ServerApiException e) when (e.Status == 409)
         {
+            SupervisorMetrics.FenceRejected(project, "after_turn");
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor during the run; dropped ({e.Message})");
             return AfterTurn.Fenced;
         }
@@ -428,6 +432,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
         catch (ServerApiException e) when (e.Status == 409)
         {
+            SupervisorMetrics.FenceRejected(project, "release");
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor before release ({e.Message})");
             return false;
         }
@@ -460,3 +465,4 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         log.Write(LogKinds.Info, handle, $"{card.Key}: run step {from} → {to} (fence {card.Fence})");
     }
 }
+

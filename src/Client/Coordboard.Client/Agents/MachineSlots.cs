@@ -1,4 +1,5 @@
 using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
 
 namespace Coordboard.Client.Agents;
 
@@ -45,6 +46,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
                 }
 
                 _paused.Remove(key);
+                SupervisorMetrics.ProviderPaused(key, false);
             }
 
             // CB-494: MaxConcurrentTasks caps the client's runs of every app together on this machine.
@@ -64,6 +66,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
             }
 
             _running[key] = running + 1;
+            SupervisorMetrics.SlotsInUse(key, running + 1);
             retryAt = now;
             why = "";
             return true;
@@ -80,6 +83,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
             {
                 if (n <= 1) _running.Remove(key);
                 else _running[key] = n - 1;
+                SupervisorMetrics.SlotsInUse(key, Math.Max(0, n - 1));
             }
         }
     }
@@ -91,6 +95,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
         lock (_gate)
         {
             if (!_paused.TryGetValue(key, out var have) || have < until) _paused[key] = until;
+            SupervisorMetrics.ProviderPaused(key, true);
         }
     }
 
@@ -122,3 +127,4 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
         }
     }
 }
+
