@@ -42,6 +42,34 @@ test("stop, kill, interrupt and send a message each ask and call the local actio
     .toBe("after the build");
 });
 
+// CB-89: the console shows what the action did, not just that the button worked (a wake can start, be queued, or be
+// refused because the agent is paused, at its limit or has nothing new).
+test("a wake shows the outcome the client returned", async ({ page }) => {
+  await mockConsole(page);
+  await page.route(/\/api\/local\/agents\/dev-agent\/wake(\?.*)?$/, (route) => route.fulfill({ json: { ok: true, result: "Started" } }));
+  await page.goto("/#/agents");
+  await page.getByRole("button", { name: "dev-agent" }).click();
+  const drawer = page.getByTestId("agent-drawer");
+
+  await drawer.getByRole("button", { name: "Start / resume" }).click();
+
+  await expect(drawer.getByTestId("action-result")).toHaveText("Started");
+});
+
+test("an action the client refuses shows its reason", async ({ page }) => {
+  await mockConsole(page);
+  await page.route(/\/api\/local\/agents\/dev-agent\/wake(\?.*)?$/, (route) =>
+    route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ detail: "the agent is at its usage limit" }) }),
+  );
+  await page.goto("/#/agents");
+  await page.getByRole("button", { name: "dev-agent" }).click();
+  const drawer = page.getByTestId("agent-drawer");
+
+  await drawer.getByRole("button", { name: "Start / resume" }).click();
+
+  await expect(drawer.getByTestId("action-result")).toHaveText("the agent is at its usage limit");
+});
+
 test("stop, kill and interrupt are disabled while the agent is idle; send message is always available", async ({ page }) => {
   await mockConsole(page);
   const idle = { ...state, agents: [{ ...state.agents[0], status: "idle" }] };

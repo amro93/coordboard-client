@@ -26,12 +26,18 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
   // CB-582: interrupt and send-message need the operator's words; both ask first.
   const [messageDialog, setMessageDialog] = useState<"interrupt" | "send-message" | null>(null);
   const [pending, setPending] = useState<string | null>(null);
+  // CB-89: the action's outcome (a wake answers Started, Paused, AtLimit, NothingNew, ...) and a failure's reason.
+  const [result, setResult] = useState<string | null>(null);
 
   const action = useMutation({
-    mutationFn: async ({ label, call }: { label: string; call: () => Promise<void> }) => {
+    mutationFn: async ({ label, call }: { label: string; call: () => Promise<unknown> }) => {
       setPending(label);
-      await call();
+      return await call();
     },
+    onSuccess: (data) => {
+      setResult(data && typeof data === "object" && "result" in data ? String((data as { result: string }).result) : null);
+    },
+    onError: (e) => setResult(e instanceof Error ? e.message : String(e)),
     onSettled: () => {
       setPending(null);
       setConfirm(null);
@@ -42,14 +48,14 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
     },
   });
 
-  const run = (label: string, call: () => Promise<void>, disruptive: boolean) => {
+  const run = (label: string, call: () => Promise<unknown>, disruptive: boolean) => {
     if (disruptive) setConfirm({ label, run: () => action.mutate({ label, call }) });
     else action.mutate({ label, call });
   };
 
   const paused = agent.status === "paused";
   const running = agent.status === "working" || agent.status === "waiting";
-  const buttons: { label: string; disruptive: boolean; enabled?: boolean; call: () => Promise<void> }[] = [
+  const buttons: { label: string; disruptive: boolean; enabled?: boolean; call: () => Promise<unknown> }[] = [
     { label: t("drawer.start"), disruptive: false, call: () => agentAction(agent.handle, "wake") },
     paused
       ? { label: t("drawer.resume"), disruptive: false, call: () => agentAction(agent.handle, "resume") }
@@ -118,6 +124,7 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
             ))}
           </div>
           {pending && <p className="mt-1 text-[11.5px] text-muted-foreground">{t("drawer.running", { action: pending })}</p>}
+          {!pending && result && <p data-testid="action-result" className="mt-1 text-[11.5px] text-muted-foreground">{result}</p>}
           <div className="mt-1.5 flex flex-wrap gap-1.5">
             <Button variant="danger" disabled={!running || pending != null} onClick={() => setMessageDialog("interrupt")} data-testid="action-interrupt">
               {t("drawer.interrupt")}

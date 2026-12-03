@@ -473,7 +473,9 @@ public static class LocalApi
                 _ => (false, "unknown action"),
             };
             Record(store, config, clock, handle, action, result, ok, queue);
-            return ok ? Results.NoContent() : Results.NotFound();
+            // CB-89: return the outcome instead of a bare 204 so the console can show what the wake did (started,
+            // paused, at limit, nothing new, slots busy, ...), not just that the button worked.
+            return ok ? Results.Json(new { ok, result }, Json) : Results.NotFound();
         });
 
         // CB-416: opens the agent's work folder (or the app's install folder) in the file manager; both are audited.

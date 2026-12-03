@@ -79,13 +79,19 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task<TaskToken> GetTaskTokenAsync(string deviceToken, string project, string handle, string cardKey, Guid sessionId, CancellationToken ct) =>
         PostAsync<TaskToken>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/token", deviceToken, new { sessionId }, ct);
 
+    /// <summary>
+    /// CB-89: the push stream's read deadline. The board heartbeats every 15 s, so more than 45 s of silence is a dead
+    /// connection; the listener catches the timeout and reconnects instead of showing a connected stream that wakes nothing.
+    /// </summary>
+    public static readonly TimeSpan PushIdleTimeout = TimeSpan.FromSeconds(45);
+
     public async IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, [EnumeratorCancellation] CancellationToken ct)
     {
         using var req = Request(HttpMethod.Get, $"/api/v1/coord/projects/{Esc(project)}/push", deviceToken);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
         using var resp = await SendAsync(req, ct, HttpCompletionOption.ResponseHeadersRead);
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        await foreach (var (name, data) in SseReader.ReadAsync(stream, ct))
+        await foreach (var (name, data) in SseReader.ReadAsync(stream, ct, PushIdleTimeout))
         {
             JsonElement payload;
             try

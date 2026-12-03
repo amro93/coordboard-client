@@ -211,8 +211,10 @@ export const setCliPath = (cli: string, path: string) =>
   apiFetch<CliStatus>(`${BASE}/clis/${encodeURIComponent(cli)}/path`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) });
 export const clearCliPath = (cli: string) =>
   apiFetch<void>(`${BASE}/clis/${encodeURIComponent(cli)}/path`, { method: "DELETE" });
+/** CB-89: the outcome of one console action (a wake answers Started, Paused, AtLimit, NothingNew, ...). */
+export type AgentActionResult = { ok: boolean; result: string };
 export const agentAction = (handle: string, action: AgentAction, message?: string) =>
-  apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}${message ? `?message=${encodeURIComponent(message)}` : ""}`, { method: "POST" });
+  apiFetch<AgentActionResult>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}${message ? `?message=${encodeURIComponent(message)}` : ""}`, { method: "POST" });
 export const rotateKey = () => apiFetch<{ fingerprint: string }>(`${BASE}/device/rotate`, { method: "POST" });
 export const enrollDevice = () => apiFetch<unknown>(`${BASE}/device/enroll`, { method: "POST" });
 export const signIn = () => apiFetch<{ authorizeUrl: string }>(`${BASE}/signin`, { method: "POST" });
