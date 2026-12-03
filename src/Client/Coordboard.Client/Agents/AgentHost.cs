@@ -1329,15 +1329,42 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         var n = _localTokens.RevokeAgent(handle);
         _agentTokens.Revoke(handle);
-        ForgetAttached(handle);
+        Guid? attached;
         lock (a.Gate)
         {
+            attached = a.RunId is { } id && _attached.ContainsKey(id) ? id : null;
             a.ForceFresh = true;
         }
 
-        Stop(a, RunResults.Killed, "agent token revoked");
+        if (attached is { } runId)
+        {
+            // CB-86: a hand-started run has no local process to kill. Release its attachment and record the run as
+            // killed, so the agent is not left "working" and a new session can attach.
+            _ = DetachRevokedAsync(runId, "agent token revoked");
+        }
+        else
+        {
+            Stop(a, RunResults.Killed, "agent token revoked");
+        }
+
+        ForgetAttached(handle);
         _log.Write(LogKinds.Info, handle, $"agent token revoked ({n} local token(s))");
         return true;
+    }
+
+    /// <summary>CB-86: releases a revoked hand-started run without letting a failed board report escape.</summary>
+    private async Task DetachRevokedAsync(Guid runId, string reason)
+    {
+        try
+        {
+            await DetachAsync(runId, RevokedExitCode, RunResults.Killed, reason).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // the attachment is already released; a failed report must not crash the host
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            _log.Write(LogKinds.Error, null, $"revoked attached run {runId} was released but its end could not be reported: {e.Message}");
+        }
     }
 
     public void HandleControl(PushEvent e)
@@ -2075,7 +2102,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>CB-331: the exit code recorded for a hand-started run that a newer session of the agent took over.</summary>
     public const int TakenOverExitCode = -2;
 
-    public async Task<bool> DetachAsync(Guid runId, int exitCode)
+    /// <summary>CB-86: the exit code recorded for a hand-started run whose agent token was revoked.</summary>
+    public const int RevokedExitCode = -3;
+
+    /// <summary>
+    /// Ends one attached run and reports it. <paramref name="result"/> and <paramref name="error"/> override the outcome
+    /// inferred from <paramref name="exitCode"/> (CB-86: a revoked run is killed with the reason, not a bare error).
+    /// </summary>
+    public async Task<bool> DetachAsync(Guid runId, int exitCode, string? result = null, string? error = null)
     {
         if (!_attached.TryRemove(runId, out var entry))
         {
@@ -2089,12 +2123,12 @@ var readOnly = a.Card?.PlanRequired ?? false;
         run.ExitCode = exitCode;
         run.EndedAt = _clock.GetUtcNow();
         run.LoopDetected = _loops.IsLooping(runId);
-        run.Result = run.LoopDetected ? RunResults.Loop
+        run.Result = result ?? (run.LoopDetected ? RunResults.Loop
             : exitCode == 0 ? RunResults.Ok
             : exitCode == TakenOverExitCode ? RunResults.Killed
-            : RunResults.Error;
+            : RunResults.Error);
         // CB-528: a run that ends without a note says why (status and the Connected client page show it).
-        run.Error ??= exitCode switch
+        run.Error ??= error ?? exitCode switch
         {
             TakenOverExitCode => "stopped by takeover: a newer session took the agent over",
             LostExitCode => "lost: its wrapper ended without ending the run (killed or crashed)",

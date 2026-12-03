@@ -42,7 +42,18 @@ public static class RunCommand
         var takeover = Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep;
         var force = Array.IndexOf(args, "--force") is >= 0 and var f && f < sep;
         var command = ReportRedactor.CommandLine(args[sep + 1], args[(sep + 2)..]);
-        var attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, takeover, AttachVia.Run, command, force));
+        // CB-86: a client that is not listening must not crash the wrapper with an HttpRequestException: say it clearly.
+        HttpResponseMessage attach;
+        try
+        {
+            attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, takeover, AttachVia.Run, command, force));
+        }
+        catch (HttpRequestException e)
+        {
+            Console.Error.WriteLine($"coordboard-client is not reachable on port {port}: {e.Message}. Start it and run this again.");
+            return 3;
+        }
+
         if (!attach.IsSuccessStatusCode)
         {
             var refusal = await attach.Content.ReadAsStringAsync();
@@ -54,7 +65,16 @@ public static class RunCommand
                 if (Console.ReadLine()?.Trim().ToLowerInvariant() is "y" or "yes")
                 {
                     attach.Dispose();
-                    attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, true, AttachVia.Run, command, Force: true));
+                    try
+                    {
+                        attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, true, AttachVia.Run, command, Force: true));
+                    }
+                    catch (HttpRequestException e)
+                    {
+                        Console.Error.WriteLine($"coordboard-client is not reachable on port {port}: {e.Message}. Start it and run this again.");
+                        return 3;
+                    }
+
                     refusal = await attach.Content.ReadAsStringAsync();
                 }
                 else
@@ -107,7 +127,16 @@ public static class RunCommand
         }
         finally
         {
-            using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(exit));
+            // CB-86: the child's exit code is the wrapper's answer. A client that is gone (stopped, crashed) must not
+            // replace it with its own exception: say the end could not be reported and still exit with the child's code.
+            try
+            {
+                using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(exit));
+            }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
+            {
+                Console.Error.WriteLine($"coordboard-client was not reachable to end the run (exit {exit}): {e.Message}");
+            }
         }
 
         return exit;
