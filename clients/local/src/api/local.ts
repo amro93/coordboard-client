@@ -100,7 +100,7 @@ export type Settings = {
   maxRunMinutes: number | null;
 };
 
-export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake";
+export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "stop" | "kill" | "interrupt" | "send-message";
 
 /** Setup wizard step 3 (SOP 30): an agent app the client knows, found on PATH or not. */
 export type DetectedApp = { key: string; name: string; configFile: string; command: string | null; path: string | null; found: boolean };
@@ -207,8 +207,8 @@ export type AgentReport = {
 export const getAgentReport = (handle: string) =>
   apiFetch<{ report: AgentReport; runs: Run[] }>(`${BASE}/agents/${encodeURIComponent(handle)}/report`);
 export const getIssues = () => apiFetch<LogEntry[]>(`${BASE}/issues`);
-export const agentAction = (handle: string, action: AgentAction) =>
-  apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}`, { method: "POST" });
+export const agentAction = (handle: string, action: AgentAction, message?: string) =>
+  apiFetch<void>(`${BASE}/agents/${encodeURIComponent(handle)}/${action}${message ? `?message=${encodeURIComponent(message)}` : ""}`, { method: "POST" });
 export const rotateKey = () => apiFetch<{ fingerprint: string }>(`${BASE}/device/rotate`, { method: "POST" });
 export const enrollDevice = () => apiFetch<unknown>(`${BASE}/device/enroll`, { method: "POST" });
 export const signIn = () => apiFetch<{ authorizeUrl: string }>(`${BASE}/signin`, { method: "POST" });
@@ -382,3 +382,5 @@ export type Policies = {
   clis: CliStatus[];
 };
 export const getPolicies = () => apiFetch<Policies>(`${BASE}/policies`);
+
+

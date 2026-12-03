@@ -219,6 +219,9 @@ public sealed class AgentState(string handle)
     // run
     public bool Waking { get; set; }
 
+    /// <summary>CB-582: a message the operator sent from the console; the next turn starts with it, then it clears.</summary>
+    public string? OperatorNote { get; set; }
+
     public bool Running { get; set; }
 
     public bool PendingWake { get; set; }
@@ -299,3 +302,4 @@ public sealed class AgentState(string handle)
 
     public CurrentCard? Card { get; set; }
 }
+

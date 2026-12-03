@@ -43,6 +43,7 @@ public sealed record RestartRequest(bool Confirm = false, int? Pid = null);
 
 public sealed record TestRequest(string Handle);
 
+
 /// <summary>The local UI API (<c>/api/local/*</c>, SOP 25), the OIDC callback and the admin-cookie link.</summary>
 public static class LocalApi
 {
@@ -430,7 +431,7 @@ public static class LocalApi
             return Results.Json(new { ended = true }, Json);
         });
 
-        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue) =>
+        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, string? message, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue) =>
         {
             var (ok, result) = action switch
             {
@@ -438,6 +439,10 @@ public static class LocalApi
                 "resume" => (host.Resume(handle), "resumed"),
                 "fresh" => (host.RequestFreshSession(handle), "fresh session on the next wake"),
                 "revoke-token" => (host.RevokeToken(handle), "token revoked"),
+                "stop" => (host.StopAgent(handle, kill: false), "stopped"),
+                "kill" => (host.StopAgent(handle, kill: true), "killed"),
+                "interrupt" => (host.Interrupt(handle, message ?? ""), "interrupted; the next turn starts with the message"),
+                "send-message" => (host.SendMessage(handle, message ?? ""), "message queued for the next turn"),
                 "wake" => await WakeAsync(handle, host),
                 _ => (false, "unknown action"),
             };
@@ -850,4 +855,6 @@ public sealed class SystemBrowserLauncher : IBrowserLauncher
         using var _ = System.Diagnostics.Process.Start(psi);
     }
 }
+
+
 

@@ -689,6 +689,12 @@ public sealed class AgentHost : IDisposable
         {
             prompt = WakePrompt.Build(wake) + "\n\n" + prompt;
         }
+        // CB-582: a message the operator sent from the console starts the next turn (then clears).
+        if (!string.IsNullOrWhiteSpace(a.OperatorNote))
+        {
+            prompt = $"## Message from the operator\n{a.OperatorNote}\n\n{prompt}";
+            a.OperatorNote = null;
+        }
         // CB-496 (sop-v2/04 §6.3): a nudge turn starts with the nudge (why the last turn did not ack, and how to ack).
         if (driven is not null && claim.CurrentCard?.RunStep == SupervisedDriver.Nudging)
         {
@@ -1387,6 +1393,42 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         _log.Write(LogKinds.Error, null, $"all agents stopped: {reason}");
+    }
+
+    /// <summary>CB-582: stop the agent's current run from the console (the CB-498 graceful path: polite stop, terminate, kill).</summary>
+    public bool StopAgent(string handle, bool kill)
+    {
+        if (!_agents.TryGetValue(handle, out var a)) return false;
+        Stop(a, RunResults.Killed, kill ? "killed from the console" : "stopped from the console");
+        return true;
+    }
+
+    /// <summary>CB-582: interrupt the current turn (it ends gracefully as *interrupted*) and start the next turn with the operator's message.</summary>
+    public bool Interrupt(string handle, string message)
+    {
+        if (!_agents.TryGetValue(handle, out var a)) return false;
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        lock (a.Gate)
+        {
+            a.OperatorNote = message.Trim();
+        }
+
+        Stop(a, RunResults.Interrupted, "interrupted from the console; the next turn starts with the operator's message");
+        return true;
+    }
+
+    /// <summary>CB-582: queue the operator's message for the next turn (a supervised run picks it up when it wakes).</summary>
+    public bool SendMessage(string handle, string message)
+    {
+        if (!_agents.TryGetValue(handle, out var a)) return false;
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        lock (a.Gate)
+        {
+            a.OperatorNote = message.Trim();
+        }
+
+        _log.Write(LogKinds.Info, handle, "operator message queued for the next turn");
+        return true;
     }
 
     // ───────────────────────── hand-started agents ─────────────────────────

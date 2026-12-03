@@ -23,6 +23,8 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
   const actionLog = useQuery({ queryKey: ["actions", agent.handle], queryFn: () => getActions(agent.handle), refetchInterval: 5_000 });
   const settings = useQuery({ queryKey: ["settings"], queryFn: getSettings });
   const [confirm, setConfirm] = useState<{ label: string; run: () => void } | null>(null);
+  // CB-582: interrupt and send-message need the operator's words; both ask first.
+  const [messageDialog, setMessageDialog] = useState<"interrupt" | "send-message" | null>(null);
   const [pending, setPending] = useState<string | null>(null);
 
   const action = useMutation({
@@ -46,13 +48,16 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
   };
 
   const paused = agent.status === "paused";
-  const buttons: { label: string; disruptive: boolean; call: () => Promise<void> }[] = [
+  const running = agent.status === "working" || agent.status === "waiting";
+  const buttons: { label: string; disruptive: boolean; enabled?: boolean; call: () => Promise<void> }[] = [
     { label: t("drawer.start"), disruptive: false, call: () => agentAction(agent.handle, "wake") },
     paused
       ? { label: t("drawer.resume"), disruptive: false, call: () => agentAction(agent.handle, "resume") }
       : { label: t("drawer.pause"), disruptive: true, call: () => agentAction(agent.handle, "pause") },
     { label: t("drawer.fresh"), disruptive: true, call: () => agentAction(agent.handle, "fresh") },
     { label: t("drawer.revoke"), disruptive: true, call: () => agentAction(agent.handle, "revoke-token") },
+    { label: t("drawer.stop"), disruptive: true, enabled: running, call: () => agentAction(agent.handle, "stop") },
+    { label: t("drawer.kill"), disruptive: true, enabled: running, call: () => agentAction(agent.handle, "kill") },
     { label: t("drawer.openWorktree"), disruptive: false, call: () => openWorktree(agent.handle) },
     { label: t("drawer.openApp"), disruptive: false, call: () => openApp(agent.handle) },
   ];
@@ -104,7 +109,7 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
               <Button
                 key={b.label}
                 variant={b.disruptive ? "danger" : "default"}
-                disabled={pending != null}
+                disabled={pending != null || b.enabled === false}
                 onClick={() => run(b.label, b.call, b.disruptive)}
                 data-testid={`action-${b.label.toLowerCase().replace(/\s+/g, "-")}`}
               >
@@ -113,6 +118,14 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
             ))}
           </div>
           {pending && <p className="mt-1 text-[11.5px] text-muted-foreground">{t("drawer.running", { action: pending })}</p>}
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            <Button variant="danger" disabled={!running || pending != null} onClick={() => setMessageDialog("interrupt")} data-testid="action-interrupt">
+              {t("drawer.interrupt")}
+            </Button>
+            <Button disabled={pending != null} onClick={() => setMessageDialog("send-message")} data-testid="action-send-message">
+              {t("drawer.sendMessage")}
+            </Button>
+          </div>
         </section>
 
         <section className="mb-4" aria-labelledby="drawer-timeline">
@@ -163,6 +176,55 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
       </aside>
 
       {confirm && <ConfirmDialog action={confirm.label} onConfirm={confirm.run} onCancel={() => setConfirm(null)} />}
+      {messageDialog && (
+        <MessageDialog
+          action={messageDialog === "interrupt" ? t("drawer.interrupt") : t("drawer.sendMessage")}
+onSend={(text) => {
+            const kind = messageDialog;
+            setMessageDialog(null);
+            action.mutate({
+              label: kind === "interrupt" ? t("drawer.interrupt") : t("drawer.sendMessage"),
+              call: () => agentAction(agent.handle, kind, text),
+            });
+          }}
+          onCancel={() => setMessageDialog(null)}
+        />
+      )}
     </>
   );
 }
+
+
+/** CB-582: interrupt and send-message collect the operator's words first; the action then runs like any other. */
+function MessageDialog({ action, onSend, onCancel }: { action: string; onSend: (text: string) => void; onCancel: () => void }) {
+  const { t } = useTranslation();
+  const ref = useDialog<HTMLDivElement>(onCancel);
+  const [text, setText] = useState("");
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4" role="presentation" onClick={onCancel}>
+      <div
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-label={action}
+        tabIndex={-1}
+        className="w-full max-w-md rounded-lg border bg-card p-4 shadow-xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <h2 className="text-sm font-semibold">{t("drawer.messageTitle", { action })}</h2>
+        <textarea
+          data-testid="action-message"
+          aria-label={t("drawer.message")}
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          className="mt-2 h-24 w-full rounded-md border bg-background p-2 text-[12.5px]"
+        />
+        <div className="mt-3 flex justify-end gap-2">
+          <Button onClick={onCancel} data-testid="message-cancel">{t("drawer.cancel")}</Button>
+          <Button disabled={!text.trim()} onClick={() => onSend(text.trim())} data-testid="message-send">{t("drawer.send")}</Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+

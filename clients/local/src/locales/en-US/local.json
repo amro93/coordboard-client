@@ -360,6 +360,13 @@
   "drawer.revoke": "Revoke token",
   "drawer.openWorktree": "Open worktree",
   "drawer.openApp": "Open app",
+  "drawer.stop": "Stop",
+  "drawer.kill": "Kill",
+  "drawer.interrupt": "Interrupt",
+  "drawer.sendMessage": "Send message",
+  "drawer.messageTitle": "{{action}}: message to the agent",
+  "drawer.message": "Message",
+  "drawer.send": "Send",
   "drawer.running": "Running {{action}}...",
   "drawer.timeline": "Session timeline",
   "drawer.noTimeline": "No session or run yet.",
@@ -467,3 +474,4 @@
   "build.found": "found",
   "build.missing": "not found"
 }
+
