@@ -364,6 +364,7 @@ public sealed class AgentHost : IDisposable
             if (SessionPusher is { } pusher && KiloSession(handle) is { } kilo)
             {
                 _ = pusher.NotifyAsync(kilo, c => OpenWorkAsync(handle, c), CancellationToken.None);
+                pusher.Watch(kilo, c => CardInProgressAsync(handle, c), (card, error, c) => ReportErroredAsync(handle, card, error, c));
                 return new WakeResult(WakeOutcome.Pushed);
             }
 
@@ -1371,6 +1372,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     public void StopAll(string reason)
     {
+        SessionPusher?.StopWatches();
         foreach (var a in _agents.Values)
         {
             Stop(a, RunResults.Killed, reason);
@@ -1420,6 +1422,29 @@ var readOnly = a.Card?.PlanRequired ?? false;
         // every push would end the agent's sessions.
         var peek = await _api.ClaimAsync(token, project, handle, new ClaimRequest(Guid.NewGuid(), 0), ct).ConfigureAwait(false);
         return peek.UnreadFingerprint is { } f && f != EmptyFingerprint ? WakePeek.From(peek) : null;
+    }
+
+    /// <summary>CB-644: the card the agent has in progress right now, or null.</summary>
+    private async Task<string?> CardInProgressAsync(string handle, CancellationToken ct)
+    {
+        var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+        var peek = await _api.ClaimAsync(token, _config.Current.Project!, handle, new ClaimRequest(Guid.NewGuid(), 0), ct).ConfigureAwait(false);
+        return peek.CardClaimed ? peek.CurrentCard?.Key : null;
+    }
+
+    /// <summary>CB-644: tell the board the session is errored after three resumes did not start.</summary>
+    private async Task ReportErroredAsync(string handle, string card, string error, CancellationToken ct)
+    {
+        try
+        {
+            var token = await _agentTokens.GetAsync(handle, Guid.Empty, ct).ConfigureAwait(false);
+            var text = error.Length <= 200 ? error : error[..200];
+            await _api.CallToolAsync(token, _config.Current.Project!, "board_status", new { text = $"errored on {card}: {text}" }, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"report errored failed: {e.Message}");
+        }
     }
 
     /// <summary>CB-613: the wake summary for a headless run, from what the claim handed the agent.</summary>
@@ -2170,6 +2195,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>Deletes saved hand-started runs (one agent's, or all when null) so a revoked token never comes back after a restart.</summary>
     private void ForgetAttached(string? handle)
     {
+        SessionPusher?.StopWatches();
         foreach (var row in _savedAttached.Values.Where(r => handle is null || string.Equals(r.Handle, handle, StringComparison.Ordinal)).ToList())
         {
             _savedAttached.TryRemove(row.RunId, out _);

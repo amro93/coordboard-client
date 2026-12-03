@@ -35,6 +35,11 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly ConcurrentDictionary<string, Loop> _loops = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _watches = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _watchStop = new();
+
+    /// <summary>CB-644: the pauses before resuming a turn that ended on an error; tests shorten it.</summary>
+    public IReadOnlyList<TimeSpan> RetryDelays { get; init; } = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)];
 
     private sealed class Loop
     {
@@ -51,6 +56,153 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     public string? LastError(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastError : null;
 
     public DateTimeOffset? LastPushedAt(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastPushedAt : null;
+
+    /// <summary>
+    /// CB-644: watch the session's events for a turn that ended on a provider/network error while the agent has a card
+    /// in progress, and resume it after 1/2/5 min (at most three tries); if none starts, report the agent as errored.
+    /// One watcher per handle for the life of the client.
+    /// </summary>
+    public void StopWatches() => _watchStop.Cancel();
+
+    public void Watch(KiloSessionTarget target, Func<CancellationToken, Task<string?>> cardInProgress,
+        Func<string, string, CancellationToken, Task> reportError)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        _watches.GetOrAdd(target.Handle, _ => Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, _watchStop.Token), CancellationToken.None));
+    }
+
+    private async Task WatchLoopAsync(KiloSessionTarget t, Func<CancellationToken, Task<string?>> cardInProgress,
+        Func<string, string, CancellationToken, Task> reportError, CancellationToken stop)
+    {
+        string? lastFailure = null;
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                var password = await credentials.GetStringAsync(t.PasswordKey, stop).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(password))
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(30), clock, stop).ConfigureAwait(false);
+                    continue;
+                }
+                using var http = Client(t, password);
+                using var res = await http.GetAsync("/event", HttpCompletionOption.ResponseHeadersRead, stop).ConfigureAwait(false);
+                res.EnsureSuccessStatusCode();
+                using var stream = await res.Content.ReadAsStreamAsync(stop).ConfigureAwait(false);
+                using var reader = new StreamReader(stream);
+                while (await reader.ReadLineAsync(stop).ConfigureAwait(false) is { } line)
+                {
+                    if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                    // MUST 1: only the session-level end of a turn, never a tool/message part that carries an error.
+                    if (!TrySessionError(line[5..].Trim(), out var sessionId, out var error, out var key)) continue;
+                    // MUST 3: one resume cycle per failure.
+                    if (key == lastFailure) continue;
+                    lastFailure = key;
+                    var session = await LatestSessionAsync(http, t, stop).ConfigureAwait(false);
+                    if (session is null || (sessionId is not null && sessionId != session)) continue;
+                    var card = await cardInProgress(stop).ConfigureAwait(false);
+                    if (card is null) continue;
+                    var resumed = false;
+                    foreach (var delay in RetryDelays)
+                    {
+                        await Task.Delay(delay, clock, stop).ConfigureAwait(false);
+                        var latest = await LatestSessionAsync(http, t, stop).ConfigureAwait(false);
+                        if (latest is null || (sessionId is not null && sessionId != latest)) { resumed = true; break; }
+                        // MUST 2: the person/Kilo may have continued it; only an idle session gets a prompt.
+                        if (await BusyAsync(http, latest, stop).ConfigureAwait(false)) { resumed = true; break; }
+                        if (await TryPromptAsync(http, t, $"continue {card}: your last turn failed with {Short(error)}", stop).ConfigureAwait(false))
+                        {
+                            resumed = true;
+                            break;
+                        }
+                    }
+                    if (!resumed)
+                    {
+                        log.Write(LogKinds.Error, t.Handle, $"kilo session: the turn on {card} failed with {Short(error)} and three resumes did not start; reporting errored");
+                        await reportError(card, error, stop).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception e)
+            {
+                log.Write(LogKinds.Wake, t.Handle, $"kilo session watch: {e.Message}");
+            }
+            await Task.Delay(TimeSpan.FromSeconds(5), clock, stop).ConfigureAwait(false);
+        }
+    }
+    private HttpClient Client(KiloSessionTarget t, string password)
+    {
+        var http = new HttpClient(handler ?? new HttpClientHandler(), disposeHandler: handler is null) { BaseAddress = new Uri($"http://127.0.0.1:{t.Port}"), Timeout = TimeSpan.FromSeconds(15) };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"kilo:{password}")));
+        return http;
+    }
+
+    private async Task<bool> TryPromptAsync(HttpClient http, KiloSessionTarget t, string text, CancellationToken ct)
+    {
+        try
+        {
+            var session = await LatestSessionAsync(http, t, ct).ConfigureAwait(false);
+            if (session is null) return false;
+            object body = PinnedModel(t.WorkDir) is { } m
+                ? new { parts = new[] { new { type = "text", text } }, model = new { providerID = m.Provider, modelID = m.Model } }
+                : new { parts = new[] { new { type = "text", text } } };
+            using var res = await http.PostAsJsonAsync($"/session/{Uri.EscapeDataString(session)}/prompt_async", body, Json, ct).ConfigureAwait(false);
+            Ensure(res, t);
+            log.Write(LogKinds.Wake, t.Handle, $"kilo session: resumed {session} after an error");
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.Write(LogKinds.Wake, t.Handle, $"kilo session: resume failed: {e.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>CB-644: a session.error event (not a tool/message part error), with its session and a stable key.</summary>
+    internal static bool TrySessionError(string data, out string? sessionId, out string error, out string key)
+    {
+        sessionId = null; error = ""; key = "";
+        try
+        {
+            using var doc = JsonDocument.Parse(data);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("type", out var t) || t.ValueKind != JsonValueKind.String
+                || !string.Equals(t.GetString(), "session.error", StringComparison.OrdinalIgnoreCase)) return false;
+            var props = root.TryGetProperty("properties", out var p) && p.ValueKind == JsonValueKind.Object ? p : default;
+            if (props.ValueKind == JsonValueKind.Object)
+            {
+                sessionId = props.TryGetProperty("sessionID", out var sid) && sid.ValueKind == JsonValueKind.String ? sid.GetString() : null;
+                error = props.TryGetProperty("error", out var pe) ? Message(pe) ?? "session error" : "session error";
+            }
+            else
+            {
+                error = "session error";
+            }
+            var id = root.TryGetProperty("id", out var rid) && rid.ValueKind == JsonValueKind.String ? rid.GetString() : null;
+            var time = root.TryGetProperty("time", out var rt) && rt.ValueKind == JsonValueKind.Number ? rt.GetRawText() : null;
+            key = $"{sessionId}|{id ?? time ?? data}";
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+    private static string? Message(JsonElement error) => error.ValueKind switch
+    {
+        JsonValueKind.String => error.GetString(),
+        JsonValueKind.Object when error.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String => m.GetString(),
+        JsonValueKind.Object when error.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.Object
+            && d.TryGetProperty("message", out var dm) && dm.ValueKind == JsonValueKind.String => dm.GetString(),
+        _ => null,
+    };
+
+    private static string Short(string s) => s.Length <= 200 ? s : s[..200];
 
     /// <summary>
     /// A push for the agent: posts one prompt once the session is idle. <paramref name="openWork"/> peeks the board and returns
