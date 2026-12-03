@@ -52,9 +52,9 @@ public static class CliInstallCatalog
         // docs/dev/cli-versions.md: Kilo Code 7.8.40, npm @kilocode/cli (needs Node.js 18+).
         new("kilo-code", "kilo", "kilo", "Kilo Code", CliInstallKind.Npm, "@kilocode/cli", "7.8.40", "npm",
             "npm install -g @kilocode/cli@7.8.40", ["kilo"]),
-        // Antigravity (agy): winget on Windows, the official installer elsewhere. Not pinned yet (cli-versions.md: CB-639).
-        new("antigravity", "google", "agy", "Antigravity", CliInstallKind.Winget, "Google.AntigravityCLI", null, "winget",
-            "winget Google.AntigravityCLI --exact (or the official installer on macOS/Linux)", ["agy"],
+        // docs/dev/cli-versions.md: Antigravity (agy) 1.5.22, winget on Windows (the pin is --version), the official installer elsewhere.
+        new("antigravity", "google", "agy", "Antigravity", CliInstallKind.Winget, "Google.AntigravityCLI", "1.5.22", "winget",
+            "winget Google.AntigravityCLI --exact --version 1.5.22 (or the official installer on macOS/Linux)", ["agy"],
             WindowsScript: AntigravityInstallerUrl, UnixScript: AntigravityInstallerUrlUnix,
             InstallNote: "Approving this install accepts the package agreements (the license) and the winget source agreements for you (the client passes --accept-package-agreements and --accept-source-agreements: winget runs without a console, so it cannot ask)."),
     ];
