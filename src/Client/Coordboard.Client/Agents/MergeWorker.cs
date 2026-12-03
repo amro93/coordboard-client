@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace Coordboard.Client.Agents;
 
@@ -13,7 +15,11 @@ public sealed record MergeSpec(
     string Card,
     string Agent,
     IReadOnlyList<string> VerifyCommands,
-    int RetryCount = 1);
+    int RetryCount = 1,
+    MergeCredential? Credential = null);
+
+/// <summary>CB-662: merge-only credentials, for the one push process only (environment, never a file or argv).</summary>
+public sealed record MergeCredential(string Header);
 
 public enum MergeOutcome { Merged, AlreadyMerged, Conflict, VerifyFailed, PushFailed, LockedOut }
 
@@ -49,6 +55,21 @@ public sealed class MergeWorker
         }
     }
 
+    private async Task<FileStream?> AcquireFileLockAsync(MergeSpec spec, CancellationToken ct)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "coordboard-merge-locks");
+        Directory.CreateDirectory(root);
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{spec.Repo}:{spec.TargetBranch}")))[..32];
+        var path = Path.Combine(root, hash + ".lock");
+        var deadline = DateTime.UtcNow + LockTimeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) { await Task.Delay(100, ct).ConfigureAwait(false); }
+        }
+        return null;
+    }
+
     private async Task<MergeResult> MergeLockedAsync(MergeSpec spec, CancellationToken ct)
     {
         var trailer = $"Board-Task: {spec.Card}:";
@@ -66,8 +87,11 @@ public sealed class MergeWorker
             var merge = await GitAsync(worktree, ct, "merge", "--squash", spec.SourceBranch).ConfigureAwait(false);
             if (merge.Code != 0)
             {
+                var conflicts = await GitAsync(worktree, ct, "diff", "--name-only", "--diff-filter=U").ConfigureAwait(false);
+                var detail = conflicts.Out.Trim();
+                if (detail.Length == 0) detail = merge.Err.Trim();
                 _ = await GitAsync(worktree, ct, "reset", "--hard", $"origin/{spec.TargetBranch}").ConfigureAwait(false);
-                return new MergeResult(MergeOutcome.Conflict, null, merge.Err.Trim());
+                return new MergeResult(MergeOutcome.Conflict, null, detail);
             }
 
             var subject = await SubjectAsync(spec, ct).ConfigureAwait(false);
@@ -85,7 +109,7 @@ public sealed class MergeWorker
                 if (run.Code != 0) return new MergeResult(MergeOutcome.VerifyFailed, mergeCommit, $"{command}: {Tail(run.Out + "\n" + run.Err)}");
             }
 
-            var push = await GitAsync(worktree, ct, "push", "origin", $"HEAD:{spec.TargetBranch}").ConfigureAwait(false);
+            var push = await GitEnvAsync(worktree, PushEnv(spec.Credential), ct, "push", "origin", $"HEAD:{spec.TargetBranch}").ConfigureAwait(false);
             if (push.Code != 0) return new MergeResult(MergeOutcome.PushFailed, mergeCommit, push.Err.Trim());
 
             // A crash after this point is fine: the next run sees the trailer on the target and answers AlreadyMerged.
@@ -114,12 +138,26 @@ public sealed class MergeWorker
         return log.Code == 0 && log.Out.Contains(trailer, StringComparison.Ordinal);
     }
 
-    private async Task<(int Code, string Out, string Err)> GitAsync(string dir, CancellationToken ct, params string[] args)
+    private Task<(int Code, string Out, string Err)> GitAsync(string dir, CancellationToken ct, params string[] args) =>
+        GitEnvAsync(dir, null, ct, args);
+
+    private async Task<(int Code, string Out, string Err)> GitEnvAsync(string dir, IReadOnlyDictionary<string, string>? env,
+        CancellationToken ct, params string[] args)
     {
         var psi = new ProcessStartInfo("git") { WorkingDirectory = dir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        if (env is not null) foreach (var (key, value) in env) psi.Environment[key] = value;
         foreach (var arg in args) psi.ArgumentList.Add(arg);
         return await RunAsync(psi, ct).ConfigureAwait(false);
     }
+
+    private static Dictionary<string, string>? PushEnv(MergeCredential? credential) => credential is null
+        ? null
+        : new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["GIT_CONFIG_COUNT"] = "1",
+            ["GIT_CONFIG_KEY_0"] = "http.extraHeader",
+            ["GIT_CONFIG_VALUE_0"] = credential.Header,
+        };
 
     private async Task<(int Code, string Out, string Err)> ShellAsync(string dir, string command, CancellationToken ct)
     {
