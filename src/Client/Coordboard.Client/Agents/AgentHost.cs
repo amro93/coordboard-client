@@ -1793,6 +1793,44 @@ var readOnly = a.Card?.PlanRequired ?? false;
     }
 
     /// <summary>
+    /// CB-81: puts back the local token of a hand-started run saved before a client restart, on first use. The agent
+    /// list may not have reached the board yet (the board can be restarting too), so waiting for the sync would refuse
+    /// the still-running wrapper's token and force a re-attach. The saved run must still be open in the agent's saved
+    /// state and its wrapper must still be alive; otherwise its row is dropped and the token stays refused.
+    /// </summary>
+    public bool TryRestoreSavedToken(string? token, out Proxy.AgentBinding binding)
+    {
+        binding = default!;
+        if (string.IsNullOrEmpty(token))
+        {
+            return false;
+        }
+
+        var hash = LocalTokenRegistry.HashOf(token);
+        var row = _savedAttached.Values.FirstOrDefault(r => string.Equals(r.TokenHash, hash, StringComparison.Ordinal));
+        if (row is null)
+        {
+            return false;
+        }
+
+        var open = _saved.TryGetValue(row.Handle, out var saved)
+            && saved.Runs is { } runs
+            && runs.Any(r => r.RunId == row.RunId && r.EndedAt is null);
+        var alive = row.OwnerPid is not { } pid || IsOwnerAlive(pid, row.StartedAt);
+        if (!open || !alive)
+        {
+            _savedAttached.TryRemove(row.RunId, out _);
+            _store.DeleteAttached(runId: row.RunId);
+            return false;
+        }
+
+        binding = new Proxy.AgentBinding(row.Project, row.Handle, row.SessionId, row.RunId);
+        _localTokens.Restore(row.TokenHash, binding);
+        _log.Write(LogKinds.Wake, row.Handle, "local token of a hand-started run put back after the client restart (the wrapper still runs)");
+        return true;
+    }
+
+    /// <summary>
     /// CB-334: ensures an attached run for a daemon-hosted HTTP MCP session (<c>POST /agents/{handle}/mcp</c>).
     /// Reuses the current MCP session attach and refreshes its heartbeat; starts a new attach (taking over any
     /// previous attach) on <c>initialize</c> or a new <c>Mcp-Session-Id</c>.

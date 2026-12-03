@@ -52,7 +52,10 @@ public sealed class McpProxy(
     {
         var ct = ctx.RequestAborted;
         var token = ReadLocalToken(ctx.Request);
-        if (!localTokens.TryResolve(token, out var binding))
+        // CB-81: a token issued before a client restart is put back on its first use, even before the agent list has
+        // synced; otherwise the still-running wrapper would be refused and have to attach again.
+        if (!localTokens.TryResolve(token, out var binding)
+            && (host is null || !host.TryRestoreSavedToken(token, out binding)))
         {
             await WriteProblem(ctx, StatusCodes.Status401Unauthorized, "Unknown or missing agent token. Start the agent through coordboard-client (COORDBOARD_AGENT_TOKEN).");
             return;

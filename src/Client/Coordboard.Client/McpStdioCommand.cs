@@ -191,7 +191,7 @@ public static class McpStdioCommand
                                 ? r
                                 : $"This agent is not attached to the coordboard client yet (port {port?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?"}: {r}). Try again shortly.")
                             : "This agent is not attached to the coordboard client yet (is it running? is the agent homed on this device?). Try again shortly.")
-                        : $"The board refused the call (401): {Trim(refused ?? "")}. This session's board connection ended: another session of this agent took it over, or the coordboard client restarted and this agent is attached elsewhere. Restart this app to take it back.";
+                        : $"The board refused the call (401): {Trim(refused ?? "")}. The coordboard client restarted or another session of this agent took it over; this app stays up and re-attaches on the next call. Retry this call when the client is back.";
                     break;
                 }
 

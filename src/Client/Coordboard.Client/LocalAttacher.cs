@@ -29,6 +29,7 @@ public sealed class LocalAttacher : IAsyncDisposable
     private (Guid RunId, string Url, string Token)? _current;
     private DateTimeOffset _lastTry = DateTimeOffset.MinValue;
     private string? _lastReason;
+    private bool _restartLogged;
 
     public LocalAttacher(int port, string handle, TextWriter log)
         : this(handle, log,
@@ -89,7 +90,16 @@ public sealed class LocalAttacher : IAsyncDisposable
             if (renew)
             {
                 _current = null; // our run was ended (taken over, or the client restarted and released it)
-                await AttachLockedAsync(takeover: false, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                if (!_restartLogged)
+                {
+                    await _log.WriteLineAsync(
+                        $"{_handle}: the coordboard client restarted; re-attaching (this app stays up)").ConfigureAwait(false);
+                    _restartLogged = true;
+                }
+
+                // CB-81: the client may take a while to listen again. Keep trying for 30 s, so a call made just after the
+                // restart succeeds without the app being restarted; the token is read again on every attempt.
+                await AttachLockedAsync(takeover: false, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
             }
             else if (_current is null && _clock.GetUtcNow() - _lastTry >= RetryEvery)
             {
@@ -157,6 +167,7 @@ public sealed class LocalAttacher : IAsyncDisposable
                 var info = await response.Content.ReadFromJsonAsync<JsonElement>(ct).ConfigureAwait(false);
                 _current = (info.GetProperty("runId").GetGuid(), info.GetProperty("mcpUrl").GetString()!, info.GetProperty("token").GetString()!);
                 _lastReason = null;
+                _restartLogged = false;
                 await _log.WriteLineAsync($"{_handle} attached{(takeover ? " (took over any earlier session)" : "")}; board tools through {_current.Value.Url}").ConfigureAwait(false);
                 // CB-528: say when the client also runs this agent headless (its work there is not in this chat).
                 if (info.TryGetProperty("notice", out var notice) && notice.ValueKind == JsonValueKind.String)
