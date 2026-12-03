@@ -302,4 +302,3 @@ public sealed class AgentState(string handle)
 
     public CurrentCard? Card { get; set; }
 }
-

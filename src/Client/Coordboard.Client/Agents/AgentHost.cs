@@ -1399,7 +1399,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     public bool StopAgent(string handle, bool kill)
     {
         if (!_agents.TryGetValue(handle, out var a)) return false;
-        Stop(a, RunResults.Killed, kill ? "killed from the console" : "stopped from the console");
+        Stop(a, RunResults.Killed, kill ? "killed from the console" : "stopped from the console", immediate: kill);
         return true;
     }
 
@@ -2491,7 +2491,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         return true;
     }
 
-    private void Stop(AgentState a, string result, string reason)
+    private void Stop(AgentState a, string result, string reason, bool immediate = false)
     {
         Guid? runId;
         lock (a.Gate)
@@ -2501,11 +2501,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         if (runId is { } id)
         {
-            StopRun(a, id, result, reason);
+            StopRun(a, id, result, reason, immediate);
         }
     }
 
-    private void StopRun(AgentState a, Guid runId, string result, string reason)
+    private void StopRun(AgentState a, Guid runId, string result, string reason, bool immediate = false)
     {
         IAgentProcess? process;
         lock (a.Gate)
@@ -2523,7 +2523,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
         _log.Write(result == RunResults.Loop ? LogKinds.Loop : result == RunResults.Timeout ? LogKinds.Timeout : LogKinds.Info, a.Handle, $"stopping run: {reason}");
         if (process is not null)
         {
-            StopProcess(a, process);
+            if (immediate)
+            {
+                _log.Write(LogKinds.Info, a.Handle, "killed at once (the console Kill: no polite-stop wait)");
+                process.Kill();
+            }
+            else
+            {
+                StopProcess(a, process);
+            }
         }
     }
 
@@ -2633,4 +2641,3 @@ var readOnly = a.Card?.PlanRequired ?? false;
         r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected,
         r.Card, r.Summary, r.CostUsd, r.TranscriptPath, r.HandStarted);
 }
-
