@@ -1417,11 +1417,26 @@ var readOnly = a.Card?.PlanRequired ?? false;
         return true;
     }
 
-    /// <summary>CB-582: queue the operator's message for the next turn (a supervised run picks it up when it wakes).</summary>
-    public bool SendMessage(string handle, string message)
+    /// <summary>CB-582: for a supervised run the message waits for the next turn; an assist session gets it in its board inbox.</summary>
+    public async Task<bool> SendMessageAsync(string handle, string message, CancellationToken ct = default)
     {
-        if (!_agents.TryGetValue(handle, out var a)) return false;
-        if (string.IsNullOrWhiteSpace(message)) return false;
+        if (!_agents.TryGetValue(handle, out var a) || string.IsNullOrWhiteSpace(message)) return false;
+        if (_config.Current.Agents.TryGetValue(handle, out var local) && !local.Supervised)
+        {
+            try
+            {
+                var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+                await _api.CallToolAsync(token, _config.Current.Project!, "board_post",
+                    new { to = handle, title = "Message from the operator", body = message.Trim(), priority = "normal" }, ct).ConfigureAwait(false);
+                _log.Write(LogKinds.Info, handle, "operator message posted to the agent's inbox");
+                return true;
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                _log.Write(LogKinds.Error, handle, $"operator message to the board failed: {e.Message}");
+            }
+        }
+
         lock (a.Gate)
         {
             a.OperatorNote = message.Trim();
@@ -2618,3 +2633,4 @@ var readOnly = a.Card?.PlanRequired ?? false;
         r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected,
         r.Card, r.Summary, r.CostUsd, r.TranscriptPath, r.HandStarted);
 }
+

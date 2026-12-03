@@ -431,7 +431,7 @@ public static class LocalApi
             return Results.Json(new { ended = true }, Json);
         });
 
-        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, string? message, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue) =>
+        api.MapPost("/agents/{handle}/{action}", async (string handle, string action, string? message, AgentHost host, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue, CancellationToken ct) =>
         {
             var (ok, result) = action switch
             {
@@ -442,7 +442,7 @@ public static class LocalApi
                 "stop" => (host.StopAgent(handle, kill: false), "stopped"),
                 "kill" => (host.StopAgent(handle, kill: true), "killed"),
                 "interrupt" => (host.Interrupt(handle, message ?? ""), "interrupted; the next turn starts with the message"),
-                "send-message" => (host.SendMessage(handle, message ?? ""), "message queued for the next turn"),
+                "send-message" => (await host.SendMessageAsync(handle, message ?? "", ct), "message sent (next turn, or the inbox for an assist session)"),
                 "wake" => await WakeAsync(handle, host),
                 _ => (false, "unknown action"),
             };
@@ -855,6 +855,8 @@ public sealed class SystemBrowserLauncher : IBrowserLauncher
         using var _ = System.Diagnostics.Process.Start(psi);
     }
 }
+
+
 
 
 
