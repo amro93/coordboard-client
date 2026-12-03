@@ -20,6 +20,8 @@ public sealed class CliPathService(ConfigStore config, AgentCliRegistry clis)
         var status = await clis.CheckAsync(name, path, ct).ConfigureAwait(false);
         if (!status.Available) throw new InvalidOperationException(status.Reason ?? "the path did not run --version");
         config.Update(c => c.AgentClis[name] = new AgentCliPath { Path = status.Path });
+        // CB-655 MUST: runs and lookups resolve through CommandResolver; keep it on the saved path.
+        if (clis.Get(name)?.Command is { } command) CommandResolver.SetConfigured(command, status.Path);
         clis.Invalidate();
         return status;
     }
@@ -28,6 +30,7 @@ public sealed class CliPathService(ConfigStore config, AgentCliRegistry clis)
     {
         var name = DefaultAdapters.NormalizeApp(cli);
         config.Update(c => c.AgentClis.Remove(name));
+        if (clis.Get(name)?.Command is { } command) CommandResolver.SetConfigured(command, null);
         clis.Invalidate();
     }
 }

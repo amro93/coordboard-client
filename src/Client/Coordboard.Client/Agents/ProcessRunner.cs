@@ -267,6 +267,16 @@ internal static class ChildProcessJob
 /// </summary>
 public static class CommandResolver
 {
+    // CB-655: the per-CLI path setting (by command name), so a run uses the same path the status shows. Seeded by
+    // AgentCliRegistry and updated by CliPathService; every start/lookup goes through this one resolver.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Configured = new(StringComparer.OrdinalIgnoreCase);
+
+    public static void SetConfigured(string command, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) Configured.TryRemove(command, out _);
+        else Configured[command] = path.Trim();
+    }
+
     public static string Resolve(string command) => TryFind(command) ?? command;
 
     /// <summary>The full path of the command, or null when it is not installed.</summary>
@@ -283,6 +293,7 @@ public static class CommandResolver
             return File.Exists(command) ? command : null;
         }
 
+        if (Configured.TryGetValue(command, out var configured) && File.Exists(configured)) return configured;
         return OnPath(command) ?? (IsClaude(command) ? BundledClaude() : null);
     }
 
@@ -367,3 +378,4 @@ public static class CommandResolver
         return null;
     }
 }
+

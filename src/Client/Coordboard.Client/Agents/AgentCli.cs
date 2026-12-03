@@ -482,12 +482,15 @@ public sealed class AgentCliRegistry
     private readonly ConcurrentDictionary<string, CliStatus> _statuses = new(StringComparer.OrdinalIgnoreCase);
 
     public AgentCliRegistry(IEnumerable<IAgentCli> clis, IProcessRunner? runner = null, Func<string, string?>? find = null, TimeSpan? checkTimeout = null, Func<string, string?>? configuredPath = null)
-{
+    {
         _configuredPath = configuredPath;
         _clis = clis.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
         _runner = runner ?? new SystemProcessRunner();
         _find = find ?? CommandResolver.TryFind;
         _checkTimeout = checkTimeout ?? TimeSpan.FromSeconds(10);
+        // CB-655 MUST: every start/lookup resolves through CommandResolver, so seed the setting here (a run must use
+        // the same path the status shows, not the bare name on PATH).
+        foreach (var cli in _clis.Values) CommandResolver.SetConfigured(cli.Command, _configuredPath?.Invoke(cli.Name));
     }
 
     public IReadOnlyList<CliStatus> Statuses => _statuses.Values.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
