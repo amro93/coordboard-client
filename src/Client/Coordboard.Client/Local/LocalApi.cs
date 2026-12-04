@@ -34,7 +34,18 @@ public static partial class LocalApiNotices
           $"See them with `coordboard-client status {handle}` or on the Connected client page.";
 }
 
-public sealed record AttachRequest(string Handle, int? Pid = null, bool Takeover = false, string? Via = null, string? Command = null, bool Force = false);
+/// <summary>
+/// CB-697: <c>LauncherApp</c> is the app that started an <c>mcp</c> server (antigravity, kilo-code, claude-code; null when
+/// unknown), <c>LauncherProcess</c>/<c>LauncherPid</c> its process, so the client refuses a server a stray app started.
+/// </summary>
+public sealed record AttachRequest(string Handle, int? Pid = null, bool Takeover = false, string? Via = null, string? Command = null, bool Force = false,
+    string? LauncherApp = null, string? LauncherProcess = null, int? LauncherPid = null);
+
+/// <summary>CB-697: the problem title of an attach refused because another app started the agent's board server (final: not retried).</summary>
+public static class AttachRefusals
+{
+    public const string WrongApp = "wrong-app";
+}
 
 public sealed record DetachRequest(int ExitCode);
 
@@ -679,9 +690,10 @@ public static class LocalApi
 
         // CB-369: doctor --fix: auto fixes on the client's own state only, each verified; the rest is reported.
         // CB-371: each fix's outcome goes to the board (agent.health fixed / fix-failed).
-        api.MapPost("/doctor/fix", async (Coordboard.Client.Doctor.DoctorFixer fixer, Coordboard.Client.Doctor.DoctorReporter reporter, CancellationToken ct) =>
+        // CB-697: ?confirm=true (doctor --fix --yes) also runs the confirm fixes the client has (e.g. stray Antigravity entries).
+        api.MapPost("/doctor/fix", async (bool? confirm, Coordboard.Client.Doctor.DoctorFixer fixer, Coordboard.Client.Doctor.DoctorReporter reporter, CancellationToken ct) =>
         {
-            var fixes = await fixer.FixAsync(ct);
+            var fixes = await fixer.FixAsync(confirm == true, ct);
             await reporter.ReportFixesAsync(fixes, ct);
             return Results.Json(fixes, Json);
         }).Audited("doctor-fix");
@@ -693,9 +705,9 @@ public static class LocalApi
             .Audited("restart", c => c.HttpContext.GetRouteValue("handle")?.ToString(), ConsoleAudit.RestartOutcome); // CB-420 (review r1)
 
         // coordboard-client run <handle> -- <command>
-        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, CancellationToken ct) =>
+        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, CancellationToken ct) =>
         {
-            var result = await AttachAsync(req, host, worker, server, deviceTokens, config, ct);
+            var result = await AttachAsync(req, host, worker, server, deviceTokens, config, antigravity, ct);
             if (result is IStatusCodeHttpResult { StatusCode: 409 })
             {
                 watchdog.Trigger($"attach refused: {req.Handle}"); // CB-371
@@ -708,7 +720,7 @@ public static class LocalApi
             return result;
         });
 
-        static async Task<IResult> AttachAsync(AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, CancellationToken ct)
+        static async Task<IResult> AttachAsync(AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, CancellationToken ct)
         {
             try
             {
@@ -720,6 +732,15 @@ public static class LocalApi
                     {
                         await Task.Delay(250, ct);
                     }
+                }
+
+                // CB-697: an mcp server another app started (Antigravity's global MCP config listing a Kilo agent) is
+                // refused before it attaches, so it never takes the agent's session over. Unknown on either side: attach.
+                if (req.Via == AttachVia.Mcp && host.Find(req.Handle) is { } agent
+                    && Coordboard.Client.Doctor.LauncherApps.Refusal(req.Handle, agent.App, req.LauncherApp, req.LauncherProcess, req.LauncherPid,
+                        [.. antigravity.Homes().Select(h => Path.Combine(h, "mcp_config.json")).Where(File.Exists)]) is { } wrongApp)
+                {
+                    return Results.Problem(detail: wrongApp, statusCode: 409, title: AttachRefusals.WrongApp);
                 }
 
                 var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid, req.Takeover, req.Via, req.Command, stopHeadless: req.Force);

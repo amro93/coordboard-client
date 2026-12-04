@@ -80,6 +80,11 @@ public static class McpStdioCommand
         // was not running yet, and answers each call with the reason while it can't.
         await using var attacher = new LocalAttacher(port, handle, log);
 
+        // CB-697: say which app started this server, so the client refuses one a stray app started (Antigravity's global
+        // MCP config listing a Kilo agent) instead of letting it take the agent's session over.
+        attacher.Launcher = await LauncherAsync(new Doctor.SystemProbe(listeners: false), Environment.ProcessId, ct).ConfigureAwait(false);
+        await log.WriteLineAsync($"{handle}: started by {(attacher.Launcher is { } l ? $"{l.Process} pid {l.Pid}{(l.App is null ? "" : $" ({l.App})")}" : "an unknown app")}").ConfigureAwait(false);
+
         // CB-412: an app with a global MCP config (Antigravity) starts this server in every window: attach only in the
         // window whose workspace is the agent's worktree.
         if (workspace is not null)
@@ -94,7 +99,7 @@ public static class McpStdioCommand
         try
         {
             using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-            await PumpAsync(proxy, attacher.ConnectionAsync, input, output, log, ct, () => attacher.LastReason, port).ConfigureAwait(false);
+            await PumpAsync(proxy, attacher.ConnectionAsync, input, output, log, ct, () => attacher.LastReason, port, () => attacher.RefusedForGood).ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
         {
@@ -122,7 +127,7 @@ public static class McpStdioCommand
         try
         {
             using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-            var pump = PumpAsync(proxy, attacher.ConnectionAsync, gate.Forwarded, writer, log, ct, () => attacher.LastReason, port);
+            var pump = PumpAsync(proxy, attacher.ConnectionAsync, gate.Forwarded, writer, log, ct, () => attacher.LastReason, port, () => attacher.RefusedForGood);
             await gate.RunAsync(input, ct).ConfigureAwait(false);
             await pump.ConfigureAwait(false);
         }
@@ -152,6 +157,26 @@ public static class McpStdioCommand
             : null;
     }
 
+    /// <summary>
+    /// CB-697: the app above this <c>mcp</c> server in the live process table (through any shell or board helper), or null
+    /// when the table can't be read in time or nothing above it is an app. Public for tests.
+    /// </summary>
+    public static async Task<McpLauncher?> LauncherAsync(Doctor.ISystemProbe probe, int pid, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        try
+        {
+            var snapshot = await probe.SnapshotAsync(timeout.Token).ConfigureAwait(false);
+            return Doctor.LauncherApps.Above(snapshot, pid) is { } above ? new McpLauncher(above.App, above.Process.Name, above.Process.Pid) : null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
     /// <summary>The local token and MCP URL of the current attach, or null with the reason (CB-331).</summary>
     public delegate Task<(string Url, string Token)?> Connection(bool renew, CancellationToken ct);
 
@@ -163,7 +188,7 @@ public static class McpStdioCommand
     /// Forwards newline-delimited JSON-RPC messages (MCP stdio transport) to the streamable HTTP endpoint and writes each
     /// answer as one line. Keeps the MCP session id the server hands out. Public for tests.
     /// </summary>
-    public static async Task PumpAsync(HttpClient http, Connection connection, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default, Func<string?>? reason = null, int? port = null)
+    public static async Task PumpAsync(HttpClient http, Connection connection, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default, Func<string?>? reason = null, int? port = null, Func<bool>? final = null)
     {
         string? session = null;
         string? lastEventId = null;
@@ -185,7 +210,8 @@ public static class McpStdioCommand
                 if (conn is not { } c)
                 {
                     var r = reason?.Invoke();
-                    failure = !reattached
+                    // CB-697: a final refusal (another app started this server) is the whole answer: no "try again".
+                    failure = final?.Invoke() == true && r is { Length: > 0 } ? r : !reattached
                         ? (r is { Length: > 0 }
                             ? (r.StartsWith("client.json not found", StringComparison.Ordinal)
                                 ? r

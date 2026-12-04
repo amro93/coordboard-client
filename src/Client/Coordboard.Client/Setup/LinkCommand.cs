@@ -38,7 +38,8 @@ public static class LinkCommand
                 var creds = CredentialStoreFactory.CreateForCurrentOs();
                 using var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
                 var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-                var error = await CheckHomeAsync(api, token, project, deviceId, projectConfig.Current.DeviceName, address.Handle, ct).ConfigureAwait(false);
+                var error = await CheckHomeAsync(api, token, project, deviceId, projectConfig.Current.DeviceName, address.Handle, ct).ConfigureAwait(false)
+                    ?? await CheckAppAsync(api, token, project, deviceId, address.Handle, app, ct).ConfigureAwait(false);
                 if (error is not null)
                 {
                     Console.Error.WriteLine(error);
@@ -115,6 +116,37 @@ public static class LinkCommand
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// CB-697: Antigravity's MCP config is global to the machine (every agy window starts its servers), so only an agent the
+    /// board names an Antigravity agent may be linked there. An agent the board names no app for is allowed.
+    /// </summary>
+    public static async Task<string?> CheckAppAsync(
+        IServerApi api, string deviceToken, string project, Guid deviceId, string handle, string app, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(api);
+        if (DefaultAdapters.NormalizeApp(app) != "antigravity")
+        {
+            return null;
+        }
+
+        var agents = await api.GetAgentsAsync(deviceToken, project, deviceId, ct).ConfigureAwait(false);
+        var boardApp = agents.FirstOrDefault(a => string.Equals(a.Handle, handle, StringComparison.OrdinalIgnoreCase))?.App;
+        if (string.IsNullOrWhiteSpace(boardApp) || DefaultAdapters.NormalizeApp(boardApp) == "antigravity")
+        {
+            return null;
+        }
+
+        var key = DefaultAdapters.NormalizeApp(boardApp);
+        var use = key switch
+        {
+            "kilo-code" => " Use --app kilo.",
+            "claude-code" => " Use --app claude.",
+            _ => "",
+        };
+        return $"{handle} is a {key} agent; Antigravity's MCP config is global (every agy window on this machine starts it), "
+            + $"so only Antigravity agents belong there.{use}";
     }
 
     private static bool IsValueOf(string[] a, string value)

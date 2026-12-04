@@ -8,7 +8,7 @@ using Coordboard.Client.Security;
 namespace Coordboard.Client.Doctor;
 
 /// <summary>
-/// <c>coordboard-client doctor [--fix] [--json]</c> (CB-368): asks the running client to check this device and prints the
+/// <c>coordboard-client doctor [--fix [--yes]] [--json]</c> (CB-368): asks the running client to check this device and prints the
 /// findings, most severe first. <c>--fix</c> (CB-369) first applies the auto fixes on the client's own state, each verified,
 /// and prints what it did. Exit code 0 = healthy, 1 = findings, 3 = the client is not running.
 /// </summary>
@@ -45,7 +45,8 @@ public static class DoctorCommand
         {
             if (fix)
             {
-                using var resp = await http.PostAsync(prefix + "/api/local/doctor/fix", null, ct).ConfigureAwait(false);
+                // CB-697: --yes also runs the confirm fixes the client has (it edits another app's settings).
+                using var resp = await http.PostAsync(prefix + "/api/local/doctor/fix" + (args.Contains("--yes") ? "?confirm=true" : ""), null, ct).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
                 json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             }

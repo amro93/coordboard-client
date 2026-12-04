@@ -40,6 +40,9 @@ public sealed class ClientOverrides
     /// <summary>Processes and ports for the doctor (CB-368); tests replace it.</summary>
     public Doctor.ISystemProbe? SystemProbe { get; init; }
 
+    /// <summary>CB-697: the Antigravity settings folders the doctor reads and fixes; tests point it at a temp folder.</summary>
+    public Func<IReadOnlyList<string>>? AntigravityHomes { get; init; }
+
     /// <summary>CB-654/CB-656: where the CLI self-check looks on PATH and its install places; tests replace both so no real CLI is probed.</summary>
     public Func<string, string?>? CliFind { get; init; }
 
@@ -119,6 +122,7 @@ public static class ClientApp
         s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
         s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
         s.AddSingleton(o.SystemProbe ?? new Doctor.SystemProbe());
+        s.AddSingleton(o.AntigravityHomes is { } homes ? new Doctor.AntigravityHomesSource(homes) : Doctor.AntigravityHomesSource.Real); // CB-697
         // CB-557: the agent CLIs are the machine's: one registry and one self-check for every project (CB-501), each
         // enrolment's report reads the shared statuses.
         s.AddSingleton<IAgentCli, ClaudeCodeCli>();
@@ -204,6 +208,11 @@ public static class ClientApp
             sp.GetRequiredService<ClientWorker>().Kick();
             return true;
         }));
+        // CB-697: a confirm fix (doctor --fix --yes): stray board servers in Antigravity's global MCP config.
+        s.AddSingleton<Doctor.IDoctorFix>(sp => new Doctor.StrayAntigravityEntryFix(
+            (sp.GetService<Doctor.AntigravityHomesSource>() ?? Doctor.AntigravityHomesSource.Real).Homes,
+            () => config.Path,
+            () => config.Current.Port));
         s.AddSingleton(sp => new Doctor.DoctorFixer(ct => sp.GetRequiredService<Doctor.DoctorService>().RunAsync(ct),
             sp.GetServices<Doctor.IDoctorFix>(), sp.GetRequiredService<TimeProvider>()));
         // CB-370: restart an agent's app on the same conversation (doctor restart).

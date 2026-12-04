@@ -11,19 +11,24 @@ namespace Coordboard.Client.Doctor;
 /// parent and command line, and for the listening TCP ports, in one call. Elsewhere it reads /proc. A probe that fails
 /// returns an empty snapshot: the doctor then reports only what it can see without it.
 /// </summary>
-public sealed class SystemProbe : ISystemProbe
+public sealed class SystemProbe(bool listeners = true) : ISystemProbe
 {
-    private const string Script =
+    private const string Processes =
         "$ErrorActionPreference='SilentlyContinue';" +
-        "$p=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,@{n='Start';e={if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}}};" +
+        "$p=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,@{n='Start';e={if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}}};";
+
+    private const string Script = Processes +
         "$l=Get-NetTCPConnection -State Listen | Select-Object LocalPort,OwningProcess;" +
         "@{p=@($p);l=@($l)} | ConvertTo-Json -Depth 3 -Compress";
+
+    /// <summary>CB-697: processes only (no listening ports), for <c>mcp</c>'s launcher check at start.</summary>
+    private const string ProcessesOnly = Processes + "@{p=@($p);l=@()} | ConvertTo-Json -Depth 3 -Compress";
 
     public async Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default)
     {
         try
         {
-            return OperatingSystem.IsWindows() ? await WindowsAsync(ct).ConfigureAwait(false) : Proc();
+            return OperatingSystem.IsWindows() ? await WindowsAsync(listeners ? Script : ProcessesOnly, ct).ConfigureAwait(false) : Proc();
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or JsonException or Win32Exception)
         {
@@ -36,7 +41,7 @@ public sealed class SystemProbe : ISystemProbe
         }
     }
 
-    private static async Task<SystemSnapshot> WindowsAsync(CancellationToken ct)
+    private static async Task<SystemSnapshot> WindowsAsync(string script, CancellationToken ct)
     {
         var psi = new ProcessStartInfo("powershell.exe")
         {
@@ -49,7 +54,7 @@ public sealed class SystemProbe : ISystemProbe
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
-        foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);" + Script })
+        foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);" + script })
         {
             psi.ArgumentList.Add(a);
         }

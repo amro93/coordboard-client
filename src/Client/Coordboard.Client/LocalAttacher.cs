@@ -30,6 +30,7 @@ public sealed class LocalAttacher : IAsyncDisposable
     private DateTimeOffset _lastTry = DateTimeOffset.MinValue;
     private string? _lastReason;
     private bool _restartLogged;
+    private bool _final;
 
     public LocalAttacher(int port, string handle, TextWriter log)
         : this(handle, log,
@@ -60,6 +61,15 @@ public sealed class LocalAttacher : IAsyncDisposable
 
     /// <summary>Why the last attach failed (null after a success).</summary>
     public string? LastReason => _lastReason;
+
+    /// <summary>CB-697: the app that started this server (sent with each attach so the client can refuse a stray app).</summary>
+    public McpLauncher? Launcher { get; set; }
+
+    /// <summary>
+    /// CB-697: the client refused this server for good (another app started it): no attempt is made again for the life of
+    /// this process, and every call is answered with <see cref="LastReason"/>.
+    /// </summary>
+    public bool RefusedForGood => _final;
 
     /// <summary>
     /// Attaches, retrying while the client is not running or not reachable, for at most <paramref name="wait"/>.
@@ -139,6 +149,11 @@ public sealed class LocalAttacher : IAsyncDisposable
 
     private async Task<(bool Done, bool Retry)> AttemptAsync(bool takeover, CancellationToken ct)
     {
+        if (_final)
+        {
+            return (false, false);
+        }
+
         var secret = await _secret(ct).ConfigureAwait(false);
         if (secret is null)
         {
@@ -150,7 +165,8 @@ public sealed class LocalAttacher : IAsyncDisposable
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, _prefix + "/api/local/attach")
             {
-                Content = JsonContent.Create(new AttachRequest(_handle, Environment.ProcessId, takeover, Agents.AttachVia.Mcp, $"coordboard-client mcp {_name}")),
+                Content = JsonContent.Create(new AttachRequest(_handle, Environment.ProcessId, takeover, Agents.AttachVia.Mcp, $"coordboard-client mcp {_name}",
+                    LauncherApp: Launcher?.App, LauncherProcess: Launcher?.Process, LauncherPid: Launcher?.Pid)),
             };
             request.Headers.Add(LocalAdmin.CliHeader, secret);
             response = await _http.SendAsync(request, ct).ConfigureAwait(false);
@@ -178,13 +194,38 @@ public sealed class LocalAttacher : IAsyncDisposable
             }
 
             var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.Conflict && WrongApp(body) is { } wrongApp)
+            {
+                _final = true; // CB-697: another app started this server: final for this process, never retried with takeover
+                return Fail(wrongApp, retry: false);
+            }
+
             // 401/403: the CLI secret is stale (the client restarted between reading it and calling): read it again.
             var retry = response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or >= HttpStatusCode.InternalServerError;
             return Fail($"attach refused ({(int)response.StatusCode}): {body}", retry);
         }
     }
 
-    private (bool, bool) Fail(string reason, bool retry)
+    /// <summary>The detail of a CB-697 wrong-app refusal (problem title <see cref="AttachRefusals.WrongApp"/>), else null.</summary>
+    private static string? WrongApp(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            return root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String && title.GetString() == AttachRefusals.WrongApp
+                && root.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String
+                ? detail.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+        private (bool, bool) Fail(string reason, bool retry)
     {
         if (reason != _lastReason)
         {
@@ -222,3 +263,6 @@ public sealed class LocalAttacher : IAsyncDisposable
         _gate.Dispose();
     }
 }
+
+/// <summary>CB-697: the app above a <c>coordboard-client mcp</c> server: its app key (null when unknown), process name and pid.</summary>
+public sealed record McpLauncher(string? App, string Process, int Pid);

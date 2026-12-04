@@ -103,6 +103,8 @@ switch (command)
             coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection
             coordboard-client doctor --fix         also fix what the client owns (its runs, loop counters, re-sync),
                                                    each verified; everything else is only reported
+            coordboard-client doctor --fix --yes   also run the fixes that ask first (stray board servers in
+                                                   Antigravity's global MCP config; a .bak copy is kept)
             coordboard-client doctor restart <handle> [--yes] [--pid N]
                                                    stop the agent's app and start it again on the same conversation
                                                    (claude --resume / kilo --session), then check it attached; without

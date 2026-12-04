@@ -131,6 +131,7 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         Share<IWorkspaceProbe>(s);
         Share<Setup.IAppLocator>(s);
         Share<Doctor.ISystemProbe>(s);
+        Share<Doctor.AntigravityHomesSource>(s); // CB-697
         Share<IHostApplicationLifetime>(s);
         Share<ClientOverrides>(s);
         s.AddSingleton<IServerApi>(sp => overrides.EnrolmentServerApi?.Invoke(e.Key) ?? new HttpServerApi(sp.GetRequiredService<HttpClient>(), view));

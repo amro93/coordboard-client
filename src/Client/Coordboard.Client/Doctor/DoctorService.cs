@@ -15,7 +15,8 @@ public sealed class DoctorService(
     PushListener push,
     ISystemProbe probe,
     TimeProvider clock,
-    Hosting.ClientMetrics? metrics = null)
+    Hosting.ClientMetrics? metrics = null,
+    AntigravityHomesSource? antigravity = null)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -40,7 +41,8 @@ public sealed class DoctorService(
                 push.State,
                 snapshot,
                 CommandResolver.TryFind,
-                ReadFile);
+                ReadFile,
+                (antigravity ?? AntigravityHomesSource.Real).Homes());
             var findings = Checks
                 .SelectMany(check => Safe(check, context))
                 // CB-542: an unreadable process list is a finding, not a silently healthy report.
@@ -88,4 +90,10 @@ public sealed class DoctorService(
             return null;
         }
     }
+}
+
+/// <summary>CB-697: the Antigravity settings folders the doctor reads and its stray-entry fix edits; tests point it at a temp folder.</summary>
+public sealed record AntigravityHomesSource(Func<IReadOnlyList<string>> Homes)
+{
+    public static AntigravityHomesSource Real { get; } = new(() => Setup.AgentLink.AntigravityHomes());
 }

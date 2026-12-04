@@ -62,7 +62,13 @@ public sealed class DoctorFixer(Func<CancellationToken, Task<DoctorReport>> runD
 
     public TimeSpan VerifyDelay { get; init; } = TimeSpan.FromSeconds(2);
 
-    public async Task<DoctorFixReport> FixAsync(CancellationToken ct = default)
+    public Task<DoctorFixReport> FixAsync(CancellationToken ct = default) => FixAsync(confirm: false, ct);
+
+    /// <summary>
+    /// CB-697: <paramref name="confirm"/> = the person said yes (<c>doctor --fix --yes</c>): confirm findings that have a
+    /// fix here run it too. Without it they are only reported.
+    /// </summary>
+    public async Task<DoctorFixReport> FixAsync(bool confirm, CancellationToken ct = default)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -78,7 +84,7 @@ public sealed class DoctorFixer(Func<CancellationToken, Task<DoctorReport>> runD
             var results = new List<DoctorFixResult>();
             foreach (var f in report.Findings)
             {
-                results.Add(await FixOneAsync(f, ct).ConfigureAwait(false));
+                results.Add(await FixOneAsync(f, confirm, ct).ConfigureAwait(false));
             }
 
             if (results.Exists(r => r.Outcome is FixOutcomes.Fixed or FixOutcomes.Failed or FixOutcomes.GivenUp))
@@ -94,10 +100,11 @@ public sealed class DoctorFixer(Func<CancellationToken, Task<DoctorReport>> runD
         }
     }
 
-    private async Task<DoctorFixResult> FixOneAsync(DoctorFinding f, CancellationToken ct)
+    private async Task<DoctorFixResult> FixOneAsync(DoctorFinding f, bool confirm, CancellationToken ct)
     {
         DoctorFixResult R(string outcome, string detail) => new(f.Id, f.Check, f.Agent, outcome, detail);
-        if (f.FixKind != FixKinds.Auto)
+        var confirmed = f.FixKind == FixKinds.Confirm && confirm && _fixes.ContainsKey(f.Check);
+        if (f.FixKind != FixKinds.Auto && !confirmed)
         {
             return R(FixOutcomes.NotAuto, $"{f.FixKind}: {f.Fix}");
         }

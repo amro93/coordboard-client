@@ -103,6 +103,7 @@ public static class DoctorChecks
         new Check("adapter-missing", AdapterMissing),
         new Check("app-sessions", AppSessions),
         new Check("packaged-appdata", PackagedAppData),
+        new Check("stray-antigravity-entry", StrayAntigravityEntry),
     ];
 
     private sealed class Check(string name, Func<DoctorContext, IEnumerable<DoctorFinding>> run) : IDoctorCheck
@@ -121,15 +122,22 @@ public static class DoctorChecks
     private static IReadOnlyList<ClientProcess> Clients(DoctorContext c) =>
         [.. c.System.Processes.Select(ClientProcess.From).OfType<ClientProcess>().Where(p => IsMine(c, p))];
 
-    private static bool IsMine(DoctorContext c, ClientProcess p)
+    private static bool IsMine(DoctorContext c, ClientProcess p) => ConfigIsMine(p.ConfigPath, c.ConfigPath, c.Config.Port, c.ReadFile);
+
+    /// <summary>
+    /// A launcher's <c>--config</c> (null: the default client.json) is this client's: the same file, or a config for the
+    /// same port. Public for the CB-697 fix, which must judge Antigravity entries exactly as the check does.
+    /// </summary>
+    public static bool ConfigIsMine(string? configPath, string? myConfigPath, int myPort, Func<string, string?> readFile)
     {
-        var path = p.ConfigPath ?? Config.ConfigStore.DefaultPath();
-        if (c.ConfigPath is { } mine && string.Equals(Full(path), Full(mine), StringComparison.OrdinalIgnoreCase))
+        ArgumentNullException.ThrowIfNull(readFile);
+        var path = configPath ?? Config.ConfigStore.DefaultPath();
+        if (myConfigPath is { } mine && string.Equals(Full(path), Full(mine), StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        return PortOf(c, path) == c.Config.Port;
+        return PortOf(readFile, path) == myPort;
     }
 
     private static string Full(string path)
@@ -144,9 +152,9 @@ public static class DoctorChecks
         }
     }
 
-    private static int? PortOf(DoctorContext c, string path)
+    private static int? PortOf(Func<string, string?> readFile, string path)
     {
-        if (c.ReadFile(Full(path)) is not { } text)
+        if (readFile(Full(path)) is not { } text)
         {
             return null;
         }
@@ -239,6 +247,47 @@ public static class DoctorChecks
         }
     }
 
+    /// <summary>
+    /// CB-697: Antigravity's MCP config is global to the machine (every agy window and run starts its servers), so a
+    /// <c>coordboard-&lt;handle&gt;</c> entry there for an agent that is not an Antigravity agent homed on this device
+    /// starts that agent's board server from every Antigravity window, which then takes the agent's session over
+    /// (kilo-dev-3/-4 on 2026-12-04).
+    /// </summary>
+    public static IEnumerable<DoctorFinding> StrayAntigravityEntry(DoctorContext c)
+    {
+        if (c.DeviceStatus != Hosting.DeviceStatuses.Approved || c.AntigravityHomes is not { Count: > 0 } homes)
+        {
+            yield break; // the agents and their board apps are only known once the device is approved and synced
+        }
+
+        var homed = new HashSet<string>(c.HomedAgents, StringComparer.OrdinalIgnoreCase);
+        var found = new List<(string Handle, string Entry, string File)>();
+        foreach (var file in homes.Select(h => Path.Combine(h, "mcp_config.json")))
+        {
+            foreach (var e in StrayAntigravity.Entries(c.ReadFile(file)))
+            {
+                if (ConfigIsMine(e.ConfigPath, c.ConfigPath, c.Config.Port, c.ReadFile) && !StrayAntigravity.Belongs(e.Handle, homed, c.Agents))
+                {
+                    found.Add((e.Handle, e.Name, file));
+                }
+            }
+        }
+
+        foreach (var g in found.GroupBy(f => f.Handle, StringComparer.OrdinalIgnoreCase).OrderBy(g => g.Key, StringComparer.Ordinal))
+        {
+            var agent = c.Agents.FirstOrDefault(a => string.Equals(a.Handle, g.Key, StringComparison.OrdinalIgnoreCase));
+            var what = !homed.Contains(g.Key)
+                ? "not homed on this device"
+                : agent?.App is { Length: > 0 } app ? $"a {LauncherApps.DisplayName(app)} agent on the board" : "an agent whose app the board doesn't name";
+            yield return new($"stray-antigravity-entry:{g.Key.ToLowerInvariant()}", "stray-antigravity-entry", g.Key, Severities.High,
+                $"Antigravity starts {g.Key}'s board server, but {g.Key} is not an Antigravity agent here",
+                string.Join("; ", g.Select(f => $"{f.Entry} in {f.File}")) + $": {g.Key} is {what}. Antigravity's MCP config is global to the machine, "
+                + "so every Antigravity window starts this server and it takes the agent's session over",
+                "coordboard-client doctor --fix --yes removes only these entries (a .bak copy of each file is kept); every other server stays.",
+                FixKinds.Confirm, "CB-697");
+        }
+    }
+
     /// <summary>More than one launcher attaches the same agent (kilo-dev: run wrapper + kilo.json mcp).</summary>
     public static IEnumerable<DoctorFinding> TwoLaunchers(DoctorContext c)
     {
@@ -246,7 +295,8 @@ public static class DoctorChecks
         {
             yield return new($"two-launchers:{g.Key}", "two-launchers", g.Key, Severities.Medium,
                 $"{g.Key} is launched {g.Count()} times on this device",
-                string.Join("; ", g.Select(p => $"{p.Mode} (pid {Pid(p.Process.Pid)}, {p.Install})")),
+                // CB-697: each mcp server names the app that started it, so a stray app is visible in the incident.
+                string.Join("; ", g.Select(p => $"{p.Mode} (pid {Pid(p.Process.Pid)}, {p.Install}{StartedBy(c, p)})")),
                 "Only one launcher may hold the agent: the newest mcp session takes it over (CB-331). Start the app one way only "
                 + "(either the app's own MCP setting, or `run`, not both).",
                 FixKinds.Manual, "CB-331");
@@ -315,7 +365,7 @@ public static class DoctorChecks
                 .Select(a => (int?)a.App.Pid).FirstOrDefault();
             var newest = apps.OrderByDescending(a => a.App.StartedAt ?? DateTimeOffset.MinValue).ThenByDescending(a => a.App.Pid).First().App;
             var sessions = string.Join("; ", apps.OrderBy(a => a.App.StartedAt ?? DateTimeOffset.MinValue).Select(a =>
-                $"{a.App.Name} pid {Pid(a.App.Pid)}{(a.App.StartedAt is { } s ? $" (started {s:u})" : "")} via "
+                $"{a.App.Name} pid {Pid(a.App.Pid)}{(LauncherApps.FromProcessName(a.App.Name) is { } key ? $" ({LauncherApps.DisplayName(key)})" : "")}{(a.App.StartedAt is { } s ? $" (started {s:u})" : "")} via "
                 + string.Join(", ", a.Launchers.Select(l => $"`{l.Mode} {handle}` pid {Pid(l.Process.Pid)} ({l.Install})"))));
             var last = run?.LastCallAt is { } at
                 ? $"last board call {at:u} ({(int)(c.Now - at).TotalMinutes} min ago; a waiting board_wait counts from its start)"
@@ -336,65 +386,16 @@ public static class DoctorChecks
         }
     }
 
-    /// <summary>
-    /// The app above an <c>mcp</c> server: its nearest ancestor that is not a shell or a board helper. Review r1: a parent
-    /// counts only when it started before its child (a dead app's pid can be reused by an unrelated process); with an
-    /// unknown start time on either side it doesn't count (as CB-366 does).
-    /// </summary>
-    private static ProcessInfo? AppAbove(DoctorContext c, ProcessInfo server)
-    {
-        var child = server;
-        var current = c.System.Find(server.ParentPid);
-        for (var depth = 0; current is not null && depth < 4; depth++)
-        {
-            if (!StartedBefore(current, child))
-            {
-                return null;
-            }
+    private static ProcessInfo? AppAbove(DoctorContext c, ProcessInfo server) => ProcessTree.AppAbove(c.System, server);
 
-            if (!IsBoardHelper(current) && !IsShell(current))
-            {
-                return current;
-            }
+    /// <summary>CB-697: ", started by agy.exe (Antigravity)" for an mcp server whose app is known, else empty.</summary>
+    private static string StartedBy(DoctorContext c, ClientProcess p) =>
+        p.Mode == "mcp" && AppAbove(c, p.Process) is { } app ? $", started by {LauncherApps.Describe(app)} pid {Pid(app.Pid)}" : "";
 
-            child = current;
-            current = current.ParentPid == current.Pid ? null : c.System.Find(current.ParentPid);
-        }
-
-        return null;
-    }
-
-    /// <summary>The app a <c>run</c> wrapper runs: its first child that is not a board helper, through any shell between (review r1).</summary>
-    private static ProcessInfo? AppBelow(DoctorContext c, ProcessInfo wrapper)
-    {
-        var current = c.System.ChildrenOf(wrapper.Pid).FirstOrDefault(p => !IsBoardHelper(p) && StartedBefore(wrapper, p));
-        for (var depth = 0; current is not null && IsShell(current) && depth < 4; depth++)
-        {
-            var parent = current;
-            current = c.System.ChildrenOf(parent.Pid).FirstOrDefault(p => !IsBoardHelper(p) && StartedBefore(parent, p));
-        }
-
-        return current;
-    }
-
-    private static bool StartedBefore(ProcessInfo parent, ProcessInfo child) =>
-        parent.StartedAt is { } p && child.StartedAt is { } ch && p <= ch;
-
-    /// <summary>Shells an app may put between itself and its MCP server (Windows .exe names and their bare names elsewhere).</summary>
-    private static readonly HashSet<string> Shells = new(StringComparer.OrdinalIgnoreCase) { "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "fish" };
-
-    private static bool IsShell(ProcessInfo p) =>
-        Shells.Contains(p.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? p.Name[..^4] : p.Name);
-
-    /// <summary>Windows processes a console launch adds under any parent (not agent apps).</summary>
-    private static readonly HashSet<string> OsHelpers = new(StringComparer.OrdinalIgnoreCase) { "conhost.exe", "OpenConsole.exe", "WerFault.exe" };
+    private static ProcessInfo? AppBelow(DoctorContext c, ProcessInfo wrapper) => ProcessTree.AppBelow(c.System, wrapper);
 
     /// <summary>A process that is part of the board connection (bridge, cbagent helper, another coordboard-client), not an agent app.</summary>
-    public static bool IsBoardHelper(ProcessInfo p) =>
-        ClientProcess.From(p) is not null
-        || OsHelpers.Contains(p.Name)
-        || CommandLine.Split(p.CommandLine ?? "").Any(a =>
-            a.EndsWith("bridge.py", StringComparison.OrdinalIgnoreCase) || a.EndsWith("cbagent.py", StringComparison.OrdinalIgnoreCase));
+    public static bool IsBoardHelper(ProcessInfo p) => ProcessTree.IsBoardHelper(p);
 
     /// <summary>True when an MCP setting in the folder starts <c>coordboard-client mcp &lt;handle&gt;</c>.</summary>
     public static bool UsesMcpServer(DoctorContext c, string dir, string handle)

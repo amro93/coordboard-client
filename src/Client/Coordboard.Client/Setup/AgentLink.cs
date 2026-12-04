@@ -110,7 +110,7 @@ public static class AgentLink
     }
 
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>
-    public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, int port = 7788, string? agentSecret = null)
+    public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, int port = 7788, string? agentSecret = null, string? userProfile = null)
     {
         var written = new List<string>();
         void Write(string path, Func<string?, string> make)
@@ -139,7 +139,7 @@ public static class AgentLink
                 ExcludeFromGit(folder, "/kilo.json*"); // CB-453: and its backups
                 break;
             case "antigravity":
-                foreach (var home in AntigravityHomes())
+                foreach (var home in AntigravityHomes(userProfile))
                 {
                     Write(Path.Combine(home, "mcp_config.json"), e => AntigravityMcpConfig(e, exe, handle, configPath, folder));
                 }

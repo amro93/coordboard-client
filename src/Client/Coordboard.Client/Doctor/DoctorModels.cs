@@ -102,7 +102,9 @@ public sealed record DoctorContext(
     string PushState,
     SystemSnapshot System,
     Func<string, string?> ResolveCommand,
-    Func<string, string?> ReadFile);
+    Func<string, string?> ReadFile,
+    // CB-697: the Antigravity settings folders whose mcp_config.json the stray-entry check reads (null: not checked).
+    IReadOnlyList<string>? AntigravityHomes = null);
 
 public interface IDoctorCheck
 {
