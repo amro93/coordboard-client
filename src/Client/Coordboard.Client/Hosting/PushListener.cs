@@ -23,8 +23,11 @@ public sealed class PushListener(
     TimeProvider clock,
     ActivityLog log,
     ClientMetrics? metrics = null,
-    AgentStateStore? state = null)
+    AgentStateStore? state = null,
+    SupervisorAlertEvents? alertEvents = null)
 {
+    private readonly SupervisorAlertEvents _alertEvents = alertEvents ?? new SupervisorAlertEvents(clock);
+
     public static readonly TimeSpan MaxReconnectDelay = TimeSpan.FromSeconds(60);
 
     public string State { get; private set; } = "off";
@@ -71,7 +74,7 @@ public sealed class PushListener(
                         State = "live";
                         ConnectedAt = clock.GetUtcNow();
                         UnreachableSince = null;
-                        SupervisorAlertEvents.BoardUp();
+                        _alertEvents.BoardUp();
                         log.Write(LogKinds.Push, null, "push connected");
                         if (Reconnects > 0)
                         {
@@ -138,7 +141,7 @@ public sealed class PushListener(
             }
 
             UnreachableSince ??= clock.GetUtcNow();
-            SupervisorAlertEvents.BoardLost(UnreachableSince.Value);
+            _alertEvents.BoardLost();
             var delay = ReconnectDelay(attempt++);
             var wait = Task.Delay(delay, clock, ct);
             State = $"reconnecting in {delay.TotalSeconds:0}s";

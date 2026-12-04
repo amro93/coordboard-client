@@ -94,6 +94,9 @@ public static class ClientApp
         s.AddSingleton(config);
         s.AddSingleton(o);
         s.AddSingleton(o.Clock ?? TimeProvider.System);
+        // CB-710: the alert windows and supervisor meters are per-machine singletons (shared by every project below).
+        s.AddSingleton<Hosting.SupervisorAlertEvents>();
+        s.AddSingleton<Hosting.SupervisorMetrics>();
         var credentials = o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs();
         s.AddSingleton(credentials);
         // The page secret and per-port CLI secret survive restarts, so the printed link and live wrappers keep working.
@@ -115,7 +118,7 @@ public static class ClientApp
 
         // CB-342: the machine's run slots and provider pauses, and the local database (keyed by project), are shared by
         // every project this client serves; the rest is per project (see AddProjectServices).
-        s.AddSingleton(sp => new MachineSlots(config, sp.GetRequiredService<TimeProvider>()));
+        s.AddSingleton(sp => new MachineSlots(config, sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<Hosting.SupervisorMetrics>()));
         s.AddSingleton<SupervisorState>();
         s.AddSingleton<WorktreeManager>();
         s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)

@@ -36,6 +36,8 @@ public sealed class AgentHost : IDisposable
     private readonly ConfigStore _config;
     private readonly MachineSlots _slots;
     private readonly Hosting.ClientMetrics? _metrics; // CB-414
+    private readonly Hosting.SupervisorAlertEvents _alertEvents; // CB-710
+    private readonly Hosting.SupervisorMetrics _supervisorMetrics; // CB-710
     private readonly TimeProvider _clock;
     private readonly ActivityLog _log;
     private readonly ConcurrentDictionary<string, AgentState> _agents = new(StringComparer.Ordinal);
@@ -139,11 +141,15 @@ public sealed class AgentHost : IDisposable
         Hosting.ClientMetrics? metrics = null,
         SupervisorState? supervisor = null,
         IWorkspaceProbe? workspace = null,
-        WorktreeManager? worktrees = null)
+        WorktreeManager? worktrees = null,
+        Hosting.SupervisorAlertEvents? alertEvents = null,
+        Hosting.SupervisorMetrics? supervisorMetrics = null)
     {
         Supervisor = supervisor;
         _metrics = metrics;
-        _slots = slots ?? new MachineSlots(config, clock);
+        _alertEvents = alertEvents ?? new Hosting.SupervisorAlertEvents(clock);
+        _supervisorMetrics = supervisorMetrics ?? new Hosting.SupervisorMetrics(_alertEvents);
+        _slots = slots ?? new MachineSlots(config, clock, _supervisorMetrics);
         _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
         _workspace = workspace ?? new GitWorkspaceProbe();
         _worktrees = worktrees;
@@ -158,7 +164,7 @@ public sealed class AgentHost : IDisposable
         _config = config;
         _clock = clock;
         _log = log;
-        Driver = new SupervisedDriver(api, deviceTokens, config, log, clock);
+        Driver = new SupervisedDriver(api, deviceTokens, config, log, clock, _supervisorMetrics, _alertEvents);
         _store = store ?? AgentStateStore.InMemory();
         _project = config.Current.Project;
         _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
@@ -500,7 +506,7 @@ public sealed class AgentHost : IDisposable
         if (claim.CardClaimed)
         {
             // CB-680 (sop-v2/09 §1): the claims meter carries the project and the agent's app (the CLI).
-            SupervisorMetrics.Claimed(project, cfg.Agents.TryGetValue(a.Handle, out var claimedCfg) ? claimedCfg.App ?? "unknown" : "unknown", supervised);
+            _supervisorMetrics.Claimed(project, cfg.Agents.TryGetValue(a.Handle, out var claimedCfg) ? claimedCfg.App ?? "unknown" : "unknown", supervised);
         }
 
         var now = _clock.GetUtcNow();
@@ -925,7 +931,7 @@ public sealed class AgentHost : IDisposable
         // as a permission denial (7.8.40 removes a denied tool instead of failing the call).
         usage.DeniedTools = string.IsNullOrWhiteSpace(workDir) ? null : KiloCli.ContextFromProject(workDir).DeniedTools;
         // CB-680: a supervised attempt is one trace, and its traceparent goes to the child (sop-v2/09 §2).
-        using var attempt = driven is not null ? SupervisorMetrics.BeginAttempt(project, driven.Key, driven.Fence) : null;
+        using var attempt = driven is not null ? _supervisorMetrics.BeginAttempt(project, driven.Key, driven.Fence) : null;
         // CB-496: the no-progress guard compares the commit before and after a supervised turn.
         var headBefore = driven is not null ? GitWorkspaceProbe.Head(workDir) : null;
         var taskToken = run.Card is not null ? _agentTokens.CurrentTaskToken(project, a.Handle, run.Card) : null;
@@ -1099,7 +1105,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 else
                 {
                     var until = classified.RetryAt ?? _clock.GetUtcNow().AddHours(classified.Kind == RunErrorKind.Auth ? 24 : 1);
-                    if (classified.Kind == RunErrorKind.Auth) SupervisorAlertEvents.AuthFailed(_clock.GetUtcNow());
+                    if (classified.Kind == RunErrorKind.Auth) _alertEvents.AuthFailed();
                     var kind = classified.Kind == RunErrorKind.Auth ? "auth" : "usage_limit";
                     _slots.Pause(app, until);
                     await Driver.TripBreakerAsync(project, a.Handle, app, kind, until, classified.Reason, CancellationToken.None);
@@ -1156,11 +1162,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     // CB-680: nudges and blocks by reason (sop-v2/09 §1).
                     if (check.Outcome == CheckOutcome.Nudged)
                     {
-                        SupervisorMetrics.Nudged(project, app, "no_ack");
+                        _supervisorMetrics.Nudged(project, app, "no_ack");
                     }
                     else if (check.Outcome == CheckOutcome.Blocked)
                     {
-                        SupervisorMetrics.CardBlocked(project, app, BlockReasonOf(check.Reason));
+                        _supervisorMetrics.CardBlocked(project, app, BlockReasonOf(check.Reason));
                     }
 
                     WorktreeSpec? activeWt;
@@ -1344,7 +1350,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         // CB-680 (sop-v2/09 §1): the run's duration, outcome, tokens and cost per project and app.
-        SupervisorMetrics.RunEnded(_config.Current.Project ?? SupervisorMetrics.Machine, app, run.Result ?? RunResults.Error,
+        _supervisorMetrics.RunEnded(_config.Current.Project ?? Hosting.SupervisorMetrics.Machine, app, run.Result ?? RunResults.Error,
             duration.TotalSeconds, run.TokensIn ?? 0, run.TokensOut ?? 0, run.CostUsd);
         if (backoffUntil is not null)
         {

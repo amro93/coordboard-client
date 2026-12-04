@@ -72,8 +72,11 @@ public sealed partial class WorktreeManager(
     ActivityLog log,
     IDiskSpaceProbe? disk = null,
     WorktreeLeftovers? leftovers = null,
-    IReadOnlyDictionary<string, string>? gitEnv = null)
+    IReadOnlyDictionary<string, string>? gitEnv = null,
+    SupervisorMetrics? metrics = null)
 {
+    private readonly SupervisorMetrics _metrics = metrics ?? new SupervisorMetrics(new SupervisorAlertEvents(clock));
+
     public static readonly TimeSpan OrphanAge = TimeSpan.FromHours(6);
     public static readonly TimeSpan BlockedRetention = TimeSpan.FromHours(72);
     public static readonly TimeSpan FailedBranchRetention = TimeSpan.FromDays(14);
@@ -355,7 +358,7 @@ public sealed partial class WorktreeManager(
 
         var usedPct = _disk.UsedPercent(Root) ?? 0.0;
         // CB-680: the janitor's health as machine gauges (one report per machine).
-        SupervisorMetrics.WorktreesOnDisk(CountWorktrees(wtRoot), VolumeUsedBytes(Root));
+        _metrics.WorktreesOnDisk(CountWorktrees(wtRoot), VolumeUsedBytes(Root));
         var alert = usedPct > DiskAlertThresholdPercent;
         if (alert)
         {

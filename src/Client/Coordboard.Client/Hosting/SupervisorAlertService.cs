@@ -14,7 +14,8 @@ public sealed class SupervisorAlertService(
     MachineSlots slots,
     AgentHost host,
     WorktreeManager worktrees,
-    PushListener push)
+    PushListener push,
+    SupervisorAlertEvents alertEvents)
 {
     /// <summary>The alert list with the runbook URL for the configured board, and how old the evaluation is.</summary>
     public Snapshot Take()
@@ -37,17 +38,20 @@ public sealed class SupervisorAlertService(
             .Count();
         var signals = new SupervisorAlerts.Signals(
             runs,
-            SupervisorAlertEvents.BlockedCardsSince(now.AddDays(-1)),
+            alertEvents.BlockedCardsSince(now.AddDays(-1)),
             queued,
-            SupervisorAlertEvents.ClaimsSince(now.AddMinutes(-15)),
+            alertEvents.ClaimsSince(now.AddMinutes(-15)),
             slots.Paused(),
-            SupervisorAlertEvents.AuthSince(now.AddDays(-1)),
+            alertEvents.AuthSince(now.AddDays(-1)),
             push.UnreachableSince,
             worktrees.DiskUsedPercent,
-            SupervisorAlertEvents.SecretFoundAt,
-            SupervisorAlertEvents.FencesSince(now.AddMinutes(-15)),
-            SupervisorAlertEvents.LeasesSince(now.AddHours(-1)),
-            maxRun);
+            alertEvents.SecretFoundAt,
+            alertEvents.FencesSince(now.AddMinutes(-15)),
+            alertEvents.LeasesSince(now.AddHours(-1)),
+            maxRun,
+            alertEvents.LastFenceRejection,
+            alertEvents.LastLeaseExpiration,
+            alertEvents.LastAuthFailure);
         // CB-681 review fix: the links open the board's web app (boardWebUrl), never the API server, and there is no link
         // at all on a machine that has not set it: the label still names the runbook section to work the rule by.
         var boardWeb = config.Current.BoardWebUri;

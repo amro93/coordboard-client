@@ -79,8 +79,12 @@ public enum TurnStart
 /// (a stale fence: the card was reaped and reclaimed, or someone else holds it) drops the card: the run is stopped and
 /// nothing else is written for it. The check, nudge and verify steps come with CB-496.
 /// </summary>
-public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, ActivityLog log, TimeProvider clock)
+public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, ActivityLog log, TimeProvider clock,
+    SupervisorMetrics? metrics = null, SupervisorAlertEvents? alertEvents = null)
 {
+    private readonly SupervisorAlertEvents _alertEvents = alertEvents ?? new SupervisorAlertEvents(clock);
+    private SupervisorMetrics? _metrics = metrics;
+    private SupervisorMetrics Metrics => _metrics ??= new SupervisorMetrics(_alertEvents);
     /// <summary>Lease renewal (decisions doc: heartbeat 4 min, TTL 15 min, so two missed beats still hold the lease).</summary>
     public static readonly TimeSpan DefaultHeartbeatEvery = TimeSpan.FromMinutes(4);
 
@@ -182,7 +186,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
                 if (failure is { Fatal: true })
                 {
                     // CB-681: the secrets gate is the security alert R9; the fatal block itself is unchanged.
-                    if (failure.Gate == "secrets") SupervisorAlertEvents.SecretFound(DateTimeOffset.UtcNow);
+                    if (failure.Gate == "secrets") _alertEvents.SecretFound();
                     return await BlockAsync(project, handle, card, $"verify {failure.Gate}: {failure.Output}", ct).ConfigureAwait(false);
                 }
                 if (failure is not null)
@@ -224,7 +228,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
         catch (ServerApiException e) when (e.Status == 409)
         {
-            SupervisorMetrics.FenceRejected(project, "check");
+            Metrics.FenceRejected(project, "check");
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor at its check; dropped ({e.Message})");
             return new CheckResult(CheckOutcome.Fenced);
         }
@@ -283,7 +287,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     {
         var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
         await api.BlockCardAsync(token, project, handle, card.Key, card.Fence, reason, ct).ConfigureAwait(false);
-        SupervisorAlertEvents.CardBlocked(card.Key, DateTimeOffset.UtcNow); // CB-681: the blocked pile-up alert
+        _alertEvents.CardBlocked(card.Key); // CB-681: the blocked pile-up alert
         log.Write(LogKinds.Wake, handle, $"{card.Key}: blocked ({reason})");
         return new CheckResult(CheckOutcome.Blocked, reason);
     }
@@ -310,7 +314,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
         catch (ServerApiException e) when (e.Status == 409)
         {
-            SupervisorMetrics.FenceRejected(project, "turn");
+            Metrics.FenceRejected(project, "turn");
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {driven.Fence}) is no longer this supervisor's; dropped, no turn ({e.Message})");
             return (TurnStart.Fenced, null);
         }
@@ -367,7 +371,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
                 }
                 catch (ServerApiException e) when (e.Status == 409)
                 {
-                    SupervisorMetrics.FenceRejected(project, "lease");
+                    Metrics.FenceRejected(project, "lease");
                     log.Write(LogKinds.Error, handle, $"fenced: lost {card.Key} (fence {card.Fence}) during the run; stopping it ({e.Message})");
                     fenced($"fenced: {card.Key} is no longer this supervisor's (fence {card.Fence})");
                     return;
@@ -409,7 +413,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
         catch (ServerApiException e) when (e.Status == 409)
         {
-            SupervisorMetrics.FenceRejected(project, "after_turn");
+            Metrics.FenceRejected(project, "after_turn");
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor during the run; dropped ({e.Message})");
             return AfterTurn.Fenced;
         }
@@ -437,7 +441,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         }
         catch (ServerApiException e) when (e.Status == 409)
         {
-            SupervisorMetrics.FenceRejected(project, "release");
+            Metrics.FenceRejected(project, "release");
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor before release ({e.Message})");
             return false;
         }

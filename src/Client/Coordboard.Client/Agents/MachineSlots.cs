@@ -10,11 +10,12 @@ namespace Coordboard.Client.Agents;
 /// projects, and a usage limit one agent hits pauses that app for every agent here until it resets. Hand-attached
 /// sessions are started by a person and never take a slot.
 /// </summary>
-public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
+public sealed class MachineSlots(ConfigStore config, TimeProvider clock, SupervisorMetrics? metrics = null)
 {
     /// <summary>How soon a wake that found no free slot tries again.</summary>
     public static readonly TimeSpan Retry = TimeSpan.FromSeconds(30);
 
+    private readonly SupervisorMetrics _metrics = metrics ?? new SupervisorMetrics(new SupervisorAlertEvents(clock));
     private readonly Lock _gate = new();
     private readonly Dictionary<string, int> _running = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _paused = new(StringComparer.OrdinalIgnoreCase);
@@ -48,7 +49,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
 
                 _paused.Remove(key);
                 _pausedSince.Remove(key);
-                SupervisorMetrics.ProviderPaused(key, false);
+                _metrics.ProviderPaused(key, false);
             }
 
             // CB-494: MaxConcurrentTasks caps the client's runs of every app together on this machine.
@@ -68,7 +69,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
             }
 
             _running[key] = running + 1;
-            SupervisorMetrics.SlotsInUse(key, running + 1);
+            _metrics.SlotsInUse(key, running + 1);
             retryAt = now;
             why = "";
             return true;
@@ -85,7 +86,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
             {
                 if (n <= 1) _running.Remove(key);
                 else _running[key] = n - 1;
-                SupervisorMetrics.SlotsInUse(key, Math.Max(0, n - 1));
+                _metrics.SlotsInUse(key, Math.Max(0, n - 1));
             }
         }
     }
@@ -101,7 +102,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock)
                 _paused[key] = until;
                 _pausedSince[key] = clock.GetUtcNow();
             }
-            SupervisorMetrics.ProviderPaused(key, true);
+            _metrics.ProviderPaused(key, true);
         }
     }
 

@@ -28,6 +28,8 @@ public static class SupervisorAlerts
     /// <summary>
     /// Everything the ten rules read. <see cref="BlockedCards"/> and <see cref="QueuedCards"/> are what the supervisor
     /// sees for its own project (cards it drove or work waiting for its agents); the board's counters are not read here.
+    /// The <c>Last*</c> times are the newest matching event in the window (CB-710: carried in the signals so the rules
+    /// stay pure and the counters can be a per-machine service).
     /// </summary>
     public sealed record Signals(
         IReadOnlyList<RunSignal> Runs,
@@ -41,7 +43,10 @@ public static class SupervisorAlerts
         DateTimeOffset? SecretFoundAt,
         int FenceRejectionsLast15Min,
         int LeaseExpirationsLastHour,
-        TimeSpan MaxRunTime);
+        TimeSpan MaxRunTime,
+        DateTimeOffset? LastFenceRejection = null,
+        DateTimeOffset? LastLeaseExpiration = null,
+        DateTimeOffset? LastAuthFailure = null);
 
     /// <summary>One rule's state: firing or clear, with its severity, runbook section and evidence.</summary>
     public sealed record Status(
@@ -65,12 +70,12 @@ public static class SupervisorAlerts
             // R1 zombie activity -> runbook R6 (the zombie rule points at the fence-rejection runbook).
             new("zombie", "Zombie activity", "R1", Warning, "R6", s.FenceRejectionsLast15Min > 0,
                 s.FenceRejectionsLast15Min == 0 ? "no fence rejection in the last 15 min" : $"{s.FenceRejectionsLast15Min} fence rejection(s) in the last 15 min",
-                s.FenceRejectionsLast15Min == 0 ? null : SupervisorAlertEvents.LastFenceRejection),
+                s.FenceRejectionsLast15Min == 0 ? null : s.LastFenceRejection),
 
             // R2 lease churn -> runbook R5.
             new("lease-churn", "Lease churn", "R2", Warning, "R5", s.LeaseExpirationsLastHour > 3,
                 $"{s.LeaseExpirationsLastHour} lease expiration(s) in the last hour (threshold: more than 3)",
-                s.LeaseExpirationsLastHour == 0 ? null : SupervisorAlertEvents.LastLeaseExpiration),
+                s.LeaseExpirationsLastHour == 0 ? null : s.LastLeaseExpiration),
 
             // R3 stuck task -> runbook R1.
             new("stuck-task", "Stuck task", "R3", Critical, "R1", stuck.Count > 0,
@@ -93,7 +98,7 @@ public static class SupervisorAlerts
             // R6 auth failure -> runbook R4.
             new("auth-failure", "Auth failure", "R6", Critical, "R4", s.AuthFailuresLastDay > 0,
                 s.AuthFailuresLastDay == 0 ? "no auth failure in the last day" : $"{s.AuthFailuresLastDay} auth failure(s) in the last day",
-                s.AuthFailuresLastDay == 0 ? null : SupervisorAlertEvents.LastAuthFailure),
+                s.AuthFailuresLastDay == 0 ? null : s.LastAuthFailure),
 
             // R7 board unreachable -> runbook R7. The push link is the supervisor's own view of the board.
             new("board-unreachable", "Board unreachable", "R7", Critical, "R7",
@@ -143,82 +148,67 @@ public static class SupervisorAlerts
 /// CB-681: timestamps of the events the alert windows read. Bounded (the last day), thread-safe, kept in memory: the
 /// supervisor's alerts are about what this process sees now, and a restart starts the windows again. The running totals
 /// stay in <see cref="SupervisorMetrics"/> for a collector.
+/// <para>
+/// CB-710: a per-machine singleton injected from DI with the client's <see cref="TimeProvider"/>, not process-wide static
+/// state, so a test can own one instance (with a fake clock) and two hosts in one process do not mix their windows.
+/// </para>
 /// </summary>
-public static class SupervisorAlertEvents
+public sealed class SupervisorAlertEvents(TimeProvider clock)
 {
     private static readonly TimeSpan Keep = TimeSpan.FromDays(1);
-    private static readonly Lock Gate = new();
-    private static readonly List<DateTimeOffset> Fences = [];
-    private static readonly List<DateTimeOffset> Leases = [];
-    private static readonly List<DateTimeOffset> Claims = [];
-    private static readonly List<DateTimeOffset> Auths = [];
-    private static readonly List<(string Card, DateTimeOffset At)> Blocks = [];
-    private static DateTimeOffset? _secretFoundAt;
-    private static DateTimeOffset? _boardDownSince;
+    private readonly Lock _gate = new();
+    private readonly List<DateTimeOffset> _fences = [];
+    private readonly List<DateTimeOffset> _leases = [];
+    private readonly List<DateTimeOffset> _claims = [];
+    private readonly List<DateTimeOffset> _auths = [];
+    private readonly List<(string Card, DateTimeOffset At)> _blocks = [];
+    private DateTimeOffset? _secretFoundAt;
+    private DateTimeOffset? _boardDownSince;
 
-    public static DateTimeOffset? LastFenceRejection { get; private set; }
+    public DateTimeOffset? LastFenceRejection { get; private set; }
 
-    public static DateTimeOffset? LastLeaseExpiration { get; private set; }
+    public DateTimeOffset? LastLeaseExpiration { get; private set; }
 
-    public static DateTimeOffset? LastAuthFailure { get; private set; }
+    public DateTimeOffset? LastAuthFailure { get; private set; }
 
-    public static DateTimeOffset? SecretFoundAt { get { lock (Gate) return _secretFoundAt; } }
+    public DateTimeOffset? SecretFoundAt { get { lock (_gate) return _secretFoundAt; } }
 
-    public static DateTimeOffset? BoardUnreachableSince { get { lock (Gate) return _boardDownSince; } }
+    public DateTimeOffset? BoardUnreachableSince { get { lock (_gate) return _boardDownSince; } }
 
-    public static void FenceRejected(DateTimeOffset at) { lock (Gate) { Fences.Add(at); LastFenceRejection = at; Prune(at); } }
+    public void FenceRejected() { var at = clock.GetUtcNow(); lock (_gate) { _fences.Add(at); LastFenceRejection = at; Prune(at); } }
 
-    public static void LeaseExpired(DateTimeOffset at) { lock (Gate) { Leases.Add(at); LastLeaseExpiration = at; Prune(at); } }
+    public void LeaseExpired() { var at = clock.GetUtcNow(); lock (_gate) { _leases.Add(at); LastLeaseExpiration = at; Prune(at); } }
 
-    public static void Claimed(DateTimeOffset at) { lock (Gate) { Claims.Add(at); Prune(at); } }
+    public void Claimed() { var at = clock.GetUtcNow(); lock (_gate) { _claims.Add(at); Prune(at); } }
 
-    public static void AuthFailed(DateTimeOffset at) { lock (Gate) { Auths.Add(at); LastAuthFailure = at; Prune(at); } }
+    public void AuthFailed() { var at = clock.GetUtcNow(); lock (_gate) { _auths.Add(at); LastAuthFailure = at; Prune(at); } }
 
-    public static void CardBlocked(string card, DateTimeOffset at) { lock (Gate) { Blocks.Add((card, at)); Prune(at); } }
+    public void CardBlocked(string card) { var at = clock.GetUtcNow(); lock (_gate) { _blocks.Add((card, at)); Prune(at); } }
 
-    public static int BlockedCardsSince(DateTimeOffset from) { lock (Gate) { Prune(DateTimeOffset.UtcNow); return Blocks.Where(b => b.At >= from).Select(b => b.Card).Distinct(StringComparer.OrdinalIgnoreCase).Count(); } }
+    public int BlockedCardsSince(DateTimeOffset from) { lock (_gate) { Prune(clock.GetUtcNow()); return _blocks.Where(b => b.At >= from).Select(b => b.Card).Distinct(StringComparer.OrdinalIgnoreCase).Count(); } }
 
-    public static void SecretFound(DateTimeOffset at) { lock (Gate) { _secretFoundAt = at; Prune(at); } }
+    public void SecretFound() { var at = clock.GetUtcNow(); lock (_gate) { _secretFoundAt = at; Prune(at); } }
 
-    public static void BoardLost(DateTimeOffset at) { lock (Gate) { _boardDownSince ??= at; } }
+    public void BoardLost() { var at = clock.GetUtcNow(); lock (_gate) { _boardDownSince ??= at; } }
 
-    public static void BoardUp() { lock (Gate) { _boardDownSince = null; } }
+    public void BoardUp() { lock (_gate) { _boardDownSince = null; } }
 
-    public static int FencesSince(DateTimeOffset from) { lock (Gate) { Prune(DateTimeOffset.UtcNow); return Fences.Count(at => at >= from); } }
+    public int FencesSince(DateTimeOffset from) { lock (_gate) { Prune(clock.GetUtcNow()); return _fences.Count(at => at >= from); } }
 
-    public static int LeasesSince(DateTimeOffset from) { lock (Gate) { Prune(DateTimeOffset.UtcNow); return Leases.Count(at => at >= from); } }
+    public int LeasesSince(DateTimeOffset from) { lock (_gate) { Prune(clock.GetUtcNow()); return _leases.Count(at => at >= from); } }
 
-    public static int ClaimsSince(DateTimeOffset from) { lock (Gate) { Prune(DateTimeOffset.UtcNow); return Claims.Count(at => at >= from); } }
+    public int ClaimsSince(DateTimeOffset from) { lock (_gate) { Prune(clock.GetUtcNow()); return _claims.Count(at => at >= from); } }
 
-    public static int AuthSince(DateTimeOffset from) { lock (Gate) { Prune(DateTimeOffset.UtcNow); return Auths.Count(at => at >= from); } }
+    public int AuthSince(DateTimeOffset from) { lock (_gate) { Prune(clock.GetUtcNow()); return _auths.Count(at => at >= from); } }
 
-    /// <summary>Tests start from a clean slate (the counters are process-wide).</summary>
-    public static void Reset()
-    {
-        lock (Gate)
-        {
-            Fences.Clear();
-            Leases.Clear();
-            Claims.Clear();
-            Auths.Clear();
-            // CB-681 review fix: a block from an earlier test used to leak into the next (and BlockedCardsSince counted it).
-            Blocks.Clear();
-            _secretFoundAt = null;
-            _boardDownSince = null;
-            LastFenceRejection = null;
-            LastLeaseExpiration = null;
-            LastAuthFailure = null;
-        }
-    }
-
-    private static void Prune(DateTimeOffset now)
+    private void Prune(DateTimeOffset now)
     {
         var from = now - Keep;
-        Fences.RemoveAll(at => at < from);
-        Leases.RemoveAll(at => at < from);
-        Claims.RemoveAll(at => at < from);
-        Auths.RemoveAll(at => at < from);
-        Blocks.RemoveAll(b => b.At < from);
+        _fences.RemoveAll(at => at < from);
+        _leases.RemoveAll(at => at < from);
+        _claims.RemoveAll(at => at < from);
+        _auths.RemoveAll(at => at < from);
+        _blocks.RemoveAll(b => b.At < from);
         if (_secretFoundAt is { } secret && secret < from) _secretFoundAt = null;
     }
 }
