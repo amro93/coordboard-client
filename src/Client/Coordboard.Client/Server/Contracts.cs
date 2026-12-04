@@ -183,7 +183,8 @@ public sealed record AgentReport(
     string Status,
     string? StatusReason,
     DateTimeOffset? StatusSince,
-    DateTimeOffset? NextWakeAt);
+    DateTimeOffset? NextWakeAt,
+    string? Model = null);
 
 /// <summary>CB-357: how an agent runs on its client.</summary>
 public static class AgentModes

@@ -24,6 +24,7 @@ public sealed partial class AgentReportBuilder
     private readonly string _userProfile;
     private readonly AgentCliRegistry? _clis;
     private readonly Func<string, bool?>? _kiloBusy;
+    private readonly Func<string, string?>? _kiloModel;
     private readonly ConcurrentDictionary<string, (string Status, string? Reason, DateTimeOffset Since)> _since = new(StringComparer.Ordinal);
 
     /// <param name="host">The agents homed here and their attached sessions.</param>
@@ -34,8 +35,9 @@ public sealed partial class AgentReportBuilder
     /// <param name="userProfile">The user's home folder, where Claude Code keeps its transcripts (tests replace it).</param>
     /// <param name="clis">Optional per-machine CLI registry (CB-501).</param>
     /// <param name="kiloBusy">CB-693: whether a turn is running in the agent's live Kilo session; null when unknown.</param>
+    /// <param name="kiloModel">CB-705: the model the agent's live Kilo session runs ("provider/model"); null when unknown.</param>
     public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null, AgentCliRegistry? clis = null,
-        Func<string, bool?>? kiloBusy = null)
+        Func<string, bool?>? kiloBusy = null, Func<string, string?>? kiloModel = null)
     {
         _host = host;
         _config = config;
@@ -45,6 +47,7 @@ public sealed partial class AgentReportBuilder
         _userProfile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         _clis = clis;
         _kiloBusy = kiloBusy;
+        _kiloModel = kiloModel;
     }
 
     /// <summary>The client's version (the informational version without the build metadata).</summary>
@@ -118,12 +121,16 @@ public sealed partial class AgentReportBuilder
             }
         }
 
+        // CB-705: the model the live Kilo session really runs, so the board shows that instead of the model given at
+        // agent_connect. Other modes leave it null: their model is the one the board configured.
+        var model = _host.KiloSession(a.Handle) is not null ? _kiloModel?.Invoke(a.Handle) : null;
+
         if (mode != AgentModes.ClientRun)
         {
             // An interactive session: the app keeps its own conversation, the board can't start its next turn.
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
-                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake);
+                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model);
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
@@ -151,7 +158,7 @@ public sealed partial class AgentReportBuilder
         }
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
-            null, null, null, null, status, reason, since, nextWake);
+            null, null, null, null, status, reason, since, nextWake, model);
     }
 
     /// <summary>The agent's status and why, in the words of the board's client page.</summary>

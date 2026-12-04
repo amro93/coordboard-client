@@ -34,7 +34,8 @@ public sealed record KiloPushContext(
 /// <summary>CB-675: the conversation the pusher prompts, with the context tokens Kilo reports for it.</summary>
 /// <param name="Id">The Kilo session id.</param>
 /// <param name="ContextTokens">Input + cached input + output of its last turn: what fills the model's window.</param>
-public sealed record KiloConversation(string Id, long ContextTokens);
+/// <param name="Model">CB-705: the model the session runs ("provider/model"), as Kilo names it, or null when unknown.</param>
+public sealed record KiloConversation(string Id, long ContextTokens, string? Model = null);
 
 /// <summary>
 /// CB-545: pushes the board's new work into a live interactive Kilo session (<c>kilo serve</c> with the TUI attached) as a
@@ -71,6 +72,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public string? LastError;
         public DateTimeOffset? LastPushedAt;
         public bool? Busy; // CB-693: what the last status read saw (null: not read, or the session did not answer)
+        public string? Model; // CB-705: the model the session really runs, for the board's participant
         public Task Task = Task.CompletedTask;
     }
 
@@ -92,6 +94,13 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     /// null when it has not been read or the session did not answer. Kept for the client report, not for delivery.
     /// </summary>
     public bool? IsBusy(string handle) => _loops.TryGetValue(handle, out var l) ? l.Busy : null;
+
+    /// <summary>
+    /// CB-705: the model the agent's session really runs ("provider/model"), as the last read saw it; null when it has
+    /// not been read or the session did not answer. The board shows this instead of the model given at agent_connect,
+    /// so a model the person picks in the Kilo window is what the team sees.
+    /// </summary>
+    public string? CurrentModel(string handle) => _loops.TryGetValue(handle, out var l) ? l.Model : null;
 
     /// <summary>
     /// CB-693: reads each registered session's real state for the client report. A session the read cannot reach (closed,
@@ -130,6 +139,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                 using var http = Client(t, password);
                 var latest = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
                 loop.Busy = latest is not null && await BusyAsync(http, latest.Id, ct).ConfigureAwait(false);
+                // CB-705: the model the session really runs, so the board can show it (the window's pick included).
+                loop.Model = latest is null ? null : await SessionModelAsync(http, latest, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -256,7 +267,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                             var reason = $"the conversation reached the model's input limit ({Short(error)})";
                             if (await NewConversationAsync(http, t, stop).ConfigureAwait(false) is { } fresh)
                             {
-                                await TryPromptToAsync(http, t, fresh, ContextResetPrompt(card, t.WorkDir), stop).ConfigureAwait(false);
+                                await TryPromptToAsync(http, t, fresh, ContextResetPrompt(card, t.WorkDir), stop, startConversation: true).ConfigureAwait(false);
                                 log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; fresh conversation {fresh} started");
                             }
                             else
@@ -349,11 +360,17 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         return session is not null && await TryPromptToAsync(http, t, session.Id, text, ct).ConfigureAwait(false);
     }
 
-    private async Task<bool> TryPromptToAsync(HttpClient http, KiloSessionTarget t, string session, string text, CancellationToken ct)
+    /// <summary>
+    /// Posts one prompt to a conversation. A prompt that starts a conversation (<paramref name="startConversation"/>) also
+    /// names the model pinned in kilo.json; a later prompt names none, so Kilo keeps the session's current model
+    /// (CB-705: a model the person picked in the Kilo window).
+    /// </summary>
+    private async Task<bool> TryPromptToAsync(HttpClient http, KiloSessionTarget t, string session, string text, CancellationToken ct, bool startConversation = false)
     {
         try
         {
-            object body = PinnedModel(t.WorkDir) is { } m
+            var pinned = startConversation ? PinnedModel(t.WorkDir) : null;
+            object body = pinned is { } m
                 ? new { parts = new[] { new { type = "text", text } }, model = new { providerID = m.Provider, modelID = m.Model } }
                 : new { parts = new[] { new { type = "text", text } } };
             using var res = await http.PostAsJsonAsync($"/session/{Uri.EscapeDataString(session)}/prompt_async", body, Json, ct).ConfigureAwait(false);
@@ -539,6 +556,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         // CB-675: the conversation that filled up (or belongs to a card the agent finished) is replaced before the push,
         // so the turn starts in a fresh context instead of hitting the model's input limit later.
         var session = current.Id;
+        var startedFresh = false;
         var cardKnown = push.CardInProgress is not null;
         var card = cardKnown ? await push.CardInProgress!(ct).ConfigureAwait(false) : null;
         // CB-675 (review r1): "the card is finished" is a transition, not "no card right now". An agent that never had
@@ -554,6 +572,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             && await NewConversationAsync(http, t, ct).ConfigureAwait(false) is { } fresh)
         {
             session = fresh;
+            startedFresh = true;
             log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; fresh conversation {fresh} started");
             if (push.ReportContextRestart is { } report)
             {
@@ -564,13 +583,18 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         var text = WakePrompt.Build(peek);
         var fingerprint = peek.Fingerprint;
 
-        // CB-589: name the model pinned in the agent's kilo.json, so a pushed turn never runs on the model the conversation
-        // happened to start on (kilo-dev's 00:42 conversation kept running deepseek-v4.1-flash after kilo.json pinned -1017).
-        object body = PinnedModel(t.WorkDir) is { } m
+        // CB-705: the kilo.json pin is only the starting model. The first prompt of a new conversation names it; a later
+        // prompt names none, so a model the person picked in the Kilo window survives the board's next push (CB-589 had
+        // every push name the pin, which kept changing the window's choice back).
+        var pinned = startedFresh ? PinnedModel(t.WorkDir) : await StartModelAsync(http, t, session, current, ct).ConfigureAwait(false);
+        object body = pinned is { } m
             ? new { parts = new[] { new { type = "text", text } }, model = new { providerID = m.Provider, modelID = m.Model } }
             : new { parts = new[] { new { type = "text", text } } };
         using var res = await http.PostAsJsonAsync($"/session/{Uri.EscapeDataString(session)}/prompt_async", body, Json, ct).ConfigureAwait(false);
         Ensure(res, t);
+        loop.Model = pinned is { } started
+            ? $"{started.Provider}/{started.Model}"
+            : (startedFresh ? null : current.Model) ?? await CurrentModelAsync(http, session, ct).ConfigureAwait(false);
         loop.LastPostedFingerprint = fingerprint;
         loop.LastError = null;
         loop.LastPushedAt = clock.GetUtcNow();
@@ -630,7 +654,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             if (session.ValueKind == JsonValueKind.Object
                 && session.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() is { } sid)
             {
-                return new KiloConversation(sid, ContextTokensOf(session));
+                return new KiloConversation(sid, ContextTokensOf(session), SessionModel(session));
             }
         }
 
@@ -653,6 +677,118 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
 
     private static long Number(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+
+    /// <summary>
+    /// CB-705: the model the conversation runs. Kilo's session info names it (<c>model.id</c> + <c>model.providerID</c>);
+    /// when the session does not, the last assistant message's <c>providerID</c>/<c>modelID</c> does.
+    /// </summary>
+    internal static async Task<string?> SessionModelAsync(HttpClient http, KiloConversation conversation, CancellationToken ct) =>
+        conversation.Model ?? await CurrentModelAsync(http, conversation.Id, ct).ConfigureAwait(false);
+
+    internal static async Task<string?> CurrentModelAsync(HttpClient http, string session, CancellationToken ct)
+    {
+        try
+        {
+            using var res = await http.GetAsync($"/session/{Uri.EscapeDataString(session)}/message", ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            foreach (var item in doc.RootElement.EnumerateArray().Reverse())
+            {
+                var info = item.ValueKind == JsonValueKind.Object && item.TryGetProperty("info", out var i) && i.ValueKind == JsonValueKind.Object ? i : item;
+                if (!string.Equals(Text(info, "role"), "assistant", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (ModelPair(info) is { } model)
+                {
+                    return model;
+                }
+            }
+
+            return null;
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>CB-705: whether this conversation has had no turn yet (so the next prompt starts it on the pin).</summary>
+    private static async Task<bool> IsFirstPromptAsync(HttpClient http, string session, CancellationToken ct)
+    {
+        try
+        {
+            using var res = await http.GetAsync($"/session/{Uri.EscapeDataString(session)}/message", ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                return false; // cannot tell: never override a model the window may have picked
+            }
+
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            return doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() == 0;
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// CB-705: the model to name on this push, or null for a prompt that names none. Only the first prompt of a new
+    /// conversation starts on the kilo.json pin; when the session already names another model, the person picked it in
+    /// the Kilo window and that choice wins.
+    /// </summary>
+    private static async Task<(string Provider, string Model)?> StartModelAsync(
+        HttpClient http, KiloSessionTarget t, string session, KiloConversation current, CancellationToken ct)
+    {
+        if (PinnedModel(t.WorkDir) is not { } pinned)
+        {
+            return null;
+        }
+
+        if (current.Model is { } chosen && !SameModel(chosen, pinned))
+        {
+            return null;
+        }
+
+        return await IsFirstPromptAsync(http, session, ct).ConfigureAwait(false) ? pinned : null;
+    }
+
+    private static bool SameModel(string chosen, (string Provider, string Model) pinned) =>
+        string.Equals(chosen, $"{pinned.Provider}/{pinned.Model}", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>CB-705: Kilo names a session's model as <c>model: { id, providerID, variant }</c> (or <c>modelID</c>).</summary>
+    internal static string? SessionModel(JsonElement session)
+    {
+        if (session.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        return session.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object && ModelPair(model) is { } fromModel
+            ? fromModel
+            : ModelPair(session);
+    }
+
+    private static string? ModelPair(JsonElement e)
+    {
+        var provider = Text(e, "providerID") ?? Text(e, "providerId");
+        var model = Text(e, "modelID") ?? Text(e, "modelId") ?? Text(e, "id");
+        return provider is null || model is null ? null : $"{provider}/{model}";
+    }
+
+    private static string? Text(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     /// <summary>CB-675: start an empty top-level conversation in the agent's folder, or null when Kilo refuses.</summary>
     private static async Task<string?> NewConversationAsync(HttpClient http, KiloSessionTarget t, CancellationToken ct)

@@ -191,7 +191,8 @@ public static class ClientApp
         s.AddSingleton<MergeLoop>();
         // CB-357: how each agent runs here (the board's Connected client page and the local page).
         s.AddSingleton(sp => new AgentReportBuilder(sp.GetRequiredService<AgentHost>(), config, sp.GetRequiredService<IWorkspaceProbe>(), sp.GetRequiredService<TimeProvider>(),
-            clis: sp.GetRequiredService<AgentCliRegistry>(), kiloBusy: sp.GetRequiredService<KiloSessionPusher>().IsBusy));
+            clis: sp.GetRequiredService<AgentCliRegistry>(), kiloBusy: sp.GetRequiredService<KiloSessionPusher>().IsBusy,
+            kiloModel: sp.GetRequiredService<KiloSessionPusher>().CurrentModel));
         s.AddSingleton<ClientReporter>();
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
