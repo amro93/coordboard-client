@@ -225,7 +225,7 @@ public sealed class LocalAttacher : IAsyncDisposable
         }
     }
 
-        private (bool, bool) Fail(string reason, bool retry)
+    private (bool, bool) Fail(string reason, bool retry)
     {
         if (reason != _lastReason)
         {

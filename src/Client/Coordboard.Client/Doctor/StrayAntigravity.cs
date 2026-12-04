@@ -149,7 +149,6 @@ public sealed class StrayAntigravityEntryFix(Func<IReadOnlyList<string>> homes, 
                 }
             }
 
-
             File.WriteAllText(file, cleaned, new UTF8Encoding(false));
             changed = true;
         }
