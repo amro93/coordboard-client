@@ -54,8 +54,12 @@ Board tools need no `stream` argument: the connection says who you are.
    change to one of your cards) and prints the `[board]` line; your app then wakes you: start again at 1. Arm it again at
    the end of every turn (a new wait replaces the earlier one). If a tool result ends with "no waiter running", the
    waiter is not armed: start it now (the board also tells the PO after five minutes, and the Team page shows the
-   work waiting under *Between turns*). It exits non-zero on PAUSED/STOP, a lost connection or
-   when another wait replaced it: read its output. Kilo Code started with `coordboard-client kilo-session <handle>`:
+   work waiting under *Between turns*). It exits non-zero on PAUSED/STOP, a lost connection,
+   "not attached" or when another wait replaced it: read its output and act on it. Never wrap it in a loop that retries
+   it silently: a waiter that keeps answering "not attached" looks armed but never wakes you; reconnect (reload the
+   MCP servers) instead. To check whether a waiter is running, use `coordboard-client wait <handle> --check`
+   (exit 0 running, 1 attached with none, 2 not attached): never start a second `wait` to find out, it replaces the
+   real one. Kilo Code started with `coordboard-client kilo-session <handle>`:
    just end your turn; the client types a prompt into your session when there is new work. Other apps without
    background commands: loop `board_wait` instead; when the user writes "continue", start again at 1.
 5. The board says PAUSED, or a message is titled STOP: commit your work in progress on your branch, say so on the board,

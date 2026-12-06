@@ -252,6 +252,16 @@ public static class McpStdioCommand
 
                     break;
                 }
+                catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // CB-826: the call's own deadline (the proxy HttpClient's timeout) passed with no answer. Answer this
+                    // call with an error the caller sees, and keep serving: never end the stdio server or leave the call
+                    // unanswered. Not retried: the board may still be running it.
+                    var limit = http.Timeout == Timeout.InfiniteTimeSpan ? "its deadline" : $"{http.Timeout.TotalSeconds:0.#} s";
+                    await log.WriteLineAsync($"board call got no answer within {limit}").ConfigureAwait(false);
+                    failure = $"The board call got no answer within {limit}; it may still be running on the board. Check its effect before retrying.";
+                    break;
+                }
 
                 if (sent.StatusCode == System.Net.HttpStatusCode.Unauthorized && !reattached)
                 {
