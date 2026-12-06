@@ -498,28 +498,15 @@ public static partial class OutputParsers
     public static void DetectLimit(string line, RunUsage usage, DateTimeOffset now, bool anyPhrase = false)
     {
         // anyPhrase: the caller already matched the line against the app's own limit patterns (CB-435).
-        if (!anyPhrase && !LimitPhrase().IsMatch(line))
+        if (!anyPhrase && !LimitPhrase().IsMatch(line) && !ProviderLimits.IsUsageLimit(line))
         {
             return;
         }
 
+        // CB-767: the reset and the window come from the shared provider-limit reader (a plan quota is "quota").
         usage.LimitHit = true;
-        usage.LimitWindow = line.Contains("week", StringComparison.OrdinalIgnoreCase) ? "weekly" : "5h";
-        DateTimeOffset? until = null;
-        if (EpochPattern().Match(line) is { Success: true } epoch && long.TryParse(epoch.Groups[1].Value, CultureInfo.InvariantCulture, out var secs))
-        {
-            until = DateTimeOffset.FromUnixTimeSeconds(secs);
-        }
-        else if (IsoPattern().Match(line) is { Success: true } iso && DateTimeOffset.TryParse(iso.Groups[1].Value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at))
-        {
-            until = at;
-        }
-        else if (RelativePattern().Match(line) is { Success: true } rel && int.TryParse(rel.Groups[1].Value, CultureInfo.InvariantCulture, out var n))
-        {
-            until = rel.Groups[2].Value.StartsWith('h') ? now.AddHours(n) : now.AddMinutes(n);
-        }
-
-        usage.LimitUntil = until is { } u && u > now ? u : now.AddHours(1);
+        usage.LimitWindow = ProviderLimits.Window(line);
+        usage.LimitUntil = ProviderLimits.ResetAt(line, now) ?? now.AddHours(1);
     }
 
     /// <summary>CB-435: compiles configured limit patterns (case-insensitive, 100 ms match timeout); invalid ones are returned in <paramref name="invalid"/>.</summary>
@@ -603,12 +590,6 @@ public static partial class OutputParsers
     [GeneratedRegex(@"hit your limit|usage limit|weekly limit|quota exceeded|out of (credits|quota)", RegexOptions.IgnoreCase)]
     private static partial Regex LimitPhrase();
 
-    [GeneratedRegex(@"limit reached\|(\d{9,11})", RegexOptions.IgnoreCase)]
-    private static partial Regex EpochPattern();
 
-    [GeneratedRegex(@"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})?)")]
-    private static partial Regex IsoPattern();
 
-    [GeneratedRegex(@"in (\d+) ?(hours?|h|minutes?|mins?|m)\b", RegexOptions.IgnoreCase)]
-    private static partial Regex RelativePattern();
 }

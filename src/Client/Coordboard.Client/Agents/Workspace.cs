@@ -70,6 +70,24 @@ public sealed class GitWorkspaceProbe : IWorkspaceProbe
     public static string? Head(string? dir) =>
         dir is not null && Directory.Exists(dir) ? Git(dir, "rev-parse", "HEAD") : null;
 
+    /// <summary>
+    /// CB-767: the work in progress in <paramref name="dir"/> for a hand-over note: its branch, last commit and uncommitted
+    /// files (at most 10 named). Null when the folder is not a repository.
+    /// </summary>
+    public static string? WipSummary(string? dir)
+    {
+        if (dir is null || !Directory.Exists(dir) || Git(dir, "rev-parse", "--is-inside-work-tree") is not "true") return null;
+        var branch = Git(dir, "rev-parse", "--abbrev-ref", "HEAD") ?? "?";
+        var last = Git(dir, "log", "-1", "--format=%h %s") ?? "no commit yet";
+        // Names only (Git trims its output, which would cut a porcelain status column): changed tracked files, then new ones.
+        static IEnumerable<string> Lines(string? text) =>
+            (text ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var files = Lines(Git(dir, "diff", "--name-only", "HEAD"))
+            .Concat(Lines(Git(dir, "ls-files", "--others", "--exclude-standard"))).Distinct().ToList();
+        var shown = files.Count == 0 ? "none" : string.Join(", ", files.Take(10)) + (files.Count > 10 ? $" and {files.Count - 10} more" : "");
+        return $"branch {branch}, last commit {last}, {files.Count} uncommitted file(s): {shown}";
+    }
+
     /// <summary>Runs git in <paramref name="dir"/>; the trimmed output on success, null on any failure.</summary>
     private static string? Git(string dir, params string[] args)
     {

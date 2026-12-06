@@ -1622,7 +1622,47 @@ var readOnly = a.Card?.PlanRequired ?? false;
     private void WatchKiloSession(KiloSessionTarget kilo) =>
         SessionPusher?.Watch(kilo, c => CardInProgressAsync(kilo.Handle, c), (card, error, c) => ReportErroredAsync(kilo.Handle, card, error, c),
             (reason, card, c) => ReportContextRestartAsync(kilo.Handle, reason, card, c),
-            _ => Task.FromResult(WatchActive(kilo.Handle)));
+            _ => Task.FromResult(WatchActive(kilo.Handle)),
+            (card, error, until, c) => ReportSessionLimitAsync(kilo.Handle, kilo.WorkDir, card, error, until, c));
+
+    /// <summary>
+    /// CB-767: the agent's own app session (a Kilo session) hit the provider's usage limit. Like a headless run's limit:
+    /// the agent is limited until the reset (no pushes, no fresh conversations; a wake at the reset brings it back), the
+    /// board hands its card back with a WIP note, and the provider breaker trips so no other agent of that app claims
+    /// into the same wall.
+    /// </summary>
+    internal async Task ReportSessionLimitAsync(string handle, string? workDir, string? card, string error, DateTimeOffset until, CancellationToken ct)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return;
+        }
+
+        lock (a.Gate)
+        {
+            a.LimitUntil = until;
+        }
+
+        // A timer far out is capped (a monthly quota): the wake at the cap sees the limit and schedules the next one.
+        var wakeAt = until - _clock.GetUtcNow() > TimeSpan.FromDays(7) ? _clock.GetUtcNow().AddDays(7) : until;
+        ScheduleWake(a, wakeAt, "usage limit reset");
+        Save();
+
+        var window = ProviderLimits.Window(error);
+        var wip = GitWorkspaceProbe.WipSummary(workDir);
+        var said = error.Length > 300 ? error[..300] + "…" : error;
+        var note = $"{(card is null ? "No card in progress" : card)}: the provider's usage limit stopped the agent's session ({said}); back after {until:yyyy-MM-dd HH:mm} UTC."
+                   + (wip is null ? "" : $" WIP: {wip}.");
+        _log.Write(LogKinds.Limit, handle, $"usage limit until {until:u} ({window}): {said}");
+        var report = new LimitReport(until, window, note);
+        Task SendAsync() => SendLimitReportAsync(handle, report);
+        if (!await TrySendAsync(handle, "limit report", SendAsync).ConfigureAwait(false))
+        {
+            QueueReportRetry(new PendingReport(handle, "limit report", SendAsync, null));
+        }
+
+        await Driver.TripBreakerAsync(_config.Current.Project!, handle, ProviderOf(a), "usage_limit", until, $"usage limit: {said}", ct).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// CB-545/CB-613: a peek at the board (nothing claimed or marked): what is open for the agent (the wake prompt's

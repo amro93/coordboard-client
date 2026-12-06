@@ -37,15 +37,18 @@ public static partial class ErrorClassifier
             return new ClassifiedError(RunErrorKind.PermissionDenied, null, "permission_denied");
         }
 
+        // CB-767: a used-up quota first (a 429 that says "quota exhausted" is a usage limit, not a 2-minute rate limit),
+        // with the reset the message gives.
+        if (usage.LimitHit || ProviderLimits.IsUsageLimit(errText))
+        {
+            return new ClassifiedError(RunErrorKind.UsageLimit,
+                usage.LimitUntil ?? (errText is null ? null : ProviderLimits.ResetAt(errText, now)) ?? now.AddHours(1), "usage_limit");
+        }
+
         // Pack fix (sop-v2/07 §5): a timeout during a recognised rate-limit wait is RateLimited, not Hung.
         if (!string.IsNullOrWhiteSpace(errText) && RateLimitRegex().IsMatch(errText))
         {
             return new ClassifiedError(RunErrorKind.RateLimited, now.AddMinutes(2), "rate_limited");
-        }
-
-        if (usage.LimitHit || (!string.IsNullOrWhiteSpace(errText) && UsageLimitRegex().IsMatch(errText)))
-        {
-            return new ClassifiedError(RunErrorKind.UsageLimit, usage.LimitUntil ?? now.AddHours(1), "usage_limit");
         }
 
         if (!string.IsNullOrWhiteSpace(errText) && AuthRegex().IsMatch(errText))
@@ -74,8 +77,6 @@ public static partial class ErrorClassifier
     [GeneratedRegex(@"\b429\b|rate.?limit|too many requests|\b529\b|overloaded", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex RateLimitRegex();
 
-    [GeneratedRegex(@"hit your limit|reached your [\w .-]*limit|\b(usage|weekly|daily|monthly|5-hour|session|spend|credit) limit\b|out of (extra usage|credits)|insufficient (credits|balance)|quota exceeded", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex UsageLimitRegex();
 
     [GeneratedRegex(@"\b401\b|\b403\b|unauthori[sz]ed|authentication required|invalid api key|not logged in", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex AuthRegex();

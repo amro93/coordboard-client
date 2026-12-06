@@ -188,7 +188,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     public void Watch(KiloSessionTarget target, Func<CancellationToken, Task<string?>> cardInProgress,
         Func<string, string, CancellationToken, Task> reportError,
         Func<string, string?, CancellationToken, Task>? reportContextRestart = null,
-        Func<CancellationToken, Task<bool>>? isActive = null)
+        Func<CancellationToken, Task<bool>>? isActive = null,
+        Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         var run = _watches.GetOrAdd(target.Handle, _ => new WatchRun());
@@ -202,7 +203,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             run.Cts?.Dispose();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(_watchStop.Token);
             run.Cts = cts;
-            run.Task = Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, isActive, run, cts), CancellationToken.None);
+            run.Task = Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, isActive, reportLimit, run, cts), CancellationToken.None);
             // The previous loop removes its entry when it ends; a watcher restarted from that run puts it back.
             _watches[target.Handle] = run;
         }
@@ -211,7 +212,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     private async Task WatchLoopAsync(KiloSessionTarget t, Func<CancellationToken, Task<string?>> cardInProgress,
         Func<string, string, CancellationToken, Task> reportError,
         Func<string, string?, CancellationToken, Task>? reportContextRestart, Func<CancellationToken, Task<bool>>? isActive,
-        WatchRun run, CancellationTokenSource cts)
+        Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit, WatchRun run, CancellationTokenSource cts)
     {
         var stop = cts.Token;
         string? lastFailure = null;
@@ -258,6 +259,21 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                         {
                             log.Write(LogKinds.Wake, t.Handle, "kilo session watch: the agent was paused or retired; no resume");
                             return;
+                        }
+
+                        // CB-767: a used-up provider quota (the Alibaba token plan on 2026-12-04) can never succeed until it
+                        // resets: no "continue" prompts, no fresh conversation. The host limits the agent until the reset,
+                        // hands its card back with a WIP note and trips the provider breaker.
+                        if (ProviderLimits.IsUsageLimit(error))
+                        {
+                            var until = ProviderLimits.ResetAt(error, clock.GetUtcNow()) ?? clock.GetUtcNow().AddHours(1);
+                            log.Write(LogKinds.Limit, t.Handle, $"kilo session: provider usage limit until {until:u} ({Short(error)}); no resume, no fresh conversation");
+                            if (reportLimit is { } limited)
+                            {
+                                await limited(card, error, until, stop).ConfigureAwait(false);
+                            }
+
+                            continue;
                         }
 
                         // CB-675: a context-overflow turn can never succeed in the same conversation; retrying it is what

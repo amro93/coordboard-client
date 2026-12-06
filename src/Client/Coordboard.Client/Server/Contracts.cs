@@ -213,7 +213,8 @@ public static class CliFoundVia
     public const string ClaudeDesktop = "claude-desktop";
 }
 
-public sealed record LimitReport(DateTimeOffset Until, string Window);
+/// <summary>A usage limit: until when, its window (5h, weekly, quota) and, CB-767, the hand-over note (the work in progress).</summary>
+public sealed record LimitReport(DateTimeOffset Until, string Window, string? Note = null);
 
 /// <summary>CB-363: a stopped run's leftovers kept as a WIP commit (the board notes it on the card).</summary>
 public sealed record WipReport(string? Card, string Commit, string Branch, IReadOnlyList<string> Files, string? Reason);
