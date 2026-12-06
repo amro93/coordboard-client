@@ -14,6 +14,8 @@ namespace Coordboard.Client;
 /// (Claude Code) starts it as a background command before ending a turn, so its app wakes it when the command exits.
 /// Exit codes: 0 new work; 1 the asked seconds passed with nothing new; 2 the board said stop (PAUSED, STOP, a limit), the
 /// agent is not attached, the board can't be reached, or a newer wait replaced this one (the reason is printed).
+/// CB-826: <c>--check</c> starts no wait: it asks whether one is running (a probing wait would replace the real one) and
+/// exits 0 when a waiter is live, 1 when the agent is attached with no waiter, 2 when it is not attached or the client is down.
 /// </summary>
 public static class WaitCommand
 {
@@ -25,7 +27,7 @@ public static class WaitCommand
         var handle = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
         if (string.IsNullOrWhiteSpace(handle))
         {
-            await error.WriteLineAsync("usage: coordboard-client wait <agent> [--project KEY] [--seconds N]").ConfigureAwait(false);
+            await error.WriteLineAsync("usage: coordboard-client wait <agent> [--project KEY] [--seconds N | --check]").ConfigureAwait(false);
             return 2;
         }
 
@@ -57,6 +59,12 @@ public static class WaitCommand
         };
         try
         {
+            if (args.Contains("--check"))
+            {
+                return await CheckAsync(localApi, $"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/wait", handle,
+                    await secret(ct).ConfigureAwait(false), output, error, ct).ConfigureAwait(false);
+            }
+
             using var req = new HttpRequestMessage(HttpMethod.Post,
                 $"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/wait{(seconds is { } n ? $"?seconds={n.ToString(CultureInfo.InvariantCulture)}" : "")}");
             req.Headers.Add(LocalAdmin.CliHeader, await secret(ct).ConfigureAwait(false) ?? "");
@@ -93,6 +101,33 @@ public static class WaitCommand
             {
                 localApi.Dispose();
             }
+        }
+    }
+
+    private static async Task<int> CheckAsync(HttpClient localApi, string path, string handle, string? secret, TextWriter output,
+        TextWriter error, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, path);
+        req.Headers.Add(LocalAdmin.CliHeader, secret ?? "");
+        using var res = await localApi.SendAsync(req, ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode)
+        {
+            await error.WriteLineAsync($"wait {handle} --check: the coordboard client answered {(int)res.StatusCode}: {await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false)}").ConfigureAwait(false);
+            return 2;
+        }
+
+        var state = await res.Content.ReadFromJsonAsync<WaiterState>(new JsonSerializerOptions(JsonSerializerDefaults.Web), ct).ConfigureAwait(false);
+        switch (state)
+        {
+            case { Waiting: true }:
+                await output.WriteLineAsync($"{handle}: a waiter is running").ConfigureAwait(false);
+                return 0;
+            case { Attached: true }:
+                await output.WriteLineAsync($"{handle}: attached, but no waiter is running").ConfigureAwait(false);
+                return 1;
+            default:
+                await error.WriteLineAsync($"{handle} is not attached on this device: no waiter can run").ConfigureAwait(false);
+                return 2;
         }
     }
 }

@@ -447,6 +447,9 @@ public static class LocalApi
         api.MapPost("/agents/{handle}/wait", async (string handle, int? seconds, AgentWaiter waiter, CancellationToken ct) =>
             Results.Json(await waiter.WaitAsync(handle, seconds, ct), Json));
 
+        // CB-826: read whether the agent has a live waiter, without starting one (a new wait would replace the real one).
+        api.MapGet("/agents/{handle}/wait", (string handle, AgentWaiter waiter) => Results.Json(waiter.State(handle), Json));
+
         // CB-545: register (or end) the agent's live Kilo session: the port goes in client.json, a new server password in the
         // credential store; the password is returned once, to the CLI that starts kilo serve and kilo attach with it. Ending it
         // clears the port only, so an agent the client ran before is run by it again (AttachedOnly is never touched).

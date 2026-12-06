@@ -28,6 +28,9 @@ public static class WaitStatus
 
 public sealed record WaitResult(string Status, string Text);
 
+/// <summary>CB-826: whether an agent is attached on this device and has a live waiter, read without starting a wait.</summary>
+public sealed record WaiterState(bool Attached, bool Waiting);
+
 /// <summary>
 /// CB-428: <c>coordboard-client wait &lt;agent&gt;</c>. An interactive session attached by hand (run, or board-connect over
 /// MCP) can't be woken by the board between turns; it starts this as a background command before it ends a turn, and its
@@ -41,6 +44,13 @@ public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSourc
     public const int CallSeconds = 50;
 
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _waiters = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// CB-826: is a waiter running for the agent right now? A check must never start a wait of its own: one wait per
+    /// agent, so a probing wait would cancel the real one (<see cref="WaitStatus.Replaced"/>) and leave none behind.
+    /// </summary>
+    public WaiterState State(string handle) =>
+        new(host.AttachedBinding(handle) is not null, _waiters.ContainsKey(handle));
 
     public async Task<WaitResult> WaitAsync(string handle, int? seconds, CancellationToken ct = default)
     {
