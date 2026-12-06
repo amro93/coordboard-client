@@ -102,7 +102,17 @@ public sealed class AgentHost : IDisposable
         public string? McpSessionId { get; set; } = mcpSessionId;
 
         public DateTimeOffset LastHeartbeat { get; set; } = lastHeartbeat;
+
+        /// <summary>
+        /// CB-841: the sessions this run took the agent over from (newest first) whose processes may still be open. When
+        /// this run ends, the first one still alive gets the agent back, so a short session (a one-shot call) does not
+        /// leave the agent detached while the app's own session is still open.
+        /// </summary>
+        public IReadOnlyList<DisplacedSession> Displaced { get; set; } = [];
     }
+
+    /// <summary>CB-841: a session taken over while its process was alive (see <see cref="AttachedEntry.Displaced"/>).</summary>
+    private sealed record DisplacedSession(int Pid, DateTimeOffset StartedAt, string? Via, string? Command);
 
     /// <summary>CB-334: how long an idle daemon-hosted MCP session stays attached without a request/heartbeat.</summary>
     public static readonly TimeSpan McpSessionTimeout = TimeSpan.FromMinutes(15);
@@ -1896,6 +1906,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         // CB-331: take over the attached run of an earlier session (at most twice, in case another attach races us).
         (string Token, Guid SessionId, Guid RunId, DateTimeOffset StartedAt)? resumed = null;
+        IReadOnlyList<DisplacedSession> displaced = []; // CB-841: who this attach takes the agent over from
         for (var attempt = 0; attempt < 2; attempt++)
         {
             Guid? previous = null;
@@ -1973,6 +1984,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
                 previous = id;
                 previousPid = entry.OwnerPid;
+                // CB-841: remember the session taken over (and those it had displaced), so it gets the agent back when
+                // this newer session ends while it is still open.
+                displaced = entry.OwnerPid is { } displacedPid && displacedPid != ownerPid
+                    ? [new DisplacedSession(displacedPid, entry.Run.StartedAt, entry.Via, entry.Command), .. entry.Displaced]
+                    : entry.Displaced;
                 a.PendingWake = false; // the new session reads the inbox itself; no wake between the two sessions
             }
 
@@ -2020,7 +2036,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var hash = LocalTokenRegistry.HashOf(token);
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
         via = via is AttachVia.Mcp ? AttachVia.Mcp : AttachVia.Run;
-        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now, via, ReportRedactor.Redact(command));
+        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now, via, ReportRedactor.Redact(command))
+        {
+            Displaced = displaced,
+        };
         lock (a.Gate)
         {
             a.LastAttachVia = via;
@@ -2434,12 +2453,54 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         Save();
         await ReportAsync(run);
+        // CB-841: a run that ends on its own (not taken over, not revoked) hands the agent back to the newest session it
+        // displaced whose process is still open, so the app's session stays attached and `wait` keeps working.
+        if (exitCode != TakenOverExitCode && exitCode != RevokedExitCode && !_stopping && entry.Displaced.Count > 0)
+        {
+            await RestoreDisplacedAsync(run.Handle, entry.Displaced).ConfigureAwait(false);
+        }
+
         if (pending)
         {
             _ = WakeAsync(run.Handle, "push during attached run");
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// CB-841: re-attaches the first displaced session whose process is still alive, carrying the older ones along. The
+    /// restored run belongs to that process: its old token was revoked at the takeover, so its next call re-attaches
+    /// without takeover and gets a new token for this same run (CB-664). Nothing happens when none is alive, or when
+    /// another session attached in the meantime.
+    /// </summary>
+    private async Task RestoreDisplacedAsync(string handle, IReadOnlyList<DisplacedSession> displaced)
+    {
+        for (var i = 0; i < displaced.Count; i++)
+        {
+            var d = displaced[i];
+            if (!IsOwnerAlive(d.Pid, d.StartedAt))
+            {
+                continue;
+            }
+
+            try
+            {
+                var (_, _, runId) = await AttachAsync(handle, d.Pid, takeover: false, d.Via, d.Command).ConfigureAwait(false);
+                if (_attached.TryGetValue(runId, out var restored))
+                {
+                    restored.Displaced = [.. displaced.Skip(i + 1)];
+                }
+
+                _log.Write(LogKinds.Wake, handle, $"session of process {d.Pid.ToString(System.Globalization.CultureInfo.InvariantCulture)} re-attached: the newer session that took it over ended");
+            }
+            catch (InvalidOperationException)
+            {
+                // Someone attached in the meantime (or the client runs the agent itself): theirs wins.
+            }
+
+            return;
+        }
     }
 
     // ───────────────────────── views ─────────────────────────
