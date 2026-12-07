@@ -19,7 +19,7 @@ switch (command)
         return await RunCommand.ExecuteAsync(rest, new ConfigStore(configPath));
     case "mcp":
         // SOP 05 step 5: a stdio MCP server for an app the PO runs (stdout is the protocol; logs go to stderr).
-        return await McpStdioCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.In, Console.Out, Console.Error);
+        return await McpStdioCommand.ExecuteStdioAsync(rest, new ConfigStore(configPath), Console.Error);
     case "link":
         return await Coordboard.Client.Setup.LinkCommand.ExecuteAsync(rest, new ConfigStore(configPath), configPath, Option(rest, "--config") is not null);
     case "doctor":
