@@ -73,6 +73,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public DateTimeOffset? LastPushedAt;
         public bool? Busy; // CB-693: what the last status read saw (null: not read, or the session did not answer)
         public string? Model; // CB-705: the model the session really runs, for the board's participant
+        public (string Provider, string Model)? Requested; // CB-727: a model set on the board, named on the next prompt
+        public IReadOnlyList<string>? Models; // CB-727: the models the session's configured providers offer
         public Task Task = Task.CompletedTask;
     }
 
@@ -100,7 +102,26 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     /// not been read or the session did not answer. The board shows this instead of the model given at agent_connect,
     /// so a model the person picks in the Kilo window is what the team sees.
     /// </summary>
-    public string? CurrentModel(string handle) => _loops.TryGetValue(handle, out var l) ? l.Model : null;
+    public string? CurrentModel(string handle) =>
+        _loops.TryGetValue(handle, out var l) ? l.Requested is { } r ? $"{r.Provider}/{r.Model}" : l.Model : null;
+
+    /// <summary>
+    /// CB-727: a model chosen on the board. The next prompt names it (once), so the agent's next turn runs it; after
+    /// that a model picked in the Kilo window wins again (CB-705). Until then the board is told this model.
+    /// </summary>
+    public void RequestModel(string handle, string provider, string model)
+    {
+        var loop = _loops.GetOrAdd(handle, _ => new Loop());
+        lock (loop.Gate)
+        {
+            loop.Requested = (provider, model);
+        }
+
+        log.Write(LogKinds.Wake, handle, $"kilo session: the next prompt runs {provider}/{model} (set on the board)");
+    }
+
+    /// <summary>CB-727: the models the agent's Kilo session can run ("provider/model"), as the last read saw them.</summary>
+    public IReadOnlyList<string>? ModelChoices(string handle) => _loops.TryGetValue(handle, out var l) ? l.Models : null;
 
     /// <summary>
     /// CB-693: reads each registered session's real state for the client report. A session the read cannot reach (closed,
@@ -141,6 +162,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                 loop.Busy = latest is not null && await BusyAsync(http, latest.Id, ct).ConfigureAwait(false);
                 // CB-705: the model the session really runs, so the board can show it (the window's pick included).
                 loop.Model = latest is null ? null : await SessionModelAsync(http, latest, ct).ConfigureAwait(false);
+                // CB-727: what the session's providers offer, for the board's model list (kept when the read fails).
+                loop.Models = await ProviderModelsAsync(http, ct).ConfigureAwait(false) ?? loop.Models;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -602,7 +625,14 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         // CB-705: the kilo.json pin is only the starting model. The first prompt of a new conversation names it; a later
         // prompt names none, so a model the person picked in the Kilo window survives the board's next push (CB-589 had
         // every push name the pin, which kept changing the window's choice back).
-        var pinned = startedFresh ? PinnedModel(t.WorkDir) : await StartModelAsync(http, t, session, current, ct).ConfigureAwait(false);
+        // CB-727: a model set on the board since the last prompt wins over both: this turn runs it.
+        (string Provider, string Model)? requested;
+        lock (loop.Gate)
+        {
+            requested = loop.Requested;
+        }
+
+        var pinned = requested ?? (startedFresh ? PinnedModel(t.WorkDir) : await StartModelAsync(http, t, session, current, ct).ConfigureAwait(false));
         object body = pinned is { } m
             ? new { parts = new[] { new { type = "text", text } }, model = new { providerID = m.Provider, modelID = m.Model } }
             : new { parts = new[] { new { type = "text", text } } };
@@ -611,10 +641,74 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         loop.Model = pinned is { } started
             ? $"{started.Provider}/{started.Model}"
             : (startedFresh ? null : current.Model) ?? await CurrentModelAsync(http, session, ct).ConfigureAwait(false);
+        if (requested is not null)
+        {
+            lock (loop.Gate)
+            {
+                if (loop.Requested == requested)
+                {
+                    loop.Requested = null; // named once; the window's choice wins from here on
+                }
+            }
+        }
+
         loop.LastPostedFingerprint = fingerprint;
         loop.LastError = null;
         loop.LastPushedAt = clock.GetUtcNow();
         log.Write(LogKinds.Wake, t.Handle, $"kilo session push: prompt posted to {session}");
+    }
+
+    /// <summary>
+    /// CB-727: the models of the session's configured providers ("provider/model", sorted), from <c>GET /config/providers</c>
+    /// (<c>{ providers: [{ id, models: { id: {...} } }] }</c>); null when the session does not answer that.
+    /// </summary>
+    internal static async Task<IReadOnlyList<string>?> ProviderModelsAsync(HttpClient http, CancellationToken ct)
+    {
+        try
+        {
+            using var res = await http.GetAsync("/config/providers", ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            return ProviderModels(doc.RootElement);
+        }
+        catch (Exception e) when (e is HttpRequestException or JsonException or TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    internal static IReadOnlyList<string>? ProviderModels(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("providers", out var providers) || providers.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var list = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var p in providers.EnumerateArray())
+        {
+            if (Text(p, "id") is not { } provider || !p.TryGetProperty("models", out var models))
+            {
+                continue;
+            }
+
+            var ids = models.ValueKind switch
+            {
+                JsonValueKind.Object => models.EnumerateObject().Select(m => Text(m.Value, "id") ?? m.Name),
+                JsonValueKind.Array => models.EnumerateArray().Select(m => Text(m, "id")).OfType<string>(),
+                _ => [],
+            };
+            foreach (var id in ids)
+            {
+                list.Add($"{provider}/{id}");
+            }
+        }
+
+        return list.ToList();
     }
 
     /// <summary>CB-589: the <c>model</c> ("provider/model") in the agent folder's kilo.json, or null when none is pinned.</summary>

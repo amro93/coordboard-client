@@ -215,6 +215,7 @@ public sealed class ClientWorker(
             }
         }
 
+        host.SettingsChanged ??= Kick; // CB-727: a run-settings change on the board is applied at once
         var agents = await api.GetAgentsAsync(token, cfg.Project!, cfg.DeviceId!.Value, ct);
         var added = host.SyncAgents(agents);
         host.SubscribeKiloSessions(); // CB-693: re-subscribe after a client restart, before any new push

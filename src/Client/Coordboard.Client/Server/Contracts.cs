@@ -31,7 +31,12 @@ public sealed record AgentInfo(
     IReadOnlyList<string>? Roles,
     bool Paused,
     bool Retired,
-    DateTimeOffset? LimitUntil);
+    DateTimeOffset? LimitUntil,
+    string? WorkDir = null, // CB-727: the board's run settings (folder and run recipe) and their version
+    string? RunCommand = null,
+    string? RunArgs = null,
+    int SettingsVersion = 0,
+    int AppliedSettingsVersion = 0);
 
 /// <summary>
 /// ClaimCard (CB-63): the board also claims the next card for a free agent with the task_claim rules. Supervised (CB-494):
@@ -184,7 +189,9 @@ public sealed record AgentReport(
     string? StatusReason,
     DateTimeOffset? StatusSince,
     DateTimeOffset? NextWakeAt,
-    string? Model = null);
+    string? Model = null,
+    IReadOnlyList<string>? Models = null, // CB-727: the models this device can run for the agent
+    int? SettingsVersion = null); // CB-727: the board's run-settings version this client applied
 
 /// <summary>CB-357: how an agent runs on its client.</summary>
 public static class AgentModes
