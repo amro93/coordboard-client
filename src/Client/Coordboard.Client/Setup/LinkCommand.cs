@@ -47,16 +47,10 @@ public static class LinkCommand
                 }
             }
 
-            string? secret = null;
-            if (normalizedApp == "claude-code")
-            {
-                secret = await LocalAdmin.LoadOrCreateAgentMcpSecretAsync(CredentialStoreFactory.CreateForCurrentOs(), address.Handle, ct, projectConfig.Current.EnrolmentKey).ConfigureAwait(false);
-            }
-
-            var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null, config.Current.Port, secret);
-            Console.WriteLine(normalizedApp == "claude-code"
-                ? $"{handle} linked for {app}: the board server `coordboard` points at http://127.0.0.1:{config.Current.Port}{address.Prefix}/agents/{address.Handle}/mcp (per-agent secret stored in the OS credential store)."
-                : $"{handle} linked for {app}: the board server `coordboard` runs `{exe} mcp {handle}` (no token is written).");
+            // CB-905: every app gets the stdio server, Claude Code too: the app starts it itself, and it re-attaches when the
+            // client restarts, so an open session keeps its board tools (an HTTP server is connected once and never retried).
+            var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null);
+            Console.WriteLine($"{handle} linked for {app}: the board server `coordboard` runs `{exe} mcp {handle}` (no token is written).");
             foreach (var f in written)
             {
                 Console.WriteLine($"  wrote {f}");
