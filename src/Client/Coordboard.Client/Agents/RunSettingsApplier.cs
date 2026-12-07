@@ -1,0 +1,130 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Server;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>
+/// CB-727: applies the run settings the board keeps for an agent (app, model, folder, run recipe) on this device, so
+/// nobody edits client.json or kilo.json by hand when a model or folder changes:
+/// <list type="bullet">
+/// <item>the folder and the app go into the agent's client.json entry (a folder that does not exist here is refused and
+/// logged; the agent keeps its old one);</item>
+/// <item>a Kilo agent's model goes into its folder's kilo.json (the model a new conversation starts on) and, for a live
+/// Kilo session, onto its next prompt (<see cref="KiloSessionPusher.RequestModel"/>), so the next turn runs it;</item>
+/// <item>a client-started run takes the board's model from the agent list on its next start (its adapter's model
+/// arguments); the run recipe is kept on the agent for the fallback launcher (CB-721).</item>
+/// </list>
+/// A change to the folder or app reaches a running session at its next start: nothing is restarted here.
+/// </summary>
+public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log)
+{
+    /// <summary>True when the board has a run-settings version this device has not applied yet.</summary>
+    public static bool Pending(AgentInfo info, int appliedHere) =>
+        info.SettingsVersion > Math.Max(info.AppliedSettingsVersion, appliedHere);
+
+    /// <summary>Applies <paramref name="info"/>'s run settings for its agent. Returns what changed here, for the log.</summary>
+    public IReadOnlyList<string> Apply(AgentInfo info, KiloSessionPusher? pusher)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+        var changed = new List<string>();
+        var handle = info.Handle;
+        var local = config.Current.Agents.GetValueOrDefault(handle);
+
+        if (!string.IsNullOrWhiteSpace(info.WorkDir) && !SamePath(info.WorkDir, local?.WorkDir))
+        {
+            if (Directory.Exists(info.WorkDir))
+            {
+                config.Update(c => Entry(c, handle).WorkDir = info.WorkDir);
+                changed.Add($"folder {info.WorkDir}");
+            }
+            else
+            {
+                log.Write(LogKinds.Error, handle, $"the board's folder {info.WorkDir} does not exist on this device: the agent keeps {local?.WorkDir ?? "its folder"}");
+            }
+        }
+
+        // The app: an attached-only agent keeps its marker (it is never started by the client either way).
+        if (!string.IsNullOrWhiteSpace(info.App) && local?.App != AgentLocalConfig.AttachedSessionApp
+            && DefaultAdapters.NormalizeApp(info.App) is var app && !string.Equals(app, local?.App is null ? null : DefaultAdapters.NormalizeApp(local.App), StringComparison.Ordinal))
+        {
+            config.Update(c => Entry(c, handle).App = app);
+            changed.Add($"app {app}");
+        }
+
+        local = config.Current.Agents.GetValueOrDefault(handle);
+        var isKilo = local?.KiloSessionPort is not null
+            || DefaultAdapters.NormalizeApp(local?.App ?? info.App ?? "") == "kilo-code";
+        if (isKilo && SplitModel(info.Model) is { } model)
+        {
+            if (local?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir))
+            {
+                try
+                {
+                    if (WriteKiloModel(Path.Combine(dir, "kilo.json"), info.Model!))
+                    {
+                        changed.Add($"kilo.json model {info.Model}");
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+                {
+                    log.Write(LogKinds.Error, handle, $"could not write the model into kilo.json: {e.Message}");
+                }
+            }
+
+            if (local?.KiloSessionPort is not null && pusher is not null)
+            {
+                pusher.RequestModel(handle, model.Provider, model.Model);
+                changed.Add($"next prompt runs {info.Model}");
+            }
+        }
+
+        log.Write(LogKinds.Info, handle, changed.Count == 0
+            ? $"run settings v{info.SettingsVersion} from the board: nothing to change on this device"
+            : $"run settings v{info.SettingsVersion} from the board applied: {string.Join(", ", changed)}");
+        return changed;
+    }
+
+    /// <summary>Sets <c>model</c> in a kilo.json, keeping every other setting. Returns false when it already named it.</summary>
+    internal static bool WriteKiloModel(string path, string model)
+    {
+        var existing = File.Exists(path) ? File.ReadAllText(path) : null;
+        var root = string.IsNullOrWhiteSpace(existing)
+            ? []
+            : JsonNode.Parse(existing, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject
+              ?? throw new InvalidOperationException("kilo.json is not a JSON object");
+        if (root["model"] is JsonValue v && v.TryGetValue<string>(out var current) && current == model)
+        {
+            return false;
+        }
+
+        root["model"] = model;
+        File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
+        return true;
+    }
+
+    /// <summary>A Kilo model name is "provider/model"; anything else cannot be named on a prompt.</summary>
+    internal static (string Provider, string Model)? SplitModel(string? value)
+    {
+        var v = value?.Trim();
+        var slash = v?.IndexOf('/', StringComparison.Ordinal) ?? -1;
+        return v is not null && slash > 0 && slash < v.Length - 1 ? (v[..slash], v[(slash + 1)..]) : null;
+    }
+
+    private static AgentLocalConfig Entry(ClientConfig c, string handle)
+    {
+        if (!c.Agents.TryGetValue(handle, out var entry))
+        {
+            entry = new AgentLocalConfig();
+            c.Agents[handle] = entry;
+        }
+
+        return entry;
+    }
+
+    private static bool SamePath(string a, string? b) =>
+        b is not null && string.Equals(Path.TrimEndingDirectorySeparator(a.Trim()), Path.TrimEndingDirectorySeparator(b.Trim()),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+}

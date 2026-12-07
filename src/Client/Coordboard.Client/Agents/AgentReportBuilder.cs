@@ -25,6 +25,9 @@ public sealed partial class AgentReportBuilder
     private readonly AgentCliRegistry? _clis;
     private readonly Func<string, bool?>? _kiloBusy;
     private readonly Func<string, string?>? _kiloModel;
+
+    /// <summary>CB-727: the model names Claude Code takes (<c>--model</c>), offered on the board's agent page.</summary>
+    private static readonly string[] ClaudeModels = ["opus", "sonnet", "haiku"];
     private readonly ConcurrentDictionary<string, (string Status, string? Reason, DateTimeOffset Since)> _since = new(StringComparer.Ordinal);
 
     /// <param name="host">The agents homed here and their attached sessions.</param>
@@ -125,12 +128,22 @@ public sealed partial class AgentReportBuilder
         // agent_connect. Other modes leave it null: their model is the one the board configured.
         var model = _host.KiloSession(a.Handle) is not null ? _kiloModel?.Invoke(a.Handle) : null;
 
+        // CB-727: the models the board may offer for this agent (a Kilo session's configured providers; Claude Code's
+        // model names), and the run-settings version applied here.
+        var models = _host.KiloSession(a.Handle) is not null ? _host.SessionPusher?.ModelChoices(a.Handle)
+            : appKey == "claude-code" ? ClaudeModels : null;
+        int applied;
+        lock (a.Gate)
+        {
+            applied = a.AppliedSettingsVersion;
+        }
+
         if (mode != AgentModes.ClientRun)
         {
             // An interactive session: the app keeps its own conversation, the board can't start its next turn.
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
-                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model);
+                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied);
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
@@ -158,7 +171,7 @@ public sealed partial class AgentReportBuilder
         }
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
-            null, null, null, null, status, reason, since, nextWake, model);
+            null, null, null, null, status, reason, since, nextWake, model, models, applied);
     }
 
     /// <summary>The agent's status and why, in the words of the board's client page.</summary>

@@ -34,6 +34,7 @@ public sealed class AgentHost : IDisposable
     private readonly WorktreeManager? _worktrees;
     private readonly IWorkspaceProbe _workspace;
     private readonly ConfigStore _config;
+    private readonly RunSettingsApplier _runSettings;
     private readonly MachineSlots _slots;
     private readonly Hosting.ClientMetrics? _metrics; // CB-414
     private readonly Hosting.SupervisorAlertEvents _alertEvents; // CB-710
@@ -172,6 +173,7 @@ public sealed class AgentHost : IDisposable
         _localTokens = localTokens;
         _loops = loops;
         _config = config;
+        _runSettings = new RunSettingsApplier(config, log);
         _clock = clock;
         _log = log;
         Driver = new SupervisedDriver(api, deviceTokens, config, log, clock, _supervisorMetrics, _alertEvents);
@@ -249,6 +251,31 @@ public sealed class AgentHost : IDisposable
                 // CB-434: the board is the source of truth for limits: a limit the board cleared (wrongly reported, or
                 // lifted by a project admin) is cleared here too, so the agent is woken again.
                 a.LimitUntil = info.LimitUntil;
+                a.RunCommand = info.RunCommand;
+                a.RunArgs = info.RunArgs;
+            }
+
+            // CB-727: run settings changed on the board since this device last applied them: apply them now.
+            int appliedHere;
+            lock (a.Gate)
+            {
+                appliedHere = a.AppliedSettingsVersion;
+            }
+
+            if (RunSettingsApplier.Pending(info, appliedHere))
+            {
+                _runSettings.Apply(info, SessionPusher);
+                lock (a.Gate)
+                {
+                    a.AppliedSettingsVersion = info.SettingsVersion;
+                }
+            }
+            else if (info.AppliedSettingsVersion > appliedHere)
+            {
+                lock (a.Gate)
+                {
+                    a.AppliedSettingsVersion = info.AppliedSettingsVersion;
+                }
             }
 
             // CB-644: a paused or retired agent has no turn to resume: end its Kilo event watcher (a resume wake starts a new one).
@@ -1504,6 +1531,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
             case "revoke-device":
                 StopAll("device revoked");
                 break;
+            case "settings":
+                // CB-727: the agent's run settings changed on the board: read the agent list now instead of at the next sync.
+                _log.Write(LogKinds.Push, target?.Handle, "run settings changed on the board");
+                SettingsChanged?.Invoke();
+                break;
             default:
                 _log.Write(LogKinds.Push, target?.Handle, $"control {kind}");
                 break;
@@ -1593,6 +1625,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     /// <summary>CB-545: posts board pushes into agents' live Kilo sessions (set by the worker).</summary>
     public KiloSessionPusher? SessionPusher { get; set; }
+
+    /// <summary>CB-727: called when the board says an agent's run settings changed (the worker re-reads the agent list).</summary>
+    public Action? SettingsChanged { get; set; }
 
     /// <summary>CB-545: the agent's live Kilo session, when <c>coordboard-client kilo-session</c> registered one.</summary>
     public KiloSessionTarget? KiloSession(string handle) =>

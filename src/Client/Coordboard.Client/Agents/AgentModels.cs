@@ -204,6 +204,14 @@ public sealed class AgentState(string handle)
 
     public string? Model { get; set; }
 
+    /// <summary>CB-727: the board's run recipe for the agent (the fallback launcher, CB-721, uses it).</summary>
+    public string? RunCommand { get; set; }
+
+    public string? RunArgs { get; set; }
+
+    /// <summary>CB-727: the board's run-settings version this client applied (reported back, so the board shows it).</summary>
+    public int AppliedSettingsVersion { get; set; }
+
     public IReadOnlyList<string> Roles { get; set; } = [];
 
     public bool ServerPaused { get; set; }
