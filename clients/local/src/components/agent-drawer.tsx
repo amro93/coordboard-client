@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   agentAction, getActions, getAgentLog, getRuns, getSessions, getSettings,
-  openApp, openWorktree, type Agent,
+  openApp, openWorktree, startKiloSession, type Agent,
 } from "@/api/local";
 import { Button, Empty, StatusBadge, Td, Th } from "@/components/ui";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -55,8 +55,17 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
 
   const paused = agent.status === "paused";
   const running = agent.status === "working" || agent.status === "waiting";
+  const isKilo = agent.canManageKilo === true || ["kilo", "kilo-code", "kilo code"].includes((agent.app ?? "").toLowerCase());
+  const hasSession = agent.sessionId !== null || running;
   const buttons: { label: string; disruptive: boolean; enabled?: boolean; call: () => Promise<unknown> }[] = [
     { label: t("drawer.start"), disruptive: false, call: () => agentAction(agent.handle, "wake") },
+    ...(isKilo
+      ? [{
+          label: hasSession ? t("drawer.restartKilo") : t("drawer.startKilo"),
+          disruptive: hasSession,
+          call: () => startKiloSession(agent.handle, hasSession),
+        }]
+      : []),
     paused
       ? { label: t("drawer.resume"), disruptive: false, call: () => agentAction(agent.handle, "resume") }
       : { label: t("drawer.pause"), disruptive: true, call: () => agentAction(agent.handle, "pause") },

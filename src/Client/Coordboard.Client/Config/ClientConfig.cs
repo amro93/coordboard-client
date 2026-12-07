@@ -88,6 +88,12 @@ public sealed class ClientConfig
     public int MaxHeartbeatFailures { get; set; } = 2;
 
     /// <summary>
+    /// CB-720: auto-start a Kilo session when a Kilo agent has work waiting with no live session for this many minutes
+    /// (0 = off, default until proven).
+    /// </summary>
+    public int KiloAutoStartMinutes { get; set; }
+
+    /// <summary>
     /// CB-676: the client merge worker. Off by default on every machine; the PO turns it on for a client, and the board
     /// must also name this device as the project's merge worker. The push credential is kept in the OS store, never here.
     /// </summary>

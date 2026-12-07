@@ -34,6 +34,7 @@ export type Agent = {
   participantId: string;
   name: string | null;
   app: string | null;
+  canManageKilo?: boolean;
   model: string | null;
   roles: string[];
   status: AgentStatus;
@@ -100,6 +101,8 @@ export type Settings = {
   maxRunMinutes: number | null;
   /** CB-681: the board web app, where the alert runbooks are read; null means the console shows the section only. */
   boardWebUrl: string | null;
+  /** CB-720: auto-start a Kilo session when work waits with no session for N minutes (0 = off). */
+  kiloAutoStartMinutes?: number | null;
 };
 
 export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "stop" | "kill" | "interrupt" | "send-message";
@@ -317,6 +320,22 @@ export const restartAgent = (handle: string) =>
     method: "POST",
     body: JSON.stringify({ confirm: true }),
   });
+
+/** CB-720: starting or restarting a Kilo session from the client service. */
+export type KiloSessionActionResult = {
+  handle: string;
+  outcome: string;
+  detail: string;
+  port?: number | null;
+  conversation?: string | null;
+};
+export const startKiloSession = async (handle: string, restart = false): Promise<{ result: string }> => {
+  const res = await apiFetch<KiloSessionActionResult>(
+    `${BASE}/agents/${encodeURIComponent(handle)}/kilo-session/start?restart=${restart ? "true" : "false"}`,
+    { method: "POST" },
+  );
+  return { result: `${res.outcome}: ${res.detail}` };
+};
 
 /** CB-418: one of an agent's message receipts on the board (GET /agents/{handle}/receipts). */
 export type InboxReceipt = {

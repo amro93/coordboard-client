@@ -223,6 +223,7 @@ public static class ClientApp
         s.AddSingleton<AppConversationLocator>(_ => new AppConversationLocator());
         s.AddSingleton<Doctor.IAppProcesses>(sp => new Doctor.AppProcesses(sp.GetRequiredService<Doctor.ISystemProbe>()));
         s.AddSingleton<Doctor.AppRestarter>();
+        s.AddSingleton<KiloSessionManager>();
         s.AddSingleton<Doctor.DoctorReporter>(); // CB-371
         s.AddSingleton<Doctor.DoctorWatchdog>();
     }
@@ -316,7 +317,8 @@ public static class ClientApp
                               // CB-545: an agent's own Kilo session registration (coordboard-client kilo-session), like attach.
                               || ((HttpMethods.IsPost(ctx.Request.Method) || HttpMethods.IsDelete(ctx.Request.Method)) && path.Value is { } kp
                                   && kp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
-                                  && kp.EndsWith("/kilo-session", StringComparison.OrdinalIgnoreCase))
+                                  && (kp.EndsWith("/kilo-session", StringComparison.OrdinalIgnoreCase)
+                                      || kp.EndsWith("/kilo-session/start", StringComparison.OrdinalIgnoreCase)))
                               // CB-559: coordboard-client status reads the agent list, an agent's report and its runs. Read-only,
                               // like the doctor report: none of them carries a secret (the report redacts its commands).
                               || (HttpMethods.IsGet(ctx.Request.Method) && IsStatusRead(path.Value))

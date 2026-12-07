@@ -9,7 +9,7 @@ using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Local;
 
-public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes, string? BoardWebUrl);
+public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes, string? BoardWebUrl, int? KiloAutoStartMinutes = null);
 
 /// <summary>CB-418: one homed agent's board receipts for the console's Inboxes page.</summary>
 public sealed record InboxAgentDto(string Handle, IReadOnlyList<ReceiptStateDto> Receipts, string? Error);
@@ -278,10 +278,13 @@ public static class LocalApi
                 {
                     var local = cfg.Agents.GetValueOrDefault(a.Handle);
                     var app = local?.App ?? a.App;
+                    var effectiveApp = DefaultAdapters.NormalizeApp(
+                        local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App ?? "");
                     return new
                     {
                         a.Handle,
                         App = app,
+                        CanManageKilo = effectiveApp == "kilo-code",
                         a.Model,
                         a.Roles,
                         Supervised = local?.Supervised ?? false,
@@ -475,6 +478,10 @@ public static class LocalApi
             return Results.Json(new { password, port, workDir = cfg.Agents[handle].WorkDir, url = $"http://127.0.0.1:{port}" }, Json);
         });
 
+        api.MapPost("/agents/{handle}/kilo-session/start", async (string handle, bool? restart, bool? fresh, KiloSessionManager manager, CancellationToken ct) =>
+            Results.Json(await manager.StartOrRestartAsync(handle, restart ?? false, fresh ?? false, ct), Json))
+            .Audited("kilo-session-start", c => c.HttpContext.GetRouteValue("handle")?.ToString());
+
         api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialStore store, CancellationToken ct) =>
         {
             if (config.Current.Project is { } project)
@@ -617,7 +624,7 @@ public static class LocalApi
         api.MapGet("/settings", (ConfigStore config) =>
         {
             var c = config.Current;
-            return Results.Json(new SettingsDto(c.Server, c.Tenant, c.Project, c.DeviceName, c.ContextLimitTokens, c.MaxRunMinutes, c.BoardWebUrl), Json);
+            return Results.Json(new SettingsDto(c.Server, c.Tenant, c.Project, c.DeviceName, c.ContextLimitTokens, c.MaxRunMinutes, c.BoardWebUrl, c.KiloAutoStartMinutes), Json);
         });
 
         api.MapPut("/settings", async (SettingsDto dto, ConfigStore config, DeviceService device, AgentHost host, CancellationToken ct) =>
@@ -664,6 +671,11 @@ public static class LocalApi
                 if (dto.MaxRunMinutes is > 0)
                 {
                     c.MaxRunMinutes = dto.MaxRunMinutes.Value;
+                }
+
+                if (dto.KiloAutoStartMinutes is >= 0)
+                {
+                    c.KiloAutoStartMinutes = dto.KiloAutoStartMinutes.Value;
                 }
             });
             return Results.NoContent();
