@@ -153,8 +153,12 @@ public sealed class DoctorReporter(IServerApi api, IDeviceTokenSource deviceToke
 /// CB-371: runs the doctor every minute and soon after a trigger (attach refused, mcp exit, push drop, 401), then reports
 /// (<see cref="DoctorReporter"/>). A burst of triggers makes one run: the run waits <see cref="Debounce"/> and takes every
 /// trigger raised meanwhile. Nothing a run does raises a trigger (D13).
+/// CB-726 (self-heal first): when a run finds a problem the client owns (an auto fix), the watchdog applies the fix itself
+/// through <see cref="DoctorFixer"/> (its loop guards: one fix per agent a minute, given up after two failures) and reports
+/// what it tried, so the board shows "fixed itself" or one item with what was already tried.
 /// </summary>
-public sealed class DoctorWatchdog(DoctorService doctor, DoctorReporter reporter, PushListener push, TimeProvider clock, ActivityLog log)
+public sealed class DoctorWatchdog(DoctorService doctor, DoctorReporter reporter, PushListener push, TimeProvider clock, ActivityLog log,
+    DoctorFixer? fixer = null)
 {
     public TimeSpan Interval { get; init; } = TimeSpan.FromSeconds(60);
 
@@ -189,7 +193,20 @@ public sealed class DoctorWatchdog(DoctorService doctor, DoctorReporter reporter
     {
         Runs++;
         var report = await doctor.RunAsync(ct).ConfigureAwait(false);
-        return await reporter.ReportAsync(report, ct).ConfigureAwait(false);
+        var sent = await reporter.ReportAsync(report, ct).ConfigureAwait(false);
+        if (fixer is null || !report.Findings.Any(f => f.FixKind == FixKinds.Auto))
+        {
+            return sent;
+        }
+
+        // CB-726: fix what the client owns before anyone is asked; only fixed, failed and given-up outcomes are reported.
+        var fixes = await fixer.FixAsync(confirm: false, ct).ConfigureAwait(false);
+        foreach (var r in fixes.Results.Where(r => r.Outcome is FixOutcomes.Fixed or FixOutcomes.Failed))
+        {
+            log.Write(r.Outcome == FixOutcomes.Fixed ? LogKinds.Info : LogKinds.Error, r.Agent, $"doctor self-heal ({r.Check}): {r.Outcome}, {r.Detail}");
+        }
+
+        return sent + await reporter.ReportFixesAsync(fixes, ct).ConfigureAwait(false);
     }
 
     public async Task RunAsync(CancellationToken ct)
