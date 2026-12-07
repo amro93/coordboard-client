@@ -53,11 +53,49 @@ public sealed partial class AgentReportBuilder
         _kiloModel = kiloModel;
     }
 
-    /// <summary>The client's version (the informational version without the build metadata).</summary>
+    /// <summary>
+    /// The client's version: the informational version with its commit cut to 7 characters (<c>10.0.0+5f3c3cd</c>), so the
+    /// board's Devices page can tell whether the client runs the board's build (CB-724). No commit: the version alone.
+    /// </summary>
     public static string? ClientVersion =>
         typeof(AgentReportBuilder).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion is { } v
-            ? v.Split('+')[0]
+            ? ShortVersion(v)
             : typeof(AgentReportBuilder).Assembly.GetName().Version?.ToString();
+
+    /// <summary>CB-724: <c>10.0.0+5f3c3cdd56...</c> to <c>10.0.0+5f3c3cd</c>; a version without a commit stays as it is.</summary>
+    public static string ShortVersion(string informational)
+    {
+        ArgumentNullException.ThrowIfNull(informational);
+        var plus = informational.IndexOf('+', StringComparison.Ordinal);
+        if (plus < 0) return informational;
+        var commit = informational[(plus + 1)..];
+        return commit.Length == 0 ? informational[..plus] : $"{informational[..plus]}+{commit[..Math.Min(7, commit.Length)]}";
+    }
+
+    /// <summary>
+    /// CB-724: a cheap fingerprint of what the board's Devices page shows per agent (its status, whether a session is
+    /// attached, a live Kilo session): no git or PATH probe, so <see cref="Hosting.ClientStatusPulse"/> can compare it every
+    /// few seconds and send the full report only when it changed.
+    /// </summary>
+    public string StatusSignature()
+    {
+        var now = _clock.GetUtcNow();
+        var parts = new List<string>();
+        foreach (var a in _host.Agents.OrderBy(x => x.Handle, StringComparer.Ordinal))
+        {
+            string status;
+            lock (a.Gate)
+            {
+                status = Status(a, now).Status;
+            }
+
+            var attached = _host.AttachedFor(a.Handle) is not null ? "a" : "-";
+            var kilo = _host.KiloSession(a.Handle) is not null ? (_kiloBusy?.Invoke(a.Handle) == true ? "kb" : "k") : "-";
+            parts.Add($"{a.Handle}:{status}:{attached}:{kilo}");
+        }
+
+        return string.Join('|', parts);
+    }
 
     /// <summary>The whole report: this client and every agent homed on it.</summary>
     public ClientReport BuildClient()

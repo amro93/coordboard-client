@@ -143,6 +143,7 @@ public static class ClientApp
         if (o.RunWorker)
         {
             s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
+            s.AddHostedService<ClientStatusPulse>(); // CB-724: a closed agent window shows on the board's Devices page within seconds
             s.AddHostedService(sp => sp.GetRequiredService<Enrolments>()); // the other projects' workers
             s.AddHostedService<SupervisorLoop>(); // CB-494: claims for supervised agents of every project, under one machine gate
             s.AddHostedService<WorktreeJanitorLoop>(); // CB-506: hourly machine-wide worktree janitor
