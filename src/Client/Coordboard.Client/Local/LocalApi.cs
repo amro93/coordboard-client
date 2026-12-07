@@ -444,8 +444,8 @@ public static class LocalApi
             }
         });
 
-        api.MapPost("/agents/{handle}/wait", async (string handle, int? seconds, AgentWaiter waiter, CancellationToken ct) =>
-            Results.Json(await waiter.WaitAsync(handle, seconds, ct), Json));
+        api.MapPost("/agents/{handle}/wait", async (string handle, int? seconds, bool? fresh, AgentWaiter waiter, CancellationToken ct) =>
+            Results.Json(await waiter.WaitAsync(handle, seconds, fresh ?? false, ct), Json));
 
         // CB-826: read whether the agent has a live waiter, without starting one (a new wait would replace the real one).
         api.MapGet("/agents/{handle}/wait", (string handle, AgentWaiter waiter) => Results.Json(waiter.State(handle), Json));
