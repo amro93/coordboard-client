@@ -7,7 +7,8 @@ namespace Coordboard.Client.Agents;
 /// <summary>
 /// CB-894: whether a Kilo agent has open work, for the auto-start (CB-720). A failed board read (board down, 401, 403)
 /// counts as no work, so no session is started blind, and says so in the activity log at most once per agent every
-/// <see cref="LogGap"/>. Anything else (a bug, cancellation on shutdown) is not swallowed: it reaches the client loop.
+/// <see cref="LogGap"/>. Anything else (a bug, cancellation on shutdown) is not swallowed; a
+/// request timeout is a failed read: it reaches the client loop.
 /// </summary>
 public sealed class OpenWorkCheck(IServerApi api, ActivityLog log, TimeProvider clock)
 {
@@ -23,7 +24,10 @@ public sealed class OpenWorkCheck(IServerApi api, ActivityLog log, TimeProvider 
             _loggedAt.TryRemove(handle, out _);
             return open;
         }
-        catch (Exception e) when (e is ServerApiException or HttpRequestException)
+        // An HttpClient timeout (board slow, not down) is a TaskCanceledException while ct is not cancelled: a failed read
+        // too. Only a cancellation of ct itself (shutdown) propagates.
+        catch (Exception e) when (e is ServerApiException or HttpRequestException
+                                  || (e is OperationCanceledException && !ct.IsCancellationRequested))
         {
             var now = clock.GetUtcNow();
             if (!_loggedAt.TryGetValue(handle, out var at) || now - at >= LogGap)
