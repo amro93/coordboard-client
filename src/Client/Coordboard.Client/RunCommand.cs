@@ -118,7 +118,36 @@ public static class RunCommand
 
         var exit = 1;
         var stoppedByUser = false;
+        var endPosted = 0;
         ConsoleCancelEventHandler? cancelHandler = null;
+
+        async Task PostEndAsync(int code, bool userStopped)
+        {
+            if (Interlocked.Exchange(ref endPosted, 1) != 0) return;
+            try
+            {
+                using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(code, StoppedByUser: userStopped || code == 0));
+            }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
+            {
+                Console.Error.WriteLine($"coordboard-client was not reachable to end the run (exit {code}): {e.Message}");
+            }
+        }
+
+        void PostEndSync(int code, bool userStopped)
+        {
+            if (Interlocked.Exchange(ref endPosted, 1) != 0) return;
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                using var _ = http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(code, StoppedByUser: userStopped || code == 0), cts.Token).GetAwaiter().GetResult();
+            }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
+            {
+                Console.Error.WriteLine($"coordboard-client was not reachable to end the run (exit {code}): {e.Message}");
+            }
+        }
+
         try
         {
             using var process = Process.Start(psi)!;
@@ -133,7 +162,11 @@ public static class RunCommand
                 KillTree(process);
             };
             Console.CancelKeyPress += cancelHandler;
-            using var signals = EndChildOnSignals(process, () => stoppedByUser = true);
+            using var signals = RegisterSignalHandlers(
+                OperatingSystem.IsWindows(),
+                () => stoppedByUser = true,
+                () => KillTree(process),
+                userStopped => PostEndSync(ReadExitCode(process, exit), userStopped));
             await process.WaitForExitAsync();
             exit = process.ExitCode;
         }
@@ -146,30 +179,52 @@ public static class RunCommand
 
             // CB-86: the child's exit code is the wrapper's answer. A client that is gone (stopped, crashed) must not
             // replace it with its own exception: say the end could not be reported and still exit with the child's code.
-            try
-            {
-                using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(exit, StoppedByUser: stoppedByUser || exit == 0));
-            }
-            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
-            {
-                Console.Error.WriteLine($"coordboard-client was not reachable to end the run (exit {exit}): {e.Message}");
-            }
+            await PostEndAsync(exit, stoppedByUser);
         }
 
         return exit;
     }
 
-    /// <summary>Ends the child's process tree when this wrapper is asked to stop (not needed on Windows: the job does it).</summary>
-    private static IDisposable? EndChildOnSignals(Process child, Action onUserStop)
+    /// <summary>
+    /// Ends the child's process tree on stop signals. On Windows, <see cref="PosixSignal.SIGHUP"/> (CTRL_CLOSE_EVENT)
+    /// means the user closed the terminal window, so we mark user-stopped, kill the child, and post /end synchronously
+    /// within the ~5 s OS window; SIGTERM (logoff/shutdown) is left as a restart case.
+    /// </summary>
+    internal static IDisposable? RegisterSignalHandlers(bool isWindows, Action onUserStop, Action killChild, Action<bool> postEndSync)
     {
-        if (OperatingSystem.IsWindows()) return null;
-        void End(PosixSignalContext ctx)
-        {
-            onUserStop();
-            KillTree(child);
-        }
-        var regs = new[] { PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT }.Select(sig => PosixSignalRegistration.Create(sig, End)).ToList();
+        var signals = isWindows
+            ? new[] { PosixSignal.SIGHUP }
+            : [PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT];
+        var regs = signals.Select(sig => PosixSignalRegistration.Create(sig, _ => HandleSignal(sig, isWindows, onUserStop, killChild, postEndSync))).ToList();
         return new Disposables(regs);
+    }
+
+    internal static void HandleSignal(PosixSignal signal, bool isWindows, Action onUserStop, Action killChild, Action<bool> postEndSync)
+    {
+        if (isWindows)
+        {
+            if (signal != PosixSignal.SIGHUP) return;
+            onUserStop();
+            killChild();
+            postEndSync(true);
+            return;
+        }
+
+        onUserStop();
+        killChild();
+    }
+
+    private static int ReadExitCode(Process child, int fallback)
+    {
+        try
+        {
+            child.WaitForExit(1000);
+            return child.HasExited ? child.ExitCode : fallback;
+        }
+        catch (InvalidOperationException)
+        {
+            return fallback;
+        }
     }
 
     private static void KillTree(Process child)

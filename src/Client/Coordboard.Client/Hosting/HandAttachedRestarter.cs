@@ -154,8 +154,7 @@ public sealed class HandAttachedRestarter(
             return false;
         }
 
-        if (!string.Equals(ReportRedactor.Redact(fileName), fileName, StringComparison.Ordinal)
-            || args.Any(a => !string.Equals(ReportRedactor.Redact(a), a, StringComparison.Ordinal)))
+        if (ReportRedactor.ContainsSecret(fileName, args))
         {
             store.DeleteRememberedRun(project, handle);
             _states.TryRemove(handle, out _);
