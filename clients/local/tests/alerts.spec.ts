@@ -8,7 +8,7 @@ test("the Alerts page shows every rule and the firing ones first, each with its 
   await mockConsole(page);
   await page.goto("/#/alerts");
 
-  await expect(page.getByRole("heading", { name: "Alerts", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Alerts", level: 2, exact: true })).toBeVisible();
   await expect(page.getByTestId("alerts-firing")).toHaveText("2");
   await expect(page.getByTestId("alerts-critical")).toHaveText("1");
   await expect(page.getByTestId("alerts-warning")).toHaveText("1");

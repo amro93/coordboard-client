@@ -162,8 +162,11 @@ export function metricsForAgents(agentCount: number, minutes = 60): Point[] {
   return rows;
 }
 
-/** A live point the fake EventSource sends after load: five more calls this minute. */
-export const livePoint = point("tool_calls", "dev-agent", nowMinute(), 5, 500, 200);
+/**
+ * A live point the fake EventSource sends after load: five more calls this minute. CB-902: made when a test runs, not
+ * when the file loads: in a long suite the load-time minute is a past one, where the history already has a point.
+ */
+export const livePoint = () => point("tool_calls", "dev-agent", nowMinute(), 5, 500, 200);
 
 /** CB-417: an empty live-sessions snapshot (the Sessions page in the shell). */
 export const sessionsSnapshot = { at: new Date().toISOString(), live: [], ended: [] };
@@ -375,7 +378,7 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
         }
       };
     },
-    { metrics: livePoint, sessions: sessionsSnapshot, inboxes: inboxesSnapshot, logs: logLines },
+    { metrics: livePoint(), sessions: sessionsSnapshot, inboxes: inboxesSnapshot, logs: logLines },
   );
 }
 

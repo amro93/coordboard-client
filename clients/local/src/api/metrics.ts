@@ -81,6 +81,16 @@ function mergeOne(points: MetricPoint[], point: MetricPoint): MetricPoint[] {
   return next;
 }
 
+/**
+ * CB-902: the first read may answer after the stream already grew a minute's point. A minute's count only grows, so the
+ * read never replaces a point that already counts more (the stream's newer value would go back to the older one).
+ */
+function mergeRead(points: MetricPoint[], point: MetricPoint): MetricPoint[] {
+  const k = keyOf(point);
+  const existing = points.find((p) => keyOf(p) === k);
+  return existing && existing.count >= point.count ? points : mergeOne(points, point);
+}
+
 function parsePoint(data: string): MetricPoint | null {
   try {
     const p = JSON.parse(data) as Partial<MetricPoint>;
@@ -115,7 +125,7 @@ export function useLiveMetrics(windowMinutes = 60): LiveMetrics {
 
   useEffect(() => {
     if (query.data && query.data.length > 0) {
-      setPoints((prev) => query.data.reduce(mergeOne, prune(prev, windowMinutes)));
+      setPoints((prev) => query.data.reduce(mergeRead, prune(prev, windowMinutes)));
     }
   }, [query.data]);
 
