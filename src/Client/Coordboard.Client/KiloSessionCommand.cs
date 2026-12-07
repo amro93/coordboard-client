@@ -29,8 +29,92 @@ public static class KiloSessionCommand
         var handle = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
         if (string.IsNullOrWhiteSpace(handle))
         {
-            await error.WriteLineAsync("usage: coordboard-client kilo-session <agent> [--port N] [--project KEY] [--kilo PATH] [--new]").ConfigureAwait(false);
+            await error.WriteLineAsync("usage: coordboard-client kilo-session <agent> [--start | --restart | --port N] [--project KEY] [--kilo PATH] [--new]").ConfigureAwait(false);
             return 2;
+        }
+
+        // CB-342: one client serves several projects; --project picks the agent's project (default: the first).
+        var project = Option(args, "--project");
+        var prefix = project is null || string.Equals(project, config.Current.Project, StringComparison.OrdinalIgnoreCase)
+            ? "" : $"/projects/{Uri.EscapeDataString(project)}";
+        var clientPort = config.Current.Port;
+        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(clientPort), ct).ConfigureAwait(false);
+        using var local = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{clientPort.ToString(CultureInfo.InvariantCulture)}") };
+        local.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret ?? "");
+
+        // CB-720: --start / --restart asks the running client service to start/restart the Kilo session and returns at once.
+        var askStart = args.Contains("--start", StringComparer.Ordinal);
+        var askRestart = args.Contains("--restart", StringComparer.Ordinal);
+        if (askStart || askRestart)
+        {
+            var freshStart = args.Contains("--new", StringComparer.Ordinal);
+            var startUrl = $"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/kilo-session/start?restart={(askRestart ? "true" : "false")}&fresh={(freshStart ? "true" : "false")}";
+            try
+            {
+                using var res = await local.PostAsync(startUrl, null, ct).ConfigureAwait(false);
+                if (!res.IsSuccessStatusCode)
+                {
+                    await error.WriteLineAsync($"kilo-session {handle}: the client answered {(int)res.StatusCode}: {await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false)}").ConfigureAwait(false);
+                    return 2;
+                }
+
+                var actionResult = await res.Content.ReadFromJsonAsync<KiloSessionActionResult>(new JsonSerializerOptions(JsonSerializerDefaults.Web), ct).ConfigureAwait(false);
+                if (actionResult is null)
+                {
+                    return 2;
+                }
+
+                var ok = actionResult.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted;
+                await (ok ? output : error).WriteLineAsync($"{handle}: {actionResult.Outcome}: {actionResult.Detail}").ConfigureAwait(false);
+                return ok ? 0 : 2;
+            }
+            catch (HttpRequestException e)
+            {
+                await error.WriteLineAsync($"kilo-session {handle}: the coordboard client is not running on port {clientPort.ToString(CultureInfo.InvariantCulture)} ({e.Message})").ConfigureAwait(false);
+                return 2;
+            }
+        }
+
+        // CB-720: --attach <port> [--session <id>] attaches the TUI in the current terminal tab (password read from credential store).
+        if (Option(args, "--attach") is { } attachPortStr)
+        {
+            if (!int.TryParse(attachPortStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var attachPort) || attachPort is < 1024 or > 65535)
+            {
+                await error.WriteLineAsync("--attach port must be 1024-65535").ConfigureAwait(false);
+                return 2;
+            }
+
+            var kiloExe = Option(args, "--kilo") ?? CommandResolver.TryFind("kilo");
+            if (kiloExe is null)
+            {
+                await error.WriteLineAsync("kilo is not installed (or not on PATH)").ConfigureAwait(false);
+                return 2;
+            }
+
+            var projectKey = project ?? config.Current.Project;
+            if (string.IsNullOrWhiteSpace(projectKey))
+            {
+                await error.WriteLineAsync("client has no project configured").ConfigureAwait(false);
+                return 2;
+            }
+
+            var pw = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.KiloSessionPassword(projectKey, handle), ct).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(pw))
+            {
+                await error.WriteLineAsync($"kilo-session {handle}: no session password found in credential store").ConfigureAwait(false);
+                return 2;
+            }
+
+            var workDir = config.Current.Agents.GetValueOrDefault(handle)?.WorkDir;
+            var attachDir = string.IsNullOrWhiteSpace(workDir) ? Environment.CurrentDirectory : workDir;
+            var attachUrl = $"http://127.0.0.1:{attachPort.ToString(CultureInfo.InvariantCulture)}";
+            var sessionId = Option(args, "--session");
+            string[] attachArgs = string.IsNullOrWhiteSpace(sessionId)
+                ? ["attach", attachUrl, "--dir", attachDir]
+                : ["attach", attachUrl, "--dir", attachDir, "--session", sessionId];
+            using var attachTui = Start(kiloExe, attachArgs, attachDir, pw, redirect: false);
+            await attachTui.WaitForExitAsync(ct).ConfigureAwait(false);
+            return attachTui.ExitCode;
         }
 
         var port = DefaultPort;
@@ -55,14 +139,6 @@ public static class KiloSessionCommand
             return 2;
         }
 
-        // CB-342: one client serves several projects; --project picks the agent's project (default: the first).
-        var project = Option(args, "--project");
-        var prefix = project is null || string.Equals(project, config.Current.Project, StringComparison.OrdinalIgnoreCase)
-            ? "" : $"/projects/{Uri.EscapeDataString(project)}";
-        var clientPort = config.Current.Port;
-        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(clientPort), ct).ConfigureAwait(false);
-        using var local = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{clientPort.ToString(CultureInfo.InvariantCulture)}") };
-        local.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret ?? "");
         var path = $"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/kilo-session";
 
         Registration reg;

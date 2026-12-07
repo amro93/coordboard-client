@@ -25,7 +25,8 @@ public sealed class ClientWorker(
     AgentCliRegistry? clis = null,
     KiloSessionPusher? kiloPusher = null,
     Doctor.DoctorWatchdog? watchdog = null,
-    SupervisorState? supervisor = null) : BackgroundService
+    SupervisorState? supervisor = null,
+    KiloSessionManager? kiloManager = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -242,6 +243,22 @@ public sealed class ClientWorker(
 
         // CB-357: how this client and each agent run (the board's Connected client page).
         await reports.ReportAsync(ct);
+
+        // CB-720: auto-start Kilo sessions when work is waiting and no session has been running for N minutes (when enabled).
+        if (kiloManager is not null && config.Current.KiloAutoStartMinutes > 0)
+        {
+            await kiloManager.AutoStartDueAsync(async (handle, innerCt) =>
+            {
+                try
+                {
+                    return (await api.GetReceiptsAsync(token, cfg.Project!, handle, openOnly: true, innerCt)).Count > 0;
+                }
+                catch (Exception)
+                {
+                    return false;
+                }
+            }, ct);
+        }
 
         if (_pushTask is null || _pushTask.IsCompleted)
         {
