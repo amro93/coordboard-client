@@ -16,6 +16,7 @@ public static class KiloSessionOutcomes
 {
     public const string Started = "started";
     public const string Restarted = "restarted";
+    public const string AlreadyRunning = "already_running";
     public const string Refused = "refused";
     public const string Failed = "failed";
 }
@@ -278,6 +279,17 @@ public sealed class KiloSessionManager(
             return new(handle, KiloSessionOutcomes.Refused, "client has no project configured");
         }
 
+        // CB-720: Start (without --restart) on a live, healthy session returns "already running" instead of tearing it down.
+        if (!restart && local.KiloSessionPort is { } livePort)
+        {
+            var existingPw = await credentials.GetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(existingPw) && await IsServeReachableAsync(livePort, existingPw, ct).ConfigureAwait(false))
+            {
+                return new(handle, KiloSessionOutcomes.AlreadyRunning,
+                    $"{handle}'s Kilo session is already running on port {livePort.ToString(CultureInfo.InvariantCulture)}", livePort);
+            }
+        }
+
         // CB-720 rule 4: never restart a session that is mid-turn or whose conversation moved in the last 2 minutes.
         if (local.KiloSessionPort is { } existingPort)
         {
@@ -415,19 +427,15 @@ public sealed class KiloSessionManager(
             var cmd = p.CommandLine;
             if (string.IsNullOrWhiteSpace(cmd)) continue;
 
-            if (oldPort is { } port)
+            if (oldPort is { } port && HasPortToken(cmd, port)
+                && (cmd.Contains("kilo", StringComparison.OrdinalIgnoreCase) || cmd.Contains("--attach", StringComparison.OrdinalIgnoreCase)))
             {
-                var portToken = port.ToString(CultureInfo.InvariantCulture);
-                if ((cmd.Contains("kilo", StringComparison.OrdinalIgnoreCase) && cmd.Contains(portToken, StringComparison.Ordinal))
-                    || (cmd.Contains("--attach", StringComparison.OrdinalIgnoreCase) && cmd.Contains(portToken, StringComparison.Ordinal)))
-                {
-                    pidsToKill.Add(p.Pid);
-                }
+                pidsToKill.Add(p.Pid);
             }
 
             if (cmd.Contains("kilo", StringComparison.OrdinalIgnoreCase)
                 && cmd.Contains("attach", StringComparison.OrdinalIgnoreCase)
-                && cmd.Contains(workDir, StringComparison.OrdinalIgnoreCase))
+                && HasWorkDirToken(cmd, workDir))
             {
                 pidsToKill.Add(p.Pid);
             }
@@ -456,6 +464,52 @@ public sealed class KiloSessionManager(
             }
         }
 
+        return false;
+    }
+
+    private async Task<bool> IsServeReachableAsync(int port, string password, CancellationToken ct)
+    {
+        try
+        {
+            using var http = CreateKiloClient(port, password);
+            using var res = await http.GetAsync("/session/status", ct).ConfigureAwait(false);
+            return res.IsSuccessStatusCode;
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasWorkDirToken(string cmd, string workDir)
+    {
+        var trimmed = workDir.TrimEnd('\\', '/');
+        if (trimmed.Length == 0) return false;
+        var idx = 0;
+        while ((idx = cmd.IndexOf(trimmed, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            var beforeOk = idx == 0 || cmd[idx - 1] is ' ' or '\t' or '"' or '=';
+            var afterIdx = idx + trimmed.Length;
+            if (afterIdx < cmd.Length && cmd[afterIdx] is '\\' or '/') afterIdx++;
+            var afterOk = afterIdx == cmd.Length || cmd[afterIdx] is ' ' or '\t' or '"';
+            if (beforeOk && afterOk) return true;
+            idx += trimmed.Length;
+        }
+        return false;
+    }
+
+    private static bool HasPortToken(string cmd, int port)
+    {
+        var token = port.ToString(CultureInfo.InvariantCulture);
+        var idx = 0;
+        while ((idx = cmd.IndexOf(token, idx, StringComparison.Ordinal)) >= 0)
+        {
+            var beforeOk = idx == 0 || cmd[idx - 1] is ':' or ' ' or '\t' or '"' or '=';
+            var afterIdx = idx + token.Length;
+            var afterOk = afterIdx == cmd.Length || cmd[afterIdx] is ' ' or '\t' or '"' or '/' or ',';
+            if (beforeOk && afterOk) return true;
+            idx += token.Length;
+        }
         return false;
     }
 
