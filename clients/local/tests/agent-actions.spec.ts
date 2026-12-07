@@ -113,3 +113,27 @@ test("CB-720: Kilo agent shows Start Kilo session and calls /kilo-session/start"
   await expect(drawer.getByTestId("action-result")).toHaveText("started: started Kilo session on port 47800");
 });
 
+test("CB-720: attached-session agent with canManageKilo shows Restart Kilo session", async ({ page }) => {
+  await mockConsole(page);
+  const attachedKilo = {
+    ...state,
+    agents: [{ ...state.agents[0], app: "attached-session", canManageKilo: true, status: "working", sessionId: "ses_1" }],
+  };
+  await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: attachedKilo }));
+  let restartParam = "";
+  await page.route(/\/api\/local\/agents\/dev-agent\/kilo-session\/start(\?.*)?$/, (route) => {
+    restartParam = new URL(route.request().url()).searchParams.get("restart") ?? "";
+    return route.fulfill({ json: { handle: "dev-agent", outcome: "restarted", detail: "restarted Kilo session on port 47800" } });
+  });
+  await page.goto("/#/agents");
+  await page.getByRole("button", { name: "dev-agent" }).click();
+  const drawer = page.getByTestId("agent-drawer");
+
+  await drawer.getByRole("button", { name: "Restart Kilo session" }).click();
+  await expect(page.getByTestId("confirm-yes")).toBeVisible();
+  await page.getByTestId("confirm-yes").click();
+
+  await expect.poll(() => restartParam).toBe("true");
+  await expect(drawer.getByTestId("action-result")).toHaveText("restarted: restarted Kilo session on port 47800");
+});
+

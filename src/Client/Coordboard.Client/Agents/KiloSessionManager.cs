@@ -367,6 +367,7 @@ public sealed class KiloSessionManager(
         {
             processes.KillTree(servePid);
             _servePids.TryRemove(handle, out _);
+            config.Update(c => { if (c.Agents.TryGetValue(handle, out var l)) l.KiloSessionPort = null; });
             return new(handle, KiloSessionOutcomes.Failed, $"kilo serve started, but could not open TUI tab: {e.Message}", port, conversation);
         }
 

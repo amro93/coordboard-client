@@ -55,7 +55,7 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
 
   const paused = agent.status === "paused";
   const running = agent.status === "working" || agent.status === "waiting";
-  const isKilo = agent.app?.toLowerCase() === "kilo";
+  const isKilo = agent.canManageKilo === true || ["kilo", "kilo-code", "kilo code"].includes((agent.app ?? "").toLowerCase());
   const hasSession = agent.sessionId !== null || running;
   const buttons: { label: string; disruptive: boolean; enabled?: boolean; call: () => Promise<unknown> }[] = [
     { label: t("drawer.start"), disruptive: false, call: () => agentAction(agent.handle, "wake") },

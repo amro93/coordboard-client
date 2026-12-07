@@ -278,10 +278,13 @@ public static class LocalApi
                 {
                     var local = cfg.Agents.GetValueOrDefault(a.Handle);
                     var app = local?.App ?? a.App;
+                    var effectiveApp = DefaultAdapters.NormalizeApp(
+                        local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App ?? "");
                     return new
                     {
                         a.Handle,
                         App = app,
+                        CanManageKilo = effectiveApp == "kilo-code",
                         a.Model,
                         a.Roles,
                         Supervised = local?.Supervised ?? false,

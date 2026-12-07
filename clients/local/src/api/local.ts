@@ -34,6 +34,7 @@ export type Agent = {
   participantId: string;
   name: string | null;
   app: string | null;
+  canManageKilo?: boolean;
   model: string | null;
   roles: string[];
   status: AgentStatus;
