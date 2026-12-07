@@ -17,6 +17,26 @@ namespace Coordboard.Client;
 /// </summary>
 public static class McpStdioCommand
 {
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+    /// <summary>
+    /// CB-766: MCP stdio is UTF-8 without BOM by spec; using <c>Console.In</c>/<c>Console.Out</c> on Windows
+    /// decodes/encodes in the OEM code page (e.g. CP437), mangling non-ASCII characters.
+    /// </summary>
+    public static async Task<int> ExecuteStdioAsync(string[] args, ConfigStore config, TextWriter log, CancellationToken ct = default)
+    {
+        using var stdin = Console.OpenStandardInput();
+        using var stdout = Console.OpenStandardOutput();
+        return await ExecuteAsync(args, config, stdin, stdout, log, ct).ConfigureAwait(false);
+    }
+
+    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, Stream stdin, Stream stdout, TextWriter log, CancellationToken ct = default)
+    {
+        using var input = new StreamReader(stdin, Utf8NoBom, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+        using var output = new StreamWriter(stdout, Utf8NoBom, leaveOpen: true) { AutoFlush = true };
+        return await ExecuteAsync(args, config, input, output, log, ct).ConfigureAwait(false);
+    }
+
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default)
     {
         var handle = args.FirstOrDefault(a => !a.StartsWith('-') && a != Option(args, "--config") && a != Option(args, "--workspace"));
