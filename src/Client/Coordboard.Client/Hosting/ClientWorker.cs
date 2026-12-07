@@ -31,6 +31,7 @@ public sealed class ClientWorker(
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
+    private readonly Agents.OpenWorkCheck _openWork = new(api, log, TimeProvider.System); // CB-894
     private CancellationTokenSource? _pushCts;
     private Task? _pushTask;
     private bool _registered;
@@ -262,17 +263,8 @@ public sealed class ClientWorker(
         // CB-720: auto-start Kilo sessions when work is waiting and no session has been running for N minutes (when enabled).
         if (kiloManager is not null && config.Current.KiloAutoStartMinutes > 0)
         {
-            await kiloManager.AutoStartDueAsync(async (handle, innerCt) =>
-            {
-                try
-                {
-                    return (await api.GetReceiptsAsync(token, cfg.Project!, handle, openOnly: true, innerCt)).Count > 0;
-                }
-                catch (Exception)
-                {
-                    return false;
-                }
-            }, ct);
+            // CB-894: a failed read is logged (once per agent every few minutes) and starts nothing; other errors reach the loop.
+            await kiloManager.AutoStartDueAsync((handle, innerCt) => _openWork.HasOpenWorkAsync(token, cfg.Project!, handle, innerCt), ct);
         }
 
         if (_pushTask is null || _pushTask.IsCompleted)
