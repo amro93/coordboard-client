@@ -35,22 +35,21 @@ public static class AgentLink
         return (exe, [.. args]);
     }
 
-    /// <summary>Claude Code's project <c>.mcp.json</c> pointing at the daemon's HTTP MCP endpoint with a per-agent local secret (CB-334).</summary>
-    public static string ClaudeMcpJson(string? existing, int port, string handle, string secret)
+    /// <summary>
+    /// Claude Code's project <c>.mcp.json</c>: a stdio server, <c>coordboard-client mcp &lt;handle&gt;</c>, like Kilo and
+    /// Antigravity. CB-905: it replaced the HTTP form (CB-334, the client's <c>/agents/{handle}/mcp</c> with a per-agent
+    /// secret). Claude Code connects an HTTP server once, when the session starts, and never retries it, so a session that
+    /// started while the client was down kept no board tools. A stdio server is started by the app itself and re-attaches
+    /// through the client whenever the client comes back (CB-331). The file holds no secret: an older link's HTTP entry,
+    /// with its Authorization header, is replaced whole.
+    /// </summary>
+    public static string ClaudeMcpJson(string? existing, string exe, string handle, string? configPath)
     {
         var root = Parse(existing, ".mcp.json");
         var servers = root["mcpServers"] as JsonObject ?? [];
         root["mcpServers"] = servers;
-        servers[ServerName] = new JsonObject
-        {
-            ["type"] = "http",
-            // CB-342: "PROJECT/handle" is an agent of another project: /projects/{key}/agents/{handle}/mcp.
-            ["url"] = $"http://127.0.0.1:{port}{Config.AgentAddress.Parse(handle).Prefix}/agents/{Uri.EscapeDataString(Config.AgentAddress.Parse(handle).Handle)}/mcp",
-            ["headers"] = new JsonObject
-            {
-                ["Authorization"] = $"Bearer {secret}",
-            },
-        };
+        var (command, args) = StdioCommand(exe, handle, configPath);
+        servers[ServerName] = new JsonObject { ["type"] = "stdio", ["command"] = command, ["args"] = Array(args) };
         return root.ToJsonString(Pretty) + "\n";
     }
 
@@ -110,7 +109,7 @@ public static class AgentLink
     }
 
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>
-    public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, int port = 7788, string? agentSecret = null, string? userProfile = null)
+    public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, string? userProfile = null)
     {
         var written = new List<string>();
         void Write(string path, Func<string?, string> make)
@@ -123,15 +122,10 @@ public static class AgentLink
         switch (DefaultAdapters.NormalizeApp(app))
         {
             case "claude-code":
-                if (string.IsNullOrEmpty(agentSecret))
-                {
-                    throw new InvalidOperationException("Claude Code HTTP MCP requires a per-agent local secret.");
-                }
-
-                Write(Path.Combine(folder, ".mcp.json"), e => ClaudeMcpJson(e, port, handle, agentSecret));
+                Write(Path.Combine(folder, ".mcp.json"), e => ClaudeMcpJson(e, exe, handle, configPath));
                 Write(Path.Combine(folder, ".claude", "settings.local.json"), ClaudeEnableServer);
                 ExcludeFromGit(folder, "/.mcp.json");
-                ExcludeFromGit(folder, "/.mcp.json*"); // CB-453: and every backup or copy of it, which can hold the agent's secret
+                ExcludeFromGit(folder, "/.mcp.json*"); // CB-453: and every backup or copy of it (an older link's held the agent's secret)
                 break;
             case "kilo-code":
                 Write(Path.Combine(folder, "kilo.json"), e => KiloJson(e, exe, handle, configPath));
