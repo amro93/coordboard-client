@@ -59,6 +59,13 @@ public sealed class RunUsage
     /// <summary>CB-670: which denied tool the output said it did not have.</summary>
     public string? DeniedTool { get; set; }
 
+    /// <summary>
+    /// CB-504: the app itself reported the denial (Antigravity's <c>result.denied_actions[]</c> or its "auto-denied"
+    /// stderr), so the run failed even though it exited 0 and may have done other work. Unlike Kilo's inferred denial
+    /// (CB-670), this one is never read from the model's own words.
+    /// </summary>
+    public bool DenialReported { get; set; }
+
     public HashSet<string> ToolsUsed { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -197,6 +204,9 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
                 break;
             case "kilo-json":
                 OutputParsers.ParseKiloJson(line, usage);
+                break;
+            case "antigravity-stream-json":
+                OutputParsers.ParseAntigravityStreamJson(line, usage);
                 break;
             default:
                 if (!string.IsNullOrWhiteSpace(line))
@@ -492,6 +502,110 @@ public static partial class OutputParsers
     }
 
     /// <summary>
+    /// CB-504: Antigravity <c>agy -p … --output-format stream-json</c> (1.5.22): <c>init</c> and every event carry
+    /// <c>conversation_id</c> (the resume id); a tool call is a <c>step_update</c> with <c>step_type:"tool"</c> (ACTIVE,
+    /// then DONE with <c>tool_info.output</c> or ERROR with <c>tool_info.error</c>); text arrives as <c>text_delta</c>;
+    /// the run ends with <c>result</c> (<c>status</c>, <c>response</c>, <c>error</c>, <c>usage</c>,
+    /// <c>denied_actions[]</c>). A soft deny (status SUCCESS, exit 0, <c>denied_actions</c> not empty) and the stderr
+    /// "auto-denied" diagnosis mark the run <see cref="RunUsage.DenialReported"/>.
+    /// </summary>
+    public static void ParseAntigravityStreamJson(string line, RunUsage usage)
+    {
+        usage.LastErrorMessage = null;
+        if (!TryParse(line, out var root))
+        {
+            // stdout and stderr arrive together: agy's soft-deny diagnosis is a plain stderr line.
+            if (AntigravityCli.DeniedTool(line) is { } stderrTool)
+            {
+                MarkDenied(usage, stderrTool == "a tool" ? usage.DeniedTool : stderrTool, line.Trim());
+            }
+
+            return;
+        }
+
+        usage.ToolCalls ??= 0; // CB-496: agy's stream shows every tool step
+        if (Str(root, "conversation_id") is { Length: > 0 } sid)
+        {
+            usage.ExternalSessionId = sid;
+        }
+
+        var ev = Str(root, "event");
+        if (ev == "step_update" && root.TryGetProperty("step_update", out var step) && step.ValueKind == JsonValueKind.Object)
+        {
+            var state = Str(step, "state");
+            var stepType = Str(step, "step_type");
+            if (stepType == "tool" && Str(step, "tool_name") is { Length: > 0 } tool)
+            {
+                var info = step.TryGetProperty("tool_info", out var ti) && ti.ValueKind == JsonValueKind.Object ? ti : default;
+                if (state == "ACTIVE")
+                {
+                    usage.ToolsUsed.Add(tool);
+                    usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
+                    var target = AntigravityCli.Target(info);
+                    // 1.5.22 advertises write_to_file/replace_file_content but reports the step as write_file (cli-versions.md).
+                    if (target is { Length: > 0 } && tool is "write_file" or "write_to_file" or "replace_file_content" or "multi_replace_file_content" or "edit_file")
+                    {
+                        usage.FilesWritten.Add(Path.GetFileName(target));
+                    }
+                    else if (target is { Length: > 0 } && tool is "run_command" or "run_terminal_command")
+                    {
+                        var sanitized = RunSummaryBuilder.SanitizeCommand(target);
+                        if (sanitized.Length > 0 && usage.CommandsRun.Count < 16)
+                            usage.CommandsRun.Add(sanitized);
+                    }
+                }
+                else if (state == "DONE" && tool is "run_command" or "run_terminal_command" && Str(info, "output") is { Length: > 0 } output)
+                {
+                    RunSummaryBuilder.ExtractBashSignals(output, usage);
+                }
+            }
+            else if (stepType == "agent_response" && state == "DONE"
+                     && step.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
+            {
+                usage.ContextTokens = Num(u, "input_tokens") + Num(u, "cache_read_tokens") + Num(u, "output_tokens");
+            }
+        }
+        else if (ev == "result" && root.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object)
+        {
+            if (Str(result, "conversation_id") is { Length: > 0 } rid)
+            {
+                usage.ExternalSessionId = rid;
+            }
+
+            var (tokIn, tokOut) = AntigravityCli.Tokens(result);
+            if (tokIn is not null)
+            {
+                usage.TokensIn = tokIn;
+                usage.TokensOut = tokOut;
+            }
+
+            if (Str(result, "response") is { Length: > 0 } text)
+            {
+                usage.LastText = text;
+            }
+
+            if (Str(result, "status") != "SUCCESS" && Str(result, "error") is { Length: > 0 } error)
+            {
+                usage.LastText = error;
+                usage.LastErrorMessage = error;
+            }
+
+            if (AntigravityCli.DeniedActions(result) is { Count: > 0 } denied)
+            {
+                MarkDenied(usage, denied[0], $"permission denied: {string.Join(", ", denied)}");
+            }
+        }
+    }
+
+    private static void MarkDenied(RunUsage usage, string? tool, string message)
+    {
+        usage.PermissionDenied = true;
+        usage.DenialReported = true;
+        usage.DeniedTool = tool ?? usage.DeniedTool;
+        usage.LastErrorMessage = message;
+    }
+
+    /// <summary>
     /// Recognises "usage limit reached" style messages from any agent app and when the limit resets
     /// (epoch after a '|', an ISO time, or "try again in N minutes/hours"); unknown reset = 1 hour.
     /// </summary>
@@ -557,7 +671,9 @@ public static partial class OutputParsers
 
         var type = Str(root, "type");
         return type is "error" or "turn.failed"
-               || (type == "result" && root.TryGetProperty("is_error", out var e) && e.ValueKind == JsonValueKind.True);
+               || (type == "result" && root.TryGetProperty("is_error", out var e) && e.ValueKind == JsonValueKind.True)
+               // CB-504: Antigravity ends a failed run with event:"result", result.status:"ERROR".
+               || (Str(root, "event") == "result" && root.TryGetProperty("result", out var r) && Str(r, "status") is { } status && status != "SUCCESS");
     }
 
     private static bool TryParse(string line, out JsonElement root)

@@ -845,8 +845,8 @@ public static class LocalApi
     }
 
     /// <summary>
-    /// CB-656: the registry's CLI statuses plus every installable recipe the client has no run adapter for yet (Antigravity),
-    /// so its row and Install button show before CB-504. A saved path is validated with --version; a missing one is "not installed".
+    /// CB-656: the registry's CLI statuses plus every installable recipe the client has no run adapter for yet, so its row
+    /// and Install button show before the adapter lands. A saved path is validated with --version; a missing one is "not installed".
     /// </summary>
     private static async Task<IReadOnlyList<CliStatus>> CliStatusesAsync(AgentCliRegistry clis, CliPathService paths, CancellationToken ct)
     {

@@ -412,6 +412,199 @@ public sealed class KiloCli : IAgentCli
 }
 
 /// <summary>
+/// CB-504 (sop-v2/05 §3.4): Antigravity (<c>agy</c> 1.5.22) headless, <c>agy -p &lt;prompt&gt; --output-format stream-json</c>,
+/// resumed with <c>--conversation &lt;id&gt;</c>. Tool permissions come from the CLI's own settings file
+/// (<c>permissions.allow</c> in <c>~/.gemini/antigravity-cli/settings.json</c>); the client never passes
+/// <c>--dangerously-skip-permissions</c>. A tool the settings do not allow is soft-denied: the run goes on, exits 0 and
+/// reports <c>result.status:"SUCCESS"</c> with <c>denied_actions[]</c>. That is a failure here, not a finished turn.
+/// The event shapes are pinned by the fixtures in docs/dev/cli-versions.md (they differ from the pack's sketch: fields sit
+/// inside <c>step_update</c> and <c>result</c>).
+/// </summary>
+public sealed class AntigravityCli : IAgentCli
+{
+    public string Name => "antigravity";
+    public string Provider => "google";
+    public string Command => "agy";
+
+    public CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null)
+    {
+        var args = new List<string> { "-p", prompt, "--output-format", "stream-json" };
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            args.Add("--conversation");
+            args.Add(sessionId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            args.Add("--model");
+            args.Add(model);
+        }
+
+        return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
+    }
+
+    public CliEvent? Parse(string line, CliRunContext? context = null)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return null;
+        }
+
+        if (!line.TrimStart().StartsWith('{'))
+        {
+            // The headless diagnosis on stderr ("... was auto-denied ...") is the same soft deny the result reports.
+            return DeniedTool(line) is { } stderrTool
+                ? new CliEvent(ToolName: stderrTool, PermissionDenied: true, FailureKind: CliFailureKind.PermissionDenied, ErrorMessage: line.Trim())
+                : null;
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(line);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var sessionId = Str(root, "conversation_id");
+            switch (Str(root, "event"))
+            {
+                case "init":
+                    return new CliEvent(SessionId: sessionId);
+                case "step_update" when root.TryGetProperty("step_update", out var step) && step.ValueKind == JsonValueKind.Object:
+                {
+                    sessionId ??= Str(step, "conversation_id");
+                    var state = Str(step, "state");
+                    if (Str(step, "step_type") == "tool")
+                    {
+                        var tool = Str(step, "tool_name");
+                        var info = step.TryGetProperty("tool_info", out var ti) && ti.ValueKind == JsonValueKind.Object ? ti : default;
+                        if (state == "ERROR")
+                        {
+                            var err = info.ValueKind == JsonValueKind.Object && info.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.Object ? e : default;
+                            var message = err.ValueKind == JsonValueKind.Object ? Str(err, "message") : null;
+                            var denied = message is not null && message.Contains("permission", StringComparison.OrdinalIgnoreCase);
+                            return new CliEvent(SessionId: sessionId, ToolName: tool, ToolError: true, ErrorMessage: message, PermissionDenied: denied,
+                                FailureKind: denied ? CliFailureKind.PermissionDenied : CliFailureKind.None);
+                        }
+
+                        // A tool step is reported ACTIVE then DONE; the ACTIVE one is the call (counted once).
+                        return state == "ACTIVE"
+                            ? new CliEvent(SessionId: sessionId, ToolName: tool, ToolTarget: Target(info))
+                            : sessionId is not null ? new CliEvent(SessionId: sessionId) : null;
+                    }
+
+                    return new CliEvent(SessionId: sessionId, Text: Str(step, "text_delta"));
+                }
+
+                case "result" when root.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object:
+                {
+                    sessionId = Str(result, "conversation_id") is { Length: > 0 } rid ? rid : sessionId;
+                    var error = Str(result, "error");
+                    var isErr = Str(result, "status") != "SUCCESS";
+                    var deniedTools = DeniedActions(result);
+                    var denied = deniedTools.Count > 0;
+                    var kind = denied
+                        ? CliFailureKind.PermissionDenied
+                        : isErr
+                            ? AgentCliClassifier.ClassifyText(error ?? "")
+                            : CliFailureKind.None;
+                    if (isErr && kind == CliFailureKind.None)
+                    {
+                        kind = CliFailureKind.AgentFailure;
+                    }
+
+                    var (tokIn, tokOut) = Tokens(result);
+                    return new CliEvent(
+                        SessionId: string.IsNullOrEmpty(sessionId) ? null : sessionId,
+                        Text: Str(result, "response"),
+                        TurnCompleted: true,
+                        // CB-504: a soft deny exits 0 with status SUCCESS; the turn did not do what it was asked.
+                        IsError: isErr || denied,
+                        ErrorMessage: isErr ? error : denied ? $"permission denied: {string.Join(", ", deniedTools)}" : null,
+                        FailureKind: kind,
+                        PermissionDenied: denied,
+                        TokensIn: tokIn,
+                        TokensOut: tokOut);
+                }
+
+                default:
+                    return sessionId is { Length: > 0 } ? new CliEvent(SessionId: sessionId) : null;
+            }
+        }
+    }
+
+    public CliFailureKind ClassifyStderr(string line) =>
+        DeniedTool(line) is not null ? CliFailureKind.PermissionDenied : AgentCliClassifier.ClassifyText(line);
+
+    /// <summary>The tools a <c>result</c> lists in <c>denied_actions[].action</c>.</summary>
+    internal static List<string> DeniedActions(JsonElement result) =>
+        result.TryGetProperty("denied_actions", out var da) && da.ValueKind == JsonValueKind.Array
+            ? [.. da.EnumerateArray().Select(a => Str(a, "action") ?? Str(a, "display_name")).OfType<string>()]
+            : [];
+
+    /// <summary>
+    /// The tool named in agy's headless soft-deny diagnosis (stderr): <c>a tool required the "write_file" permission
+    /// that headless mode cannot prompt for, so it was auto-denied</c>. Null for any other line.
+    /// </summary>
+    internal static string? DeniedTool(string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line) || !line.Contains("auto-denied", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var m = System.Text.RegularExpressions.Regex.Match(line, "required the \"([^\"]+)\" permission",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+        return m.Success ? m.Groups[1].Value : "a tool";
+    }
+
+    /// <summary>Input (+ cache reads) and output (+ thinking) tokens of a <c>usage</c> object.</summary>
+    internal static (long? In, long? Out) Tokens(JsonElement owner)
+    {
+        if (!owner.TryGetProperty("usage", out var u) || u.ValueKind != JsonValueKind.Object)
+        {
+            return (null, null);
+        }
+
+        return (Num(u, "input_tokens") + Num(u, "cache_read_tokens"), Num(u, "output_tokens") + Num(u, "thinking_tokens"));
+    }
+
+    /// <summary>The file or command a tool step works on (<c>tool_info.parameters</c>; 1.5.22 capitalises the keys).</summary>
+    internal static string? Target(JsonElement info)
+    {
+        if (info.ValueKind != JsonValueKind.Object || !info.TryGetProperty("parameters", out var p) || p.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        foreach (var key in new[] { "Path", "path", "TargetFile", "AbsolutePath", "CommandLine", "Command", "command" })
+        {
+            if (Str(p, key) is { Length: > 0 } v) return v;
+        }
+
+        return null;
+    }
+
+    private static string? Str(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static long Num(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+}
+
+/// <summary>
 /// CB-500 (sop-v2/13 §3): the adapter for <c>fake-agent</c> (src/Client/Coordboard.FakeAgent), the deterministic stand-in
 /// the supervisor's chaos tests run instead of a real CLI. Its stream is Claude Code's stream-json plus a
 /// <c>board_ack</c> line. A card picks the behaviour with the label <c>fake-mode:&lt;mode&gt;</c>; the run gets it as FAKE_MODE.
@@ -494,10 +687,11 @@ internal static partial class AgentCliClassifier
     /// <summary>
     /// CB-488: the usage-cap texts of the CLIs (docs/reference/agent-cli-limits.md): Claude Code 2.1.331 says "You've hit
     /// your limit · resets …", "Usage limit reached", "Claude AI usage limit reached|&lt;epoch&gt;" or "You've reached your
-    /// &lt;model&gt; limit"; Kilo and gateways say usage limit, quota or credits. A context limit is not a usage cap.
+    /// &lt;model&gt; limit"; Kilo and gateways say usage limit, quota or credits; Antigravity 1.5.22 "individual quota
+    /// reached" (CB-504). A context limit is not a usage cap.
     /// </summary>
     [System.Text.RegularExpressions.GeneratedRegex(
-        @"hit your limit|reached your [\w .-]*limit|\b(usage|weekly|daily|monthly|5-hour|session|spend|credit) limit\b|out of (extra usage|credits)|insufficient (credits|balance)|quota exceeded",
+        @"hit your limit|reached your [\w .-]*limit|\b(usage|weekly|daily|monthly|5-hour|session|spend|credit) limit\b|out of (extra usage|credits)|insufficient (credits|balance)|quota (?:exceeded|reached)",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex UsageCap();
 
@@ -509,7 +703,9 @@ internal static partial class AgentCliClassifier
         }
 
         if (line.Contains("unrecognized_model", StringComparison.OrdinalIgnoreCase)
-            || line.Contains("model not found", StringComparison.OrdinalIgnoreCase))
+            || line.Contains("model not found", StringComparison.OrdinalIgnoreCase)
+            // CB-504: Antigravity 1.5.22 "model X is not recognized as a known model or custom model in settings".
+            || line.Contains("not recognized as a known model", StringComparison.OrdinalIgnoreCase))
         {
             return CliFailureKind.ModelNotFound;
         }
