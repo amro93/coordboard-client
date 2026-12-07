@@ -2100,17 +2100,43 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// </summary>
     public Proxy.AgentBinding? AttachedBinding(string handle)
     {
-        if (!_agents.TryGetValue(handle, out var a) || _config.Current.Project is not { } project)
+        if (_config.Current.Project is not { } project)
         {
             return null;
         }
 
-        lock (a.Gate)
+        if (_agents.TryGetValue(handle, out var a))
         {
-            return a.Running && a.RunId is { } id && _attached.TryGetValue(id, out var e)
-                ? new Proxy.AgentBinding(project, handle, e.Run.SessionId, e.Run.RunId)
-                : null;
+            lock (a.Gate)
+            {
+                return a.Running && a.RunId is { } id && _attached.TryGetValue(id, out var e)
+                    ? new Proxy.AgentBinding(project, handle, e.Run.SessionId, e.Run.RunId)
+                    : null;
+            }
         }
+
+        // CB-692: before SyncAgents runs after a client restart, a saved hand-started run whose wrapper is still
+        // alive is already valid for TryRestoreSavedToken — treat it as attached for wait too.
+        if (_saved.TryGetValue(handle, out var saved) && saved.Runs is { } runs)
+        {
+            var row = _savedAttached.Values.FirstOrDefault(r =>
+                string.Equals(r.Handle, handle, StringComparison.Ordinal)
+                && string.Equals(r.Project, project, StringComparison.Ordinal)
+                && runs.Any(run => run.RunId == r.RunId && run.EndedAt is null));
+            if (row is not null)
+            {
+                if (row.OwnerPid is { } pid && !IsOwnerAlive(pid, row.StartedAt))
+                {
+                    _savedAttached.TryRemove(row.RunId, out _);
+                    _store.DeleteAttached(runId: row.RunId);
+                    return null;
+                }
+
+                return new Proxy.AgentBinding(row.Project, row.Handle, row.SessionId, row.RunId);
+            }
+        }
+
+        return null;
     }
 
     public async Task<Proxy.AgentBinding> EnsureMcpSessionAsync(string handle, string? mcpSessionId, bool isInitialize, CancellationToken ct = default)
