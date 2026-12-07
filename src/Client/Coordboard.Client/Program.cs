@@ -76,9 +76,11 @@ switch (command)
                                                    connect an app you run to the board as that agent (board-connect):
                                                    writes its MCP setting to run `coordboard-client mcp <handle>`
             coordboard-client mcp <handle>         the stdio MCP server those settings start (attaches through the client)
-            coordboard-client wait <handle> [--project KEY] [--seconds N]
+            coordboard-client wait <handle> [--project KEY] [--seconds N | --follow]
                                                    wait until the board has new work for an attached agent, print the
-                                                   [board] line and exit (run it in the background before ending a turn)
+                                                   [board] line and exit (run it in the background before ending a turn);
+                                                   --follow stays attached the whole session and prints one line per wake
+                                                   (run it under a monitor: the agent never shows as gone while it works)
             coordboard-client kilo-session <handle> [--port N] [--project KEY] [--kilo PATH]
                                                    run an interactive Kilo session (kilo serve + attach here) that the
                                                    board wakes with a prompt when there is new work (no board_wait loop)

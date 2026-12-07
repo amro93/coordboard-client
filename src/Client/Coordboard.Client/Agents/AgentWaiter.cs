@@ -52,7 +52,14 @@ public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSourc
     public WaiterState State(string handle) =>
         new(host.AttachedBinding(handle) is not null, _waiters.ContainsKey(handle));
 
-    public async Task<WaitResult> WaitAsync(string handle, int? seconds, CancellationToken ct = default)
+    public Task<WaitResult> WaitAsync(string handle, int? seconds, CancellationToken ct = default) =>
+        WaitAsync(handle, seconds, fresh: false, ct);
+
+    /// <summary>
+    /// CB-861: <paramref name="fresh"/> asks the board only for work since the agent's last wake, so a follow waiter
+    /// (<c>wait --follow</c>) that waits again right after a wake is not answered again by mail its session hasn't settled.
+    /// </summary>
+    public async Task<WaitResult> WaitAsync(string handle, int? seconds, bool fresh, CancellationToken ct = default)
     {
         using var mine = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _waiters.AddOrUpdate(handle, mine, (_, earlier) =>
@@ -70,7 +77,7 @@ public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSourc
         });
         try
         {
-            return await LoopAsync(handle, seconds, mine.Token).ConfigureAwait(false);
+            return await LoopAsync(handle, seconds, fresh, mine.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -82,7 +89,11 @@ public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSourc
         }
     }
 
-    private async Task<WaitResult> LoopAsync(string handle, int? seconds, CancellationToken ct)
+    /// <summary>The board_wait arguments: <c>fresh</c> only when asked, so an older board never sees an unknown argument.</summary>
+    internal static object BoardWaitArgs(int seconds, bool fresh) =>
+        fresh ? new { seconds, fresh = true } : new { seconds };
+
+    private async Task<WaitResult> LoopAsync(string handle, int? seconds, bool fresh, CancellationToken ct)
     {
         var deadline = seconds is > 0 ? clock.GetUtcNow().AddSeconds(seconds.Value) : (DateTimeOffset?)null;
         log.Write(LogKinds.Proxy, handle, deadline is null ? "wait: started" : $"wait: started for {seconds} s");
@@ -106,7 +117,7 @@ public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSourc
             try
             {
                 var jwt = await tokens.GetAsync(handle, binding.SessionId, ct).ConfigureAwait(false);
-                text = await api.CallToolAsync(jwt, binding.Project, "board_wait", new { seconds = Math.Min(left, CallSeconds) }, ct).ConfigureAwait(false);
+                text = await api.CallToolAsync(jwt, binding.Project, "board_wait", BoardWaitArgs(Math.Min(left, CallSeconds), fresh), ct).ConfigureAwait(false);
             }
             catch (ServerApiException e) when (e.Status == 401 && !refused)
             {
