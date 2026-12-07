@@ -39,11 +39,13 @@ test("first paint < 1 s and a live update stays smooth with 20 agents", async ({
   expect(fcp, "first content (ms)").toBeLessThan(1_000);
 
   await page.evaluate(() => {
-    const longTasks: number[] = [];
-    (window as unknown as { __longTasks: number[] }).__longTasks = longTasks;
+    // CB-902: a long task is kept with its start, so only the ones during the live update count below; the
+    // charts' first render of 20 agents (before the update) is the first-paint budget's, not this one's.
+    const longTasks: { start: number; duration: number }[] = [];
+    (window as unknown as { __longTasks: typeof longTasks }).__longTasks = longTasks;
     try {
       new PerformanceObserver((list) => {
-        for (const entry of list.getEntries()) longTasks.push(entry.duration);
+        for (const entry of list.getEntries()) longTasks.push({ start: entry.startTime, duration: entry.duration });
       }).observe({ type: "longtask" });
     } catch {
       // Long Task API absent: the update budget below still runs.
@@ -57,6 +59,7 @@ test("first paint < 1 s and a live update stays smooth with 20 agents", async ({
     const target = document.querySelector('[data-testid="kpi-calls"]');
     const previous = target?.textContent ?? "";
     const started = performance.now();
+    (window as unknown as { __updateStarted: number }).__updateStarted = started;
     return new Promise<number>((resolve) => {
       if (!target) {
         resolve(0);
@@ -75,13 +78,16 @@ test("first paint < 1 s and a live update stays smooth with 20 agents", async ({
         resolve(performance.now() - started);
       }, 5_000);
     });
-  }, { ...livePoint, count: 500, sum: 50_000 });
+  }, { ...livePoint(), count: 500, sum: 50_000 });
   await expect(page.getByTestId("kpi-calls")).not.toHaveText(before);
   expect(elapsed, "live update (ms)").toBeLessThan(500);
 
-  const longest = await page.evaluate(() => {
-    const tasks = (window as unknown as { __longTasks?: number[] }).__longTasks ?? [];
-    return tasks.length === 0 ? 0 : Math.max(...tasks);
+  const longest = await page.evaluate(async () => {
+    // Long-task entries arrive after the task: give the observer two frames to deliver them.
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const w = window as unknown as { __longTasks?: { start: number; duration: number }[]; __updateStarted: number };
+    const during = (w.__longTasks ?? []).filter((t) => t.start + t.duration >= w.__updateStarted).map((t) => t.duration);
+    return during.length === 0 ? 0 : Math.max(...during);
   });
-  expect(longest, "longest long task (ms)").toBeLessThan(250);
+  expect(longest, "longest long task during the live update (ms)").toBeLessThan(250);
 });
