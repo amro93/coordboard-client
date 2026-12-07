@@ -46,6 +46,7 @@ public sealed class LiveSessions(AgentHost host, ConfigStore config, TimeProvide
     private string ServerOf(LiveSession s) => s.Kind switch
     {
         SessionKinds.ClientRun => "started by this client",
+        SessionKinds.RunWrapper when s.RestartReason is { Length: > 0 } reason => $"restarted by the client ({reason})",
         SessionKinds.RunWrapper => s.Pid is { } p ? $"run wrapper (pid {p})" : "run wrapper",
         SessionKinds.McpStdio => s.Pid is { } p ? $"stdio shim: coordboard-client mcp {s.Handle} (pid {p})" : $"stdio shim: coordboard-client mcp {s.Handle}",
         _ => $"http://127.0.0.1:{config.Current.Port}/agents/{s.Handle}/mcp",

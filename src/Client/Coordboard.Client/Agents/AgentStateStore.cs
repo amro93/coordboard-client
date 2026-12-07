@@ -56,6 +56,11 @@ public sealed class SavedAgent
 /// </summary>
 public sealed record AttachedRunRow(Guid RunId, string Project, string Handle, Guid SessionId, string TokenHash, int? OwnerPid, DateTimeOffset StartedAt);
 
+/// <summary>
+/// CB-722: a hand-attached <c>coordboard-client run</c> remembered across a client restart or crash (no token or secret).
+/// </summary>
+public sealed record RememberedRunRow(string Project, string Handle, string FileName, IReadOnlyList<string> Args, string WorkDir, DateTimeOffset SavedAt);
+
 public sealed class SavedAgents
 {
     public Dictionary<string, SavedAgent> Agents { get; set; } = new(StringComparer.Ordinal);
@@ -251,6 +256,76 @@ public sealed class AgentStateStore : IDisposable
             else
             {
                 Exec(db, null, "DELETE FROM attached_runs");
+            }
+        });
+    }
+
+    /// <summary>CB-722: remembers a hand-attached run so it can be restarted after a client restart or crash.</summary>
+    public void SaveRememberedRun(RememberedRunRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        var argsJson = JsonSerializer.Serialize(row.Args, ConfigStore.Json);
+        WithDb(db => Exec(db, null, """
+            INSERT INTO remembered_runs(project, handle, file_name, args, work_dir, saved_at)
+            VALUES ($p, $h, $fn, $args, $wd, $at)
+            ON CONFLICT(project, handle) DO UPDATE SET
+                file_name = excluded.file_name,
+                args = excluded.args,
+                work_dir = excluded.work_dir,
+                saved_at = excluded.saved_at
+            """,
+            ("$p", row.Project),
+            ("$h", row.Handle),
+            ("$fn", row.FileName),
+            ("$args", argsJson),
+            ("$wd", row.WorkDir),
+            ("$at", row.SavedAt.UtcDateTime.ToString("O"))));
+    }
+
+    /// <summary>CB-722: all remembered hand-attached runs for a project.</summary>
+    public List<RememberedRunRow> LoadRememberedRuns(string? project)
+    {
+        var rows = new List<RememberedRunRow>();
+        if (string.IsNullOrEmpty(project))
+        {
+            return rows;
+        }
+
+        WithDb(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT handle, file_name, args, work_dir, saved_at FROM remembered_runs WHERE project = $p";
+            cmd.Parameters.AddWithValue("$p", project);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (DateTimeOffset.TryParse(r.GetString(4), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var at))
+                {
+                    var args = TryRead<List<string>>(r.GetString(2)) ?? [];
+                    rows.Add(new RememberedRunRow(project, r.GetString(0), r.GetString(1), args, r.GetString(3), at));
+                }
+            }
+        });
+        return rows;
+    }
+
+    /// <summary>CB-722: forgets a remembered hand-attached run (or all for a project when handle is null).</summary>
+    public void DeleteRememberedRun(string? project, string? handle = null)
+    {
+        if (string.IsNullOrEmpty(project))
+        {
+            return;
+        }
+
+        WithDb(db =>
+        {
+            if (handle is not null)
+            {
+                Exec(db, null, "DELETE FROM remembered_runs WHERE project = $p AND handle = $h", ("$p", project), ("$h", handle));
+            }
+            else
+            {
+                Exec(db, null, "DELETE FROM remembered_runs WHERE project = $p", ("$p", project));
             }
         });
     }
@@ -608,6 +683,8 @@ public sealed class AgentStateStore : IDisposable
             CREATE INDEX IF NOT EXISTS actions_agent ON actions(project, handle, id);
             CREATE INDEX IF NOT EXISTS actions_project ON actions(project, id);
             CREATE TABLE IF NOT EXISTS push_state(project TEXT PRIMARY KEY, last_seq INTEGER NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS remembered_runs(project TEXT NOT NULL, handle TEXT NOT NULL, file_name TEXT NOT NULL,
+                args TEXT NOT NULL, work_dir TEXT NOT NULL, saved_at TEXT NOT NULL, PRIMARY KEY(project, handle));
             """);
         // CB-420: a database made before the who column gets it (SQLite has no ADD COLUMN IF NOT EXISTS).
         using (var cols = _db.CreateCommand())

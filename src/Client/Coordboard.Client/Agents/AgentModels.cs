@@ -129,7 +129,7 @@ public static class AttachVia
 }
 
 /// <summary>CB-357: a hand-started run attached right now (no token: its hash stays in the host).</summary>
-public sealed record AttachedRunView(Guid RunId, string? Via, int? WrapperPid, string? WrapperCommand, DateTimeOffset AttachedAt, bool ViaMcp);
+public sealed record AttachedRunView(Guid RunId, string? Via, int? WrapperPid, string? WrapperCommand, DateTimeOffset AttachedAt, bool ViaMcp, string? RestartReason = null);
 
 /// <summary>CB-417: what a live session is: how the app reaches the client.</summary>
 public static class SessionKinds
@@ -154,7 +154,8 @@ public static class SessionKinds
 /// </summary>
 public sealed record LiveSession(
     string Handle, string? App, string Kind, Guid RunId, Guid SessionId, string? Card, DateTimeOffset StartedAt,
-    DateTimeOffset? LastHeartbeatAt, DateTimeOffset? LastCallAt, int? Pid, string? Command, string? Stale, IReadOnlyList<string> OutputTail);
+    DateTimeOffset? LastHeartbeatAt, DateTimeOffset? LastCallAt, int? Pid, string? Command, string? Stale, IReadOnlyList<string> OutputTail,
+    string? RestartReason = null);
 
 /// <summary>CB-417: a session that ended lately, and why (lost, timed out, taken over, ended, an exit code).</summary>
 public sealed record EndedSession(string Handle, string Kind, Guid RunId, DateTimeOffset StartedAt, DateTimeOffset EndedAt, string Reason);

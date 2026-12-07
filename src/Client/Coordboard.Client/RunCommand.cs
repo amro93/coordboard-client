@@ -41,12 +41,15 @@ public static class RunCommand
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, cliSecret);
         var takeover = Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep;
         var force = Array.IndexOf(args, "--force") is >= 0 and var f && f < sep;
-        var command = ReportRedactor.CommandLine(args[sep + 1], args[(sep + 2)..]);
+        var fileName = args[sep + 1];
+        var childArgs = args[(sep + 2)..];
+        var command = ReportRedactor.CommandLine(fileName, childArgs);
+        var workDir = Environment.CurrentDirectory;
         // CB-86: a client that is not listening must not crash the wrapper with an HttpRequestException: say it clearly.
         HttpResponseMessage attach;
         try
         {
-            attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, takeover, AttachVia.Run, command, force));
+            attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, takeover, AttachVia.Run, command, force, FileName: fileName, Args: childArgs, WorkDir: workDir));
         }
         catch (HttpRequestException e)
         {
@@ -67,7 +70,7 @@ public static class RunCommand
                     attach.Dispose();
                     try
                     {
-                        attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, true, AttachVia.Run, command, Force: true));
+                        attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, true, AttachVia.Run, command, Force: true, FileName: fileName, Args: childArgs, WorkDir: workDir));
                     }
                     catch (HttpRequestException e)
                     {
@@ -114,6 +117,8 @@ public static class RunCommand
         psi.Environment["COORDBOARD_SESSION_ID"] = info.GetProperty("sessionId").GetString();
 
         var exit = 1;
+        var stoppedByUser = false;
+        ConsoleCancelEventHandler? cancelHandler = null;
         try
         {
             using var process = Process.Start(psi)!;
@@ -121,17 +126,29 @@ public static class RunCommand
             // Windows: a kill-on-close job, so the child ends even when this wrapper is killed. Elsewhere: Ctrl-C, SIGTERM
             // and SIGHUP end the child's tree, and the client's lost-run sweep ends it after a kill -9.
             ChildProcessJob.Add(process);
-            using var signals = EndChildOnSignals(process);
+            cancelHandler = (_, e) =>
+            {
+                stoppedByUser = true;
+                e.Cancel = true;
+                KillTree(process);
+            };
+            Console.CancelKeyPress += cancelHandler;
+            using var signals = EndChildOnSignals(process, () => stoppedByUser = true);
             await process.WaitForExitAsync();
             exit = process.ExitCode;
         }
         finally
         {
+            if (cancelHandler is not null)
+            {
+                Console.CancelKeyPress -= cancelHandler;
+            }
+
             // CB-86: the child's exit code is the wrapper's answer. A client that is gone (stopped, crashed) must not
             // replace it with its own exception: say the end could not be reported and still exit with the child's code.
             try
             {
-                using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(exit));
+                using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(exit, StoppedByUser: stoppedByUser || exit == 0));
             }
             catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
             {
@@ -143,22 +160,28 @@ public static class RunCommand
     }
 
     /// <summary>Ends the child's process tree when this wrapper is asked to stop (not needed on Windows: the job does it).</summary>
-    private static IDisposable? EndChildOnSignals(Process child)
+    private static IDisposable? EndChildOnSignals(Process child, Action onUserStop)
     {
         if (OperatingSystem.IsWindows()) return null;
         void End(PosixSignalContext ctx)
         {
-            try
-            {
-                if (!child.HasExited) child.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-                // already gone
-            }
+            onUserStop();
+            KillTree(child);
         }
         var regs = new[] { PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT }.Select(sig => PosixSignalRegistration.Create(sig, End)).ToList();
         return new Disposables(regs);
+    }
+
+    private static void KillTree(Process child)
+    {
+        try
+        {
+            if (!child.HasExited) child.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException)
+        {
+            // already gone
+        }
     }
 
     private sealed class Disposables(IEnumerable<IDisposable> items) : IDisposable

@@ -257,6 +257,12 @@ public sealed class AgentLocalConfig
     /// </summary>
     public bool AllowRestart { get; set; }
 
+    /// <summary>
+    /// CB-722: automatically remember and restart <c>coordboard-client run &lt;handle&gt; -- &lt;cmd&gt;</c>
+    /// sessions after a client restart or unexpected exit. On by default; set to false to opt out per agent.
+    /// </summary>
+    public bool RestartHandAttached { get; set; } = true;
+
     /// <summary>The adapter name used for agents that only run in hand-attached sessions (a no-op command).</summary>
     public const string AttachedSessionApp = "attached-session";
 

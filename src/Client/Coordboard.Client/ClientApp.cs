@@ -227,6 +227,7 @@ public static class ClientApp
         s.AddSingleton<KiloSessionManager>();
         s.AddSingleton<Doctor.DoctorReporter>(); // CB-371
         s.AddSingleton<Doctor.DoctorWatchdog>();
+        s.AddSingleton<HandAttachedRestarter>(); // CB-722
     }
 
     /// <summary>CB-559: the reads <c>coordboard-client status</c> makes: the agent list, one agent's report, the runs.</summary>
