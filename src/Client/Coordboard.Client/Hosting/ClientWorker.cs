@@ -26,7 +26,8 @@ public sealed class ClientWorker(
     KiloSessionPusher? kiloPusher = null,
     Doctor.DoctorWatchdog? watchdog = null,
     SupervisorState? supervisor = null,
-    KiloSessionManager? kiloManager = null) : BackgroundService
+    KiloSessionManager? kiloManager = null,
+    HandAttachedRestarter? handAttached = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -58,6 +59,10 @@ public sealed class ClientWorker(
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         log.Write(LogKinds.Info, null, "client stopping: saving the agents' state");
+        if (handAttached is not null)
+        {
+            await handAttached.StopChildrenAsync();
+        }
         // CB-498: room for the graceful stop (5 s polite, 10 s SIGTERM) inside the host's 20 s shutdown.
         await host.ShutdownAsync(TimeSpan.FromSeconds(17), cancellationToken);
         if (_registered && supervisor is not null && config.Current is { Project: { } proj, DeviceId: { } did })
@@ -100,6 +105,11 @@ public sealed class ClientWorker(
         }
 
         // CB-371: the doctor every minute and on triggers; its findings and fixes go to the board (agent.health).
+        if (handAttached is not null && watchdog is not null)
+        {
+            handAttached.HealthAlert += msg => watchdog.Trigger(msg);
+        }
+
         var doctorTask = watchdog is null ? Task.CompletedTask : Task.Run(() => watchdog.RunAsync(stoppingToken), stoppingToken);
 
         while (!stoppingToken.IsCancellationRequested)
@@ -234,6 +244,10 @@ public sealed class ClientWorker(
         // Hand-started runs whose wrapper was killed (never ended): release them so the agent can attach and wake again.
         host.SystemProbe ??= systemProbe; // CB-366: the sweep also ends a dead wrapper's children
         await host.ReleaseLostRunsAsync();
+        if (handAttached is not null)
+        {
+            await handAttached.ReconcileAsync(ct);
+        }
 
         // CB-693: read each live Kilo conversation before reporting, so the page shows a running turn as working and a
         // session between turns as listening, instead of guessing from a card in hand.

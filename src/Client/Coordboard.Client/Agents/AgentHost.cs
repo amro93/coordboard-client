@@ -81,9 +81,10 @@ public sealed class AgentHost : IDisposable
         return idle;
     }
     private sealed class AttachedEntry(RunRecord run, string tokenHash, IDisposable loopReg, int? ownerPid, bool isMcpSession, string? mcpSessionId, DateTimeOffset lastHeartbeat,
-        string? via = null, string? command = null)
+        string? via = null, string? command = null, string? restartReason = null)
     {
         public RunRecord Run { get; } = run;
+        public string? RestartReason { get; } = restartReason;
 
         /// <summary>CB-357: which launcher attached the run (<see cref="AttachVia"/>); null after a client restart.</summary>
         public string? Via { get; } = via;
@@ -282,6 +283,7 @@ public sealed class AgentHost : IDisposable
             if (info.Paused || info.Retired)
             {
                 SessionPusher?.StopWatch(info.Handle);
+                _store.DeleteRememberedRun(_project, info.Handle); // CB-722
             }
         }
 
@@ -291,6 +293,7 @@ public sealed class AgentHost : IDisposable
             {
                 // CB-644: the agent is no longer homed here; its Kilo event watcher must not keep streaming.
                 SessionPusher?.StopWatch(gone);
+                _store.DeleteRememberedRun(_project, gone); // CB-722
                 // Kept, not dropped: its run's end and its session are still saved, and it comes back with them.
                 _detached[gone] = removed;
                 Stop(removed, RunResults.Killed, "agent no longer homed on this device");
@@ -1860,7 +1863,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
             _agents.TryGetValue(e.Run.Handle, out var agent);
             rows.Add(new LiveSession(e.Run.Handle, agent?.App, kind, e.Run.RunId, e.Run.SessionId, e.Run.Card ?? agent?.SessionCard, e.Run.StartedAt,
-                kind == SessionKinds.McpHttp ? e.LastHeartbeat : null, _loops.LastCallAt(e.Run.RunId), e.OwnerPid, e.Command, stale, []));
+                kind == SessionKinds.McpHttp ? e.LastHeartbeat : null, _loops.LastCallAt(e.Run.RunId), e.OwnerPid, e.Command, stale, [], e.RestartReason));
         }
 
         foreach (var a in _agents.Values)
@@ -1900,7 +1903,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (string.Equals(e.Run.Handle, handle, StringComparison.Ordinal))
             {
                 var via = e.Via ?? (e.IsMcpSession ? AttachVia.Http : null);
-                return new AttachedRunView(e.Run.RunId, via, e.OwnerPid, e.Command, e.Run.StartedAt, e.IsMcpSession || via is AttachVia.Mcp or AttachVia.Http);
+                return new AttachedRunView(e.Run.RunId, via, e.OwnerPid, e.Command, e.Run.StartedAt, e.IsMcpSession || via is AttachVia.Mcp or AttachVia.Http, e.RestartReason);
             }
         }
 
@@ -1928,8 +1931,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// CB-528: with <paramref name="takeover"/>, a headless run the client started itself is stopped first (recorded as
     /// "stopped by takeover"); without it such a run refuses the attach and names the run going.
     /// </param>
+    /// <param name="restartReason">CB-722: reason when restarted automatically by the client.</param>
     public async Task<(string Token, Guid SessionId, Guid RunId)> AttachAsync(string handle, int? ownerPid = null, bool takeover = false, string? via = null, string? command = null,
-        bool stopHeadless = false)
+        bool stopHeadless = false, string? restartReason = null)
     {
         if (!_agents.TryGetValue(handle, out var a))
         {
@@ -2071,7 +2075,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var hash = LocalTokenRegistry.HashOf(token);
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
         via = via is AttachVia.Mcp ? AttachVia.Mcp : AttachVia.Run;
-        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now, via, ReportRedactor.Redact(command))
+        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now, via, ReportRedactor.Redact(command), restartReason)
         {
             Displaced = displaced,
         };

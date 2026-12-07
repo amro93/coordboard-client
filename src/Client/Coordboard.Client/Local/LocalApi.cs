@@ -39,7 +39,8 @@ public static partial class LocalApiNotices
 /// unknown), <c>LauncherProcess</c>/<c>LauncherPid</c> its process, so the client refuses a server a stray app started.
 /// </summary>
 public sealed record AttachRequest(string Handle, int? Pid = null, bool Takeover = false, string? Via = null, string? Command = null, bool Force = false,
-    string? LauncherApp = null, string? LauncherProcess = null, int? LauncherPid = null);
+    string? LauncherApp = null, string? LauncherProcess = null, int? LauncherPid = null,
+    string? FileName = null, IReadOnlyList<string>? Args = null, string? WorkDir = null);
 
 /// <summary>CB-697: the problem title of an attach refused because another app started the agent's board server (final: not retried).</summary>
 public static class AttachRefusals
@@ -47,7 +48,7 @@ public static class AttachRefusals
     public const string WrongApp = "wrong-app";
 }
 
-public sealed record DetachRequest(int ExitCode);
+public sealed record DetachRequest(int ExitCode, bool StoppedByUser = false);
 
 /// <summary>CB-370: doctor restart. <paramref name="Confirm"/> = the person said yes; <paramref name="Pid"/> picks one app process.</summary>
 public sealed record RestartRequest(bool Confirm = false, int? Pid = null);
@@ -720,9 +721,9 @@ public static class LocalApi
             .Audited("restart", c => c.HttpContext.GetRouteValue("handle")?.ToString(), ConsoleAudit.RestartOutcome); // CB-420 (review r1)
 
         // coordboard-client run <handle> -- <command>
-        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, CancellationToken ct) =>
+        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, Coordboard.Client.Hosting.HandAttachedRestarter? handAttached, CancellationToken ct) =>
         {
-            var result = await AttachAsync(req, host, worker, server, deviceTokens, config, antigravity, ct);
+            var result = await AttachAsync(req, host, worker, server, deviceTokens, config, antigravity, handAttached, ct);
             if (result is IStatusCodeHttpResult { StatusCode: 409 })
             {
                 watchdog.Trigger($"attach refused: {req.Handle}"); // CB-371
@@ -735,7 +736,7 @@ public static class LocalApi
             return result;
         });
 
-        static async Task<IResult> AttachAsync(AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, CancellationToken ct)
+        static async Task<IResult> AttachAsync(AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, Coordboard.Client.Hosting.HandAttachedRestarter? handAttached, CancellationToken ct)
         {
             try
             {
@@ -759,6 +760,14 @@ public static class LocalApi
                 }
 
                 var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid, req.Takeover, req.Via, req.Command, stopHeadless: req.Force);
+                if (req.Via == AttachVia.Run && !string.IsNullOrWhiteSpace(req.FileName))
+                {
+                    handAttached?.Remember(req.Handle, req.FileName, req.Args ?? [], req.WorkDir ?? "");
+                }
+                else
+                {
+                    handAttached?.OnAttachedElsewhere(req.Handle, req.Via);
+                }
                 return Results.Json(new { token, sessionId, runId, mcpUrl = host.McpUrl, notice = AttachNotice(host, config, req.Handle) }, Json);
             }
             catch (KeyNotFoundException e)
@@ -812,7 +821,7 @@ public static class LocalApi
         api.MapPost("/setup/test", async (TestRequest req, AgentSetupService setup, CancellationToken ct) =>
             await Try(async () => Results.Json(await setup.TestAsync(req.Handle, ct), Json))).Audited("setup-test", c => c.Arg<TestRequest>()?.Handle);
 
-        api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter) =>
+        api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, Coordboard.Client.Hosting.HandAttachedRestarter? handAttached) =>
         {
             if (req.ExitCode is { } code && code != 0)
             {
@@ -827,6 +836,7 @@ public static class LocalApi
 
             if (handle is not null)
             {
+                handAttached?.OnRunEnded(handle, req.ExitCode, req.StoppedByUser);
                 _ = restarter.RememberAsync(handle, CancellationToken.None); // CB-370: the conversation it ended on
             }
 

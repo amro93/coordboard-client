@@ -32,7 +32,16 @@ public static partial class ReportRedactor
     }
 
     /// <summary>A command and its arguments as one line (arguments with spaces quoted), secrets masked.</summary>
-    public static string? CommandLine(string fileName, IEnumerable<string> args)
+    public static string? CommandLine(string fileName, IEnumerable<string> args) => Redact(JoinCommandLine(fileName, args));
+
+    /// <summary>CB-722: true when the joined command line contains a secret that <see cref="Redact"/> would mask.</summary>
+    internal static bool ContainsSecret(string fileName, IEnumerable<string> args)
+    {
+        var s = JoinCommandLine(fileName, args).ReplaceLineEndings(" ").Trim();
+        return s.Length > 0 && (SecretFlagSpace().IsMatch(s) || Bearer().IsMatch(s) || SecretAssignment().IsMatch(s) || KnownKey().IsMatch(s));
+    }
+
+    private static string JoinCommandLine(string fileName, IEnumerable<string> args)
     {
         var sb = new StringBuilder(Quote(fileName));
         foreach (var a in args)
@@ -40,7 +49,7 @@ public static partial class ReportRedactor
             sb.Append(' ').Append(Quote(a));
         }
 
-        return Redact(sb.ToString());
+        return sb.ToString();
     }
 
     public static string Quote(string arg) =>

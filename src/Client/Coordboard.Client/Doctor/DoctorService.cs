@@ -16,7 +16,8 @@ public sealed class DoctorService(
     ISystemProbe probe,
     TimeProvider clock,
     Hosting.ClientMetrics? metrics = null,
-    AntigravityHomesSource? antigravity = null)
+    AntigravityHomesSource? antigravity = null,
+    Hosting.HandAttachedRestarter? handAttached = null)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -51,6 +52,7 @@ public sealed class DoctorService(
                         "The process list could not be read", error,
                         "Restart the client; if it persists, report it on the board.", FixKinds.Manual)]
                     : Array.Empty<DoctorFinding>())
+                .Concat(handAttached?.HealthFindings() ?? [])
                 .OrderBy(f => Severities.Rank(f.Severity))
                 .ThenBy(f => f.Agent, StringComparer.Ordinal)
                 .ThenBy(f => f.Id, StringComparer.Ordinal)

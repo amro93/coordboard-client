@@ -41,12 +41,15 @@ public static class RunCommand
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, cliSecret);
         var takeover = Array.IndexOf(args, "--takeover") is >= 0 and var t && t < sep;
         var force = Array.IndexOf(args, "--force") is >= 0 and var f && f < sep;
-        var command = ReportRedactor.CommandLine(args[sep + 1], args[(sep + 2)..]);
+        var fileName = args[sep + 1];
+        var childArgs = args[(sep + 2)..];
+        var command = ReportRedactor.CommandLine(fileName, childArgs);
+        var workDir = Environment.CurrentDirectory;
         // CB-86: a client that is not listening must not crash the wrapper with an HttpRequestException: say it clearly.
         HttpResponseMessage attach;
         try
         {
-            attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, takeover, AttachVia.Run, command, force));
+            attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, takeover, AttachVia.Run, command, force, FileName: fileName, Args: childArgs, WorkDir: workDir));
         }
         catch (HttpRequestException e)
         {
@@ -67,7 +70,7 @@ public static class RunCommand
                     attach.Dispose();
                     try
                     {
-                        attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, true, AttachVia.Run, command, Force: true));
+                        attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, true, AttachVia.Run, command, Force: true, FileName: fileName, Args: childArgs, WorkDir: workDir));
                     }
                     catch (HttpRequestException e)
                     {
@@ -114,6 +117,37 @@ public static class RunCommand
         psi.Environment["COORDBOARD_SESSION_ID"] = info.GetProperty("sessionId").GetString();
 
         var exit = 1;
+        var stoppedByUser = false;
+        var endPosted = 0;
+        ConsoleCancelEventHandler? cancelHandler = null;
+
+        async Task PostEndAsync(int code, bool userStopped)
+        {
+            if (Interlocked.Exchange(ref endPosted, 1) != 0) return;
+            try
+            {
+                using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(code, StoppedByUser: userStopped || code == 0));
+            }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
+            {
+                Console.Error.WriteLine($"coordboard-client was not reachable to end the run (exit {code}): {e.Message}");
+            }
+        }
+
+        void PostEndSync(int code, bool userStopped)
+        {
+            if (Interlocked.Exchange(ref endPosted, 1) != 0) return;
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                using var _ = http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(code, StoppedByUser: userStopped || code == 0), cts.Token).GetAwaiter().GetResult();
+            }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
+            {
+                Console.Error.WriteLine($"coordboard-client was not reachable to end the run (exit {code}): {e.Message}");
+            }
+        }
+
         try
         {
             using var process = Process.Start(psi)!;
@@ -121,44 +155,88 @@ public static class RunCommand
             // Windows: a kill-on-close job, so the child ends even when this wrapper is killed. Elsewhere: Ctrl-C, SIGTERM
             // and SIGHUP end the child's tree, and the client's lost-run sweep ends it after a kill -9.
             ChildProcessJob.Add(process);
-            using var signals = EndChildOnSignals(process);
+            cancelHandler = (_, e) =>
+            {
+                stoppedByUser = true;
+                e.Cancel = true;
+                KillTree(process);
+            };
+            Console.CancelKeyPress += cancelHandler;
+            using var signals = RegisterSignalHandlers(
+                OperatingSystem.IsWindows(),
+                () => stoppedByUser = true,
+                () => KillTree(process),
+                userStopped => PostEndSync(ReadExitCode(process, exit), userStopped));
             await process.WaitForExitAsync();
             exit = process.ExitCode;
         }
         finally
         {
+            if (cancelHandler is not null)
+            {
+                Console.CancelKeyPress -= cancelHandler;
+            }
+
             // CB-86: the child's exit code is the wrapper's answer. A client that is gone (stopped, crashed) must not
             // replace it with its own exception: say the end could not be reported and still exit with the child's code.
-            try
-            {
-                using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(exit));
-            }
-            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
-            {
-                Console.Error.WriteLine($"coordboard-client was not reachable to end the run (exit {exit}): {e.Message}");
-            }
+            await PostEndAsync(exit, stoppedByUser);
         }
 
         return exit;
     }
 
-    /// <summary>Ends the child's process tree when this wrapper is asked to stop (not needed on Windows: the job does it).</summary>
-    private static IDisposable? EndChildOnSignals(Process child)
+    /// <summary>
+    /// Ends the child's process tree on stop signals. On Windows, <see cref="PosixSignal.SIGHUP"/> (CTRL_CLOSE_EVENT)
+    /// means the user closed the terminal window, so we mark user-stopped, kill the child, and post /end synchronously
+    /// within the ~5 s OS window; SIGTERM (logoff/shutdown) is left as a restart case.
+    /// </summary>
+    internal static IDisposable? RegisterSignalHandlers(bool isWindows, Action onUserStop, Action killChild, Action<bool> postEndSync)
     {
-        if (OperatingSystem.IsWindows()) return null;
-        void End(PosixSignalContext ctx)
-        {
-            try
-            {
-                if (!child.HasExited) child.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-                // already gone
-            }
-        }
-        var regs = new[] { PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT }.Select(sig => PosixSignalRegistration.Create(sig, End)).ToList();
+        var signals = isWindows
+            ? new[] { PosixSignal.SIGHUP }
+            : [PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT];
+        var regs = signals.Select(sig => PosixSignalRegistration.Create(sig, _ => HandleSignal(sig, isWindows, onUserStop, killChild, postEndSync))).ToList();
         return new Disposables(regs);
+    }
+
+    internal static void HandleSignal(PosixSignal signal, bool isWindows, Action onUserStop, Action killChild, Action<bool> postEndSync)
+    {
+        if (isWindows)
+        {
+            if (signal != PosixSignal.SIGHUP) return;
+            onUserStop();
+            killChild();
+            postEndSync(true);
+            return;
+        }
+
+        onUserStop();
+        killChild();
+    }
+
+    private static int ReadExitCode(Process child, int fallback)
+    {
+        try
+        {
+            child.WaitForExit(1000);
+            return child.HasExited ? child.ExitCode : fallback;
+        }
+        catch (InvalidOperationException)
+        {
+            return fallback;
+        }
+    }
+
+    private static void KillTree(Process child)
+    {
+        try
+        {
+            if (!child.HasExited) child.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException)
+        {
+            // already gone
+        }
     }
 
     private sealed class Disposables(IEnumerable<IDisposable> items) : IDisposable
