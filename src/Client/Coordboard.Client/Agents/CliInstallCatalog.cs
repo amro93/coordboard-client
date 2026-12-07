@@ -33,8 +33,8 @@ public sealed record CliInstallRecipe(
 
 /// <summary>
 /// CB-656: the install recipes and where each installer puts the binary. One entry per CLI (data, not scattered code), so
-/// a CLI is installed by adding its recipe. Antigravity is here before its adapter (CB-504) because the PO asked for it
-/// and CB-639 needs it installed to pin it; the client installs it and saves its path, and the run adapter follows.
+/// a CLI is installed by adding its recipe. A recipe may come before its CLI's run adapter (Antigravity did, until
+/// CB-504): the client installs it and saves its path, and the run adapter follows.
 /// </summary>
 public static class CliInstallCatalog
 {

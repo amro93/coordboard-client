@@ -130,6 +130,7 @@ public static class ClientApp
         // enrolment's report reads the shared statuses.
         s.AddSingleton<IAgentCli, ClaudeCodeCli>();
         s.AddSingleton<IAgentCli, KiloCli>();
+        s.AddSingleton<IAgentCli, AntigravityCli>(); // CB-504
         s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
             find: o.CliFind, installs: o.CliInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null));

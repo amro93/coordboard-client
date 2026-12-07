@@ -31,7 +31,7 @@ public static class CliCommand
             return await InstallAsync(name, config, output, error).ConfigureAwait(false);
         }
 
-        var registry = new AgentCliRegistry([new ClaudeCodeCli(), new KiloCli()],
+        var registry = new AgentCliRegistry([new ClaudeCodeCli(), new KiloCli(), new AntigravityCli()],
             configuredPath: n => config.Current.AgentClis.TryGetValue(n, out var p) ? p.Path : null);
         var paths = new CliPathService(config, registry, new SystemProcessRunner());
         switch (action)

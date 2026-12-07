@@ -5,7 +5,7 @@ using Coordboard.Client.Config;
 /// <summary>
 /// CB-655: the machine setting for one agent CLI's path (<c>agentClis.&lt;cli&gt;.path</c>). A path is saved only after it
 /// runs <c>--version</c>; a wrong one is refused with that error and never saved. Clearing it falls back to PATH.
-/// CB-656: a CLI the client has no run adapter for yet (Antigravity, until CB-504) is still installed and its path saved
+/// CB-656: a CLI the client has no run adapter for yet is still installed and its path saved
 /// and validated here, so its install works before its adapter lands.
 /// </summary>
 public sealed class CliPathService(ConfigStore config, AgentCliRegistry clis, IProcessRunner? runner = null)

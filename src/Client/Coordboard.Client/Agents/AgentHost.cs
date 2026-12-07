@@ -1279,10 +1279,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
             run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
             // CB-670 review: only a run that answered "I do not have that tool" without doing anything is a denial; a healthy
             // turn that mentions a denied rule (and may have progressed) stays Ok.
-            if (usage.PermissionDenied && run.Result == RunResults.Ok && (usage.ToolCalls ?? 0) == 0 && usage.Commits.Count == 0)
+            // CB-504: a denial the app reported itself (Antigravity's soft deny exits 0) fails the run whatever else it did.
+            if (usage.PermissionDenied && run.Result == RunResults.Ok
+                && (usage.DenialReported || ((usage.ToolCalls ?? 0) == 0 && usage.Commits.Count == 0)))
             {
                 run.Result = RunResults.Error;
-                run.Error ??= $"permission denied: the run's config denies {usage.DeniedTool ?? "a tool"}";
+                run.Error ??= usage.DenialReported
+                    ? $"permission denied: {app} refused {usage.DeniedTool ?? "a tool"} (allow it in the app's settings)"
+                    : $"permission denied: the run's config denies {usage.DeniedTool ?? "a tool"}";
             }
 
             run.Summary = RunSummaryBuilder.Build(run.Result, usage);

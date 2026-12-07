@@ -196,7 +196,7 @@ public sealed class AdapterConfig
     /// <summary><c>stdin</c> (default) or <c>arg</c> (the prompt is only passed through a {prompt} placeholder).</summary>
     public string PromptVia { get; set; } = "stdin";
 
-    /// <summary>Output parser: <c>claude-stream-json</c>, <c>codex-json</c> or <c>text</c>.</summary>
+    /// <summary>Output parser: <c>claude-stream-json</c>, <c>codex-json</c>, <c>kilo-json</c>, <c>antigravity-stream-json</c> or <c>text</c>.</summary>
     public string Parser { get; set; } = "text";
 
     /// <summary>
@@ -339,7 +339,19 @@ public static class DefaultAdapters
             PromptVia = "stdin",
             Parser = "text",
         },
-        // Antigravity and anything else: the command must be set in client.json.
+        ["antigravity"] = new()
+        {
+            // CB-504: Antigravity CLI (agy 1.5.22) headless. Tool permissions come from its own settings file
+            // (permissions.allow in ~/.gemini/antigravity-cli/settings.json); --dangerously-skip-permissions is never
+            // passed. A tool the settings do not allow is soft-denied (exit 0), which the parser reports as a failure.
+            Command = "agy",
+            FreshArgs = ["-p", "{prompt}", "--output-format", "stream-json"],
+            ResumeArgs = ["-p", "{prompt}", "--output-format", "stream-json", "--conversation", "{cliSessionId}"],
+            ModelArgs = ["--model", "{model}"],
+            PromptVia = "arg",
+            Parser = "antigravity-stream-json",
+        },
+        // Anything else: the command must be set in client.json.
         ["generic"] = new() { Command = "", FreshArgs = ["{prompt}"], PromptVia = "arg", Parser = "text" },
     };
 

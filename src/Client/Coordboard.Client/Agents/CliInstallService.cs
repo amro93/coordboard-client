@@ -131,7 +131,7 @@ public sealed class CliInstallService(
 
     /// <summary>
     /// The CLI's current status, after one shared self-check (it is not run again while it is valid). A CLI with no run
-    /// adapter yet (Antigravity, CB-504) is not in the registry: its saved path is validated directly.
+    /// adapter yet is not in the registry: its saved path is validated directly.
     /// </summary>
     private async Task<CliStatus?> CurrentAsync(string cli, CancellationToken ct)
     {
