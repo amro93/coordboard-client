@@ -25,11 +25,13 @@ public sealed record KiloSessionTarget(string Handle, int Port, string? WorkDir,
 /// <param name="CardInProgress">The card the agent holds now, or null when it has none (it just finished one).</param>
 /// <param name="ContextBudgetTokens">A conversation at or past this many context tokens is replaced (0 = never).</param>
 /// <param name="ReportContextRestart">Tells the board a conversation was replaced because it was full.</param>
+/// <param name="ReportCompacted">CB-754: tells the board a conversation was compacted (the text says from what size).</param>
 public sealed record KiloPushContext(
     Func<CancellationToken, Task<WakePeek?>> OpenWork,
     Func<CancellationToken, Task<string?>>? CardInProgress = null,
     long ContextBudgetTokens = 0,
-    Func<string, string?, CancellationToken, Task>? ReportContextRestart = null);
+    Func<string, string?, CancellationToken, Task>? ReportContextRestart = null,
+    Func<string, string?, CancellationToken, Task>? ReportCompacted = null);
 
 /// <summary>CB-675: the conversation the pusher prompts, with the context tokens Kilo reports for it.</summary>
 /// <param name="Id">The Kilo session id.</param>
@@ -75,6 +77,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public string? Model; // CB-705: the model the session really runs, for the board's participant
         public (string Provider, string Model)? Requested; // CB-727: a model set on the board, named on the next prompt
         public IReadOnlyList<string>? Models; // CB-727: the models the session's configured providers offer
+        public (string Session, long Tokens)? Compacted; // CB-754: what the push compacted, until the next turn grows it
         public Task Task = Task.CompletedTask;
     }
 
@@ -84,7 +87,35 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public readonly object Gate = new();
         public CancellationTokenSource? Cts;
         public Task Task = Task.CompletedTask;
+        public string? CompactedSession; // CB-754: the conversation the watch compacted after an overflow, and when
+        public DateTimeOffset CompactedAt;
     }
+
+    /// <summary>CB-754: how each agent keeps its conversation; an agent the board has not named compacts (the default).</summary>
+    private readonly ConcurrentDictionary<string, bool> _fresh = new(StringComparer.Ordinal);
+
+    /// <summary>CB-754: an overflow this soon after the watch compacted the same conversation starts a fresh one instead.</summary>
+    public TimeSpan CompactGrace { get; init; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>CB-754: how long a compaction (the summary turn) may take before it counts as failed.</summary>
+    public TimeSpan CompactTimeout { get; init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// CB-754: the board's conversation setting for the agent: "fresh" starts a fresh conversation for each card and when
+    /// one is full (CB-675); anything else (compact, or not given) keeps one conversation and compacts it when it is long.
+    /// </summary>
+    public void SetConversation(string handle, string? mode)
+    {
+        var fresh = string.Equals(mode, "fresh", StringComparison.OrdinalIgnoreCase);
+        if (_fresh.TryGetValue(handle, out var was) && was == fresh) return;
+        _fresh[handle] = fresh;
+        log.Write(LogKinds.Info, handle, fresh
+            ? "kilo session: a fresh conversation for each card (set on the board)"
+            : "kilo session: one conversation, compacted when it gets long (set on the board)");
+    }
+
+    /// <summary>CB-754: whether the agent keeps one conversation and compacts it (the default).</summary>
+    public bool Compacts(string handle) => !_fresh.TryGetValue(handle, out var fresh) || !fresh;
 
     /// <summary>The last push error for an agent (null after a push that worked), shown on the Connected client page.</summary>
     public string? LastError(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastError : null;
@@ -212,7 +243,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         Func<string, string, CancellationToken, Task> reportError,
         Func<string, string?, CancellationToken, Task>? reportContextRestart = null,
         Func<CancellationToken, Task<bool>>? isActive = null,
-        Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit = null)
+        Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit = null,
+        Func<string, string?, CancellationToken, Task>? reportCompacted = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         var run = _watches.GetOrAdd(target.Handle, _ => new WatchRun());
@@ -226,7 +258,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             run.Cts?.Dispose();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(_watchStop.Token);
             run.Cts = cts;
-            run.Task = Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, isActive, reportLimit, run, cts), CancellationToken.None);
+            run.Task = Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, isActive, reportLimit, reportCompacted, run, cts), CancellationToken.None);
             // The previous loop removes its entry when it ends; a watcher restarted from that run puts it back.
             _watches[target.Handle] = run;
         }
@@ -235,7 +267,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     private async Task WatchLoopAsync(KiloSessionTarget t, Func<CancellationToken, Task<string?>> cardInProgress,
         Func<string, string, CancellationToken, Task> reportError,
         Func<string, string?, CancellationToken, Task>? reportContextRestart, Func<CancellationToken, Task<bool>>? isActive,
-        Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit, WatchRun run, CancellationTokenSource cts)
+        Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit, Func<string, string?, CancellationToken, Task>? reportCompacted,
+        WatchRun run, CancellationTokenSource cts)
     {
         var stop = cts.Token;
         string? lastFailure = null;
@@ -304,6 +337,33 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                         if (IsContextOverflow(error))
                         {
                             var reason = $"the conversation reached the model's input limit ({Short(error)})";
+                            // CB-754: compact mode compacts the same conversation and resumes it, once: an overflow again
+                            // soon after that compaction (or a compaction that fails) starts a fresh conversation as before.
+                            var again = run.CompactedSession == session.Id && clock.GetUtcNow() - run.CompactedAt < CompactGrace;
+                            if (Compacts(t.Handle) && !again)
+                            {
+                                if (await CompactAsync(t, session, stop).ConfigureAwait(false) is { } done)
+                                {
+                                    run.CompactedSession = session.Id;
+                                    run.CompactedAt = clock.GetUtcNow();
+                                    await TryPromptToAsync(http, t, session.Id, CompactedPrompt(card), stop).ConfigureAwait(false);
+                                    log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; conversation {session.Id} compacted ({done}) and resumed");
+                                    if (reportCompacted is { } compacted)
+                                    {
+                                        await compacted(done, card, stop).ConfigureAwait(false);
+                                    }
+
+                                    lastFailure = key;
+                                    continue;
+                                }
+
+                                reason = $"could not compact {t.Handle}'s conversation ({reason})";
+                            }
+                            else if (again)
+                            {
+                                reason = $"the conversation overflowed again right after it was compacted ({Short(error)})";
+                            }
+
                             if (await NewConversationAsync(http, t, stop).ConfigureAwait(false) is { } fresh)
                             {
                                 await TryPromptToAsync(http, t, fresh, ContextResetPrompt(card, t.WorkDir), stop, startConversation: true).ConfigureAwait(false);
@@ -607,15 +667,36 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             loop.LastCard = card;
         }
 
-        if (ResetReason(current, finishedCard, push.ContextBudgetTokens) is { } reason
-            && await NewConversationAsync(http, t, ct).ConfigureAwait(false) is { } fresh)
+        // CB-754: compact mode keeps the conversation when a card is finished, and compacts it past the budget instead of
+        // replacing it. A conversation the push compacted is not compacted again until a turn has grown it (no loop); a
+        // compaction that fails falls back to a fresh conversation, as fresh mode does.
+        var compact = Compacts(t.Handle);
+        var justCompacted = loop.Compacted is { } c && c.Session == current.Id && current.ContextTokens <= c.Tokens;
+        if (ResetReason(current, compact ? null : finishedCard, justCompacted ? 0 : push.ContextBudgetTokens) is { } reason)
         {
-            session = fresh;
-            startedFresh = true;
-            log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; fresh conversation {fresh} started");
-            if (push.ReportContextRestart is { } report)
+            string? done = null;
+            if (compact && await CompactAsync(t, current, ct).ConfigureAwait(false) is { } compacted)
             {
-                await report(reason, card ?? finishedCard, ct).ConfigureAwait(false);
+                done = compacted;
+                var after = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
+                loop.Compacted = (current.Id, after is not null && after.Id == current.Id ? after.ContextTokens : current.ContextTokens);
+                log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; conversation {current.Id} compacted ({compacted})");
+                if (push.ReportCompacted is { } report)
+                {
+                    await report(compacted, card ?? finishedCard, ct).ConfigureAwait(false);
+                }
+            }
+
+            if (done is null && await NewConversationAsync(http, t, ct).ConfigureAwait(false) is { } fresh)
+            {
+                var why = compact ? $"could not compact {t.Handle}'s conversation ({reason})" : reason;
+                session = fresh;
+                startedFresh = true;
+                log.Write(LogKinds.Wake, t.Handle, $"kilo session: {why}; fresh conversation {fresh} started");
+                if (push.ReportContextRestart is { } report)
+                {
+                    await report(why, card ?? finishedCard, ct).ConfigureAwait(false);
+                }
             }
         }
 
@@ -899,6 +980,64 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
 
     private static string? Text(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    /// <summary>
+    /// CB-754: compacts the conversation through the Kilo server (<c>POST /session/{id}/summarize</c> with the session's
+    /// model, else the kilo.json pin) and waits for the summary turn to end. Returns what to tell the board ("compacted at
+    /// 610k tokens"), or null when it could not (no model, refused, timed out): the caller then starts a fresh one.
+    /// </summary>
+    internal async Task<string?> CompactAsync(KiloSessionTarget t, KiloConversation conversation, CancellationToken ct)
+    {
+        if ((RunSettingsApplier.SplitModel(conversation.Model) ?? PinnedModel(t.WorkDir)) is not { } model)
+        {
+            log.Write(LogKinds.Error, t.Handle, $"kilo session: cannot compact {conversation.Id}: its model is not known");
+            return null;
+        }
+
+        var password = await credentials.GetStringAsync(t.PasswordKey, ct).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(password)) return null;
+        using var http = Client(t, password);
+        http.Timeout = CompactTimeout;
+        try
+        {
+            using var res = await http.PostAsJsonAsync($"/session/{Uri.EscapeDataString(conversation.Id)}/summarize",
+                new { providerID = model.Provider, modelID = model.Model }, Json, ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                log.Write(LogKinds.Error, t.Handle, $"kilo session: compacting {conversation.Id} was refused ({(int)res.StatusCode})");
+                return null;
+            }
+
+            var from = clock.GetUtcNow();
+            while (await BusyAsync(http, conversation.Id, ct).ConfigureAwait(false))
+            {
+                if (clock.GetUtcNow() - from > CompactTimeout)
+                {
+                    log.Write(LogKinds.Error, t.Handle, $"kilo session: compacting {conversation.Id} took over {CompactTimeout.TotalMinutes:0} min");
+                    return null;
+                }
+
+                await Task.Delay(PollEvery, clock, ct).ConfigureAwait(false);
+            }
+
+            return $"compacted at {Thousands(conversation.ContextTokens)} tokens with {model.Provider}/{model.Model}";
+        }
+        catch (Exception e) when (e is HttpRequestException or JsonException || (e is TaskCanceledException && !ct.IsCancellationRequested))
+        {
+            log.Write(LogKinds.Error, t.Handle, $"kilo session: compacting {conversation.Id} failed: {e.Message}");
+            return null;
+        }
+    }
+
+    private static string Thousands(long tokens) => tokens >= 1000 ? $"{tokens / 1000}k" : tokens.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>CB-754: what a conversation is told after it was compacted to fit the model's input limit.</summary>
+    internal static string CompactedPrompt(string? card)
+    {
+        var on = card is null ? "the work you were doing" : $"card {card}";
+        return $"[coordboard] the conversation was compacted to fit the model's input limit. Continue {on} where you left off: " +
+               "run `git status` in your folder if you are unsure what is done, then go on; with no card in progress, run board_inbox and task_claim.";
+    }
 
     /// <summary>CB-675: start an empty top-level conversation in the agent's folder, or null when Kilo refuses.</summary>
     private static async Task<string?> NewConversationAsync(HttpClient http, KiloSessionTarget t, CancellationToken ct)

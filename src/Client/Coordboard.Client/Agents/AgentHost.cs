@@ -256,6 +256,9 @@ public sealed class AgentHost : IDisposable
                 a.RunArgs = info.RunArgs;
             }
 
+            // CB-754: compact (one conversation, compacted when long) or fresh (one per card), as the board says.
+            SessionPusher?.SetConversation(info.Handle, info.Conversation);
+
             // CB-727: run settings changed on the board since this device last applied them: apply them now.
             int appliedHere;
             lock (a.Gate)
@@ -435,7 +438,8 @@ public sealed class AgentHost : IDisposable
                     c => OpenWorkAsync(handle, c),
                     c => CardInProgressAsync(handle, c),
                     budget,
-                    (reason, card, c) => ReportContextRestartAsync(handle, reason, card, c)), CancellationToken.None);
+                    (reason, card, c) => ReportContextRestartAsync(handle, reason, card, c),
+                    (text, card, c) => ReportCompactedAsync(handle, text, card, c)), CancellationToken.None);
                 WatchKiloSession(kilo);
                 return new WakeResult(WakeOutcome.Pushed);
             }
@@ -1675,7 +1679,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
         SessionPusher?.Watch(kilo, c => CardInProgressAsync(kilo.Handle, c), (card, error, c) => ReportErroredAsync(kilo.Handle, card, error, c),
             (reason, card, c) => ReportContextRestartAsync(kilo.Handle, reason, card, c),
             _ => Task.FromResult(WatchActive(kilo.Handle)),
-            (card, error, until, c) => ReportSessionLimitAsync(kilo.Handle, kilo.WorkDir, card, error, until, c));
+            (card, error, until, c) => ReportSessionLimitAsync(kilo.Handle, kilo.WorkDir, card, error, until, c),
+            (text, card, c) => ReportCompactedAsync(kilo.Handle, text, card, c));
 
     /// <summary>
     /// CB-767: the agent's own app session (a Kilo session) hit the provider's usage limit. Like a headless run's limit:
@@ -1777,6 +1782,22 @@ var readOnly = a.Card?.PlanRequired ?? false;
         catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.Write(LogKinds.Error, handle, $"report context restart failed: {e.Message}");
+        }
+    }
+
+    /// <summary>CB-754: tell the board the agent's conversation was compacted (its status line and run history show it).</summary>
+    private async Task ReportCompactedAsync(string handle, string text, string? card, CancellationToken ct)
+    {
+        try
+        {
+            var token = await _agentTokens.GetAsync(handle, Guid.Empty, ct).ConfigureAwait(false);
+            var line = text.Length <= 200 ? text : text[..200];
+            await _api.CallToolAsync(token, _config.Current.Project!, "board_status",
+                new { text = $"conversation compacted{(card is null ? "" : $" on {card}")}: {line}" }, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"report compaction failed: {e.Message}");
         }
     }
 

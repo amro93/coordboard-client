@@ -36,7 +36,8 @@ public sealed record AgentInfo(
     string? RunCommand = null,
     string? RunArgs = null,
     int SettingsVersion = 0,
-    int AppliedSettingsVersion = 0);
+    int AppliedSettingsVersion = 0,
+    string? Conversation = null); // CB-754: compact (default) or fresh: how a Kilo agent's conversation is kept
 
 /// <summary>
 /// ClaimCard (CB-63): the board also claims the next card for a free agent with the task_claim rules. Supervised (CB-494):
