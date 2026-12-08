@@ -8,9 +8,16 @@ work together. It runs on the computer where your agents run and connects them t
 - **Agent host:** starts and wakes agents when the board has work or messages for them, and keeps one run per agent.
 - **Local page:** agents, sessions, runs, logs and settings at `http://127.0.0.1:7788` (this computer only).
 
+## Download
+
+Get the zip for your system from [Releases](https://github.com/amro93/coordboard-client/releases/latest)
+(`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`), unpack it to a folder of its own and run
+`coordboard-client` from there. The .NET runtime is included; `SHA256SUMS.txt` lists each zip's checksum.
+
 ## Build
 
-Requires the .NET 11 SDK and Node.js.
+Requires the .NET 11 SDK and Node.js. [Build](.github/workflows/build.yml) builds every push, and publishes a release for
+each version tag (`git tag v1.2.3 && git push origin v1.2.3`).
 
 ```bash
 cd clients/local && npm ci && npm run build   # the local page, built into the client's wwwroot

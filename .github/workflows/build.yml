@@ -1,0 +1,103 @@
+name: Build
+
+# Builds coordboard-client for Windows, Linux and macOS. Every push and pull request builds the zips as workflow
+# artifacts (Actions -> a run -> Artifacts). A version tag (v1.2.3) also publishes them as a GitHub Release, the
+# download link for new users.
+#
+# Each zip is one folder: coordboard-client(.exe) with the .NET runtime included (self-contained: nothing to install
+# first) and the local page in wwwroot. The same layout as the builds the board offers to its devices' updater.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.rid }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-arm64, linux-x64, linux-arm64, osx-x64, osx-arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: clients/local/package-lock.json
+
+      - name: Version
+        id: version
+        run: |
+          # A tag v1.2.3 is version 1.2.3; any other build is 0.0.0 plus its commit.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "file=coordboard-client-${v}-${{ matrix.rid }}.zip" >> "$GITHUB_OUTPUT"
+
+      # The local page is served from the client's wwwroot; it is built, not committed.
+      - name: Build the local page
+        working-directory: clients/local
+        run: npm ci --no-audit --no-fund && npm run build
+
+      - name: Publish
+        run: |
+          dotnet publish src/Client/Coordboard.Client/Coordboard.Client.csproj -c Release -r ${{ matrix.rid }} \
+            --self-contained true -p:Version=${{ steps.version.outputs.version }} -p:SourceRevisionId=$GITHUB_SHA \
+            -o "$RUNNER_TEMP/publish"
+          test -f "$RUNNER_TEMP/publish/wwwroot/index.html"
+
+      - name: Zip
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          (cd "$RUNNER_TEMP/publish" && zip -qr "$RUNNER_TEMP/out/${{ steps.version.outputs.file }}" .)
+          (cd "$RUNNER_TEMP/out" && sha256sum *.zip > "${{ steps.version.outputs.file }}.sha256" && cat *.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coordboard-client-${{ matrix.rid }}
+          path: ${{ runner.temp }}/out/
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: cat *.sha256 > SHA256SUMS.txt && rm *.sha256 && ls -l
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "coordboard-client $GITHUB_REF_NAME" --generate-notes
