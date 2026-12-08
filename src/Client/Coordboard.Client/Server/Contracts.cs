@@ -160,6 +160,12 @@ public sealed record HealthReport(IReadOnlyList<HealthEvent> Events);
 public sealed record ClientActionReport(
     string? Agent, string Action, string Result, bool Ok, string? Who, string? Reason, DateTimeOffset? At);
 
+/// <summary>
+/// CB-728: the board's client build feed for this OS: the build's version (<c>10.0.0+&lt;sha&gt;</c>), its zip's file name,
+/// size and SHA-256 (hex). <c>Url</c> is informational; the zip is read through the device's own connection.
+/// </summary>
+public sealed record ClientBuildManifest(string Version, string File, long Size, string Sha256, string? Os = null, string? Url = null);
+
 /// <summary>CB-583: the board's row for one action, as the Audit page reads it.</summary>
 public sealed record ClientActionDto(
     Guid Id, Guid DeviceId, string Handle, DateTimeOffset At, string Action, string Result, bool Ok, string? Who, string? Reason);

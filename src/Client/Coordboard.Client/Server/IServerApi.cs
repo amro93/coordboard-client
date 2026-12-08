@@ -107,6 +107,14 @@ public interface IServerApi
         int max, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<ClientActionDto>>([]);
 
+    /// <summary>CB-728: the client build the board offers for <paramref name="os"/> (<c>win-x64</c>, <c>linux-x64</c>); null when none (204).</summary>
+    Task<ClientBuildManifest?> GetLatestClientBuildAsync(string deviceToken, string project, string os, CancellationToken ct) =>
+        Task.FromResult<ClientBuildManifest?>(null);
+
+    /// <summary>CB-728: copies the build zip <paramref name="file"/> from the board into <paramref name="destination"/>.</summary>
+    Task DownloadClientBuildAsync(string deviceToken, string project, string file, Stream destination, CancellationToken ct) =>
+        Task.FromException(new NotSupportedException("this board connection has no client build feed"));
+
     /// <summary>The agent's role brief, read through MCP (<c>tools/call role_brief</c>) with the agent token. Null when unavailable.</summary>
     Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct);
 

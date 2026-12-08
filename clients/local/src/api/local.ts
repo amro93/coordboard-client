@@ -54,7 +54,29 @@ export type Agent = {
 };
 
 /** CB-584: the machine's build and the CLIs, with the device and agents. The CLI shape is CB-420's CliStatus below. */
-export type ClientState = { device: DeviceState; version: string | null; port: number; clis: CliStatus[]; agents: Agent[] };
+export type ClientState = {
+  device: DeviceState; version: string | null; port: number; clis: CliStatus[]; agents: Agent[];
+  /** CB-728: the last update from the board (absent before the first one). */
+  lastUpdate?: ClientUpdateOutcome | null;
+};
+
+/** CB-728: what the last update did (written by the update helper, reported to the board once). */
+export type ClientUpdateOutcome = {
+  from: string; to: string; outcome: "updated" | "rolled_back"; reason: string | null; at: string; reported: boolean;
+};
+/** CB-728: the board's newest client build for this machine. */
+export type ClientBuildManifest = { version: string; file: string; size: number; sha256: string; os?: string | null };
+export type ClientUpdateAvailability = {
+  current: string | null; latest: ClientBuildManifest | null; updateAvailable: boolean; updating: boolean;
+  lastUpdate: ClientUpdateOutcome | null; error: string | null;
+};
+export type ClientUpdateResult = {
+  outcome: "updating" | "up-to-date" | "no-build" | "busy" | "failed"; detail: string; current: string | null; latest: string | null;
+  newDir?: string | null;
+};
+// The build is the machine's, not a project's: no project prefix.
+export const getUpdateAvailable = () => apiFetch<ClientUpdateAvailability>("/api/local/update/available");
+export const startUpdate = () => apiFetch<ClientUpdateResult>("/api/local/update", { method: "POST" });
 
 export type Run = {
   runId: string;
