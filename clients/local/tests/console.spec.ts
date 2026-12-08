@@ -223,7 +223,7 @@ test.describe("devices and builds", () => {
     await expect(page.getByTestId("clis")).toContainText("kilo");
     await expect(page.getByTestId("clis")).toContainText("not found");
 
-    // No updater yet: a "how to update" note, never an update button.
+    // CB-728: the board offers no build here, so the "how to update" note stays and there is no update button.
     await expect(page.getByText(/run the installer again/i)).toBeVisible();
     await expect(page.getByRole("button", { name: /update/i })).toHaveCount(0);
   });

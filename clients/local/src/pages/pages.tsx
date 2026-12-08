@@ -2,7 +2,7 @@
 // local page already had. CB-420: Logs (filters, search, export), Policies and Audit.
 
 import { useTranslation } from "react-i18next";
-import type { Agent, CliStatus, DeviceState } from "@/api/local";
+import type { Agent, CliStatus, ClientUpdateOutcome, DeviceState } from "@/api/local";
 import type { LiveMetrics } from "@/api/metrics";
 import { AgentsTable } from "@/components/agents-table";
 import { AgentDrawer } from "@/components/agent-drawer";
@@ -20,6 +20,7 @@ import { SetupPanel } from "@/components/setup-panel";
 import { SettingsForm } from "@/components/settings-form";
 import { Card, Dl } from "@/components/ui";
 import { CliPathRow } from "@/components/cli-path-row";
+import { BuildUpdate } from "@/components/build-update";
 
 export function PageHeading({ title, subtitle }: { title: string; subtitle?: string }) {
   return (
@@ -115,9 +116,9 @@ export function AuditPage() {
   );
 }
 
-export function DevicesPage({ device, setupRequested, version, port, clis }: {
+export function DevicesPage({ device, setupRequested, version, port, clis, lastUpdate = null }: {
   device: DeviceState | null; setupRequested: boolean; version: string | null; port: number | null;
-  clis: CliStatus[];
+  clis: CliStatus[]; lastUpdate?: ClientUpdateOutcome | null;
 }) {
   const { t } = useTranslation();
   return (
@@ -129,7 +130,7 @@ export function DevicesPage({ device, setupRequested, version, port, clis }: {
           items={[
             [t("build.version"), <code key="v" className="font-mono text-xs">{version ?? t("common.none")}</code>],
             [t("build.port"), <code key="p" className="font-mono text-xs">{port ?? t("common.none")}</code>],
-            [t("build.update"), t("build.updateHint")],
+            [t("build.update"), <BuildUpdate key="u" lastUpdate={lastUpdate} />],
           ]}
         />
         <h3 className="mt-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("build.clis")}</h3>

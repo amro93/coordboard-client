@@ -7,6 +7,23 @@ using Coordboard.Client.Security;
 var (command, rest) = args.Length > 0 && !args[0].StartsWith('-') ? (args[0], args[1..]) : ("serve", args);
 var explicitConfig = Option(rest, "--config");
 var configPath = explicitConfig ?? ConfigStore.DefaultPath();
+
+// CB-728: the trampoline. When the build pointer next to client.json names another build folder, run that build's exe with
+// the same arguments and console, so start scripts, MCP settings and terminal tabs that name an older exe need no edit.
+// The variable is cleared at once, so the processes this client starts (agents, their MCP servers) trampoline again.
+var noTrampoline = Environment.GetEnvironmentVariable(Coordboard.Client.Update.ClientBuilds.NoTrampolineVariable) is { Length: > 0 };
+Environment.SetEnvironmentVariable(Coordboard.Client.Update.ClientBuilds.NoTrampolineVariable, null);
+if (Coordboard.Client.Update.ClientBuilds.TrampolineTarget(
+        Coordboard.Client.Update.ClientBuilds.Read(Coordboard.Client.Update.ClientBuilds.PathFor(configPath)),
+        AppContext.BaseDirectory,
+        noTrampoline || command is Coordboard.Client.Agents.GracefulStop.HelperCommand or Coordboard.Client.Update.UpdateApplier.HelperCommand
+            || !IsClientExe(Environment.ProcessPath),
+        File.Exists) is { } activeExe)
+{
+    return Coordboard.Client.Update.ClientBuilds.Run(activeExe, args);
+}
+
+Coordboard.Client.Update.ClientUpdateContext.StartDirectory = Environment.CurrentDirectory;
 if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wait" or "status" && !File.Exists(configPath))
 {
     Console.Error.WriteLine($"client.json not found at {Path.GetFullPath(configPath)}");
@@ -50,6 +67,12 @@ switch (command)
     case Coordboard.Client.Agents.GracefulStop.HelperCommand:
         // CB-498 (hidden): Ctrl-Break to an agent's process group, from outside the client's console (Windows).
         return Coordboard.Client.Agents.GracefulStop.RunHelper(rest);
+    case Coordboard.Client.Update.UpdateApplier.HelperCommand:
+        // CB-728 (hidden): run from the new build: wait for the old client, switch builds, start it, roll back if it fails.
+        return await Coordboard.Client.Update.UpdateApplier.RunHelperAsync(rest);
+    case "update":
+        // CB-728: update the running client from the board's build feed (the console's Update button does the same).
+        return await UpdateCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "cli":
         // CB-655: the per-CLI path setting (validated with --version before it is saved).
         return await CliCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
@@ -114,6 +137,10 @@ switch (command)
             coordboard-client status [<handle>]    how each agent runs here (headless or attached), its run now and its last runs
             coordboard-client alerts [--all] [--json]
                                               the supervisor alerts R1-R10 with their runbook links (exit 1 when one fires)
+            coordboard-client update               update the running client from the board's build: it checks the
+                                                   download, stops, starts the new build in a new window with the same
+                                                   agents on their conversations, and goes back to this build if the
+                                                   new one does not start (the board shows which)
             coordboard-client skills install       install the board-connect skill for Claude Code, Kilo Code, Antigravity
             Options: --config <path to client.json> (default: per-user app data folder)
             """);
@@ -300,6 +327,10 @@ static bool LocalPortIsFree(int port)
         return false;
     }
 }
+
+// CB-728: only the client's exe trampolines (never `dotnet coordboard-client.dll`, as the tests run it).
+static bool IsClientExe(string? processPath) =>
+    processPath is not null && Path.GetFileNameWithoutExtension(processPath).Equals("coordboard-client", StringComparison.OrdinalIgnoreCase);
 
 static string? Option(string[] a, string name)
 {

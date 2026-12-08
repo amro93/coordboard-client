@@ -1,0 +1,294 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Coordboard.Client.Local;
+using Coordboard.Client.Security;
+
+namespace Coordboard.Client.Update;
+
+/// <summary>CB-728: the <c>update-apply</c> helper's arguments (the old and new build, the client to restart and how).</summary>
+public sealed record UpdateApplyArgs(
+    string OldDir,
+    string NewDir,
+    int OldPid,
+    string WorkDir,
+    int Port,
+    string PointerPath,
+    string From,
+    string To,
+    IReadOnlyList<string> ClientArgs)
+{
+    public IReadOnlyList<string> ToArgs() =>
+    [
+        UpdateApplier.HelperCommand,
+        "--old", OldDir, "--new", NewDir, "--pid", OldPid.ToString(CultureInfo.InvariantCulture), "--cwd", WorkDir,
+        "--port", Port.ToString(CultureInfo.InvariantCulture), "--pointer", PointerPath, "--from", From, "--to", To,
+        "--", .. ClientArgs,
+    ];
+
+    /// <summary>The arguments after <c>update-apply</c>; null when one is missing or malformed.</summary>
+    public static UpdateApplyArgs? Parse(IReadOnlyList<string> args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        var split = args.ToList().IndexOf("--");
+        var head = split < 0 ? args.ToList() : args.Take(split).ToList();
+        var tail = split < 0 ? [] : args.Skip(split + 1).ToList();
+        string? Get(string name)
+        {
+            var i = head.IndexOf(name);
+            return i >= 0 && i + 1 < head.Count ? head[i + 1] : null;
+        }
+
+        return Get("--old") is { } oldDir && Get("--new") is { } newDir && Get("--cwd") is { } cwd && Get("--pointer") is { } pointer
+               && int.TryParse(Get("--pid"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid)
+               && int.TryParse(Get("--port"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var port)
+            ? new UpdateApplyArgs(oldDir, newDir, pid, cwd, port, pointer, Get("--from") ?? "unknown", Get("--to") ?? "unknown", tail)
+            : null;
+    }
+}
+
+/// <summary>CB-728: the processes the helper waits for, starts and ends (a fake in tests).</summary>
+public interface IUpdateProcesses
+{
+    /// <summary>True when <paramref name="pid"/> has exited (or never ran) within <paramref name="timeout"/>.</summary>
+    Task<bool> WaitForExitAsync(int pid, TimeSpan timeout, CancellationToken ct);
+
+    /// <summary>Starts the client in its own visible window in <paramref name="workDir"/>; its process id.</summary>
+    int StartVisible(string exe, IReadOnlyList<string> args, string workDir);
+
+    bool IsRunning(int pid);
+
+    void Kill(int pid);
+}
+
+/// <summary>CB-728: asks a client on its local port which version it runs (null: no answer yet).</summary>
+public interface IClientProbe
+{
+    Task<string?> VersionAsync(int port, CancellationToken ct);
+}
+
+/// <summary>
+/// CB-728: the hidden <c>update-apply</c> helper, run from the NEW build: waits for the old client to stop, switches the
+/// build pointer to the new build, starts it the way the old one was started (same arguments and folder, a visible
+/// window) and waits for it to answer on its local port with the new version. When it does not: ends it, switches the
+/// pointer back, starts the old build the same way and records the rollback with a plain reason. Either outcome is
+/// written into the pointer's <c>lastUpdate</c>; the next client reports it to the board once.
+/// </summary>
+public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe, TimeProvider clock,
+    Func<TimeSpan, CancellationToken, Task>? delay = null, TextWriter? log = null)
+{
+    public const string HelperCommand = "update-apply";
+    /// <summary>
+    /// How long the helper waits for the old client to stop. Its stop was already asked for (it drains its agents first),
+    /// so this is generous: giving up early would leave the machine with no client once the old one does stop.
+    /// </summary>
+    public static readonly TimeSpan OldExitTimeout = TimeSpan.FromMinutes(10);
+    public static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(90);
+    public static readonly TimeSpan PollEvery = TimeSpan.FromSeconds(2);
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay = delay ?? ((d, ct) => Task.Delay(d, clock, ct));
+
+    public async Task<ClientUpdateOutcome> ApplyAsync(UpdateApplyArgs a, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        var before = ClientBuilds.Read(a.PointerPath);
+        Log($"update {a.From} -> {a.To}: waiting for the running client (pid {a.OldPid}) to stop");
+        if (!await processes.WaitForExitAsync(a.OldPid, OldExitTimeout, ct).ConfigureAwait(false))
+        {
+            // The old client still runs: nothing is switched, it keeps running the old build.
+            return Record(a, new ClientBuildPointer(before?.Active ?? a.OldDir, before?.Previous, null), ClientUpdateOutcomes.RolledBack,
+                "the running client did not stop within 10 minutes, so the new build was not started; the old build still runs");
+        }
+
+        ClientBuilds.Write(a.PointerPath, new ClientBuildPointer(a.NewDir, a.OldDir, before?.LastUpdate));
+        int? pid = null;
+        string? failure;
+        try
+        {
+            pid = processes.StartVisible(ClientBuilds.ExeIn(a.NewDir), a.ClientArgs, a.WorkDir);
+            Log($"new build started (pid {pid}); waiting for it on port {a.Port}");
+            failure = await WaitHealthyAsync(a, pid.Value, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            failure = $"the new build could not be started: {e.Message}";
+        }
+
+        if (failure is null)
+        {
+            return Record(a, new ClientBuildPointer(a.NewDir, a.OldDir, null), ClientUpdateOutcomes.Updated, null);
+        }
+
+        Log($"rolling back: {failure}");
+        if (pid is { } started)
+        {
+            try
+            {
+                processes.Kill(started);
+            }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                Log($"could not end the new build (pid {started}): {e.Message}");
+            }
+        }
+
+        var reason = failure;
+        var pointer = new ClientBuildPointer(a.OldDir, before?.Previous, null);
+        ClientBuilds.Write(a.PointerPath, pointer with { LastUpdate = Outcome(a, ClientUpdateOutcomes.RolledBack, reason) });
+        try
+        {
+            processes.StartVisible(ClientBuilds.ExeIn(a.OldDir), a.ClientArgs, a.WorkDir);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            reason += $"; the previous build did not start either ({e.Message}): start coordboard-client by hand";
+        }
+
+        return Record(a, pointer, ClientUpdateOutcomes.RolledBack, reason);
+    }
+
+    private async Task<string?> WaitHealthyAsync(UpdateApplyArgs a, int pid, CancellationToken ct)
+    {
+        var deadline = clock.GetUtcNow() + StartTimeout;
+        while (true)
+        {
+            if (!processes.IsRunning(pid))
+            {
+                return "the new build stopped right after it started";
+            }
+
+            string? version;
+            try
+            {
+                version = await probe.VersionAsync(a.Port, ct).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or IOException)
+            {
+                version = null;
+            }
+
+            if (version is not null && ClientUpdater.SameVersion(version, a.To))
+            {
+                return null;
+            }
+
+            if (clock.GetUtcNow() >= deadline)
+            {
+                return version is null
+                    ? $"the new build did not answer on port {a.Port.ToString(CultureInfo.InvariantCulture)} within {StartTimeout.TotalSeconds:0} seconds"
+                    : $"the client on port {a.Port.ToString(CultureInfo.InvariantCulture)} answered with version {version}, not {a.To}";
+            }
+
+            await _delay(PollEvery, ct).ConfigureAwait(false);
+        }
+    }
+
+    private ClientUpdateOutcome Outcome(UpdateApplyArgs a, string outcome, string? reason) =>
+        new(a.From, a.To, outcome, reason, clock.GetUtcNow());
+
+    private ClientUpdateOutcome Record(UpdateApplyArgs a, ClientBuildPointer pointer, string outcome, string? reason)
+    {
+        var o = Outcome(a, outcome, reason);
+        ClientBuilds.Write(a.PointerPath, pointer with { LastUpdate = o });
+        Log(reason is null ? $"{outcome}: {a.From} -> {a.To}" : $"{outcome}: {reason}");
+        return o;
+    }
+
+    private void Log(string line) => log?.WriteLine($"{clock.GetUtcNow():O} {line}");
+
+    /// <summary>The hidden command: <c>coordboard-client update-apply --old .. --new .. -- &lt;client args&gt;</c>.</summary>
+    public static async Task<int> RunHelperAsync(string[] args)
+    {
+        if (UpdateApplyArgs.Parse(args) is not { } a)
+        {
+            Console.Error.WriteLine("usage: coordboard-client update-apply --old DIR --new DIR --pid N --cwd DIR --port N --pointer FILE --from V --to V -- [client args]");
+            return 2;
+        }
+
+        var logPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(a.PointerPath)) ?? ".", "client-update.log");
+        var writer = new StreamWriter(logPath, append: true) { AutoFlush = true };
+        await using (writer.ConfigureAwait(false))
+        {
+            var applier = new UpdateApplier(new SystemUpdateProcesses(), new LocalClientProbe(), TimeProvider.System, log: writer);
+            try
+            {
+                var outcome = await applier.ApplyAsync(a).ConfigureAwait(false);
+                return outcome.Outcome == ClientUpdateOutcomes.Updated ? 0 : 1;
+            }
+            catch (Exception e)
+            {
+                await writer.WriteLineAsync($"{DateTimeOffset.UtcNow:O} update-apply failed: {e}").ConfigureAwait(false);
+                return 1;
+            }
+        }
+    }
+}
+
+/// <summary>The real processes.</summary>
+public sealed class SystemUpdateProcesses : IUpdateProcesses
+{
+    private readonly Doctor.AppProcesses _apps = new(new Doctor.SystemProbe());
+
+    public async Task<bool> WaitForExitAsync(int pid, TimeSpan timeout, CancellationToken ct)
+    {
+        Process p;
+        try
+        {
+            p = Process.GetProcessById(pid);
+        }
+        catch (ArgumentException)
+        {
+            return true; // already gone
+        }
+
+        using (p)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            try
+            {
+                await p.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+                return true;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return false;
+            }
+        }
+    }
+
+    public int StartVisible(string exe, IReadOnlyList<string> args, string workDir) =>
+        _apps.StartVisible(exe, args, Directory.Exists(workDir) ? workDir : Path.GetDirectoryName(exe)!);
+
+    public bool IsRunning(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    public void Kill(int pid) => _apps.KillTree(pid);
+}
+
+/// <summary>Reads <c>/api/local/state</c>'s version with the CLI secret the client stores for its port.</summary>
+public sealed class LocalClientProbe : IClientProbe
+{
+    public async Task<string?> VersionAsync(int port, CancellationToken ct)
+    {
+        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(secret)) return null;
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+        using var req = new HttpRequestMessage(HttpMethod.Get, new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}/api/local/state"));
+        req.Headers.Add(LocalAdmin.CliHeader, secret);
+        using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return null;
+        var doc = await resp.Content.ReadFromJsonAsync<JsonElement>(ct).ConfigureAwait(false);
+        return doc.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    }
+}

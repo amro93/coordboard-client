@@ -331,6 +331,10 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
     return route.fulfill({ json: rows });
   });
   await page.route(/\/api\/local\/policies(\?.*)?$/, (route) => route.fulfill({ json: policies }));
+  // CB-728: by default the board offers no client build (the Devices page keeps the "how to update" note).
+  await page.route(/\/api\/local\/update\/available(\?.*)?$/, (route) =>
+    route.fulfill({ json: { current: "1.4.2", latest: null, updateAvailable: false, updating: false, lastUpdate: null, error: null } }),
+  );
   await installCoordinatorAlerts(page);
 
   await page.addInitScript(

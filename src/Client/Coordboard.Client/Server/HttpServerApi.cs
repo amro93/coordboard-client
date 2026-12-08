@@ -183,6 +183,27 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task RecordClientActionAsync(string deviceToken, string project, Guid deviceId, ClientActionReport action, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/actions", deviceToken, action, ct);
 
+    public async Task<ClientBuildManifest?> GetLatestClientBuildAsync(string deviceToken, string project, string os, CancellationToken ct)
+    {
+        // CB-728: 204 = the board offers no build (no build folder configured, or none for this OS).
+        using var req = Request(HttpMethod.Get, $"/api/v1/coord/projects/{Esc(project)}/client/latest?os={Esc(os)}", deviceToken);
+        using var resp = await SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.StatusCode == System.Net.HttpStatusCode.NoContent) return null;
+        return await resp.Content.ReadFromJsonAsync<ClientBuildManifest>(Json, ct).ConfigureAwait(false);
+    }
+
+    public async Task DownloadClientBuildAsync(string deviceToken, string project, string file, Stream destination, CancellationToken ct)
+    {
+        // CB-728: streamed (a build is tens of MB); the caller bounds the time with ct.
+        using var req = Request(HttpMethod.Get, $"/api/v1/coord/projects/{Esc(project)}/client/builds/{Esc(file)}", deviceToken);
+        using var resp = await SendAsync(req, ct, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+        var body = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using (body.ConfigureAwait(false))
+        {
+            await body.CopyToAsync(destination, ct).ConfigureAwait(false);
+        }
+    }
+
     public async Task<IReadOnlyList<ClientActionDto>> GetClientActionsAsync(string deviceToken, string project, Guid deviceId,
         string? agent, int max, CancellationToken ct) =>
         await GetAsync<List<ClientActionDto>>(

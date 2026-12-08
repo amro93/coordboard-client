@@ -139,6 +139,12 @@ public static class ClientApp
         // CB-583: reports console actions to the board without blocking the console (offline drops them; the local log keeps them).
         s.AddSingleton<ClientActionQueue>();
         s.AddHostedService(sp => sp.GetRequiredService<ClientActionQueue>());
+        // CB-728: the updater (console Update button, `coordboard-client update`), over the first enrolment's connection.
+        s.AddSingleton<Update.IClientBuildFeed, Update.BoardClientBuildFeed>();
+        s.AddSingleton<Update.IUpdateLauncher, Update.ProcessUpdateLauncher>();
+        s.AddSingleton(_ => Update.ClientUpdateContext.ForThisProcess(config));
+        s.AddSingleton(sp => new Update.ClientUpdater(sp.GetRequiredService<Update.IClientBuildFeed>(), sp.GetRequiredService<Update.IUpdateLauncher>(),
+            sp.GetRequiredService<Update.ClientUpdateContext>(), sp.GetRequiredService<ActivityLog>()));
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         if (o.RunWorker)
@@ -149,6 +155,7 @@ public static class ClientApp
             s.AddHostedService<SupervisorLoop>(); // CB-494: claims for supervised agents of every project, under one machine gate
             s.AddHostedService<WorktreeJanitorLoop>(); // CB-506: hourly machine-wide worktree janitor
             s.AddHostedService(sp => sp.GetRequiredService<MergeLoop>()); // CB-676: off by default (mergeWorker.enabled)
+            s.AddHostedService<Update.ClientUpdateReporter>(); // CB-728: the last update's outcome goes to the board once
         }
 
         s.ConfigureHttpJsonOptions(j => j.SerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase);
@@ -327,6 +334,8 @@ public static class ClientApp
                               || (HttpMethods.IsGet(ctx.Request.Method) && IsStatusRead(path.Value))
                               // CB-681: the alerts read for `coordboard-client alerts` (read-only).
                               || (HttpMethods.IsGet(ctx.Request.Method) && path.Equals("/api/local/alerts", StringComparison.OrdinalIgnoreCase))
+                              // CB-728: coordboard-client update asks the running client to update itself from the board's build.
+                              || (HttpMethods.IsPost(ctx.Request.Method) && path.Equals("/api/local/update", StringComparison.OrdinalIgnoreCase))
                               // CB-656: coordboard-client cli install asks the running client, which still takes the PO's approval first.
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } ip
                                   && ip.StartsWith("/api/local/clis/", StringComparison.OrdinalIgnoreCase)

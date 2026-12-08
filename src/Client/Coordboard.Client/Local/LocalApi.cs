@@ -183,8 +183,27 @@ public static class LocalApi
                 port = cfg.Port,
                 clis = await CliStatusesAsync(clis, paths, ct),
                 agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal),
+                // CB-728: the last update from the board (updated, or rolled back with its reason).
+                lastUpdate = Update.ClientBuilds.Read(Update.ClientBuilds.PathFor(config.FilePath))?.LastUpdate,
             }, Json);
         });
+
+        // CB-728: the board's newest client build for this machine against the running one (the console's Update button).
+        api.MapGet("/update/available", async (Update.ClientUpdater updater, CancellationToken ct) =>
+            Results.Json(await updater.AvailableAsync(ct), Json));
+
+        // CB-728: update from the board: download, check, unpack beside this build, then stop and start the new one
+        // (rolled back when it does not start). One at a time.
+        api.MapPost("/update", async (Update.ClientUpdater updater, CancellationToken ct) =>
+        {
+            var r = await updater.UpdateAsync(ct);
+            return r.Outcome == Update.ClientUpdateResults.Busy
+                ? Results.Json(r, Json, statusCode: StatusCodes.Status409Conflict)
+                : Results.Json(r, Json);
+        }).Audited("update", outcome: answer => answer is IValueHttpResult { Value: Update.ClientUpdateResult r }
+            ? new AuditOutcome(r.Outcome is Update.ClientUpdateResults.Updating or Update.ClientUpdateResults.UpToDate or Update.ClientUpdateResults.NoBuild,
+                $"{r.Outcome}: {r.Detail}")
+            : null);
 
         // CB-357: how the agent runs here and how to open it (the same block as the board's Connected client page).
         api.MapGet("/agents/{handle}/report", (string handle, AgentHost host, AgentReportBuilder reports) =>
