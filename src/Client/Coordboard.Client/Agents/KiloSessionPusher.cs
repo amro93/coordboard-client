@@ -346,6 +346,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                                 {
                                     run.CompactedSession = session.Id;
                                     run.CompactedAt = clock.GetUtcNow();
+                                    await ToastAsync(http, t, $"Compacted this conversation ({done}); {(card is null ? "the agent goes on" : $"going on with {card}")}", stop).ConfigureAwait(false);
                                     await TryPromptToAsync(http, t, session.Id, CompactedPrompt(card), stop).ConfigureAwait(false);
                                     log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; conversation {session.Id} compacted ({done}) and resumed");
                                     if (reportCompacted is { } compacted)
@@ -366,6 +367,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
 
                             if (await NewConversationAsync(http, t, stop).ConfigureAwait(false) is { } fresh)
                             {
+                                await FollowAsync(http, t, fresh, FreshBanner(card, "the previous one was full"), stop).ConfigureAwait(false);
                                 await TryPromptToAsync(http, t, fresh, ContextResetPrompt(card, t.WorkDir), stop, startConversation: true).ConfigureAwait(false);
                                 log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; fresh conversation {fresh} started");
                             }
@@ -681,6 +683,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                 var after = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
                 loop.Compacted = (current.Id, after is not null && after.Id == current.Id ? after.ContextTokens : current.ContextTokens);
                 log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; conversation {current.Id} compacted ({compacted})");
+                await ToastAsync(http, t, $"Compacted this conversation ({compacted})", ct).ConfigureAwait(false);
                 if (push.ReportCompacted is { } report)
                 {
                     await report(compacted, card ?? finishedCard, ct).ConfigureAwait(false);
@@ -692,6 +695,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                 var why = compact ? $"could not compact {t.Handle}'s conversation ({reason})" : reason;
                 session = fresh;
                 startedFresh = true;
+                await FollowAsync(http, t, fresh, FreshBanner(card ?? finishedCard,
+                    compact ? "the previous one could not be compacted" : finishedCard is not null && card is null ? "the previous one finished its card" : "the previous one was full"), ct).ConfigureAwait(false);
                 log.Write(LogKinds.Wake, t.Handle, $"kilo session: {why}; fresh conversation {fresh} started");
                 if (push.ReportContextRestart is { } report)
                 {
@@ -1037,6 +1042,52 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         var on = card is null ? "the work you were doing" : $"card {card}";
         return $"[coordboard] the conversation was compacted to fit the model's input limit. Continue {on} where you left off: " +
                "run `git status` in your folder if you are unsure what is done, then go on; with no card in progress, run board_inbox and task_claim.";
+    }
+
+    /// <summary>CB-753: the one line the Kilo window shows when the client moves it to a fresh conversation.</summary>
+    internal static string FreshBanner(string? card, string why) =>
+        $"Started a fresh conversation{(card is null ? "" : $" for {card}")} ({why})";
+
+    /// <summary>
+    /// CB-753: the attached Kilo window follows the conversation the client switched the agent to
+    /// (<c>POST /tui/select-session</c>), with a one-line banner (<c>/tui/show-toast</c>), so the owner never watches a
+    /// conversation the agent left. False when the window cannot follow (no TUI attached, an older Kilo): logged, the push
+    /// goes on.
+    /// </summary>
+    internal async Task<bool> FollowAsync(HttpClient http, KiloSessionTarget t, string session, string banner, CancellationToken ct)
+    {
+        try
+        {
+            using var res = await http.PostAsJsonAsync("/tui/select-session", new { sessionID = session }, Json, ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                log.Write(LogKinds.Wake, t.Handle, $"kilo session: the window could not open conversation {session} ({(int)res.StatusCode}); open it from Kilo's conversation list");
+                return false;
+            }
+        }
+        catch (Exception e) when (e is HttpRequestException || (e is TaskCanceledException && !ct.IsCancellationRequested))
+        {
+            log.Write(LogKinds.Wake, t.Handle, $"kilo session: the window could not open conversation {session}: {e.Message}");
+            return false;
+        }
+
+        await ToastAsync(http, t, banner, ct).ConfigureAwait(false);
+        log.Write(LogKinds.Wake, t.Handle, $"kilo session: the window follows conversation {session}");
+        return true;
+    }
+
+    /// <summary>CB-753: a one-line note in the attached Kilo window; best effort (a window that is not there is fine).</summary>
+    private async Task ToastAsync(HttpClient http, KiloSessionTarget t, string message, CancellationToken ct)
+    {
+        try
+        {
+            using var res = await http.PostAsJsonAsync("/tui/show-toast",
+                new { title = "coordboard", message, variant = "info", duration = 10_000 }, Json, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is HttpRequestException || (e is TaskCanceledException && !ct.IsCancellationRequested))
+        {
+            log.Write(LogKinds.Wake, t.Handle, $"kilo session: the window note was not shown: {e.Message}");
+        }
     }
 
     /// <summary>CB-675: start an empty top-level conversation in the agent's folder, or null when Kilo refuses.</summary>
