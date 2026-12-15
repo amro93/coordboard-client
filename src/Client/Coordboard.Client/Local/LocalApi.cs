@@ -498,8 +498,8 @@ public static class LocalApi
             return Results.Json(new { password, port, workDir = cfg.Agents[handle].WorkDir, url = $"http://127.0.0.1:{port}" }, Json);
         });
 
-        api.MapPost("/agents/{handle}/kilo-session/start", async (string handle, bool? restart, bool? fresh, KiloSessionManager manager, CancellationToken ct) =>
-            Results.Json(await manager.StartOrRestartAsync(handle, restart ?? false, fresh ?? false, ct), Json))
+        api.MapPost("/agents/{handle}/kilo-session/start", async (string handle, bool? restart, bool? fresh, bool? force, KiloSessionManager manager, CancellationToken ct) =>
+            Results.Json(await manager.StartOrRestartAsync(handle, restart ?? false, fresh ?? false, force ?? false, ct), Json))
             .Audited("kilo-session-start", c => c.HttpContext.GetRouteValue("handle")?.ToString());
 
         api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialStore store, CancellationToken ct) =>

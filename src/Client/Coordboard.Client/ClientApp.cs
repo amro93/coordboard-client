@@ -376,13 +376,43 @@ public static class ClientApp
         LocalApi.Map(app);
         ProjectsApi.Map(app); // CB-342
 
+        // CB-1585: browsers isolate cookies between localhost and 127.0.0.1; since SignInLink sets the cookie on
+        // 127.0.0.1, redirect unauthenticated browser page loads on localhost to 127.0.0.1 so users aren't stuck on
+        // the "Open the client link" gate.
+        app.Use(async (ctx, next) =>
+        {
+            if (HttpMethods.IsGet(ctx.Request.Method)
+                && string.Equals(ctx.Request.Host.Host, "localhost", StringComparison.OrdinalIgnoreCase)
+                && !ctx.Request.Path.StartsWithSegments("/api")
+                && !ctx.Request.Path.StartsWithSegments("/mcp")
+                && !admin.IsAdmin(ctx.Request))
+            {
+                var target = $"http://127.0.0.1:{config.Current.Port}{ctx.Request.PathBase}{ctx.Request.Path}{ctx.Request.QueryString}";
+                ctx.Response.Redirect(target, permanent: false);
+                return;
+            }
+
+            await next();
+        });
+
         app.UseDefaultFiles();
-        app.UseStaticFiles();
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            OnPrepareResponse = ctx =>
+            {
+                // CB-1585: never cache index.html so client updates load the new hashed bundle immediately.
+                if (ctx.File.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx.Context.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+                }
+            },
+        });
         app.MapFallback(async ctx =>
         {
             var index = Path.Combine(app.Environment.WebRootPath ?? "", "index.html");
             if (File.Exists(index))
             {
+                ctx.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
                 ctx.Response.ContentType = "text/html; charset=utf-8";
                 await ctx.Response.SendFileAsync(index);
                 return;

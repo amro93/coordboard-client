@@ -130,6 +130,43 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                 return wtProc.Id;
             }
 
+            if (OperatingSystem.IsLinux() && !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DISPLAY"))
+                && CommandResolver.TryFind("xfce4-terminal") is { } xfceTerm)
+            {
+                // CB-1584: launch a separate visible terminal window (--disable-server) detached via systemd-run --user
+                // when available so it is neither hidden in an existing window nor reaped if the daemon restarts.
+                var innerCmd = $"'{clientExe.Replace("'", "'\\''")}' {AppProcesses.JoinArgs(attachArgs)}";
+                if (CommandResolver.TryFind("systemd-run") is { } systemdRun)
+                {
+                    var sdPsi = new ProcessStartInfo(systemdRun) { WorkingDirectory = workDir, UseShellExecute = false };
+                    sdPsi.ArgumentList.Add("--user");
+                    sdPsi.ArgumentList.Add("--collect");
+                    sdPsi.ArgumentList.Add($"--setenv=DISPLAY={Environment.GetEnvironmentVariable("DISPLAY")}");
+                    if (Environment.GetEnvironmentVariable("XAUTHORITY") is { Length: > 0 } xauth)
+                    {
+                        sdPsi.ArgumentList.Add($"--setenv=XAUTHORITY={xauth}");
+                    }
+
+                    sdPsi.ArgumentList.Add(xfceTerm);
+                    sdPsi.ArgumentList.Add("--disable-server");
+                    sdPsi.ArgumentList.Add("--title");
+                    sdPsi.ArgumentList.Add($"{handle} ({port.ToString(CultureInfo.InvariantCulture)})");
+                    sdPsi.ArgumentList.Add("--command");
+                    sdPsi.ArgumentList.Add($"bash -lc \"{innerCmd}; exec bash\"");
+                    using var sdProc = Process.Start(sdPsi) ?? throw new InvalidOperationException("could not start xfce4-terminal via systemd-run");
+                    return sdProc.Id;
+                }
+
+                var termPsi = new ProcessStartInfo(xfceTerm) { WorkingDirectory = workDir, UseShellExecute = false };
+                termPsi.ArgumentList.Add("--disable-server");
+                termPsi.ArgumentList.Add("--title");
+                termPsi.ArgumentList.Add($"{handle} ({port.ToString(CultureInfo.InvariantCulture)})");
+                termPsi.ArgumentList.Add("--command");
+                termPsi.ArgumentList.Add($"bash -lc \"{innerCmd}; exec bash\"");
+                using var termProc = Process.Start(termPsi) ?? throw new InvalidOperationException("could not start xfce4-terminal");
+                return termProc.Id;
+            }
+
             var psi = OperatingSystem.IsWindows()
                 ? new ProcessStartInfo(clientExe, AppProcesses.JoinArgs(attachArgs)) { UseShellExecute = true, WorkingDirectory = workDir, WindowStyle = ProcessWindowStyle.Normal }
                 : new ProcessStartInfo(clientExe, AppProcesses.JoinArgs(attachArgs)) { UseShellExecute = false, WorkingDirectory = workDir };
@@ -184,6 +221,7 @@ public sealed class KiloSessionManager(
         string handle,
         bool restart = false,
         bool fresh = false,
+        bool force = false,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
@@ -191,7 +229,7 @@ public sealed class KiloSessionManager(
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var result = await CoreAsync(handle, restart, fresh, ct).ConfigureAwait(false);
+            var result = await CoreAsync(handle, restart, fresh, force, ct).ConfigureAwait(false);
             log.Write(result.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted ? LogKinds.Info : LogKinds.Error,
                 handle, $"kilo-session: {result.Outcome}: {result.Detail}");
             return result;
@@ -243,12 +281,12 @@ public sealed class KiloSessionManager(
             if (now - firstSeen >= threshold)
             {
                 _waitingSince.TryRemove(agent.Handle, out _);
-                await StartOrRestartAsync(agent.Handle, restart: false, fresh: false, ct).ConfigureAwait(false);
+                await StartOrRestartAsync(agent.Handle, restart: false, fresh: false, force: false, ct: ct).ConfigureAwait(false);
             }
         }
     }
 
-    private async Task<KiloSessionActionResult> CoreAsync(string handle, bool restart, bool fresh, CancellationToken ct)
+    private async Task<KiloSessionActionResult> CoreAsync(string handle, bool restart, bool fresh, bool force, CancellationToken ct)
     {
         if (host.Find(handle) is not { } agent)
         {
@@ -290,8 +328,10 @@ public sealed class KiloSessionManager(
             }
         }
 
-        // CB-720 rule 4: never restart a session that is mid-turn or whose conversation moved in the last 2 minutes.
-        if (local.KiloSessionPort is { } existingPort)
+        // CB-720 rule 4: never restart a session that is mid-turn or whose conversation moved in the last 2 minutes,
+        // unless --force is passed or the session is stuck waiting for an interactive permission prompt (CB-1587).
+        var waitingPermission = pusher.PendingPermission(handle) is not null;
+        if (!force && !waitingPermission && local.KiloSessionPort is { } existingPort)
         {
             if (pusher.IsBusy(handle) == true)
             {
@@ -329,6 +369,22 @@ public sealed class KiloSessionManager(
 
         var clientExe = ResolveClientExe();
         var clientBinDir = clientExe is null ? null : Path.GetDirectoryName(clientExe);
+
+        // CB-1583: ensure kilo.json has mcp.coordboard and coordboard_* allow before starting kilo serve.
+        if (Directory.Exists(workDir))
+        {
+            try
+            {
+                if (Setup.AgentLink.EnsureKiloMcp(workDir, handle, clientExe ?? "coordboard-client"))
+                {
+                    log.Write(LogKinds.Info, handle, $"kilo-session: added missing mcp.coordboard to {Path.Combine(workDir, "kilo.json")}");
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            {
+                log.Write(LogKinds.Error, handle, $"kilo-session: could not ensure mcp.coordboard in kilo.json: {e.Message}");
+            }
+        }
 
         int servePid;
         try
@@ -372,6 +428,7 @@ public sealed class KiloSessionManager(
         }
 
         host.SubscribeKiloSessions();
+        pusher.ClearError(handle); // CB-1589: clear stale push-failed from before/during the restart
         await pusher.RefreshAsync(host.KiloSessionTargets().Where(t => string.Equals(t.Handle, handle, StringComparison.OrdinalIgnoreCase)), ct).ConfigureAwait(false);
         _ = host.WakeAsync(handle, restart ? "kilo-session restart" : "kilo-session start", ct);
 

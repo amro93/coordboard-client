@@ -72,6 +72,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public string? LastPostedFingerprint;
         public string? LastCard; // CB-675: the card in progress at the last push, to reset once when it leaves
         public string? LastError;
+        public string? PendingPermission; // CB-1587: set when kilo serve pauses waiting for interactive permission approval
         public DateTimeOffset? LastPushedAt;
         public bool? Busy; // CB-693: what the last status read saw (null: not read, or the session did not answer)
         public string? Model; // CB-705: the model the session really runs, for the board's participant
@@ -119,6 +120,22 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
 
     /// <summary>The last push error for an agent (null after a push that worked), shown on the Connected client page.</summary>
     public string? LastError(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastError : null;
+
+    /// <summary>CB-1587: the permission prompt currently blocking this Kilo session, or null when not waiting.</summary>
+    public string? PendingPermission(string handle) => _loops.TryGetValue(handle, out var l) ? l.PendingPermission : null;
+
+    /// <summary>CB-1589: clears stale push error and pending permission state (e.g. immediately after a clean restart).</summary>
+    public void ClearError(string handle)
+    {
+        if (_loops.TryGetValue(handle, out var loop))
+        {
+            lock (loop.Gate)
+            {
+                loop.LastError = null;
+                loop.PendingPermission = null;
+            }
+        }
+    }
 
     public DateTimeOffset? LastPushedAt(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastPushedAt : null;
 
@@ -191,6 +208,17 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                 using var http = Client(t, password);
                 var latest = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
                 loop.Busy = latest is not null && await BusyAsync(http, latest.Id, ct).ConfigureAwait(false);
+                if (loop.Busy != true)
+                {
+                    loop.PendingPermission = null;
+                }
+
+                // CB-1589: kilo serve answered cleanly, so clear any stale connection-refused push error from a restart gap.
+                if (loop.LastError is { } err && err.Contains("can't be reached", StringComparison.OrdinalIgnoreCase))
+                {
+                    loop.LastError = null;
+                }
+
                 // CB-705: the model the session really runs, so the board can show it (the window's pick included).
                 loop.Model = latest is null ? null : await SessionModelAsync(http, latest, ct).ConfigureAwait(false);
                 // CB-727: what the session's providers offer, for the board's model list (kept when the read fails).
@@ -301,8 +329,26 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                     while (await reader.ReadLineAsync(stop).ConfigureAwait(false) is { } line)
                     {
                         if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                        var payload = line[5..].Trim();
+                        // CB-1587: track interactive permission prompts so status reports waiting-permission instead of hanging silently as working.
+                        if (TryPermissionEvent(payload, out var asked, out var permDetail))
+                        {
+                            var loop = _loops.GetOrAdd(t.Handle, _ => new Loop());
+                            lock (loop.Gate)
+                            {
+                                loop.PendingPermission = asked ? permDetail : null;
+                            }
+
+                            if (asked)
+                            {
+                                log.Write(LogKinds.Wake, t.Handle, $"kilo session: waiting for permission approval ({permDetail})");
+                            }
+
+                            continue;
+                        }
+
                         // MUST 1: only the session-level end of a turn, never a tool/message part that carries an error.
-                        if (!TrySessionError(line[5..].Trim(), out var sessionId, out var error, out var key)) continue;
+                        if (!TrySessionError(payload, out var sessionId, out var error, out var key)) continue;
                         // MUST 3: one resume cycle per failure.
                         if (key == lastFailure) continue;
                         lastFailure = key;
@@ -1152,6 +1198,55 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                $"You were working on {on} in {where}. Its worktree state is still on disk: run `git status` and `git log --oneline -5` in that folder " +
                "before you continue (uncommitted work stays there; nothing is lost). Then run board_inbox and settle each item; " +
                "with no card in progress, run task_claim.";
+    }
+
+    /// <summary>
+    /// CB-1587: detects Kilo SSE permission events (<c>permission.asked</c> / <c>permission.updated</c> vs
+    /// <c>permission.replied</c> / <c>session.idle</c>) so the client can surface <c>waiting-permission</c>.
+    /// </summary>
+    internal static bool TryPermissionEvent(string json, out bool asked, out string detail)
+    {
+        asked = false;
+        detail = "";
+        if (string.IsNullOrWhiteSpace(json) || json[0] != '{')
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            var type = root.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+            if (type is "permission.asked" or "permission.updated")
+            {
+                asked = true;
+                var props = root.TryGetProperty("properties", out var p) && p.ValueKind == JsonValueKind.Object ? p : root;
+                var perm = props.TryGetProperty("permission", out var pm) && pm.ValueKind == JsonValueKind.String ? pm.GetString()
+                    : props.TryGetProperty("type", out var pt) && pt.ValueKind == JsonValueKind.String ? pt.GetString()
+                    : "tool";
+                var title = props.TryGetProperty("title", out var tl) && tl.ValueKind == JsonValueKind.String ? tl.GetString() : null;
+                detail = string.IsNullOrWhiteSpace(title) ? perm ?? "tool" : $"{perm}: {title}";
+                return true;
+            }
+
+            if (type is "permission.replied" or "session.idle")
+            {
+                asked = false;
+                return true;
+            }
+        }
+        catch (JsonException)
+        {
+            // non-JSON SSE payload
+        }
+
+        return false;
     }
 
     private static async Task<bool> BusyAsync(HttpClient http, string session, CancellationToken ct)

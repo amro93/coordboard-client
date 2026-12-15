@@ -29,7 +29,7 @@ public static class KiloSessionCommand
         var handle = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
         if (string.IsNullOrWhiteSpace(handle))
         {
-            await error.WriteLineAsync("usage: coordboard-client kilo-session <agent> [--start | --restart | --port N] [--project KEY] [--kilo PATH] [--new]").ConfigureAwait(false);
+            await error.WriteLineAsync("usage: coordboard-client kilo-session <agent> [--start | --restart [--force] | --attach [PORT] [--session ID] | --port N] [--project KEY] [--kilo PATH] [--new]").ConfigureAwait(false);
             return 2;
         }
 
@@ -48,7 +48,8 @@ public static class KiloSessionCommand
         if (askStart || askRestart)
         {
             var freshStart = args.Contains("--new", StringComparer.Ordinal);
-            var startUrl = $"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/kilo-session/start?restart={(askRestart ? "true" : "false")}&fresh={(freshStart ? "true" : "false")}";
+            var forceRestart = args.Contains("--force", StringComparer.Ordinal);
+            var startUrl = $"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/kilo-session/start?restart={(askRestart ? "true" : "false")}&fresh={(freshStart ? "true" : "false")}&force={(forceRestart ? "true" : "false")}";
             try
             {
                 using var res = await local.PostAsync(startUrl, null, ct).ConfigureAwait(false);
@@ -75,12 +76,28 @@ public static class KiloSessionCommand
             }
         }
 
-        // CB-720: --attach <port> [--session <id>] attaches the TUI in the current terminal tab (password read from credential store).
-        if (Option(args, "--attach") is { } attachPortStr)
+        // CB-720 / CB-1584: --attach [port] [--session <id>] attaches the TUI in the current terminal tab.
+        // Port defaults to agents.<handle>.kiloSessionPort in client.json; session defaults to the active conversation on kilo serve.
+        var attachIdx = Array.IndexOf(args, "--attach");
+        if (attachIdx >= 0)
         {
-            if (!int.TryParse(attachPortStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var attachPort) || attachPort is < 1024 or > 65535)
+            var rawPort = attachIdx + 1 < args.Length && !args[attachIdx + 1].StartsWith('-') ? args[attachIdx + 1] : null;
+            int attachPort;
+            if (rawPort is not null)
             {
-                await error.WriteLineAsync("--attach port must be 1024-65535").ConfigureAwait(false);
+                if (!int.TryParse(rawPort, NumberStyles.Integer, CultureInfo.InvariantCulture, out attachPort) || attachPort is < 1024 or > 65535)
+                {
+                    await error.WriteLineAsync("--attach port must be 1024-65535").ConfigureAwait(false);
+                    return 2;
+                }
+            }
+            else if (config.Current.Agents.GetValueOrDefault(handle)?.KiloSessionPort is { } savedPort)
+            {
+                attachPort = savedPort;
+            }
+            else
+            {
+                await error.WriteLineAsync($"kilo-session {handle}: no registered kiloSessionPort in client.json (pass --attach <port> or run --start first)").ConfigureAwait(false);
                 return 2;
             }
 
@@ -108,7 +125,8 @@ public static class KiloSessionCommand
             var workDir = config.Current.Agents.GetValueOrDefault(handle)?.WorkDir;
             var attachDir = string.IsNullOrWhiteSpace(workDir) ? Environment.CurrentDirectory : workDir;
             var attachUrl = $"http://127.0.0.1:{attachPort.ToString(CultureInfo.InvariantCulture)}";
-            var sessionId = Option(args, "--session");
+            var sessionId = Option(args, "--session")
+                ?? await ResolveActiveSessionIdAsync(attachPort, pw, attachDir, ct).ConfigureAwait(false);
             string[] attachArgs = string.IsNullOrWhiteSpace(sessionId)
                 ? ["attach", attachUrl, "--dir", attachDir]
                 : ["attach", attachUrl, "--dir", attachDir, "--session", sessionId];
@@ -329,6 +347,45 @@ public static class KiloSessionCommand
         {
             return true;
         }
+    }
+
+    /// <summary>
+    /// CB-1584: queries <c>kilo serve</c> for the latest active conversation in <paramref name="workDir"/> so
+    /// <c>--attach</c> opens the live turn instead of a blank chat. Returns null on any error (falls back to default).
+    /// </summary>
+    private static async Task<string?> ResolveActiveSessionIdAsync(int port, string password, string workDir, CancellationToken ct)
+    {
+        try
+        {
+            using var http = new HttpClient
+            {
+                BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"),
+                Timeout = TimeSpan.FromSeconds(3),
+            };
+            var auth = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"kilo:{password}"));
+            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", auth);
+            using var res = await http.GetAsync($"/session?roots=true&limit=1&directory={Uri.EscapeDataString(workDir)}", ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            if (doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() > 0)
+            {
+                var first = doc.RootElement[0];
+                if (first.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+                {
+                    return id.GetString();
+                }
+            }
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            // best-effort: fall back to attaching without --session
+        }
+
+        return null;
     }
 
     private static string? Option(string[] args, string name)
