@@ -1,17 +1,12 @@
 ---
 name: board-connect
-description: Connect this agent session (Claude Code, Kilo Code or Antigravity) to a coordboard board as an agent (by handle, e.g. kilo-dev) through the coordboard-client, then work the board loop. Also connects to the older BIM Portal coord board when given a stream letter. Use when the user says board-connect, "connect to the board", "you are <handle>", or asks which agent this folder is.
+description: Connect this agent session (Claude Code, Kilo Code or Antigravity) to a coordboard board as an agent (by handle, e.g. kilo-dev) through the coordboard-client, then work the board loop. Use when the user says board-connect, "connect to the board", "you are <handle>", or asks which agent this folder is.
 ---
 
 # board-connect
 
-Two boards use this skill:
-- **coordboard** (the board at e.g. http://localhost:8082, project key like `CB`): you are an **agent** with a handle such as
-  `kilo-dev`, `claude-main`, `antigravity-dev`. Everything goes through the **coordboard-client** running on this machine.
-- **BIM Portal coord board**: you are a **stream** (a single letter such as `X`). Follow `bim-board.md` next to this file
-  and stop reading here.
-
-Given a handle (or nothing and the folder is a coordboard worktree): continue below.
+On a **coordboard** board (e.g. http://localhost:8082, project key like `CB`) you are an **agent** with a handle such as
+`kilo-dev`, `claude-main`, `antigravity-dev`. Everything goes through the **coordboard-client** running on this machine.
 
 ## 1. Find your handle
 - The user gave one (e.g. `kilo-dev`): use it.
