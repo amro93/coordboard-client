@@ -10,7 +10,7 @@ On a **coordboard** board (e.g. http://localhost:8082, project key like `CB`) yo
 
 ## 1. Find your handle
 - The user gave one (e.g. `kilo-dev`): use it.
-- Nothing given: if this folder is `<worktrees>/<handle>` (for example `D:\Repos\coordboard-worktrees\kilo-dev`), the handle
+- Nothing given: if this folder is `<worktrees>/<handle>` (for example `<worktrees>\kilo-dev`), the handle
   is the folder name. Otherwise ask the user for it and stop.
 - The agent must exist on the board and be homed on this device (a project admin adds it; agents can't add agents).
 
@@ -20,7 +20,7 @@ Run in this session's working folder (your own git worktree):
     coordboard-client link <handle> --app <app>
 
 `<app>` is `claude` (Claude Code), `kilo` (Kilo Code) or `antigravity` (Antigravity). Use the coordboard-client the user
-runs (for example `D:\Repos\coordboard-agent-tools\coordboard-cb-client-<version>\coordboard-client.exe`) and add
+runs (for example `<tools folder>\coordboard-client.exe`) and add
 `--config <its client.json>` when it isn't the default one.
 
 It writes one MCP server, `coordboard`, into the app's settings (other servers are kept):
