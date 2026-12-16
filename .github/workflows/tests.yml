@@ -1,8 +1,9 @@
 name: Tests
 
-# Runs the client's test suite (src/Tests/Coord.Client.Tests) on every push and pull request. The suite lives in this
-# repository with the client it tests, so a change to the client is tested where it is made. It runs on Windows: the
-# client is a Windows-first app and part of the suite reads Windows paths and process command lines.
+# Runs the client's test suite (src/Tests/Coord.Client.Tests) and the local page's browser tests (clients/local) on
+# every push and pull request. Both live in this repository with the client they test, so a change is tested where it is
+# made. The client suite runs on Windows: the client is a Windows-first app and part of it reads Windows paths and
+# process command lines.
 
 on:
   push:
@@ -31,3 +32,34 @@ jobs:
 
       - name: Test
         run: dotnet test src/Tests/Coord.Client.Tests/Coord.Client.Tests.csproj -c Release
+
+  console:
+    name: Local page tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: clients/local
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: clients/local/package-lock.json
+
+      - run: npm ci --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build
+      - run: npm run test:e2e
+        env:
+          CI: true
+
+      - name: Upload the Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-console
+          path: clients/local/playwright-report
+          retention-days: 7
