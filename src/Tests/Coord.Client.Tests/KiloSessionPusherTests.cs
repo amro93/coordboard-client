@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -24,6 +25,7 @@ public sealed class KiloSessionPusherTests
         private readonly List<string> _sessions = ["ses_1", "ses_0"];
 
         public volatile string Status = "idle";
+        public string StatusId = "ses_1"; // the conversation the status answer names
         public bool Down;
         public string Password = "pw-1";
         public string? Event;
@@ -112,7 +114,7 @@ public sealed class KiloSessionPusherTests
 
             if (path == "/session/status")
             {
-                return Json(Status == "idle" ? "{}" : "{\"ses_1\":{\"type\":\"" + Status + "\"}}");
+                return Json(Status == "idle" ? "{}" : "{\"" + StatusId + "\":{\"type\":\"" + Status + "\"}}");
             }
 
             if (path is "/tui/select-session" or "/tui/show-toast")
@@ -170,12 +172,12 @@ public sealed class KiloSessionPusherTests
         private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
     }
 
-    private static (KiloSessionPusher Pusher, FakeKilo Kilo, InMemoryCredentialStore Store) Make(TimeSpan[]? retryDelays = null)
+    private static (KiloSessionPusher Pusher, FakeKilo Kilo, InMemoryCredentialStore Store) Make(TimeSpan[]? retryDelays = null, TimeSpan? maxBusyWait = null)
     {
         var store = new InMemoryCredentialStore();
         store.SetStringAsync(Key, "pw-1").GetAwaiter().GetResult();
         var kilo = new FakeKilo();
-        var pusher = new KiloSessionPusher(store, new ActivityLog(TimeProvider.System), TimeProvider.System, kilo) { PollEvery = TimeSpan.FromMilliseconds(20), RetryDelays = retryDelays ?? [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)] };
+        var pusher = new KiloSessionPusher(store, new ActivityLog(TimeProvider.System), TimeProvider.System, kilo) { PollEvery = TimeSpan.FromMilliseconds(20), RetryDelays = retryDelays ?? [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)], MaxBusyWait = maxBusyWait ?? TimeSpan.FromMinutes(60) };
         return (pusher, kilo, store);
     }
 
@@ -242,6 +244,74 @@ public sealed class KiloSessionPusherTests
         await Task.WhenAll(first, second);
 
         kilo.Prompts.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task A_turn_longer_than_the_busy_wait_still_gets_its_prompt_when_it_ends()
+    {
+        var (pusher, kilo, _) = Make(maxBusyWait: TimeSpan.FromMilliseconds(150));
+        kilo.Status = "busy";
+
+        var push = pusher.NotifyAsync(Target, Open("fp-1"));
+        await Task.Delay(400);
+        push.IsCompleted.ShouldBeFalse(); // past the busy wait, still waiting for the turn
+        pusher.LastError("kilo-dev").ShouldBeNull();
+        kilo.Prompts.ShouldBeEmpty();
+        kilo.Status = "idle";
+        await push;
+
+        kilo.Prompts.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task A_turn_in_another_conversation_of_the_agent_keeps_the_prompt_waiting()
+    {
+        var (pusher, kilo, _) = Make();
+        kilo.Status = "busy";
+        kilo.StatusId = "ses_other"; // the turn runs in a conversation the server does not list first
+
+        var push = pusher.NotifyAsync(Target, Open("fp-1"));
+        await Task.Delay(150);
+        kilo.Prompts.ShouldBeEmpty();
+        kilo.Status = "idle";
+        await push;
+
+        kilo.Prompts.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public void The_prompted_conversation_is_the_most_recent_one_in_the_agents_folder()
+    {
+        using var doc = JsonDocument.Parse(
+            """
+            [
+              {"id":"ses_old","directory":"/home/me/projects/agent","time":{"created":1,"updated":95}},
+              {"id":"ses_other","directory":"/home/me/elsewhere","time":{"created":10,"updated":20}},
+              {"id":"ses_now","directory":"/home/me/agent/","time":{"created":5,"updated":40}}
+            ]
+            """);
+
+        var pick = KiloSessionPusher.PickLatest(doc.RootElement, "/home/me/agent");
+
+        pick.ShouldNotBeNull();
+        pick!.Id.ShouldBe("ses_now");
+    }
+
+    [Fact]
+    public void Without_a_conversation_in_the_agents_folder_the_most_recent_one_listed_is_prompted()
+    {
+        using var doc = JsonDocument.Parse(
+            """
+            [
+              {"id":"ses_first","directory":"/home/me/elsewhere","time":{"created":1,"updated":10}},
+              {"id":"ses_latest","directory":"/home/me/other","time":{"created":2,"updated":30}}
+            ]
+            """);
+
+        var pick = KiloSessionPusher.PickLatest(doc.RootElement, "/home/me/agent");
+
+        pick.ShouldNotBeNull();
+        pick!.Id.ShouldBe("ses_latest");
     }
 
     [Fact]
