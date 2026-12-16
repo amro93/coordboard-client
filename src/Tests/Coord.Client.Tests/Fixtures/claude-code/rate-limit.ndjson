@@ -1,0 +1,2 @@
+{"type": "system", "subtype": "init", "session_id": "s-rate"}
+{"type": "result", "subtype": "success", "is_error": true, "result": "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Number of request tokens has exceeded your per-minute rate limit\"}}", "session_id": "s-rate"}

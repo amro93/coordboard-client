@@ -227,4 +227,26 @@ test.describe("devices and builds", () => {
     await expect(page.getByText(/run the installer again/i)).toBeVisible();
     await expect(page.getByRole("button", { name: /update/i })).toHaveCount(0);
   });
+
+  test("CB-1568: adding a project refuses a malformed key before the browser sign-in starts", async ({ page }) => {
+    await mockConsole(page);
+    let posted = 0;
+    await page.route(/\/api\/local\/projects$/, (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      posted++;
+      return route.fulfill({ json: { path: "/projects/EXPENS/" } });
+    });
+    await page.goto("/#/devices");
+
+    await page.getByRole("button", { name: "Add a project" }).first().click();
+    await page.getByLabel("Board address").fill("https://board.test");
+    await page.getByLabel("Project key").first().fill("EXP-ENS");
+    await expect(page.getByText("A project key is 2-10 letters or digits (for example BIM).")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add a project" }).last()).toBeDisabled();
+
+    await page.getByLabel("Project key").first().fill("EXPENS");
+    await expect(page.getByText("A project key is 2-10 letters or digits (for example BIM).")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Add a project" }).last()).toBeEnabled();
+    expect(posted).toBe(0);
+  });
 });

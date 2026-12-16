@@ -23,6 +23,9 @@ export type DeviceState = {
   pushConnectedAt: string | null;
   pushReconnects: number;
   signedIn: boolean;
+  /** CB-292: "Signed in", "Signed out" (the board ended the sign-in) or "Not signed in". */
+  signInState?: string;
+  signInNotice?: string | null;
   approvalUrl: string | null;
   credentialStore: string;
   contextLimitTokens: number;

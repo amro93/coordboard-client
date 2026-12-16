@@ -33,6 +33,13 @@ public interface IKiloProcessLauncher
 {
     bool IsPortInUse(int port);
     string? FindExe(string command);
+
+    /// <summary>
+    /// CB-1582: checks whether a visible terminal can be opened in <paramref name="workDir"/> before stopping an existing
+    /// session. Returns null when available (always null on Windows), else the plain reason.
+    /// </summary>
+    string? CheckVisibleConsole(string workDir) => null;
+
     int StartServe(string kiloExe, int port, string workDir, string password, string? clientBinDir);
     Task<bool> WaitServeReadyAsync(int port, CancellationToken ct);
     int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password);
@@ -40,9 +47,53 @@ public interface IKiloProcessLauncher
 
 public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
 {
+    private readonly ConsoleHost _host;
+    private readonly Func<string, string?> _env;
+    private readonly Func<string, string?> _find;
+    private readonly Func<ProcessStartInfo, int> _start;
+    private readonly Func<string, bool> _fileExists;
+
+    public RealKiloProcessLauncher()
+        : this(VisibleConsole.Current, Environment.GetEnvironmentVariable, FindCommand, StartProcess, File.Exists)
+    {
+    }
+
+    /// <summary>Tests choose the OS, environment, PATH lookup, process starter and file check.</summary>
+    public RealKiloProcessLauncher(
+        ConsoleHost host,
+        Func<string, string?> env,
+        Func<string, string?> find,
+        Func<ProcessStartInfo, int> start,
+        Func<string, bool>? fileExists = null)
+    {
+        _host = host;
+        _env = env;
+        _find = find;
+        _start = start;
+        _fileExists = fileExists ?? File.Exists;
+    }
+
     public bool IsPortInUse(int port) => KiloSessionCommand.PortInUse(port);
 
     public string? FindExe(string command) => CommandResolver.TryFind(command);
+
+    public string? CheckVisibleConsole(string workDir)
+    {
+        if (_host == ConsoleHost.Windows)
+        {
+            return null;
+        }
+
+        try
+        {
+            _ = VisibleConsole.For(_host, "kilo", [], workDir, _env, _find);
+            return null;
+        }
+        catch (VisibleConsoleUnavailableException e)
+        {
+            return e.Message;
+        }
+    }
 
     public int StartServe(string kiloExe, int port, string workDir, string password, string? clientBinDir)
     {
@@ -99,9 +150,9 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
 
     public int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password)
     {
-        // Prefer running `coordboard-client kilo-session <handle> --attach <port>` inside a named Windows Terminal tab
+        // Prefer running `coordboard-client kilo-session <handle> --attach <port>` inside a visible terminal
         // so the server password stays in the OS credential store (never on any command line) and uses the running client build (CB-693).
-        if (!string.IsNullOrWhiteSpace(clientExe) && File.Exists(clientExe))
+        if (!string.IsNullOrWhiteSpace(clientExe) && _fileExists(clientExe))
         {
             var attachArgs = new List<string> { "kilo-session", handle, "--attach", port.ToString(CultureInfo.InvariantCulture) };
             if (!string.IsNullOrWhiteSpace(conversationId))
@@ -110,49 +161,76 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                 attachArgs.Add(conversationId);
             }
 
-            if (OperatingSystem.IsWindows() && CommandResolver.TryFind("wt") is { } wtExe)
+            if (_host == ConsoleHost.Windows)
             {
-                var wtPsi = new ProcessStartInfo(wtExe)
+                if (_find("wt") is { } wtExe)
                 {
+                    var wtPsi = new ProcessStartInfo(wtExe)
+                    {
+                        WorkingDirectory = workDir,
+                        UseShellExecute = false,
+                    };
+                    wtPsi.ArgumentList.Add("-w");
+                    wtPsi.ArgumentList.Add("coordboard");
+                    wtPsi.ArgumentList.Add("new-tab");
+                    wtPsi.ArgumentList.Add("--title");
+                    wtPsi.ArgumentList.Add(handle);
+                    wtPsi.ArgumentList.Add("-d");
+                    wtPsi.ArgumentList.Add(workDir);
+                    wtPsi.ArgumentList.Add(clientExe);
+                    foreach (var a in attachArgs) wtPsi.ArgumentList.Add(a);
+                    return _start(wtPsi);
+                }
+
+                var winPsi = new ProcessStartInfo(clientExe, AppProcesses.JoinArgs(attachArgs))
+                {
+                    UseShellExecute = true,
                     WorkingDirectory = workDir,
-                    UseShellExecute = false,
+                    WindowStyle = ProcessWindowStyle.Normal,
                 };
-                wtPsi.ArgumentList.Add("-w");
-                wtPsi.ArgumentList.Add("coordboard");
-                wtPsi.ArgumentList.Add("new-tab");
-                wtPsi.ArgumentList.Add("--title");
-                wtPsi.ArgumentList.Add(handle);
-                wtPsi.ArgumentList.Add("-d");
-                wtPsi.ArgumentList.Add(workDir);
-                wtPsi.ArgumentList.Add(clientExe);
-                foreach (var a in attachArgs) wtPsi.ArgumentList.Add(a);
-                using var wtProc = Process.Start(wtPsi) ?? throw new InvalidOperationException("could not start Windows Terminal");
-                return wtProc.Id;
+                return _start(winPsi);
             }
 
-            var psi = OperatingSystem.IsWindows()
-                ? new ProcessStartInfo(clientExe, AppProcesses.JoinArgs(attachArgs)) { UseShellExecute = true, WorkingDirectory = workDir, WindowStyle = ProcessWindowStyle.Normal }
-                : new ProcessStartInfo(clientExe, AppProcesses.JoinArgs(attachArgs)) { UseShellExecute = false, WorkingDirectory = workDir };
-            using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"could not start {clientExe}");
-            return proc.Id;
+            // CB-1582: on Linux/macOS a plain child has no TTY so Kilo's TUI opens no window; reuse VisibleConsole (CB-1256).
+            var launch = VisibleConsole.For(_host, clientExe, attachArgs, workDir, _env, _find);
+            var psi = new ProcessStartInfo(launch.FileName) { UseShellExecute = false, WorkingDirectory = launch.WorkDir };
+            foreach (var a in launch.Args) psi.ArgumentList.Add(a);
+            return _start(psi);
         }
 
-        // Fallback: start kilo attach directly in a console window.
+        // Fallback: start kilo attach directly in a visible console window.
         var url = $"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}";
-        var kiloPsi = new ProcessStartInfo(kiloExe) { WorkingDirectory = workDir, UseShellExecute = false };
-        kiloPsi.ArgumentList.Add("attach");
-        kiloPsi.ArgumentList.Add(url);
-        kiloPsi.ArgumentList.Add("--dir");
-        kiloPsi.ArgumentList.Add(workDir);
+        var kiloArgs = new List<string> { "attach", url, "--dir", workDir };
         if (!string.IsNullOrWhiteSpace(conversationId))
         {
-            kiloPsi.ArgumentList.Add("--session");
-            kiloPsi.ArgumentList.Add(conversationId);
+            kiloArgs.Add("--session");
+            kiloArgs.Add(conversationId);
         }
+
+        ProcessStartInfo kiloPsi;
+        if (_host == ConsoleHost.Windows)
+        {
+            kiloPsi = new ProcessStartInfo(kiloExe) { WorkingDirectory = workDir, UseShellExecute = false };
+            foreach (var a in kiloArgs) kiloPsi.ArgumentList.Add(a);
+        }
+        else
+        {
+            var launch = VisibleConsole.For(_host, kiloExe, kiloArgs, workDir, _env, _find);
+            kiloPsi = new ProcessStartInfo(launch.FileName) { WorkingDirectory = launch.WorkDir, UseShellExecute = false };
+            foreach (var a in launch.Args) kiloPsi.ArgumentList.Add(a);
+        }
+
         kiloPsi.Environment["KILO_SERVER_PASSWORD"] = password;
         kiloPsi.Environment["KILO_SERVER_USERNAME"] = "kilo";
-        using var kp = Process.Start(kiloPsi) ?? throw new InvalidOperationException($"could not start {kiloExe} attach");
-        return kp.Id;
+        return _start(kiloPsi);
+    }
+
+    private static string? FindCommand(string name) => VisibleConsole.FindOnPath(name) ?? CommandResolver.TryFind(name);
+
+    private static int StartProcess(ProcessStartInfo psi)
+    {
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"could not start {psi.FileName}");
+        return p.Id;
     }
 }
 
@@ -195,6 +273,57 @@ public sealed class KiloSessionManager(
             log.Write(result.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted ? LogKinds.Info : LogKinds.Error,
                 handle, $"kilo-session: {result.Outcome}: {result.Detail}");
             return result;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// CB-725: opens a visible window on the agent's Kilo session. A live session gets one more <c>kilo attach</c> window on
+    /// its current conversation (nothing is restarted, a running turn goes on); with no live session it starts one, which
+    /// opens its window.
+    /// </summary>
+    public async Task<KiloSessionActionResult> OpenWindowAsync(string handle, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        var gate = _gates.GetOrAdd(handle, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var local = config.Current.Agents.GetValueOrDefault(handle);
+            var project = config.Current.Project;
+            if (local?.KiloSessionPort is { } port && local.WorkDir is { Length: > 0 } workDir && !string.IsNullOrWhiteSpace(project)
+                && await credentials.GetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false) is { Length: > 0 } password
+                && await IsServeReachableAsync(port, password, ct).ConfigureAwait(false))
+            {
+                var kiloCommand = DefaultAdapters.Resolve(config.Current, "kilo-code").Command;
+                if (string.IsNullOrWhiteSpace(kiloCommand) || _launcher.FindExe(kiloCommand) is not { } kiloExe)
+                {
+                    return new(handle, KiloSessionOutcomes.Failed, "kilo is not installed (or not on PATH)");
+                }
+
+                var conversation = await LatestConversationAsync(port, password, workDir, ct).ConfigureAwait(false);
+                try
+                {
+                    _launcher.StartAttachTab(handle, port, workDir, conversation, ResolveClientExe(), kiloExe, password);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    return new(handle, KiloSessionOutcomes.Failed,
+                        $"could not open a window on {handle}'s Kilo session: {e.Message}. Run by hand: {ManualAttachCommand(handle, port, conversation)}", port, conversation);
+                }
+
+                log.Write(LogKinds.Info, handle, "kilo-session: window opened on the live session");
+                return new(handle, KiloSessionOutcomes.AlreadyRunning,
+                    $"opened a window on {handle}'s running Kilo session" + (conversation is null ? "" : $" (conversation {conversation})"), port, conversation);
+            }
+
+            var started = await CoreAsync(handle, restart: false, fresh: false, ct).ConfigureAwait(false);
+            log.Write(started.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted ? LogKinds.Info : LogKinds.Error,
+                handle, $"kilo-session: {started.Outcome}: {started.Detail}");
+            return started;
         }
         finally
         {
@@ -268,9 +397,92 @@ public sealed class KiloSessionManager(
         }
 
         var kiloCommand = DefaultAdapters.Resolve(config.Current, "kilo-code").Command;
-        if (string.IsNullOrWhiteSpace(kiloCommand) || _launcher.FindExe(kiloCommand) is not { } kiloExe)
+        var expectedCommand = string.IsNullOrWhiteSpace(kiloCommand) ? "kilo" : kiloCommand;
+        var usedRecipe = false;
+        var recipeNote = "";
+        string? recipeText = null;
+        // CB-721 slice 2: set when the recipe came from an answer to the pending ask, so a working one is saved back.
+        var replyRecipe = false;
+        long? replyAsk = null;
+        string? replyCommand = null;
+        // CB-721 slice 3: set when the pending ask was checked and no reply carried a usable recipe.
+        var askedWithoutAnswer = false;
+        string? learnedReason = null;
+        var kiloExe = string.IsNullOrWhiteSpace(kiloCommand) ? null : _launcher.FindExe(kiloCommand);
+        if (kiloExe is null)
         {
-            return new(handle, KiloSessionOutcomes.Failed, "kilo is not installed (or not on PATH)");
+            // CB-721: the launcher gives up on the configured Kilo command: the board's run recipe, then a recipe
+            // learned from an answer, then a reply to the pending ask, then ask a connected agent how to run it.
+            var (recipe, boardReason) = AgentStartFallback.ResolveRecipe(agent, expectedCommand, config.Current.AllowedRunFlags);
+            if (recipe is null)
+            {
+                (recipe, learnedReason) = AgentStartFallback.ResolveRecipe(agent.FallbackRecipeCommand, agent.FallbackRecipeArgs,
+                    agent.Handle, expectedCommand, config.Current.AllowedRunFlags);
+                if (recipe is not null)
+                {
+                    recipeNote = " (learned recipe)";
+                }
+            }
+            else
+            {
+                recipeNote = " (board run recipe)";
+            }
+
+            if (recipe is null && agent.FallbackAskMessage is { } askNo)
+            {
+                var answer = await TryReplyRecipeAsync(agent, askNo, expectedCommand, ct).ConfigureAwait(false);
+                if (answer is not null)
+                {
+                    recipe = answer.Value.Recipe;
+                    recipeNote = $" (recipe from {answer.Value.Sender})";
+                    replyRecipe = true;
+                    replyAsk = askNo;
+                    replyCommand = answer.Value.Command;
+                }
+                else
+                {
+                    askedWithoutAnswer = true;
+                }
+            }
+
+            if (recipe is null)
+            {
+                log.Write(LogKinds.Error, handle, $"kilo-session: fallback: no usable run recipe: {boardReason}");
+                var tried = string.IsNullOrWhiteSpace(kiloCommand)
+                    ? $"no Kilo command is configured and the board has no usable run recipe for it ({boardReason})"
+                    : $"the configured Kilo command '{kiloCommand}' is not on PATH and the board has no usable run recipe for it ({boardReason})";
+                if (!AgentStartAsk.ShouldAsk(agent.FallbackAskedAt, clock.GetUtcNow()))
+                {
+                    return new(handle, KiloSessionOutcomes.Failed,
+                        $"kilo is not installed (or not on PATH); already asked a connected agent how to run it at {agent.FallbackAskedAt!.Value:HH:mm} UTC, waiting for an answer");
+                }
+
+                // CB-721 slice 3: an hour with no usable answer to the pending ask — the client gives up for now
+                // and the doctor raises one incident naming what was tried; the re-ask below keeps trying.
+                if (askedWithoutAnswer && agent.FallbackAskMessage is { } unansweredAsk)
+                {
+                    var learnedPart = string.IsNullOrWhiteSpace(agent.FallbackRecipeCommand) || learnedReason is null
+                        ? ""
+                        : $"; the learned recipe was unusable ({learnedReason})";
+                    RecordFallbackFailure(agent, clock.GetUtcNow(),
+                        $"asked #{unansweredAsk.ToString(CultureInfo.InvariantCulture)} at {agent.FallbackAskedAt:u} " +
+                        $"and got no usable answer within an hour; {tried}{learnedPart}");
+                }
+
+                var asked = await host.AskForRunRecipeAsync(handle, tried,
+                    "kilo is not installed (or not on PATH)", expectedCommand, ct).ConfigureAwait(false);
+                return new(handle, KiloSessionOutcomes.Failed,
+                    asked
+                        ? "kilo is not installed (or not on PATH); asked a connected agent how to run it"
+                        : "kilo is not installed (or not on PATH); asking a connected agent how to run it failed (see the client log)");
+            }
+
+            kiloExe = recipe.ExePath;
+            usedRecipe = true;
+            // CB-721 rework round 3: a recipe names the command only; the client always runs it as
+            // "serve --port <its port>", so the recipe's args are never run and never quoted as if they were.
+            recipeText = recipe.Command;
+            log.Write(LogKinds.Info, handle, $"kilo-session: fallback: configured Kilo command not found; starting with the run recipe {recipe.Command}{recipeNote}");
         }
 
         var project = config.Current.Project;
@@ -285,6 +497,8 @@ public sealed class KiloSessionManager(
             var existingPw = await credentials.GetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false);
             if (!string.IsNullOrEmpty(existingPw) && await IsServeReachableAsync(livePort, existingPw, ct).ConfigureAwait(false))
             {
+                // CB-721 slice 3: the agent runs — any fallback failure is over.
+                ClearFallbackFailure(agent);
                 return new(handle, KiloSessionOutcomes.AlreadyRunning,
                     $"{handle}'s Kilo session is already running on port {livePort.ToString(CultureInfo.InvariantCulture)}", livePort);
             }
@@ -314,6 +528,14 @@ public sealed class KiloSessionManager(
             }
         }
 
+        // CB-1582: verify a visible terminal can be opened before stopping an existing session so a missing
+        // desktop session or terminal emulator never leaves the old session stopped without an actionable message.
+        if (_launcher.CheckVisibleConsole(workDir) is { Length: > 0 } consoleErr)
+        {
+            return new(handle, KiloSessionOutcomes.Refused,
+                $"cannot open a Kilo window: {consoleErr}. Nothing was stopped. Run by hand: {ManualStartCommand(handle)}");
+        }
+
         // CB-720 rule 3: kill the whole set (serve, attach, mcp) before starting again, so we never hit 409 or leave an orphan attach.
         await KillProcessSetAsync(handle, local.KiloSessionPort, workDir, ct).ConfigureAwait(false);
         await credentials.DeleteAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false);
@@ -338,14 +560,28 @@ public sealed class KiloSessionManager(
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            return new(handle, KiloSessionOutcomes.Failed, $"could not start kilo serve: {e.Message}");
+            var failDetail = $"could not start kilo serve: {e.Message}";
+            if (usedRecipe)
+            {
+                failDetail += await OnRecipeServeFailedAsync(agent, handle, expectedCommand, recipeText, e.Message,
+                    replyRecipe, replyAsk, replyCommand, ct).ConfigureAwait(false);
+            }
+
+            return new(handle, KiloSessionOutcomes.Failed, failDetail);
         }
 
         if (!await _launcher.WaitServeReadyAsync(port.Value, ct).ConfigureAwait(false))
         {
             processes.KillTree(servePid);
             _servePids.TryRemove(handle, out _);
-            return new(handle, KiloSessionOutcomes.Failed, $"kilo serve did not answer on port {port.Value.ToString(CultureInfo.InvariantCulture)}");
+            var failDetail = $"kilo serve did not answer on port {port.Value.ToString(CultureInfo.InvariantCulture)}";
+            if (usedRecipe)
+            {
+                failDetail += await OnRecipeServeFailedAsync(agent, handle, expectedCommand, recipeText, failDetail,
+                    replyRecipe, replyAsk, replyCommand, ct).ConfigureAwait(false);
+            }
+
+            return new(handle, KiloSessionOutcomes.Failed, failDetail);
         }
 
         config.Update(c =>
@@ -368,7 +604,8 @@ public sealed class KiloSessionManager(
             processes.KillTree(servePid);
             _servePids.TryRemove(handle, out _);
             config.Update(c => { if (c.Agents.TryGetValue(handle, out var l)) l.KiloSessionPort = null; });
-            return new(handle, KiloSessionOutcomes.Failed, $"kilo serve started, but could not open TUI tab: {e.Message}", port, conversation);
+            return new(handle, KiloSessionOutcomes.Failed,
+                $"kilo serve started, but could not open TUI tab: {e.Message}. Run by hand: {ManualStartCommand(handle)}", port, conversation);
         }
 
         host.SubscribeKiloSessions();
@@ -377,8 +614,151 @@ public sealed class KiloSessionManager(
 
         var outcome = restart || local.KiloSessionPort is not null ? KiloSessionOutcomes.Restarted : KiloSessionOutcomes.Started;
         var detail = $"{outcome} Kilo session on port {port.Value.ToString(CultureInfo.InvariantCulture)}" +
-                     (conversation is null ? "" : $" (conversation {conversation})");
+                     (conversation is null ? "" : $" (conversation {conversation})") +
+                     recipeNote;
+
+        // CB-721 slice 2: the session runs on a recipe from an answer — save it back to the board entry, so the next
+        // failure needs no one. When the board refuses the save, keep the recipe locally and ask the helper in the
+        // thread to save it on the agent's page.
+        if (replyRecipe && replyAsk is { } saveAsk)
+        {
+            var saved = await host.TrySaveRunRecipeAsync(handle, replyCommand!, ct).ConfigureAwait(false);
+            lock (agent.Gate)
+            {
+                agent.FallbackAskMessage = null;
+                agent.FallbackAskRecipient = null;
+                agent.FallbackRecipeCommand = saved ? null : replyCommand;
+                agent.FallbackRecipeArgs = null;
+            }
+
+            if (!saved)
+            {
+                await host.ReplyToAskAsync(saveAsk, handle,
+                    $"Tried it — {handle} is running with command: {replyCommand} (run as serve on the client's own port). Please save that run recipe on the agent's page: the client could not save it back to the board itself.",
+                    ct).ConfigureAwait(false);
+            }
+        }
+
+        // CB-721 slice 3: the agent runs — any fallback failure is over.
+        ClearFallbackFailure(agent);
         return new(handle, outcome, detail, port, conversation);
+    }
+
+    /// <summary>CB-721 slice 3: records that the fallback gave up on this agent (for the one doctor incident).</summary>
+    private static void RecordFallbackFailure(AgentState agent, DateTimeOffset now, string detail)
+    {
+        lock (agent.Gate)
+        {
+            agent.FallbackFailedAt = now;
+            agent.FallbackFailureDetail = detail;
+        }
+    }
+
+    /// <summary>CB-721 slice 3: the agent runs again — the fallback failure is over.</summary>
+    private static void ClearFallbackFailure(AgentState agent)
+    {
+        lock (agent.Gate)
+        {
+            agent.FallbackFailedAt = null;
+            agent.FallbackFailureDetail = null;
+        }
+    }
+
+    /// <summary>
+    /// CB-721 slice 2: reads the pending ask's thread for the newest reply carrying a run recipe, and validates it
+    /// the same way as a board recipe. CB-721 rework round 2: a reply counts only from a trusted sender (the asked
+    /// role holder, a project manager, or a person) and only when its args carry no shell characters and start
+    /// with the serve subcommand. Replies without a recipe are skipped (the helper may still be looking); a reply
+    /// that fails any check is logged and skipped, so a later reply can still answer.
+    /// </summary>
+    private async Task<(ResolvedRunRecipe Recipe, string Sender, string Command)?> TryReplyRecipeAsync(
+        AgentState agent, long askNumber, string expectedCommand, CancellationToken ct)
+    {
+        var thread = await host.ReadAskThreadAsync(askNumber, agent.Handle, ct).ConfigureAwait(false);
+        if (thread is null)
+        {
+            return null;
+        }
+
+        // CB-721 rework round 3: who sent a reply (a person, the asked role holder, a PM, or another agent) is read
+        // from the board's list of the project's participants, not from the agents homed on this device. Null (the
+        // board could not be read) trusts no one this round.
+        var participants = await host.ReadBoardParticipantsAsync(agent.Handle, ct).ConfigureAwait(false);
+
+        foreach (var reply in AgentStartAsk.FindReplies(thread, askNumber).Reverse())
+        {
+            if (!AgentStartAsk.IsTrustedReplySender(reply.Sender, agent.FallbackAskRecipient, participants))
+            {
+                log.Write(LogKinds.Error, agent.Handle,
+                    $"kilo-session: fallback: ask #{askNumber.ToString(CultureInfo.InvariantCulture)} reply #{reply.Number.ToString(CultureInfo.InvariantCulture)} from {reply.Sender} is not from the asked recipient or a project admin/person, ignoring it");
+                continue;
+            }
+
+            var (command, args, _) = AgentStartAsk.ParseReply(reply.Body, expectedCommand);
+            if (command is null)
+            {
+                continue;
+            }
+
+            var (argsValid, argsReason) = AgentStartAsk.ValidateReplyArgs(args);
+            if (!argsValid)
+            {
+                log.Write(LogKinds.Error, agent.Handle,
+                    $"kilo-session: fallback: ask #{askNumber.ToString(CultureInfo.InvariantCulture)} reply #{reply.Number.ToString(CultureInfo.InvariantCulture)} from {reply.Sender} cannot be used: {argsReason}");
+                continue;
+            }
+
+            var (recipe, reason) = AgentStartFallback.ResolveRecipe(command, args, agent.Handle, expectedCommand, config.Current.AllowedRunFlags);
+            if (recipe is null)
+            {
+                log.Write(LogKinds.Error, agent.Handle,
+                    $"kilo-session: fallback: ask #{askNumber.ToString(CultureInfo.InvariantCulture)} reply #{reply.Number.ToString(CultureInfo.InvariantCulture)} from {reply.Sender} cannot be used: {reason}");
+                continue;
+            }
+
+            return (recipe, reply.Sender, command);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// CB-721 slice 2: a run recipe that was tried failed to start serve. When the recipe came from an answer, the
+    /// failure is reported in the ask thread and that ask is done; otherwise the client asks a connected agent how
+    /// to run it (once per hour). Returns the detail suffix for the Failed result.
+    /// </summary>
+    private async Task<string> OnRecipeServeFailedAsync(AgentState agent, string handle, string expectedCommand,
+        string? recipeText, string error, bool wasReplyRecipe, long? replyAsk, string? replyCommand,
+        CancellationToken ct)
+    {
+        if (wasReplyRecipe && replyAsk is { } askNo)
+        {
+            await host.ReplyToAskAsync(askNo, handle,
+                $"Tried the recipe (command: {replyCommand}, run as serve) — it failed to start: {error}. How else should {handle} run?",
+                ct).ConfigureAwait(false);
+            // CB-721 slice 3: the answer's recipe failed — the client gives up and the doctor raises one incident
+            // naming what was tried.
+            RecordFallbackFailure(agent, clock.GetUtcNow(),
+                $"asked #{askNo.ToString(CultureInfo.InvariantCulture)} and the reply's recipe (command: {replyCommand}) failed to start serve: {error}");
+            lock (agent.Gate)
+            {
+                agent.FallbackAskMessage = null;
+                agent.FallbackAskRecipient = null;
+            }
+
+            return "; the recipe from the answer failed too — told the helper in the ask thread";
+        }
+
+        if (!AgentStartAsk.ShouldAsk(agent.FallbackAskedAt, clock.GetUtcNow()))
+        {
+            return $"; already asked a connected agent how to run it at {agent.FallbackAskedAt!.Value:HH:mm} UTC, waiting for an answer";
+        }
+
+        var asked = await host.AskForRunRecipeAsync(handle,
+            $"the run recipe '{recipeText}' failed to start: {error}", error, expectedCommand, ct).ConfigureAwait(false);
+        return asked
+            ? "; asked a connected agent how to run it"
+            : "; asking a connected agent how to run it failed (see the client log)";
     }
 
     private async Task<KiloSessionActionResult?> CheckExistingSessionAsync(string handle, int port, string password, string workDir, CancellationToken ct)
@@ -626,4 +1006,10 @@ public sealed class KiloSessionManager(
 
         return null;
     }
+
+    private static string ManualStartCommand(string handle) => $"coordboard-client kilo-session {handle}";
+
+    private static string ManualAttachCommand(string handle, int port, string? conversationId) =>
+        $"coordboard-client kilo-session {handle} --attach {port.ToString(CultureInfo.InvariantCulture)}"
+        + (string.IsNullOrWhiteSpace(conversationId) ? "" : $" --session {conversationId}");
 }

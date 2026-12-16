@@ -50,6 +50,19 @@ public sealed class ClientConfig
     public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// CB-1463: the folders under which the board may set an agent's work folder on this machine
+    /// (<c>agentWorkRoots</c>). Empty: the parent folders of this machine's agents' own work folders, so moving an agent
+    /// between sibling worktrees works and a folder elsewhere (another user's profile) is refused.
+    /// </summary>
+    public List<string> AgentWorkRoots { get; set; } = [];
+
+    /// <summary>
+    /// CB-1463: run-recipe flags this machine accepts on top of the built-in ones (<c>allowedRunFlags</c>, e.g.
+    /// <c>--model</c>). A recipe with any other flag is not started.
+    /// </summary>
+    public List<string> AllowedRunFlags { get; set; } = [];
+
+    /// <summary>
     /// CB-655: a per-CLI path on this machine (<c>agentClis.claude-code.path</c>): tried before PATH. Machine-level, like
     /// the CLIs themselves (decision #69), so it belongs at the top level of client.json.
     /// </summary>
@@ -207,6 +220,18 @@ public sealed class AdapterConfig
     public bool? ResumeAfterStop { get; set; }
 
     /// <summary>
+    /// CB-32: the app compacts its own context when it grows, so a long session continues instead of starting fresh.
+    /// Unset: true only for Claude Code (<see cref="Agents.SessionContinuity.CanCompact"/>).
+    /// </summary>
+    public bool? CanCompact { get; set; }
+
+    /// <summary>
+    /// CB-32: past this many context tokens the next wake starts a fresh session with a hand-over note; 0 = never fresh
+    /// because of size. Unset: 0 for an app that compacts itself, else the client's <see cref="ClientConfig.ContextLimitTokens"/>.
+    /// </summary>
+    public int? ContextLimitTokens { get; set; }
+
+    /// <summary>
     /// CB-435: how a usage limit is read from this app's output. <c>auto</c> (default): the built-in phrases, on every
     /// line for the <c>text</c> parser and on error lines for JSON parsers. <c>off</c>: never from output (an app whose
     /// own text often talks about limits); limits then come only from the board.
@@ -218,6 +243,14 @@ public sealed class AdapterConfig
     /// its real error line (<c>^error:.*quota</c>), so prose in the agent's answer is never read as a limit.
     /// </summary>
     public List<string> LimitPatterns { get; set; } = [];
+
+    /// <summary>
+    /// CB-794: where an attached session of this app (a person's own window, or a hand-attached agent) writes its provider
+    /// errors, so the client sees a usage limit it never ran itself. File patterns with <c>{home}</c>, <c>{appdata}</c>,
+    /// <c>{localappdata}</c> and <c>{workdirSlug}</c> (the work folder as Claude Code names its project folder) and a
+    /// <c>*</c> in the file name. Empty: the built-in places (<see cref="Agents.AttachedLimitWatcher.DefaultSessionLogs"/>).
+    /// </summary>
+    public List<string> SessionLogs { get; set; } = [];
 
     public Dictionary<string, string> Env { get; set; } = new(StringComparer.Ordinal);
 }
@@ -272,6 +305,16 @@ public sealed class AgentLocalConfig
     /// is in the credential store, never here.
     /// </summary>
     public int? KiloSessionPort { get; set; }
+
+    /// <summary>
+    /// CB-1204: the agent's ACP command line (<c>agy acp</c>, <c>claude-agent-acp</c>, <c>kilo acp</c>). While set, a wake run
+    /// sends its prompt to the agent over ACP (stdio, ACP v1) instead of starting the headless CLI; when the agent can't be
+    /// started or opened over ACP, the board is told and the same wake runs the headless CLI (the MCP path). Unset: no ACP.
+    /// </summary>
+    public string? Acp { get; set; }
+
+    /// <summary>CB-1204: environment for the ACP command (e.g. <c>CLAUDE_CODE_EXECUTABLE</c>, CB-1661). No secrets here.</summary>
+    public Dictionary<string, string>? AcpEnv { get; set; }
 
     /// <summary>True when the client must never start or claim for this agent itself.</summary>
     public bool IsAttachedOnly => AttachedOnly || KiloSessionPort is not null // CB-545: while its Kilo session is registered

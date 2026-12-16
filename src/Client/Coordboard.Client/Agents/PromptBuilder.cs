@@ -6,13 +6,23 @@ namespace Coordboard.Client.Agents;
 /// <summary>A run cut off by a client stop or restart: the card and the messages it was handling.</summary>
 public sealed record InterruptedRun(string? Card, IReadOnlyList<long> Messages);
 
+/// <summary>CB-32: the session continues on a new card.</summary>
+public sealed record CardChange(string From, string To);
+
 /// <summary>Builds the run prompt: role brief (fresh session) + hand-over note + claimed batch + current card.</summary>
 public static class PromptBuilder
 {
-    public static string Build(string handle, string project, string? roleBrief, string? handover, ClaimResponse claim, InterruptedRun? interrupted = null)
+    public static string Build(string handle, string project, string? roleBrief, string? handover, ClaimResponse claim, InterruptedRun? interrupted = null,
+        CardChange? cardChange = null)
     {
         var sb = new StringBuilder();
         sb.Append("You are ").Append(handle).Append(" on the coordboard project ").Append(project).AppendLine(".");
+        if (cardChange is not null)
+        {
+            // CB-32: the session continues on the new card; say so first, so the agent does not keep working the old one.
+            sb.Append("You finished or left ").Append(cardChange.From).Append("; you are now on ").Append(cardChange.To)
+                .AppendLine(" (same session: what you read and decided is still here; the old card's work is done or handed over).");
+        }
         if (!string.IsNullOrWhiteSpace(roleBrief))
         {
             sb.AppendLine().AppendLine("## Your role").AppendLine(roleBrief.Trim());
@@ -140,6 +150,7 @@ public static class PromptBuilder
         }
 
         sb.AppendLine("## How to work");
+        sb.AppendLine("Work only on your current card (or the card task_claim hands you). Never build a Backlog card: Backlog cards are not built until the project manager plans them into a sprint.");
         sb.AppendLine("Settle every message above (board_done, board_reply, board_blocked or board_to_card), then end your turn.");
         sb.AppendLine("Do not wait or poll for new work: the client wakes you when there is something new.");
         return sb.ToString();

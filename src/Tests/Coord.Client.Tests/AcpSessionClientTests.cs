@@ -1,0 +1,413 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using Coordboard.Client.Agents.Acp;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using SalmonEgg.Acp.Client;
+
+namespace Coord.Client.Tests;
+
+/// <summary>CB-1207: the ACP v1 seam over SalmonEgg.Acp, driven by an in-memory agent (no process, no tokens).</summary>
+public sealed class AcpSessionClientTests
+{
+    private static readonly AcpAgentCommand Agent = new("fake-agent", ["acp"]);
+
+    private static AcpOptions Fast() => new()
+    {
+        HandshakeTimeout = TimeSpan.FromSeconds(5),
+        SessionTimeout = TimeSpan.FromSeconds(5),
+        PromptTimeout = TimeSpan.FromSeconds(5),
+    };
+
+    private static (AcpSessionClient Client, FakeAgentTransport Agent) Make(FakeAgentTransport.Mode mode, AcpOptions? options = null, ILogger<AcpSessionClient>? logger = null)
+    {
+        var agent = new FakeAgentTransport(mode);
+        var client = new AcpSessionClient(new FakeFactory(agent), options ?? Fast(), logger ?? NullLogger<AcpSessionClient>.Instance);
+        return (client, agent);
+    }
+
+    [Fact]
+    public async Task A_nudge_is_delivered_over_ACP_v1_initialize_session_new_and_prompt()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
+
+        var result = await client.DeliverAsync(Agent, "/work", "You have a new message on the board.");
+
+        result.Ok.ShouldBeTrue(result.Detail);
+        result.StopReason.ShouldBe("end_turn");
+        result.Agent.ShouldBe("fake/1.0");
+        agent.Methods.ShouldBe(["initialize", "session/new", "session/prompt"]);
+        agent.ProtocolAsked.ShouldBe(1);
+        agent.SessionCwd.ShouldBe("/work");
+        agent.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task A_prompt_cancelled_with_session_cancel_ends_with_the_cancelled_stop_reason()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.WaitsForCancel);
+        var opened = await client.OpenAsync(Agent, "/work");
+        opened.Ok.ShouldBeTrue();
+        await using var session = opened.Session!;
+
+        var prompt = session.PromptAsync("Count to 50.");
+        await agent.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+        await session.CancelAsync();
+        var result = await prompt;
+
+        result.Ok.ShouldBeTrue(result.Detail);
+        result.StopReason.ShouldBe("cancelled");
+        agent.Methods.ShouldContain("session/cancel");
+    }
+
+    [Fact]
+    public async Task An_agent_on_another_protocol_version_is_refused_and_stopped()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.Protocol2);
+
+        var result = await client.DeliverAsync(Agent, "/work", "nudge");
+
+        result.Ok.ShouldBeFalse();
+        result.Failure.ShouldBe(AcpFailure.ProtocolVersion, result.Detail);
+        agent.Methods.ShouldNotContain("session/new");
+        agent.Disposed.ShouldBeTrue();
+    }
+
+    private static readonly AcpMcpServer Board = new("coordboard", "http://127.0.0.1:7788/mcp?project=BIM",
+        new Dictionary<string, string> { ["Authorization"] = "Bearer run-token" });
+
+    [Fact]
+    public async Task CB1204_the_boards_MCP_goes_to_session_new_when_the_agent_takes_HTTP_MCP()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.HttpMcp);
+
+        var opened = await client.OpenAsync(Agent, "/work", default, [Board]);
+
+        opened.Ok.ShouldBeTrue(opened.Failure?.Detail);
+        await using var session = opened.Session!;
+        session.McpPassed.ShouldBeTrue();
+        using var servers = JsonDocument.Parse(agent.SessionMcpServers!);
+        var server = servers.RootElement.EnumerateArray().ShouldHaveSingleItem();
+        server.GetProperty("name").GetString().ShouldBe("coordboard");
+        server.GetProperty("url").GetString().ShouldBe(Board.Url);
+        server.GetProperty("type").GetString().ShouldBe("http");
+        var header = server.GetProperty("headers").EnumerateArray().ShouldHaveSingleItem();
+        header.GetProperty("name").GetString().ShouldBe("Authorization");
+        header.GetProperty("value").GetString().ShouldBe("Bearer run-token");
+    }
+
+    [Fact]
+    public async Task CB1204_an_agent_without_HTTP_MCP_gets_no_servers_and_keeps_its_own()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
+
+        var opened = await client.OpenAsync(Agent, "/work", default, [Board]);
+
+        opened.Ok.ShouldBeTrue(opened.Failure?.Detail);
+        await using var session = opened.Session!;
+        session.McpPassed.ShouldBeFalse();
+        agent.SessionMcpServers.ShouldBe("[]");
+    }
+
+    [Fact]
+    public async Task CB1204_a_prompt_timeout_given_for_the_turn_replaces_the_default()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.SilentOnPrompt, new AcpOptions
+        {
+            HandshakeTimeout = TimeSpan.FromSeconds(5),
+            SessionTimeout = TimeSpan.FromSeconds(5),
+            PromptTimeout = TimeSpan.FromMinutes(5),
+        });
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session!;
+
+        var started = DateTime.UtcNow;
+        var result = await session.PromptAsync("work", default, TimeSpan.FromMilliseconds(300));
+
+        result.Failure.ShouldBe(AcpFailure.Timeout);
+        (DateTime.UtcNow - started).ShouldBeLessThan(TimeSpan.FromSeconds(30));
+    }
+
+    [Theory]
+    [InlineData(true, "a1")]
+    [InlineData(false, "r1")]
+    public async Task CB1204_a_permission_request_is_answered_by_the_handler(bool allow, string option)
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.PermissionOnPrompt);
+        AcpPermissionRequest? seen = null;
+        var opened = await client.OpenAsync(Agent, "/work", default, null, (r, _) =>
+        {
+            seen = r;
+            return Task.FromResult(allow);
+        });
+        await using var session = opened.Session!;
+
+        var result = await session.PromptAsync("work");
+
+        result.Ok.ShouldBeTrue(result.Detail);
+        seen.ShouldNotBeNull();
+        seen.InputJson.ShouldNotBeNull().ShouldContain("Edit README.md");
+        agent.PermissionAnswer.ShouldNotBeNull().ShouldContain($"\"{option}\"");
+        agent.PermissionAnswer.ShouldContain("selected");
+    }
+
+    [Fact]
+    public async Task CB1204_without_a_handler_or_when_it_fails_a_permission_request_is_rejected_not_left_open()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.PermissionOnPrompt);
+        var opened = await client.OpenAsync(Agent, "/work", default, null, (_, _) => throw new InvalidOperationException("board down"));
+        await using var session = opened.Session!;
+        (await session.PromptAsync("work")).Ok.ShouldBeTrue();
+        agent.PermissionAnswer.ShouldNotBeNull().ShouldContain("\"r1\"");
+
+        var (client2, agent2) = Make(FakeAgentTransport.Mode.PermissionOnPrompt);
+        var opened2 = await client2.OpenAsync(Agent, "/work");
+        await using var session2 = opened2.Session!;
+        (await session2.PromptAsync("work")).Ok.ShouldBeTrue();
+        agent2.PermissionAnswer.ShouldNotBeNull().ShouldContain("\"r1\"");
+    }
+
+    [Fact]
+    public void CB1204_an_ACP_command_line_parses_into_executable_and_arguments()
+    {
+        AcpAgentCommand.Parse(" agy  acp ")!.ShouldSatisfyAllConditions(
+            c => c.Executable.ShouldBe("agy"),
+            c => c.Arguments.ShouldBe(["acp"]));
+        AcpAgentCommand.Parse("claude-agent-acp", new Dictionary<string, string> { ["CLAUDE_CODE_EXECUTABLE"] = "c:/x/claude.exe" })!
+            .Environment!["CLAUDE_CODE_EXECUTABLE"].ShouldBe("c:/x/claude.exe");
+        AcpAgentCommand.Parse("  ").ShouldBeNull();
+        AcpAgentCommand.Parse(null).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task An_initialize_error_is_a_handshake_failure()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.InitError);
+
+        var result = await client.DeliverAsync(Agent, "/work", "nudge");
+
+        result.Failure.ShouldBe(AcpFailure.Handshake);
+    }
+
+    [Fact]
+    public async Task A_malformed_frame_from_the_agent_fails_the_prompt_at_once_not_at_the_timeout()
+    {
+        var options = Fast();
+        options.PromptTimeout = TimeSpan.FromSeconds(60);
+        var (client, _) = Make(FakeAgentTransport.Mode.MalformedOnPrompt, options);
+
+        var started = DateTime.UtcNow;
+        var result = await client.DeliverAsync(Agent, "/work", "nudge");
+
+        result.Failure.ShouldBe(AcpFailure.Malformed);
+        (DateTime.UtcNow - started).ShouldBeLessThan(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public async Task An_agent_that_never_answers_times_out_within_the_step_limit()
+    {
+        var options = Fast();
+        options.PromptTimeout = TimeSpan.FromMilliseconds(300);
+        var (client, agent) = Make(FakeAgentTransport.Mode.SilentOnPrompt, options);
+
+        var result = await client.DeliverAsync(Agent, "/work", "nudge");
+
+        result.Failure.ShouldBe(AcpFailure.Timeout);
+        agent.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task An_agent_that_exits_mid_prompt_is_an_end_of_file_failure()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.ExitsOnPrompt);
+
+        var result = await client.DeliverAsync(Agent, "/work", "nudge");
+
+        result.Failure.ShouldBe(AcpFailure.Eof);
+    }
+
+    [Fact]
+    public async Task An_agent_that_is_not_installed_fails_without_an_exception()
+    {
+        var client = new AcpSessionClient(
+            new StdioAcpTransportFactory(Fast(), NullLogger<StdioAcpTransport>.Instance), Fast(), NullLogger<AcpSessionClient>.Instance);
+
+        var result = await client.DeliverAsync(new AcpAgentCommand("cb1207-no-such-agent-" + Guid.NewGuid().ToString("N"), ["acp"]), Path.GetTempPath(), "nudge");
+
+        result.Ok.ShouldBeFalse();
+        result.Failure.ShouldBe(AcpFailure.NotInstalled);
+    }
+
+    [Fact]
+    public async Task A_caller_cancelling_gets_a_cancelled_failure()
+    {
+        var options = Fast();
+        options.PromptTimeout = TimeSpan.FromSeconds(30);
+        var (client, agent) = Make(FakeAgentTransport.Mode.SilentOnPrompt, options);
+        using var cts = new CancellationTokenSource();
+
+        var delivery = client.DeliverAsync(Agent, "/work", "nudge", cts.Token);
+        await agent.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+        await cts.CancelAsync();
+        var result = await delivery;
+
+        result.Failure.ShouldBe(AcpFailure.Cancelled);
+    }
+
+    [Fact]
+    public async Task The_prompt_text_never_reaches_the_log()
+    {
+        var log = new RecordingLogger<AcpSessionClient>();
+        var (client, _) = Make(FakeAgentTransport.Mode.MalformedOnPrompt, logger: log);
+
+        await client.DeliverAsync(Agent, "/work", "SECRET-NUDGE-TEXT");
+
+        log.Lines.ShouldNotBeEmpty();
+        log.Lines.ShouldAllBe(l => !l.Contains("SECRET-NUDGE-TEXT"));
+    }
+
+    [Theory]
+    [InlineData("EndTurn", "end_turn")]
+    [InlineData("Cancelled", "cancelled")]
+    [InlineData("MaxTokens", "max_tokens")]
+    [InlineData("end_turn", "end_turn")]
+    public void Stop_reasons_read_as_their_ACP_wire_names(string value, string wire) =>
+        AcpSessionClient.WireName(value).ShouldBe(wire);
+
+    private sealed class FakeFactory(FakeAgentTransport agent) : IAcpTransportFactory
+    {
+        public IAcpProcessTransport Create(AcpAgentCommand agentCommand, string folder) => agent;
+    }
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public ConcurrentQueue<string> Lines { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Lines.Enqueue(formatter(state, exception) + " " + exception?.Message);
+    }
+
+    /// <summary>An in-memory ACP v1 agent: answers JSON-RPC requests the way the mode says.</summary>
+    private sealed class FakeAgentTransport(FakeAgentTransport.Mode mode) : IAcpProcessTransport
+    {
+        public enum Mode { Normal, WaitsForCancel, Protocol2, InitError, MalformedOnPrompt, SilentOnPrompt, ExitsOnPrompt, HttpMcp, PermissionOnPrompt }
+
+        private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _promptSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private JsonElement? _pendingPromptId;
+
+        public event EventHandler<AcpTransportMessageReceivedEventArgs>? MessageReceived;
+
+        public event EventHandler<AcpTransportErrorEventArgs>? ErrorOccurred
+        {
+            add { }
+            remove { }
+        }
+
+        public ConcurrentQueue<string> MethodLog { get; } = new();
+
+        public string[] Methods => [.. MethodLog];
+
+        public int? ProtocolAsked { get; private set; }
+
+        public string? SessionCwd { get; private set; }
+
+        /// <summary>CB-1204: the mcpServers session/new was given (raw JSON).</summary>
+        public string? SessionMcpServers { get; private set; }
+
+        /// <summary>CB-1204: the client's answer to the agent's session/request_permission (raw JSON result).</summary>
+        public string? PermissionAnswer { get; private set; }
+
+        public bool Disposed { get; private set; }
+
+        public Task PromptSeen => _promptSeen.Task;
+
+        public bool IsConnected => !Disposed;
+
+        public Task Exited => _exited.Task;
+
+        public void Start()
+        {
+        }
+
+        public Task<bool> ConnectAsync(CancellationToken ct = default) => Task.FromResult(true);
+
+        public Task<bool> DisconnectAsync() => Task.FromResult(true);
+
+        public Task<bool> SendMessageAsync(string message, AcpTransportSendOptions options, CancellationToken ct = default) => SendMessageAsync(message, ct);
+
+        public Task<bool> SendMessageAsync(string message, CancellationToken ct = default)
+        {
+            using var doc = JsonDocument.Parse(message);
+            var root = doc.RootElement;
+            var method = root.TryGetProperty("method", out var m) ? m.GetString() : null;
+            JsonElement? id = root.TryGetProperty("id", out var i) ? i.Clone() : null;
+            if (method is null)
+            {
+                // CB-1204: the client's answer to our permission request; the prompt turn then ends.
+                if (id is { ValueKind: JsonValueKind.String } rid && rid.GetString() == "perm-1")
+                {
+                    PermissionAnswer = root.TryGetProperty("result", out var res) ? res.GetRawText() : root.GetRawText();
+                    if (_pendingPromptId is { } pid) Reply(pid, """{"stopReason":"end_turn"}""");
+                }
+
+                return Task.FromResult(true);
+            }
+            MethodLog.Enqueue(method);
+            switch (method)
+            {
+                case "initialize":
+                    ProtocolAsked = root.GetProperty("params").GetProperty("protocolVersion").GetInt32();
+                    if (mode == Mode.InitError) Reply(id, error: """{"code":-32603,"message":"init refused"}""");
+                    else Reply(id, "{\"protocolVersion\":" + (mode == Mode.Protocol2 ? 2 : 1) + ",\"agentCapabilities\":"
+                        + (mode == Mode.HttpMcp ? "{\"mcpCapabilities\":{\"http\":true,\"sse\":true}}" : "{}")
+                        + ",\"authMethods\":[],\"agentInfo\":{\"name\":\"fake\",\"version\":\"1.0\"}}");
+                    break;
+                case "session/new":
+                    SessionCwd = root.GetProperty("params").GetProperty("cwd").GetString();
+                    SessionMcpServers = root.GetProperty("params").TryGetProperty("mcpServers", out var servers) ? servers.GetRawText() : null;
+                    Reply(id, """{"sessionId":"s1"}""");
+                    break;
+                case "session/prompt":
+                    _promptSeen.TrySetResult();
+                    switch (mode)
+                    {
+                        case Mode.WaitsForCancel or Mode.SilentOnPrompt: _pendingPromptId = id; break;
+                        case Mode.MalformedOnPrompt: Raw("{not valid json"); break;
+                        case Mode.ExitsOnPrompt: _ = Task.Run(() => _exited.TrySetResult(), CancellationToken.None); break;
+                        case Mode.PermissionOnPrompt:
+                            _pendingPromptId = id;
+                            Raw("""{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"Edit README.md","kind":"edit"},"options":[{"optionId":"a1","name":"Allow","kind":"allow_once"},{"optionId":"r1","name":"Reject","kind":"reject_once"}]}}""");
+                            break;
+                        default: Reply(id, """{"stopReason":"end_turn"}"""); break;
+                    }
+
+                    break;
+                case "session/cancel":
+                    if (mode == Mode.WaitsForCancel && _pendingPromptId is { } pid) Reply(pid, """{"stopReason":"cancelled"}""");
+                    break;
+            }
+
+            return Task.FromResult(true);
+        }
+
+        public void Dispose()
+        {
+            Disposed = true;
+            _exited.TrySetResult();
+        }
+
+        private void Reply(JsonElement? id, string? result = null, string? error = null)
+        {
+            var body = error is not null ? $"\"error\":{error}" : $"\"result\":{result}";
+            Raw($"{{\"jsonrpc\":\"2.0\",\"id\":{id?.GetRawText() ?? "null"},{body}}}");
+        }
+
+        private void Raw(string line) =>
+            _ = Task.Run(() => MessageReceived?.Invoke(this, new AcpTransportMessageReceivedEventArgs(line)), CancellationToken.None);
+    }
+}

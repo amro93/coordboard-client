@@ -110,8 +110,14 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     /// </summary>
     public int LeaseLoopsStarted => Volatile.Read(ref _leaseLoopsStarted);
 
+    /// <summary>
+    /// CB-513: test-only, the chaos suite's heartbeat in seconds (the config is whole minutes). Never set in production;
+    /// the suite keeps heartbeat x (failures + 1) under the lease, as <see cref="EnsureHeartbeatTiming"/> does.
+    /// </summary>
+    internal static TimeSpan? HeartbeatEveryForTests { get; set; }
+
     /// <summary>CB-495: the configured heartbeat, defaulting to <see cref="DefaultHeartbeatEvery"/> when the config is unset.</summary>
-    public TimeSpan HeartbeatEvery =>
+    public TimeSpan HeartbeatEvery => HeartbeatEveryForTests ??
         TimeSpan.FromMinutes(config.Current.HeartbeatEveryMinutes > 0 ? config.Current.HeartbeatEveryMinutes : DefaultHeartbeatEvery.TotalMinutes);
 
     /// <summary>

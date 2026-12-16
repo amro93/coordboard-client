@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { addProject, getProjects, PROJECT_PREFIX, removeProject } from "@/api/local";
 import { Button, Card } from "@/components/ui";
 import { cn } from "@/lib/cn";
+import { projectKeyValid } from "@/lib/project-key";
 
 // CB-342: the projects this client serves, each with its agents; one is shown on the page, the others are a click away.
 export function ProjectsPanel() {
@@ -72,15 +73,29 @@ export function ProjectsPanel() {
           className="mt-3 grid gap-2 sm:grid-cols-4"
           onSubmit={(e) => {
             e.preventDefault();
+            if (!projectKeyValid(project)) return;
             add.mutate({ server: server.trim(), project: project.trim(), tenant: tenant.trim() || undefined });
           }}
         >
           <input aria-label={t("projects.server")} placeholder={t("projects.server")} className="rounded-md border bg-background px-2 py-1.5 text-sm" value={server} onChange={(e) => setServer(e.target.value)} />
-          <input aria-label={t("projects.project")} placeholder={t("projects.project")} className="rounded-md border bg-background px-2 py-1.5 text-sm" value={project} onChange={(e) => setProject(e.target.value)} />
+          <input
+            aria-label={t("projects.project")}
+            placeholder={t("projects.project")}
+            aria-invalid={project.trim().length > 0 && !projectKeyValid(project)}
+            aria-describedby={project.trim().length > 0 && !projectKeyValid(project) ? "projects-key-rule" : undefined}
+            className="rounded-md border bg-background px-2 py-1.5 text-sm"
+            value={project}
+            onChange={(e) => setProject(e.target.value)}
+          />
           <input aria-label={t("projects.tenant")} placeholder={t("projects.tenant")} className="rounded-md border bg-background px-2 py-1.5 text-sm" value={tenant} onChange={(e) => setTenant(e.target.value)} />
-          <Button type="submit" variant="primary" disabled={!server.trim() || !project.trim() || add.isPending}>
+          <Button type="submit" variant="primary" disabled={!server.trim() || !projectKeyValid(project) || add.isPending}>
             {t("projects.add")}
           </Button>
+          {project.trim().length > 0 && !projectKeyValid(project) && (
+            <p id="projects-key-rule" className="text-xs text-status-stuck-text sm:col-span-4">
+              {t("projects.keyRule")}
+            </p>
+          )}
           {add.error && <p className="text-xs text-status-stuck-text sm:col-span-4">{add.error.message}</p>}
         </form>
       )}

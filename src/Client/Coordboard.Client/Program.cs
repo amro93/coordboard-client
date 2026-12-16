@@ -17,6 +17,7 @@ if (Coordboard.Client.Update.ClientBuilds.TrampolineTarget(
         Coordboard.Client.Update.ClientBuilds.Read(Coordboard.Client.Update.ClientBuilds.PathFor(configPath)),
         AppContext.BaseDirectory,
         noTrampoline || command is Coordboard.Client.Agents.GracefulStop.HelperCommand or Coordboard.Client.Update.UpdateApplier.HelperCommand
+            or Coordboard.Client.Update.ClientRestarter.HelperCommand
             || !IsClientExe(Environment.ProcessPath),
         File.Exists) is { } activeExe)
 {
@@ -70,6 +71,9 @@ switch (command)
     case Coordboard.Client.Update.UpdateApplier.HelperCommand:
         // CB-728 (hidden): run from the new build: wait for the old client, switch builds, start it, roll back if it fails.
         return await Coordboard.Client.Update.UpdateApplier.RunHelperAsync(rest);
+    case Coordboard.Client.Update.ClientRestarter.HelperCommand:
+        // CB-725 (hidden): the board's "Restart client": wait for this client to stop, then start it again the same way.
+        return await Coordboard.Client.Update.ClientRestarter.RunHelperAsync(rest);
     case "update":
         // CB-728: update the running client from the board's build feed (the console's Update button does the same).
         return await UpdateCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
@@ -95,9 +99,13 @@ switch (command)
             An agent of another project is named PROJECT/handle in run, mcp and link; doctor takes --project KEY.
             coordboard-client run <handle> [--takeover [--force]] -- <command> [args]
                                                    start an agent by hand with COORDBOARD_AGENT_TOKEN / COORDBOARD_MCP_URL set
-            coordboard-client link <handle> --app claude|kilo|antigravity [--folder DIR]
+            coordboard-client link <handle> --app claude|kilo|antigravity [--folder DIR] [--force]
                                                    connect an app you run to the board as that agent (board-connect):
                                                    writes its MCP setting to run `coordboard-client mcp <handle>`
+                                                   and records the folder as the agent's work folder here when it has
+                                                   none (--force replaces a different one). Run it in the
+                                                   agent's own worktree: a repository's main checkout is refused
+                                                   when it has worktrees (--force links it anyway)
             coordboard-client mcp <handle>         the stdio MCP server those settings start (attaches through the client)
             coordboard-client wait <handle> [--project KEY] [--seconds N | --follow]
                                                    wait until the board has new work for an attached agent, print the
@@ -166,6 +174,14 @@ if (command is "connect" or "enroll")
         return 2;
     }
 
+    // CB-1568: refuse a malformed project key before the browser sign-in, not with a 403 after it.
+    if (Coordboard.Client.Setup.ProjectKey.Problem(project) is { } keyProblem)
+    {
+        Console.Error.WriteLine(keyProblem);
+        return 2;
+    }
+
+    project = Coordboard.Client.Setup.ProjectKey.Normalize(project);
     var current = store.Current;
     var add = rest.Contains("--add");
     var sameProject = string.Equals(current.Project, project, StringComparison.OrdinalIgnoreCase);

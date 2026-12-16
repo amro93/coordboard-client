@@ -108,6 +108,25 @@ public static class AgentLink
         return homes.Count > 0 ? homes : [Path.Combine(gemini, "antigravity")];
     }
 
+    /// <summary>True when the folder's .mcp.json has the board server (CB-1145; CB-1254: headless runs check it too).</summary>
+    public static bool FolderLinksBoard(string? folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder)) return false;
+        try
+        {
+            var path = Path.Combine(folder, ".mcp.json");
+            return File.Exists(path) && File.ReadAllText(path).Contains($"\"{ServerName}\"", StringComparison.Ordinal);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>
     public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, string? userProfile = null)
     {

@@ -36,6 +36,19 @@ public sealed class AgentSetupService(
 
     public IReadOnlyList<DetectedApp> Apps() => AgentApps.Detect(locator, config.Current);
 
+    /// <summary>
+    /// CB-1576: why the local page's folder cannot be the agent's (inside another agent's folder, another repository than
+    /// the device's other agents', no write access); null when it can. Not-a-repository is left to the page's git init.
+    /// </summary>
+    public static string? FolderRefusal(IGitCommands git, string folder, string? handle, ClientConfig cfg, Func<string, bool>? canWrite = null)
+    {
+        ArgumentNullException.ThrowIfNull(cfg);
+        var references = WorkFolderCheck.References(handle, cfg);
+        return WorkFolderCheck.Nested(handle ?? "", folder, cfg)
+               ?? WorkFolderCheck.OtherRepository(git, folder, references)
+               ?? WorkFolderCheck.NotWritable(folder, canWrite);
+    }
+
     /// <summary>Where a new repository goes by default: ~/source/&lt;project&gt;.</summary>
     public string DefaultFolder() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "source", (config.Current.Project ?? "project").ToLowerInvariant());
@@ -55,6 +68,13 @@ public sealed class AgentSetupService(
         }
 
         var folder = Path.GetFullPath(req.Folder.Trim());
+        // CB-1576: an existing folder is checked before anything is saved (the reason is shown on the page). A folder that is
+        // no repository yet is not refused here: this page makes it one (git init), as a new project starts.
+        if (Directory.Exists(folder) && FolderRefusal(new GitCli(), folder, req.Handle, cfg) is { } refusal)
+        {
+            throw new InvalidOperationException(refusal);
+        }
+
         var created = !Directory.Exists(folder);
         var gitInit = false;
         if (created)

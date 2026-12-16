@@ -269,7 +269,29 @@ public static class CommandResolver
 {
     // CB-655: the per-CLI path setting (by command name), so a run uses the same path the status shows. Seeded by
     // AgentCliRegistry and updated by CliPathService; every start/lookup goes through this one resolver.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Configured = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Shared = new(StringComparer.OrdinalIgnoreCase);
+
+    // CB-1318: an isolated set of configured paths for one async flow (tests): xUnit runs test classes in parallel, and
+    // every AgentCliRegistry seeds or clears these entries, so a test asserting the resolver saw another class's clear.
+    private static readonly AsyncLocal<System.Collections.Concurrent.ConcurrentDictionary<string, string>?> Scoped = new();
+
+    private static System.Collections.Concurrent.ConcurrentDictionary<string, string> Configured => Scoped.Value ?? Shared;
+
+    /// <summary>
+    /// CB-1318: until the returned scope is disposed, this async flow (and the tasks it starts) reads and writes its own
+    /// configured paths, starting empty; other flows keep the process-wide ones. Production code never calls it.
+    /// </summary>
+    public static IDisposable Isolate()
+    {
+        var outer = Scoped.Value;
+        Scoped.Value = new(StringComparer.OrdinalIgnoreCase);
+        return new Restore(() => Scoped.Value = outer);
+    }
+
+    private sealed class Restore(Action restore) : IDisposable
+    {
+        public void Dispose() => restore();
+    }
 
     public static void SetConfigured(string command, string? path)
     {

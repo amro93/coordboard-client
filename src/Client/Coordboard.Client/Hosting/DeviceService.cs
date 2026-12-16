@@ -2,6 +2,7 @@ using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Security;
 using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Hosting;
 
@@ -42,6 +43,11 @@ public sealed class DeviceService(
         if (!cfg.IsConfigured)
         {
             throw new InvalidOperationException("Choose a server and project first.");
+        }
+
+        if (Setup.ProjectKey.Problem(cfg.Project) is { } keyProblem)
+        {
+            throw new InvalidOperationException(keyProblem);
         }
 
         var userToken = await signIn.GetAccessTokenAsync(ct);

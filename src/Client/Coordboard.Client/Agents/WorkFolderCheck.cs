@@ -1,0 +1,283 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Coordboard.Client.Config;
+using Coordboard.Client.Setup;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>How a recorded folder is linked to the board: not at all, to this project, or to another one.</summary>
+/// <param name="Linked">The app's setting in the folder has the <c>coordboard</c> server.</param>
+/// <param name="OtherProject">The project the link serves when it is not this client's project (null: this one, or unknown).</param>
+public sealed record FolderLink(bool Linked, string? OtherProject);
+
+/// <summary>
+/// CB-1576: the checks a recorded work folder must pass on a device before an agent runs there (the folder exists; the
+/// trunk and shared-folder checks of CB-1304/CB-1327 are <see cref="AgentFolders"/>'). Each check returns null or the one
+/// reason it fails, worded so the finding and the link command can show it as it is. The client never changes a folder
+/// that fails one of them; a folder that only lacks the board link is linked (<see cref="AgentFolders"/>).
+/// </summary>
+public static class WorkFolderCheck
+{
+    /// <summary>The files the client itself writes into a folder when it links it: an otherwise empty folder is still empty.</summary>
+    private static readonly string[] ClientFiles = [".mcp.json", ".claude", "kilo.json"];
+
+    /// <summary>
+    /// 1. Why <paramref name="folder"/> is no work folder when it is not a git repository or worktree; null when it is one. An
+    /// empty folder (nothing but the client's own link files) passes: CB-1254 makes one for the first agent of a device with
+    /// no repository yet, and a new project starts there.
+    /// </summary>
+    public static string? NotARepository(IGitCommands git, string folder)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        if (git.Run(folder, "rev-parse", "--show-toplevel") is { Length: > 0 })
+        {
+            return null;
+        }
+
+        var entries = Directory.EnumerateFileSystemEntries(folder).Select(Path.GetFileName);
+        return entries.All(e => ClientFiles.Contains(e, StringComparer.OrdinalIgnoreCase))
+            ? null
+            : $"{folder} is not a git repository or worktree, so the agent's commits have nowhere to go. Give it a worktree of the project's repository.";
+    }
+
+    /// <summary>
+    /// 2. Why <paramref name="folder"/> is no work folder when its <c>origin</c> is none of the repositories the device's other
+    /// agents (and the merge worker) work in. The client is not sent the project's repository (Project.Repos stays on the
+    /// board), so those folders are the reference; a
+    /// folder with no remote yet, or a device with no other folder to compare with, is not judged.
+    /// </summary>
+    public static string? OtherRepository(IGitCommands git, string folder, IEnumerable<string> references)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        ArgumentNullException.ThrowIfNull(references);
+        if (Origin(git, folder) is not { } found)
+        {
+            return null;
+        }
+
+        var expected = references
+            .Where(r => !GitCheckout.SamePath(r, folder) && Directory.Exists(r))
+            .Select(r => Origin(git, r))
+            .OfType<string>()
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (expected.Count == 0 || expected.Any(e => NormalizeRemote(e) == NormalizeRemote(found)))
+        {
+            return null;
+        }
+
+        return $"{folder} is a checkout of {found}, not of the project's repository ({string.Join(" or ", expected)}, the repository the other agents on this device work in). " +
+               "Give the agent a worktree of the project's repository.";
+    }
+
+    /// <summary>
+    /// Check 2's reference folders: the other agents' folders of this enrolment, and the merge worker's only for the project
+    /// it serves. The merge worker is machine-wide and works for the first enrolment; a second project's view (CB-342)
+    /// carries it too, and counting it there would refuse that project's first agent in a right worktree (review of CB-1576).
+    /// </summary>
+    public static IEnumerable<string> References(string? handle, ClientConfig cfg)
+    {
+        ArgumentNullException.ThrowIfNull(cfg);
+        var agents = cfg.Agents
+            .Where(a => !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.WorkDir is { Length: > 0 })
+            .Select(a => a.Value.WorkDir!);
+        return cfg.EnrolmentKey is null && cfg.MergeWorker.WorkDir is { Length: > 0 } m ? agents.Append(m) : agents;
+    }
+
+    /// <summary>4. Why the client cannot use <paramref name="folder"/>: it cannot write there (the link or a commit would fail later).</summary>
+    public static string? NotWritable(string folder, Func<string, bool>? canWrite = null) =>
+        (canWrite ?? CanWrite)(folder)
+            ? null
+            : $"the client cannot write to {folder} (permission denied), so linking it or committing there fails. Give the client's user write access, or choose a folder it owns.";
+
+    /// <summary>
+    /// 5. Why <paramref name="folder"/> is no work folder when it sits inside another agent's folder or the merge worker's
+    /// (the same folder is CB-1327's shared-folder check).
+    /// </summary>
+    public static string? Nested(string handle, string folder, ClientConfig cfg)
+    {
+        ArgumentNullException.ThrowIfNull(cfg);
+        var owners = cfg.Agents
+            .Where(a => !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.WorkDir is { Length: > 0 } w && Inside(folder, w))
+            .Select(a => ($"@{a.Key}", a.Value.WorkDir!))
+            .OrderBy(o => o.Item1, StringComparer.Ordinal)
+            .ToList();
+        if (cfg.MergeWorker.WorkDir is { Length: > 0 } m && Inside(folder, m))
+        {
+            owners.Add(("the merge worker", m));
+        }
+
+        if (owners.Count == 0)
+        {
+            return null;
+        }
+
+        var (who, where) = owners[0];
+        return $"{folder} is inside {where}, the work folder of {who} on this device: the two agents' runs and git state get in each other's way. " +
+               "Give the agent a folder of its own, next to the others.";
+    }
+
+    /// <summary>
+    /// 3. How the folder is linked for the app: Claude Code's <c>.mcp.json</c> or Kilo Code's <c>kilo.json</c> (Antigravity's
+    /// setting is one for the whole computer, so it is not judged per folder and counts as linked). A link serves another
+    /// project when its handle is written <c>PROJECT/handle</c> (CB-342) for another project, or its <c>--config</c> names a
+    /// client.json of another project.
+    /// </summary>
+    public static FolderLink BoardLink(string? app, string folder, string? project, string? configPath = null)
+    {
+        var args = DefaultAdapters.NormalizeApp(string.IsNullOrWhiteSpace(app) ? "claude-code" : app) switch
+        {
+            "claude-code" => ServerArgs(Path.Combine(folder, ".mcp.json"), root => root["mcpServers"]?[AgentLink.ServerName]?["args"]),
+            "kilo-code" => ServerArgs(Path.Combine(folder, "kilo.json"), root => root["mcp"]?[AgentLink.ServerName]?["command"], skip: 1),
+            _ => [],
+        };
+        if (args is null)
+        {
+            return new(false, null);
+        }
+
+        return new(true, LinkedProject(args, project, configPath));
+    }
+
+    /// <summary>Why a folder linked to another project is no work folder here (the client never rewrites it).</summary>
+    public static string OtherProjectLink(string folder, string other, string? project) =>
+        $"{folder} is linked to the board for project {other}, not {project}: an agent started there works on the other project. " +
+        "Link it again for this project, or give the agent a folder of its own.";
+
+    /// <summary>Remote addresses compared as one repository: scheme, user, <c>.git</c> and a trailing slash dropped, ssh's <c>host:path</c> as <c>host/path</c>, lower case.</summary>
+    public static string NormalizeRemote(string url)
+    {
+        ArgumentNullException.ThrowIfNull(url);
+        var s = url.Trim();
+        var scheme = s.IndexOf("://", StringComparison.Ordinal);
+        if (scheme >= 0)
+        {
+            s = s[(scheme + 3)..];
+            // ssh://git@host:22/owner/repo is host/owner/repo, like the scp form git@host:owner/repo.
+            var slash = s.IndexOf('/');
+            var host = slash < 0 ? s : s[..slash];
+            if (host.LastIndexOf(':') is var port and > 0 && host[(port + 1)..].All(char.IsAsciiDigit))
+            {
+                s = host[..port] + s[host.Length..];
+            }
+        }
+        else if (s.IndexOf(':') is var colon and > 0 && !(colon == 1 && char.IsLetter(s[0])))
+        {
+            s = s[..colon] + "/" + s[(colon + 1)..]; // git@host:owner/repo (not a C:\ path)
+        }
+
+        if (s.IndexOf('@') is var at and >= 0 && at < s.IndexOf('/'))
+        {
+            s = s[(at + 1)..];
+        }
+
+        s = s.Replace('\\', '/').TrimEnd('/');
+        if (s.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+        {
+            s = s[..^4];
+        }
+
+        return s.ToLowerInvariant();
+    }
+
+    private static string? Origin(IGitCommands git, string folder) =>
+        git.Run(folder, "remote", "get-url", "origin") is { Length: > 0 } url ? url.Trim() : null;
+
+    private static bool Inside(string folder, string owner)
+    {
+        if (GitCheckout.SamePath(folder, owner))
+        {
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var outer = Path.GetFullPath(owner).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return Path.GetFullPath(folder).StartsWith(outer, comparison);
+    }
+
+    private static bool CanWrite(string folder)
+    {
+        var probe = Path.Combine(folder, $".coordboard-write-check-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+            }
+
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The board server's arguments in an app setting file: null when the file or the server is not there.</summary>
+    private static string[]? ServerArgs(string file, Func<JsonNode, JsonNode?> find, int skip = 0)
+    {
+        try
+        {
+            if (!File.Exists(file) || JsonNode.Parse(File.ReadAllText(file)) is not { } root)
+            {
+                return null;
+            }
+
+            return find(root) switch
+            {
+                JsonArray array => [.. array.Skip(skip).Select(n => n?.GetValueKind() == JsonValueKind.String ? n.GetValue<string>() : "")],
+                null => root is JsonObject o && Found(o, file) ? [] : null,
+                _ => [],
+            };
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>A board server with no argument list (the HTTP kind an older link wrote) is still a link.</summary>
+    private static bool Found(JsonObject root, string file) =>
+        Path.GetFileName(file) == ".mcp.json"
+            ? root["mcpServers"]?[AgentLink.ServerName] is not null
+            : root["mcp"]?[AgentLink.ServerName] is not null;
+
+    private static string? LinkedProject(string[] args, string? project, string? configPath)
+    {
+        var i = Array.IndexOf(args, "mcp");
+        if (i >= 0 && i + 1 < args.Length && args[i + 1].IndexOf('/') is var slash and > 0)
+        {
+            var prefix = args[i + 1][..slash];
+            if (!string.Equals(prefix, project, StringComparison.OrdinalIgnoreCase))
+            {
+                return prefix;
+            }
+        }
+
+        var c = Array.IndexOf(args, "--config");
+        if (c < 0 || c + 1 >= args.Length || args[c + 1] is not { Length: > 0 } other
+            || (configPath is not null && GitCheckout.SamePath(Path.GetFullPath(configPath), Path.GetFullPath(other))))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (!File.Exists(other))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(other));
+            var named = doc.RootElement.EnumerateObject()
+                .FirstOrDefault(p => p.Name.Equals("project", StringComparison.OrdinalIgnoreCase));
+            return named.Value.ValueKind == JsonValueKind.String && named.Value.GetString() is { Length: > 0 } theirs
+                   && !string.Equals(theirs, project, StringComparison.OrdinalIgnoreCase)
+                ? theirs
+                : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+}

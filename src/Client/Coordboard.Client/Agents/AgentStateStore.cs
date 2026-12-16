@@ -18,11 +18,16 @@ public sealed class SavedAgent
 {
     public Guid? SessionId { get; set; }
     public string? CliSessionId { get; set; }
+
+    /// <summary>CB-1145: the folder the conversation was made in.</summary>
+    public string? CliSessionDir { get; set; }
     public DateTimeOffset? SessionStartedAt { get; set; }
     public string? SessionCard { get; set; }
     public long? LastContextTokens { get; set; }
     public bool ForceFresh { get; set; }
     public bool LastStartFailed { get; set; }
+
+    public int StartFailures { get; set; }
     public string? LastProgressNote { get; set; }
     public string? LastRunFingerprint { get; set; }
     public int SameUnreadRepeats { get; set; }

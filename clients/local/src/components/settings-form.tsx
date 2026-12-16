@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { getSettings, saveSettings, type Settings } from "@/api/local";
 import { Button } from "@/components/ui";
+import { projectKeyValid } from "@/lib/project-key";
 
 function Field({ label, value, onChange, type = "text" }: { label: string; value: string; onChange: (v: string) => void; type?: string }) {
   return (
@@ -37,9 +38,11 @@ function SettingsFields({ initial, onDone, onSaved }: { initial: Settings; onDon
       [k]: k === "contextLimitTokens" || k === "maxRunMinutes" || k === "kiloAutoStartMinutes" ? (v ? Number(v) : null) : v || null,
     }));
   const retarget = (form.server ?? "") !== (initial.server ?? "") || (form.project ?? "") !== (initial.project ?? "");
+  const keyProblem = !!form.project?.trim() && !projectKeyValid(form.project);
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
+    if (keyProblem) return;
     save.mutate(form);
   };
 
@@ -56,10 +59,11 @@ function SettingsFields({ initial, onDone, onSaved }: { initial: Settings; onDon
         <Field label={t("settings.boardWebUrl")} value={form.boardWebUrl ?? ""} onChange={set("boardWebUrl")} type="url" />
       </div>
       <p className="text-xs text-muted-foreground">{t("settings.boardWebUrlHint")}</p>
+      {keyProblem && <p className="text-xs text-status-stuck-text">{t("settings.projectKeyRule")}</p>}
       {retarget && initial.server && <p className="text-xs text-status-waiting-text">{t("settings.retargetWarning")}</p>}
       {save.error && <p className="text-xs text-status-stuck-text">{t("common.error", { message: save.error.message })}</p>}
       <div className="flex gap-2">
-        <button type="submit" className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground">
+        <button type="submit" disabled={keyProblem} className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50">
           {t("common.save")}
         </button>
         <Button onClick={onDone}>{t("common.cancel")}</Button>

@@ -18,6 +18,9 @@ public sealed record EnrollRequest(string Name, string PublicKey);
 
 public sealed record EnrollResponse(Guid DeviceId, string Status, string Fingerprint);
 
+/// <summary>CB-1568: one project the signed-in person can open (GET /projects), for the enrolment failure page.</summary>
+public sealed record AccessibleProject(string Key, string? Name = null);
+
 public sealed record DeviceInfo(string Status, string? Name, string? Fingerprint, DateTimeOffset? LastSeenAt);
 
 public sealed record AgentHomeInfo(string Handle, bool Exists, string? Kind, Guid? HomeDeviceId, string? HomeDeviceName, bool Attached = false);
@@ -165,6 +168,9 @@ public sealed record ClientActionReport(
 /// CB-728: the board's client build feed for this OS: the build's version (<c>10.0.0+&lt;sha&gt;</c>), its zip's file name,
 /// size and SHA-256 (hex). <c>Url</c> is informational; the zip is read through the device's own connection.
 /// </summary>
+/// <summary>CB-725: the board's answer to a command step: go on (<c>Run</c>), or stop because it is expired or finished.</summary>
+public sealed record DeviceCommandProgressAnswer(bool Run, string Status, string? Reason);
+
 public sealed record ClientBuildManifest(string Version, string File, long Size, string Sha256, string? Os = null, string? Url = null);
 
 /// <summary>CB-583: the board's row for one action, as the Audit page reads it.</summary>
@@ -198,7 +204,8 @@ public sealed record AgentReport(
     DateTimeOffset? NextWakeAt,
     string? Model = null,
     IReadOnlyList<string>? Models = null, // CB-727: the models this device can run for the agent
-    int? SettingsVersion = null); // CB-727: the board's run-settings version this client applied
+    int? SettingsVersion = null, // CB-727: the board's run-settings version this client applied
+    string? Gate = null); // CB-1310: a test gate running in the agent's work folder ("coord tests since 03:12 UTC"): activity
 
 /// <summary>CB-357: how an agent runs on its client.</summary>
 public static class AgentModes
@@ -267,11 +274,22 @@ public sealed record PushEvent(string Event, JsonElement Data, long? Seq = null)
         Data.ValueKind == JsonValueKind.Object && Data.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null;
 }
 
+/// <summary>
+/// CB-30: one long-poll answer (GET /projects/{key}/events): the project's head, whether the client must reload its state
+/// (<c>resync</c>), the digest when a long gap was coalesced, and the events (oldest first).
+/// </summary>
+public sealed record PushPollResult(long Head, bool Resync, JsonElement? Digest, IReadOnlyList<PushEvent> Events);
+
 public static class RunResults
 {
     public const string Ok = "ok";
     public const string Error = "error";
     public const string Killed = "killed";
+    /// <summary>
+    /// CB-1100: another session took the agent over (not a failure, not a restart). The board reads this name, not the
+    /// error text; Coord.Client.Tests (ClientServerWireTests) checks the board accepts every name here.
+    /// </summary>
+    public const string TakenOver = "taken_over";
     public const string Loop = "loop";
     public const string Timeout = "timeout";
     /// <summary>CB-497: the run printed nothing for the idle timeout (a hung agent).</summary>

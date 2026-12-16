@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<!-- CB-356: the client and its tests target net11.0; the API and modules stay on net10.0. -->
+		<TargetFramework>net11.0</TargetFramework>
+		<RootNamespace>Coord.Client.Tests</RootNamespace>
+		<AssemblyName>Coord.Client.Tests</AssemblyName>
+		<IsPackable>false</IsPackable>
+		<IsTestProject>true</IsTestProject>
+		<AnalysisMode>Default</AnalysisMode>
+		<NoWarn>$(NoWarn);CA1515;CA1861;CA1707;CA2007;CA1062;CA1849;CA1307;CA1305;CA1310;CA1311;CA1304;CA1862;CA1002;CA1848;CA2000;CA1031</NoWarn>
+	</PropertyGroup>
+	<ItemGroup>
+		<PackageReference Remove="SonarAnalyzer.CSharp" />
+	</ItemGroup>
+	<ItemGroup>
+		<PackageReference Include="Microsoft.NET.Test.Sdk" />
+		<PackageReference Include="Shouldly" />
+		<PackageReference Include="NSubstitute" />
+		<PackageReference Include="xunit.v3.mtp-off" />
+		<PackageReference Include="xunit.runner.visualstudio" />
+		<PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+		<PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+	</ItemGroup>
+	<ItemGroup>
+		<FrameworkReference Include="Microsoft.AspNetCore.App" />
+	</ItemGroup>
+	<ItemGroup>
+		<ProjectReference Include="..\..\Client\Coordboard.Client\Coordboard.Client.csproj" />
+		<!-- CB-500: fake-agent, run by the tests as a real process (dotnet fake-agent.dll). -->
+		<ProjectReference Include="..\..\Client\Coordboard.FakeAgent\Coordboard.FakeAgent.csproj" />
+	</ItemGroup>
+</Project>

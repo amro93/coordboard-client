@@ -1,0 +1,2 @@
+﻿{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1796709600,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"session_id":"00000000-0000-0000-0000-000000000000","synthetic":true,"source":"Claude Code 2.1.332 stream-json rate_limit_event (documented shape); not triggered live to avoid a real limit"}
+

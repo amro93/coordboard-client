@@ -1,3 +1,4 @@
+using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Local;
@@ -9,17 +10,24 @@ namespace Coordboard.Client.Setup;
 /// <summary>The <c>link</c> and <c>skills install</c> commands (SOP 05 step 5): thin argument handling over <see cref="AgentLink"/>.</summary>
 public static class LinkCommand
 {
-    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default)
+    /// <summary>
+    /// Writes the app's MCP setting for the agent in the folder and records the folder (CB-1254). CB-1304: a repository's
+    /// main checkout is refused for Claude Code and Kilo Code when it has worktrees (<see cref="TrunkCheck"/>); the
+    /// <c>git</c> argument is the git that check runs (tests pass a fake), the real git CLI by default.
+    /// </summary>
+    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default, IGitCommands? git = null)
     {
         var handle = args.FirstOrDefault(a => !a.StartsWith('-') && !IsValueOf(args, a));
         var app = Option(args, "--app");
         if (handle is null || app is null)
         {
-            Console.Error.WriteLine("usage: coordboard-client link <handle> --app claude|kilo|antigravity [--folder DIR] [--config client.json]");
+            Console.Error.WriteLine("usage: coordboard-client link <handle> --app claude|kilo|antigravity [--folder DIR] [--force] [--config client.json]");
+            Console.Error.WriteLine("  --force  record DIR as the agent's work folder even when another one is recorded, and link a repository's main checkout (CB-1304)");
             return 2;
         }
 
         var folder = Path.GetFullPath(Option(args, "--folder") ?? Directory.GetCurrentDirectory());
+        var force = args.Contains("--force", StringComparer.Ordinal);
         var exe = Environment.ProcessPath ?? "coordboard-client";
         var normalizedApp = DefaultAdapters.NormalizeApp(app);
         if (ConfigStore.IsPackagedAppData(configPath) || ConfigStore.IsPackagedAppData(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)))
@@ -47,13 +55,50 @@ public static class LinkCommand
                 }
             }
 
+            // CB-1304: the stdio server attaches with takeover, so a link in the trunk made every session opened there take
+            // the agent over. Claude Code and Kilo Code read the folder's config; Antigravity's is global (CB-697/CB-412).
+            var linkedHandle = address.Handle;
+            if (normalizedApp is "claude-code" or "kilo-code")
+            {
+                var (refusal, warning) = TrunkCheck(git ?? new GitCli(), folder, linkedHandle, projectConfig.Current.Agents, force);
+                if (refusal is not null)
+                {
+                    Console.Error.WriteLine(refusal);
+                    return 2;
+                }
+
+                if (warning is not null)
+                {
+                    Console.Error.WriteLine(warning);
+                }
+            }
+
+            // CB-1576: the same checks a recorded work folder passes before a run, shown before anything is written.
+            if (FolderCheck(git ?? new GitCli(), folder, linkedHandle, projectConfig.Current) is { } wrong)
+            {
+                Console.Error.WriteLine(wrong);
+                return 2;
+            }
+
             // CB-905: every app gets the stdio server, Claude Code too: the app starts it itself, and it re-attaches when the
             // client restarts, so an open session keeps its board tools (an HTTP server is connected once and never retried).
             var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null);
+            // CB-1254: the linked folder is the agent's work folder when client.json names none, so Open window and headless
+            // runs use it. A different folder already recorded is kept unless --force replaces it.
+            var (recorded, kept) = RecordFolder(projectConfig, linkedHandle, folder, normalizedApp, force);
             Console.WriteLine($"{handle} linked for {app}: the board server `coordboard` runs `{exe} mcp {handle}` (no token is written).");
             foreach (var f in written)
             {
                 Console.WriteLine($"  wrote {f}");
+            }
+
+            if (recorded)
+            {
+                Console.WriteLine($"  recorded {folder} as {linkedHandle}'s work folder on this device (agents.{linkedHandle}.workDir)");
+            }
+            else if (kept is not null)
+            {
+                Console.WriteLine($"  kept {kept} as {linkedHandle}'s work folder on this device: it is not {folder}. Pass --force to record {folder} instead.");
             }
 
             Console.WriteLine("Reload the app's MCP servers (Claude Code: /mcp or a new session; Kilo Code and Antigravity: a new chat or restart), then call board_inbox.");
@@ -72,6 +117,104 @@ public static class LinkCommand
             return 2;
         }
     }
+
+    /// <summary>
+    /// CB-1254: records the folder as <c>agents.&lt;handle&gt;.workDir</c> (and the app, when none is recorded). A different
+    /// folder already recorded is kept (returned as <c>Kept</c>) unless <paramref name="force"/>.
+    /// </summary>
+    public static (bool Recorded, string? Kept) RecordFolder(ConfigStore config, string handle, string folder, string app, bool force)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var recorded = false;
+        string? kept = null;
+        config.Update(c =>
+        {
+            var entry = c.Agents.GetValueOrDefault(handle) ?? new AgentLocalConfig();
+            if (string.IsNullOrWhiteSpace(entry.WorkDir) || force || SameFolder(entry.WorkDir, folder))
+            {
+                recorded = !SameFolder(entry.WorkDir, folder);
+                entry.WorkDir = folder;
+            }
+            else
+            {
+                kept = entry.WorkDir;
+            }
+
+            if (string.IsNullOrWhiteSpace(entry.App))
+            {
+                entry.App = app;
+            }
+
+            c.Agents[handle] = entry;
+        });
+        return (recorded, kept);
+    }
+
+    /// <summary>
+    /// CB-1576: why <paramref name="folder"/> cannot be the agent's work folder (not a repository, inside another agent's
+    /// folder, another repository than the device's other agents', no write access); null when it can. A folder that does
+    /// not exist yet is not judged (link makes it). <c>--force</c> does not skip these.
+    /// </summary>
+    public static string? FolderCheck(IGitCommands git, string folder, string handle, ClientConfig cfg, Func<string, bool>? canWrite = null)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        ArgumentNullException.ThrowIfNull(cfg);
+        if (!Directory.Exists(folder))
+        {
+            return null;
+        }
+
+        var references = WorkFolderCheck.References(handle, cfg);
+        return WorkFolderCheck.NotARepository(git, folder)
+               ?? WorkFolderCheck.Nested(handle, folder, cfg)
+               ?? WorkFolderCheck.OtherRepository(git, folder, references)
+               ?? WorkFolderCheck.NotWritable(folder, canWrite);
+    }
+
+    /// <summary>
+    /// CB-1304: a link in a repository's main checkout makes every Claude Code or Kilo Code session opened there attach as
+    /// the agent (with takeover). It is refused (unless <paramref name="force"/>) when the repository has worktrees or
+    /// another agent's recorded work folder is in it; a repository with only the one checkout is linked with a warning.
+    /// No git, a bare repository, or a worktree: nothing to say.
+    /// </summary>
+    public static (string? Refusal, string? Warning) TrunkCheck(IGitCommands git, string folder, string handle, IReadOnlyDictionary<string, AgentLocalConfig> agents, bool force)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        ArgumentNullException.ThrowIfNull(agents);
+        var checkout = GitCheckout.Classify(git, folder);
+        if (!checkout.Repo || !checkout.Main)
+        {
+            return (null, null);
+        }
+
+        var repo = GitCheckout.RepoName(checkout);
+        var others = agents
+            .Where(a => !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.WorkDir is { Length: > 0 } w && Directory.Exists(w))
+            .Any(a => GitCheckout.Classify(git, a.Value.WorkDir!).SameRepo(checkout));
+        if (checkout.Worktrees == 0 && !others)
+        {
+            return (null, $"Warning: {folder} is the main checkout of {repo}. Once it has worktrees, link each agent from its own worktree: " +
+                $"every session opened in the main checkout attaches as {handle} (CB-1304).");
+        }
+
+        if (force)
+        {
+            return (null, $"Warning: {folder} is the main checkout of {repo}; linked anyway (--force): every session opened there attaches as {handle} and takes it over (CB-1304).");
+        }
+
+        var own = agents.GetValueOrDefault(handle)?.WorkDir is { Length: > 0 } recorded && !SameFolder(recorded, folder) && Directory.Exists(recorded)
+            && !GitCheckout.Classify(git, recorded).Main
+                ? $" ({recorded})"
+                : "";
+        return ($"{folder} is the main checkout of {repo}, not an agent's worktree: every session opened there would attach as {handle} and take it over (CB-1304). " +
+            $"Run link from {handle}'s own worktree{own}, or pass --force to link the trunk anyway.", null);
+    }
+
+    private static bool SameFolder(string? a, string b) =>
+        !string.IsNullOrWhiteSpace(a) && string.Equals(
+            Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            b.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     public static int InstallSkills(string[] args)
     {
@@ -146,7 +289,7 @@ public static class LinkCommand
     private static bool IsValueOf(string[] a, string value)
     {
         var i = Array.IndexOf(a, value);
-        return i > 0 && a[i - 1].StartsWith("--", StringComparison.Ordinal);
+        return i > 0 && a[i - 1].StartsWith("--", StringComparison.Ordinal) && a[i - 1] != "--force"; // --force takes no value
     }
 
     private static string? Option(string[] a, string name)

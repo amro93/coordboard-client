@@ -1,0 +1,2 @@
+{"type": "system", "subtype": "init", "session_id": "s-limit"}
+{"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your limit · resets 9pm (UTC)", "session_id": "s-limit"}

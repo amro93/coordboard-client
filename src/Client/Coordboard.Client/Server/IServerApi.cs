@@ -14,6 +14,13 @@ public interface IServerApi
     // §2 enrolment
     Task<EnrollResponse> EnrollDeviceAsync(string userToken, string project, EnrollRequest request, CancellationToken ct);
 
+    /// <summary>
+    /// CB-1568: the projects the signed-in person can open in their organisation (GET /projects), for the enrolment
+    /// failure page. Null when the connection cannot list them; never projects the person has no access to.
+    /// </summary>
+    Task<IReadOnlyList<AccessibleProject>?> GetAccessibleProjectsAsync(string userToken, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<AccessibleProject>?>(null);
+
     Task<DeviceInfo> GetDeviceAsync(string bearer, string project, Guid deviceId, CancellationToken ct);
 
     // §3 device token, §4 rotation
@@ -41,6 +48,9 @@ public interface IServerApi
 
     // §8 push (CB-352: lastSeq resumes from the device's last applied project sequence)
     IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, long? lastSeq, CancellationToken ct);
+
+    // CB-30: the long-poll fallback on the same cursor (events after <after>, waiting up to waitSeconds for the next one)
+    Task<PushPollResult> PollEventsAsync(string deviceToken, string project, long after, int waitSeconds, CancellationToken ct);
 
     // CB-676: the client merge worker (device token; the board names this device and never sends a secret).
     Task<MergeWorkerQueue?> GetMergeQueueAsync(string deviceToken, string project, CancellationToken ct) =>
@@ -106,6 +116,14 @@ public interface IServerApi
     Task<IReadOnlyList<ClientActionDto>> GetClientActionsAsync(string deviceToken, string project, Guid deviceId, string? agent,
         int max, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<ClientActionDto>>([]);
+
+    /// <summary>
+    /// CB-725: POST /devices/{deviceId}/commands/{commandId}/progress: one step of a board command (received, working,
+    /// done, failed, refused). The answer says whether to go on (false: the command expired or is already finished).
+    /// </summary>
+    Task<DeviceCommandProgressAnswer> ReportDeviceCommandAsync(string deviceToken, string project, Guid deviceId, Guid commandId,
+        string status, string? detail, CancellationToken ct) =>
+        Task.FromResult(new DeviceCommandProgressAnswer(true, status, null));
 
     /// <summary>CB-728: the client build the board offers for <paramref name="os"/> (<c>win-x64</c>, <c>linux-x64</c>); null when none (204).</summary>
     Task<ClientBuildManifest?> GetLatestClientBuildAsync(string deviceToken, string project, string os, CancellationToken ct) =>

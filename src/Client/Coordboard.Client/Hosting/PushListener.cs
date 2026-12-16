@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
@@ -24,7 +25,8 @@ public sealed class PushListener(
     ActivityLog log,
     ClientMetrics? metrics = null,
     AgentStateStore? state = null,
-    SupervisorAlertEvents? alertEvents = null)
+    SupervisorAlertEvents? alertEvents = null,
+    BoardCommandRunner? commands = null)
 {
     private readonly SupervisorAlertEvents _alertEvents = alertEvents ?? new SupervisorAlertEvents(clock);
 
@@ -56,74 +58,76 @@ public sealed class PushListener(
     public static TimeSpan ReconnectDelay(int attempt) =>
         TimeSpan.FromSeconds(Math.Min(Math.Pow(2, Math.Max(0, attempt)), MaxReconnectDelay.TotalSeconds));
 
+    /// <summary>CB-30: a stream that ends sooner than this after it started counts as cut.</summary>
+    public static readonly TimeSpan ShortStream = TimeSpan.FromSeconds(30);
+
+    /// <summary>CB-30: this many cut streams within <see cref="DropWindow"/> switch the client to long-poll.</summary>
+    public const int DropsBeforePoll = 3;
+
+    public static readonly TimeSpan DropWindow = TimeSpan.FromMinutes(5);
+
+    /// <summary>CB-30: how long the client long-polls before it tries the stream again.</summary>
+    public static readonly TimeSpan PollFor = TimeSpan.FromMinutes(10);
+
+    /// <summary>CB-30: how long one long-poll waits on the board for the next event.</summary>
+    public const int PollWaitSeconds = 30;
+
+    private readonly Queue<DateTimeOffset> _drops = new();
+    private DateTimeOffset? _pollUntil;
+    private long _digestUntil;
+
+    /// <summary>CB-30: "stream" (SSE) or "long-poll" (after the stream kept being cut).</summary>
+    public string Mode => _pollUntil is { } until && clock.GetUtcNow() < until ? "long-poll" : "stream";
+
     public async Task RunAsync(CancellationToken ct)
     {
         var attempt = 0;
         while (!ct.IsCancellationRequested)
         {
+            DateTimeOffset? streamStarted = null;
+            var gap = false;
             try
             {
+                var project = config.Current.Project!;
+                if (Mode == "long-poll")
+                {
+                    await PollOnceAsync(project, ct);
+                    attempt = 0;
+                    continue;
+                }
+
                 State = "connecting";
                 var token = await deviceTokens.GetAsync(ct);
-                var project = config.Current.Project!;
                 var saved = state?.LastSeq(project) ?? 0;
                 await foreach (var e in api.PushAsync(token, project, saved > 0 ? saved : null, ct))
                 {
                     if (State != "live")
                     {
-                        State = "live";
-                        ConnectedAt = clock.GetUtcNow();
-                        UnreachableSince = null;
-                        _alertEvents.BoardUp();
-                        log.Write(LogKinds.Push, null, "push connected");
-                        if (Reconnects > 0)
+                        Live();
+                        streamStarted = clock.GetUtcNow(); // CB-30: only a stream that went live can count as cut
+                        if (Reconnects > 0 && saved == 0)
                         {
-                            // Events sent while the stream was down (the board restarting, a network blip) were not
-                            // pushed: wake every agent once to catch up. A wake with nothing new does nothing. The
-                            // board also replays them (CB-352), so a sequence already applied is skipped below.
+                            // No position to resume from, so the board cannot replay what was missed while the stream was
+                            // down: wake every agent once to catch up. With a position the board replays (CB-352), and
+                            // only the agents those events concern are woken (CB-30).
                             CatchUp(ct);
                         }
                     }
 
                     attempt = 0;
                     metrics?.Record(MetricSeries.HubEvents); // CB-414
-
-                    // CB-352: a new client takes the stream's head as its baseline, so the first live event after it can
-                    // be checked for a gap even before any event has been applied.
-                    if (e.Event == "ready" && e.Seq is null && saved == 0 && state is not null
-                        && e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("head", out var headElement)
-                        && headElement.TryGetInt64(out var headSeq))
+                    if (!await ApplyAsync(e, project, saved, ct))
                     {
-                        state.SaveLastSeq(project, headSeq);
+                        gap = true;
+                        break;
                     }
-
-                    if (e.Event == "resync")
-                    {
-                        // Past retention: the missed events cannot be replayed, so reload the board's state (CB-352).
-                        log.Write(LogKinds.Push, null, $"push resync at {e.Seq?.ToString() ?? "?"}: reloading state");
-                        if (e.Seq is { } head) state?.SaveLastSeq(project, head);
-                        CatchUp(ct);
-                        continue;
-                    }
-
-                    var applied = state?.LastSeq(project) ?? 0;
-                    if (e.Seq is { } seq)
-                    {
-                        if (seq <= applied) continue; // already applied (a replay or a duplicate delivery)
-                        if (applied > 0 && seq > applied + 1)
-                        {
-                            // The live channel dropped events (it is bounded): reconnect so the board replays the gap.
-                            log.Write(LogKinds.Push, null, $"push gap {applied}->{seq}: reconnecting");
-                            break;
-                        }
-                    }
-
-                    await DispatchAsync(e, ct);
-                    if (e.Seq is { } reached) state?.SaveLastSeq(project, reached);
                 }
 
-                log.Write(LogKinds.Push, null, "push stream closed by the server");
-                Dropped?.Invoke("push stream closed by the server");
+                if (!gap)
+                {
+                    log.Write(LogKinds.Push, null, "push stream closed by the server");
+                    Dropped?.Invoke("push stream closed by the server");
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -140,6 +144,31 @@ public sealed class PushListener(
                 Dropped?.Invoke(e is ServerApiException { IsUnauthorized: true } ? "push refused: 401" : "push dropped");
             }
 
+            if (gap && !ct.IsCancellationRequested)
+            {
+                // CB-30 review: the client's own reconnect for a sequence gap is not a cut stream or a lost board. With
+                // several API servers an event from another server can arrive after a later one of this server's; the
+                // board replays the missing one. Reconnect at once; only gaps that keep coming wait a little.
+                ConnectedAt = null;
+                Reconnects++;
+                metrics?.Record(MetricSeries.Reconnects);
+                if (FrequentGaps())
+                {
+                    State = "reconnecting after a gap";
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(1), clock, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+
+                continue;
+            }
+
+            if (streamStarted is { } started) NoteStreamEnd(started);
             UnreachableSince ??= clock.GetUtcNow();
             _alertEvents.BoardLost();
             var delay = ReconnectDelay(attempt++);
@@ -161,6 +190,130 @@ public sealed class PushListener(
         State = "off";
     }
 
+    private void Live()
+    {
+        State = "live";
+        ConnectedAt = clock.GetUtcNow();
+        UnreachableSince = null;
+        _alertEvents.BoardUp();
+        log.Write(LogKinds.Push, null, Mode == "long-poll" ? "push connected (long-poll)" : "push connected");
+    }
+
+    private readonly Queue<DateTimeOffset> _gaps = new();
+
+    /// <summary>CB-30: more than 5 gap reconnects within a minute (something keeps reordering): the next one waits.</summary>
+    private bool FrequentGaps()
+    {
+        var now = clock.GetUtcNow();
+        _gaps.Enqueue(now);
+        while (_gaps.Count > 0 && now - _gaps.Peek() > TimeSpan.FromMinutes(1)) _gaps.Dequeue();
+        return _gaps.Count > 5;
+    }
+
+    /// <summary>
+    /// CB-30: a stream cut soon after it started (a proxy that buffers or kills streams) counts; enough of them in a short
+    /// while switch the client to long-poll for a while, then it tries the stream again.
+    /// </summary>
+    private void NoteStreamEnd(DateTimeOffset started)
+    {
+        var now = clock.GetUtcNow();
+        if (now - started >= ShortStream) return;
+        _drops.Enqueue(now);
+        while (_drops.Count > 0 && now - _drops.Peek() > DropWindow) _drops.Dequeue();
+        if (_drops.Count < DropsBeforePoll) return;
+        _drops.Clear();
+        _pollUntil = now + PollFor;
+        log.Write(LogKinds.Push, null, $"push stream cut {DropsBeforePoll} times in {DropWindow.TotalMinutes:0} min: long-polling for {PollFor.TotalMinutes:0} min");
+    }
+
+    /// <summary>CB-30: one long-poll on the same cursor as the stream; the events go through the same checks.</summary>
+    private async Task PollOnceAsync(string project, CancellationToken ct)
+    {
+        var token = await deviceTokens.GetAsync(ct);
+        var saved = state?.LastSeq(project) ?? 0;
+        var asked = clock.GetUtcNow();
+        var r = await api.PollEventsAsync(token, project, saved, saved > 0 ? PollWaitSeconds : 0, ct);
+        if (State != "live") Live();
+        if (r.Events.Count == 0 && !r.Resync && saved > 0 && clock.GetUtcNow() - asked < TimeSpan.FromSeconds(1))
+        {
+            // The board answered an empty poll at once (it should wait): don't hammer it.
+            await Task.Delay(TimeSpan.FromSeconds(1), clock, ct);
+        }
+        metrics?.Record(MetricSeries.HubEvents);
+        if (saved == 0 && !r.Resync)
+        {
+            // A client with no position starts at the head (as the stream's ready event): the board is its state.
+            state?.SaveLastSeq(project, r.Head);
+            return;
+        }
+
+        if (r.Resync)
+        {
+            await ApplyAsync(new PushEvent("resync", default, r.Head), project, saved, ct);
+            return;
+        }
+
+        if (r.Digest is { } digest) await ApplyAsync(new PushEvent("digest", digest), project, saved, ct);
+        foreach (var e in r.Events)
+        {
+            if (!await ApplyAsync(e, project, saved, ct)) break; // a gap: the next poll replays from the last applied
+        }
+    }
+
+    /// <summary>
+    /// Applies one event of the stream or a poll; false when the stream must reconnect (a gap the board will replay).
+    /// </summary>
+    private async Task<bool> ApplyAsync(PushEvent e, string project, long saved, CancellationToken ct)
+    {
+        // CB-352: a new client takes the stream's head as its baseline, so the first live event after it can be checked for
+        // a gap even before any event has been applied.
+        if (e.Event == "ready" && e.Seq is null && saved == 0 && state is not null
+            && e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("head", out var headElement)
+            && headElement.TryGetInt64(out var headSeq))
+        {
+            state.SaveLastSeq(project, headSeq);
+        }
+
+        if (e.Event == "resync")
+        {
+            // Past retention: the missed events cannot be replayed, so reload the board's state (CB-352).
+            log.Write(LogKinds.Push, null, $"push resync at {e.Seq?.ToString(CultureInfo.InvariantCulture) ?? "?"}: reloading state");
+            if (e.Seq is { } head) state?.SaveLastSeq(project, head);
+            CatchUp(ct);
+            return true;
+        }
+
+        if (e.Event == "digest")
+        {
+            // CB-30: a long gap coalesced to the latest state; the events that follow skip sequence numbers up to "to".
+            if (e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("to", out var to) && to.TryGetInt64(out var until))
+            {
+                _digestUntil = until;
+            }
+
+            var missed = e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("missed", out var m) ? m.ToString() : "?";
+            var kept = e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("kept", out var k) ? k.ToString() : "?";
+            log.Write(LogKinds.Push, null, $"push digest: {missed} missed events, {kept} to apply");
+            return true;
+        }
+
+        var applied = state?.LastSeq(project) ?? 0;
+        if (e.Seq is { } seq)
+        {
+            if (seq <= applied) return true; // already applied (a replay or a duplicate delivery)
+            if (applied > 0 && seq > applied + 1 && seq > _digestUntil)
+            {
+                // The live channel dropped events: reconnect so the board replays the gap.
+                log.Write(LogKinds.Push, null, $"push gap {applied}->{seq}: reconnecting");
+                return false;
+            }
+        }
+
+        await DispatchAsync(e, ct);
+        if (e.Seq is { } reached) state?.SaveLastSeq(project, reached);
+        return true;
+    }
+
     public async Task DispatchAsync(PushEvent e, CancellationToken ct)
     {
         switch (e.Event)
@@ -174,6 +327,10 @@ public sealed class PushListener(
                     await host.WakeByParticipantAsync(pid, $"push {e.Event}", ct);
                 }
 
+                break;
+            case "control" when e.Kind == "command":
+                // CB-725: a board command; the runner takes only this device's own and runs it in the background.
+                commands?.Handle(e);
                 break;
             case "control":
                 host.HandleControl(e);

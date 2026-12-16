@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -26,6 +27,24 @@ public interface IWorkspaceProbe
 
     /// <summary>CB-357: the checked-out branch (null when detached, not a repository, or unknown).</summary>
     string? Branch(string dir) => null;
+
+    /// <summary>
+    /// CB-1262: whether the commit is on the remote (origin): it is a remote branch's tip or in its history. Null when that
+    /// can't be told: the commit isn't in this folder, there is no origin, or the remote can't be reached.
+    /// </summary>
+    bool? IsOnRemote(string dir, string hash) => null;
+
+    /// <summary>
+    /// CB-1598: the tip of <paramref name="branch"/> on origin, read live (<c>git ls-remote --heads origin</c>): its full hash,
+    /// "" when origin has no such branch, null when that can't be told (no folder, no origin, unreachable).
+    /// </summary>
+    string? RemoteBranchTip(string dir, string branch) => null;
+
+    /// <summary>
+    /// CB-1598: whether <paramref name="hash"/> is in <paramref name="tip"/>'s history (or is it); null when either commit is
+    /// not in this folder.
+    /// </summary>
+    bool? Contains(string dir, string tip, string hash) => null;
 }
 
 public sealed class GitWorkspaceProbe : IWorkspaceProbe
@@ -66,6 +85,41 @@ public sealed class GitWorkspaceProbe : IWorkspaceProbe
     public string? Branch(string dir) =>
         Directory.Exists(dir) && Git(dir, "rev-parse", "--abbrev-ref", "HEAD") is { Length: > 0 } b && b != "HEAD" ? b : null;
 
+    public string? RemoteBranchTip(string dir, string branch)
+    {
+        if (!Directory.Exists(dir) || Git(dir, "ls-remote", "--heads", "origin", "refs/heads/" + branch) is not { } line) return null;
+        return line.Length == 0 ? "" : line.Split('\t', 2)[0].Trim();
+    }
+
+    public bool? Contains(string dir, string tip, string hash)
+    {
+        if (!Directory.Exists(dir)
+            || Git(dir, "rev-parse", "--verify", "--quiet", tip + "^{commit}") is not { Length: > 0 } t
+            || Git(dir, "rev-parse", "--verify", "--quiet", hash + "^{commit}") is not { Length: > 0 } h)
+        {
+            return null;
+        }
+
+        // Both commits are here: is-ancestor exits 0 (in the history) or 1 (not), which Git() reads as "" or null.
+        return Git(dir, "merge-base", "--is-ancestor", h, t) is not null;
+    }
+
+    public bool? IsOnRemote(string dir, string hash)
+    {
+        if (!Directory.Exists(dir) || Git(dir, "rev-parse", "--verify", "--quiet", hash + "^{commit}") is not { Length: > 0 } full) return null;
+        // The remote's branch tips, read live: a commit pushed as its branch's tip is one of them. A failed read (no origin,
+        // offline, no access) can't tell.
+        if (Git(dir, "ls-remote", "--heads", "origin") is not { } heads) return null;
+        foreach (var line in heads.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.Equals(line.Split('\t', 2)[0], full, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        // CB-1262 review: an earlier commit is in a remote branch's history. One git call, whatever the branch count (origin
+        // has hundreds; a call per branch took tens of seconds on Windows): a push updates the local tracking ref, so a
+        // commit pushed from this folder (or another worktree of its repository) is in some refs/remotes/origin/* branch.
+        return Git(dir, "for-each-ref", "--contains", full, "--count=1", "--format=%(refname)", "refs/remotes/origin") is { Length: > 0 };
+    }
+
     /// <summary>CB-496: the commit checked out in <paramref name="dir"/>, or null (no folder, no repository, no commit yet).</summary>
     public static string? Head(string? dir) =>
         dir is not null && Directory.Exists(dir) ? Git(dir, "rev-parse", "HEAD") : null;
@@ -94,6 +148,7 @@ public sealed class GitWorkspaceProbe : IWorkspaceProbe
         try
         {
             var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+            psi.Environment["GIT_TERMINAL_PROMPT"] = "0"; // CB-1262: ls-remote never waits on a credential prompt
             psi.ArgumentList.Add("-C");
             psi.ArgumentList.Add(dir);
             foreach (var a in args) psi.ArgumentList.Add(a);
@@ -262,4 +317,100 @@ public sealed class TrunkVerifier(IServerApi api, IDeviceTokenSource deviceToken
             }
         }
     }
+}
+
+/// <summary>
+/// CB-1262 (retro action of CB-1171, decisions #94/#95): before an agent's hand-over to code review reaches the board, the
+/// client checks that the commits its note names are on GitHub (origin), so a review and a merge never wait on this device
+/// being online. A commit this folder has that origin lacks refuses the hand-over locally; anything the client can't tell
+/// (no folder, a hash it doesn't have, no origin, GitHub unreachable) lets the call through.
+/// </summary>
+public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProbe probe, ActivityLog log)
+{
+    /// <summary>Why the hand-over can't go yet, or null to let the call through.</summary>
+    public string? Check(string handle, string? card, string? note)
+    {
+        if (string.IsNullOrWhiteSpace(note)) return null;
+        if (!config.Current.Agents.TryGetValue(handle, out var local) || string.IsNullOrWhiteSpace(local.WorkDir)) return null;
+        if (!probe.Probe(local.WorkDir).Repo) return null;
+
+        var unpushed = new List<string>();
+        foreach (var hash in Hashes(note))
+        {
+            switch (probe.IsOnRemote(local.WorkDir, hash))
+            {
+                case false: unpushed.Add(hash); break;
+                case null: log.Write(LogKinds.Info, handle, $"hand-over check: could not tell whether {hash} is on origin; let through"); break;
+            }
+        }
+        if (unpushed.Count == 0 && BranchProblem(handle, card, note, local.WorkDir) is { } branchProblem) return branchProblem;
+        if (unpushed.Count == 0) return null;
+
+        var branch = probe.Branch(local.WorkDir);
+        var push = branch is null ? "git push origin <your agent/" + handle + "-... branch>" : $"git push origin {branch}";
+        var which = unpushed.Count == 1 ? $"commit {unpushed[0]} is" : $"commits {string.Join(", ", unpushed)} are";
+        return $"{card ?? "the card"}: {which} not on GitHub (origin) yet, so the reviewer and the merger can't see {(unpushed.Count == 1 ? "it" : "them")}. " +
+               $"Push your own branch first ({push}; decision #94: own agent/{handle}-* branches only, never main, never force), then hand over again. task_update was not sent.";
+    }
+
+    /// <summary>
+    /// CB-1598 (retro of CB-1569/CB-1573: "commit c48ab804 on agent/kilo-xu-1-home", a branch never pushed): the branches the
+    /// note names are checked on origin, live. The agent's own branch (<c>agent/&lt;handle&gt;</c>, <c>agent/&lt;handle&gt;-*</c>)
+    /// missing on origin refuses the hand-over even when the commit is not in this folder; any named branch whose origin tip
+    /// lacks a named commit this folder has refuses it too (an older tip was pushed). A branch written <c>repo:agent/...</c>
+    /// is in another repository and is not checked; origin unreachable lets the call through (logged).
+    /// </summary>
+    private string? BranchProblem(string handle, string? card, string note, string dir)
+    {
+        var hashes = Hashes(note).ToList();
+        foreach (var branch in Branches(note))
+        {
+            var tip = probe.RemoteBranchTip(dir, branch);
+            if (tip is null)
+            {
+                log.Write(LogKinds.Info, handle, $"hand-over check: could not read {branch} on origin; let through");
+                continue;
+            }
+
+            if (tip.Length == 0)
+            {
+                if (!IsOwn(handle, branch)) continue; // another agent's branch, or one this agent only mentions
+                return $"{card ?? "the card"}: branch {branch} is not on GitHub (origin), so the reviewer and the merger can't see it. " +
+                       $"Push it first (git push origin {branch}; decision #94: own agent/{handle}-* branches only, never main, never force), " +
+                       $"check that git ls-remote origin {branch} shows the commit you hand over, then hand over again. " +
+                       $"If the branch is in another repository, write it as <repo>:{branch}. task_update was not sent.";
+            }
+
+            var stale = hashes.Where(h => probe.HasCommit(dir, h) && probe.Contains(dir, tip, h) == false).ToList();
+            if (stale.Count > 0)
+            {
+                return $"{card ?? "the card"}: branch {branch} on GitHub (origin) is at {tip[..Math.Min(8, tip.Length)]}, which does not have " +
+                       $"{string.Join(", ", stale)}: push the commit you hand over (git push origin {branch}; never force, use a new " +
+                       $"branch name when a rebased push is refused), check it with git ls-remote origin {branch}, then hand over again. task_update was not sent.";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The agent's own branch: agent/&lt;handle&gt; or agent/&lt;handle&gt;-anything (decision #94).</summary>
+    private static bool IsOwn(string handle, string branch) =>
+        branch.Equals("agent/" + handle, StringComparison.OrdinalIgnoreCase)
+        || branch.StartsWith("agent/" + handle + "-", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The agent/... branches a note names, without a trailing dot or comma; one written repo:agent/... is skipped.</summary>
+    internal static IEnumerable<string> Branches(string note) =>
+        BranchPattern().Matches(note).Where(m => m.Index == 0 || note[m.Index - 1] != ':')
+            .Select(m => m.Value.TrimEnd('.', ',', ';', ':', ')'))
+            .Distinct(StringComparer.Ordinal);
+
+    [GeneratedRegex(@"(?<![\w/.-])agent/[A-Za-z0-9][A-Za-z0-9._/-]*")]
+    private static partial Regex BranchPattern();
+
+    /// <summary>The commit hashes a note names: 7 to 40 hex characters with at least one letter (so counts never match).</summary>
+    internal static IEnumerable<string> Hashes(string note) =>
+        HashPattern().Matches(note).Select(m => m.Value).Distinct(StringComparer.OrdinalIgnoreCase);
+
+    [GeneratedRegex(@"(?<![0-9A-Za-z])(?=[0-9]*[a-f])[0-9a-f]{7,40}(?![0-9A-Za-z])")]
+    private static partial Regex HashPattern();
 }

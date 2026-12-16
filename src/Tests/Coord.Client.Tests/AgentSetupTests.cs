@@ -1,0 +1,298 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Coordboard.Client;
+using Coordboard.Client.Config;
+using Coordboard.Client.Local;
+using Coordboard.Client.Security;
+using Coordboard.Client.Setup;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
+
+namespace Coord.Client.Tests;
+
+/// <summary>SOP 30 step 3 on this computer: installed agent apps, MCP settings without secrets, register + test the agent.</summary>
+public sealed class AgentSetupTests : IAsyncLifetime
+{
+    private sealed class FakeLocator(params string[] installed) : IAppLocator
+    {
+        public string? Find(string command) => installed.Contains(command) ? $"/usr/local/bin/{command}" : null;
+    }
+
+    private sealed class McpServer : HttpMessageHandler
+    {
+        public List<string> Bodies { get; } = [];
+
+        public Func<string, HttpResponseMessage>? Respond { get; set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+            Bodies.Add($"{request.RequestUri} {request.Headers.Authorization} {body}");
+            return Respond?.Invoke(body) ?? new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"jsonrpc":"2.0","id":"connection-test","result":{}}""", Encoding.UTF8, "application/json"),
+            };
+        }
+    }
+
+    private readonly LocalAdmin _admin = new("admin-secret", "cli-secret");
+    private readonly FakeServerApi _api = new();
+    private readonly FakeProcessRunner _runner = new();
+    private readonly McpServer _mcp = new();
+    private readonly string _temp = Path.Combine(Path.GetTempPath(), "cb-setup-" + Guid.NewGuid().ToString("N")[..8]);
+    private WebApplication _app = null!;
+    private HttpClient _client = null!;
+    private ConfigStore _config = null!;
+
+    public async ValueTask InitializeAsync()
+    {
+        Directory.CreateDirectory(_temp);
+        var store = new InMemoryCredentialStore();
+        using (var key = DeviceKeys.Generate())
+        {
+            await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);
+        }
+
+        await store.SetStringAsync(CredentialKeys.RefreshToken(new Uri("https://board.test")), "refresh-0");
+        _config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
+        _app = ClientApp.Build([], new ClientOverrides
+        {
+            Config = _config,
+            CredentialStore = store,
+            ServerApi = _api,
+            ServerHandler = _mcp,
+            Clock = new FakeTimeProvider(HostHarness.Start),
+            ProcessRunner = _runner,
+            Admin = _admin,
+            AppLocator = new FakeLocator("claude", "kilo"),
+            RunWorker = false,
+            ConfigureWebHost = w => w.UseTestServer(),
+        });
+        await _app.StartAsync();
+        _client = _app.GetTestClient();
+        _client.BaseAddress = new Uri("http://127.0.0.1:7788");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _client.Dispose();
+        await _app.DisposeAsync();
+        try
+        {
+            Directory.Delete(_temp, recursive: true);
+        }
+        catch (IOException)
+        {
+            // best effort
+        }
+    }
+
+    private HttpRequestMessage Req(HttpMethod method, string path, object? body = null)
+    {
+        var r = new HttpRequestMessage(method, path);
+        r.Headers.Add("Cookie", $"{LocalAdmin.CookieName}=admin-secret");
+        if (body is not null)
+        {
+            r.Content = JsonContent.Create(body);
+        }
+
+        return r;
+    }
+
+    [Fact]
+    public void Detects_the_installed_agent_apps_on_path()
+    {
+        var apps = AgentApps.Detect(new FakeLocator("claude", "kilo"));
+        apps.Select(a => a.Key).ShouldBe(["claude-code", "gemini-cli", "codex", "kilo-code"]);
+        apps.Where(a => a.Found).Select(a => (a.Key, a.Command)).ShouldBe([("claude-code", "claude"), ("kilo-code", "kilo")]);
+        AgentApps.Find("Claude Code")!.Key.ShouldBe("claude-code");
+        AgentApps.Find("kilocode")!.ConfigFile.ShouldBe("kilo.json");
+        var kilo = McpConfigWriter.KiloJson("{\"model\":\"x\"}");
+        kilo.ShouldContain("\"model\": \"x\"");
+        kilo.ShouldContain("{env:COORDBOARD_AGENT_TOKEN}");
+        kilo.ShouldContain("\"coordboard_*\": \"allow\"");
+    }
+
+    [Fact]
+    public void Mcp_settings_reference_environment_variables_and_keep_other_servers()
+    {
+        var claude = JsonNode.Parse(McpConfigWriter.Json("claude-code", """{"mcpServers":{"other":{"command":"x"}},"keep":1}"""))!;
+        claude["keep"]!.GetValue<int>().ShouldBe(1);
+        claude["mcpServers"]!["other"]!["command"]!.GetValue<string>().ShouldBe("x");
+        claude["mcpServers"]!["coordboard"]!.ToJsonString().ShouldBe("""{"type":"http","url":"${COORDBOARD_MCP_URL}","headers":{"Authorization":"Bearer ${COORDBOARD_AGENT_TOKEN}"}}""");
+        JsonNode.Parse(McpConfigWriter.Json("gemini-cli", null))!["mcpServers"]!["coordboard"]!["httpUrl"]!.GetValue<string>().ShouldBe("${COORDBOARD_MCP_URL}");
+        JsonNode.Parse(McpConfigWriter.KiloJson(""))!["mcp"]!["coordboard"]!["headers"]!["Authorization"]!.GetValue<string>()
+            .ShouldBe("Bearer {env:COORDBOARD_AGENT_TOKEN}");
+        Should.Throw<InvalidOperationException>(() => McpConfigWriter.Json("claude-code", "{ not json")).Message.ShouldContain("not valid JSON");
+        // Claude Code approves the project server locally (headless runs cannot answer the prompt); other settings stay.
+        var local = JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings("""{"model":"opus","enabledMcpjsonServers":["other"]}"""))!;
+        local["model"]!.GetValue<string>().ShouldBe("opus");
+        local["enabledMcpjsonServers"]!.AsArray().Select(n => n!.GetValue<string>()).ShouldBe(["other", "coordboard"]);
+        JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings(local.ToJsonString()))!["enabledMcpjsonServers"]!.AsArray().Count.ShouldBe(2);
+        // ...and allows the builder's tools: headless runs cannot ask, so a missing entry means every board call is refused.
+        var allow = local["permissions"]!["allow"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+        allow.ShouldContain("mcp__coordboard");
+        allow.ShouldContain("Write");
+        allow.ShouldContain("Bash(git:*)");
+        var kept = JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings("""{"permissions":{"allow":["Bash(npm:*)"],"deny":["mcp__board"]}}"""))!;
+        kept["permissions"]!["deny"]!.AsArray().Single()!.GetValue<string>().ShouldBe("mcp__board");
+        kept["permissions"]!["allow"]!.AsArray().First()!.GetValue<string>().ShouldBe("Bash(npm:*)");
+        JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings(kept.ToJsonString()))!["permissions"]!["allow"]!.AsArray().Count
+            .ShouldBe(McpConfigWriter.ClaudeAllowedTools.Length + 1);
+
+        var toml = McpConfigWriter.CodexToml("model = \"o4\"\n", "http://127.0.0.1:7788/mcp");
+        toml.ShouldBe("model = \"o4\"\n\n[mcp_servers.coordboard]\nurl = \"http://127.0.0.1:7788/mcp\"\nbearer_token_env_var = \"COORDBOARD_AGENT_TOKEN\"\n");
+        var again = McpConfigWriter.CodexToml(toml.Replace("7788", "9999") + "\n[other]\nx = 1\n", "http://127.0.0.1:7788/mcp");
+        again.ShouldBe("model = \"o4\"\n\n[mcp_servers.coordboard]\nurl = \"http://127.0.0.1:7788/mcp\"\nbearer_token_env_var = \"COORDBOARD_AGENT_TOKEN\"\n\n[other]\nx = 1\n");
+    }
+
+    [Fact]
+    public void Connection_test_reads_json_and_sse_answers()
+    {
+        AgentSetupService.Interpret(200, """{"jsonrpc":"2.0","id":1,"result":{}}""").Ok.ShouldBeTrue();
+        AgentSetupService.Interpret(200, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n").Ok.ShouldBeTrue();
+        AgentSetupService.Interpret(200, """{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"agent paused"}}""").ShouldBe(new ConnectionTest(false, "agent paused"));
+        AgentSetupService.Interpret(403, """{"status":403,"detail":"not homed here"}""").ShouldBe(new ConnectionTest(false, "HTTP 403: not homed here"));
+    }
+
+    [Fact]
+    public async Task Setup_lists_apps_and_the_default_folder()
+    {
+        // CB-1143: this failed once in a full run and never again (16 runs, 12 of them under load), with no text kept.
+        // Every assertion carries the whole answer, so a next failure says what the endpoint returned.
+        var r = await _client.SendAsync(Req(HttpMethod.Get, "/api/local/setup"));
+        var body = await r.Content.ReadAsStringAsync();
+        r.StatusCode.ShouldBe(HttpStatusCode.OK, body);
+        var j = JsonDocument.Parse(body).RootElement;
+        j.GetProperty("project").GetString().ShouldBe("BIM", body);
+        j.GetProperty("defaultFolder").GetString()!.ShouldEndWith(Path.Combine("source", "bim"), Case.Sensitive, body);
+
+        // By key, not by position: FakeLocator("claude", "kilo") finds Claude Code and Kilo Code only.
+        var found = j.GetProperty("apps").EnumerateArray()
+            .ToDictionary(a => a.GetProperty("key").GetString()!, a => a.GetProperty("found").GetBoolean());
+        found.ShouldBe(new Dictionary<string, bool>
+        {
+            ["claude-code"] = true,
+            ["gemini-cli"] = false,
+            ["codex"] = false,
+            ["kilo-code"] = true,
+        }, ignoreOrder: true, body);
+    }
+
+    [Fact]
+    public async Task New_folder_is_created_with_git_init_the_agent_registered_wired_and_tested()
+    {
+        _api.TakenHandles.Add("claude-builder-1");
+        var folder = Path.Combine(_temp, "tidy-tenants");
+        var send = _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "claude-code", folder }));
+        var git = await WaitForProcessAsync();
+        (git.Spec.FileName, string.Join(' ', git.Spec.Args), git.Spec.WorkDir).ShouldBe(("git", "init", folder));
+        git.ExitWith(0);
+        var r = await send;
+        r.StatusCode.ShouldBe(HttpStatusCode.OK, await r.Content.ReadAsStringAsync());
+        var j = await r.Content.ReadFromJsonAsync<JsonElement>();
+        j.GetProperty("handle").GetString().ShouldBe("claude-builder-2");
+        j.GetProperty("created").GetBoolean().ShouldBeTrue();
+        j.GetProperty("gitInit").GetBoolean().ShouldBeTrue();
+        j.GetProperty("configFile").GetString().ShouldBe(".mcp.json");
+        j.GetProperty("test").GetProperty("ok").GetBoolean().ShouldBeTrue();
+
+        // Registered with the person's token: universal builder, homed on this device.
+        var (userToken, req) = _api.Registrations[^1];
+        userToken.ShouldBe("user-at");
+        (req.Handle, req.App, req.Roles.Single(), req.HomeDeviceId).ShouldBe(("claude-builder-2", "claude-code", "universal_agent", _config.Current.DeviceId));
+
+        // The MCP setting holds variables only; client.json remembers folder and app.
+        var mcp = await File.ReadAllTextAsync(Path.Combine(folder, ".mcp.json"));
+        mcp.ShouldContain("${COORDBOARD_AGENT_TOKEN}");
+        mcp.ShouldNotContain("agent-jwt");
+        (await File.ReadAllTextAsync(Path.Combine(folder, ".claude", "settings.local.json"))).ShouldContain("\"coordboard\"");
+        _config.Current.Agents["claude-builder-2"].WorkDir.ShouldBe(folder);
+        _config.Current.Agents["claude-builder-2"].App.ShouldBe("claude-code");
+
+        // The test went through the proxy: ping with the agent JWT to the board's MCP endpoint.
+        _mcp.Bodies.Single().ShouldBe("""https://board.test/mcp?project=BIM Bearer agent-jwt-claude-builder-2-1 {"jsonrpc":"2.0","id":"connection-test","method":"ping"}""");
+    }
+
+    [Fact]
+    public async Task Existing_repository_is_kept_and_a_failed_test_is_reported()
+    {
+        var folder = Path.Combine(_temp, "existing");
+        Directory.CreateDirectory(Path.Combine(folder, ".git"));
+        Directory.CreateDirectory(Path.Combine(folder, ".codex"));
+        await File.WriteAllTextAsync(Path.Combine(folder, ".codex", "config.toml"), "model = \"o4\"\n");
+        _mcp.Respond = _ => new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("""{"detail":"device revoked"}""") };
+
+        var r = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "codex", folder, handle = "codex-reviewer-1" }));
+        r.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var j = await r.Content.ReadFromJsonAsync<JsonElement>();
+        (j.GetProperty("created").GetBoolean(), j.GetProperty("gitInit").GetBoolean()).ShouldBe((false, false));
+        j.GetProperty("handle").GetString().ShouldBe("codex-reviewer-1");
+        j.GetProperty("test").GetProperty("ok").GetBoolean().ShouldBeFalse();
+        j.GetProperty("test").GetProperty("detail").GetString().ShouldBe("HTTP 403: device revoked");
+        _runner.Started.ShouldBeEmpty();
+        (await File.ReadAllTextAsync(Path.Combine(folder, ".codex", "config.toml"))).ShouldContain("bearer_token_env_var = \"COORDBOARD_AGENT_TOKEN\"");
+
+        _mcp.Respond = null;
+        var t = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/test", new { handle = "codex-reviewer-1" }));
+        (await t.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("ok").GetBoolean().ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task Refuses_unknown_apps_and_relative_folders()
+    {
+        var bad = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "notepad", folder = _temp }));
+        bad.StatusCode.ShouldBe(HttpStatusCode.Conflict);
+        (await bad.Content.ReadAsStringAsync()).ShouldContain("Unknown agent app 'notepad'");
+        var rel = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "claude-code", folder = "my-project" }));
+        (await rel.Content.ReadAsStringAsync()).ShouldContain("as a full path");
+        _api.Registrations.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Existing_agent_requires_confirm_and_homes_without_changing_app()
+    {
+        _api.TakenHandles.Add("claude-qa-ux");
+        _api.AgentHome = new Coordboard.Client.Server.AgentHomeInfo("claude-qa-ux", true, "agent", Guid.NewGuid(), "ZEPHYRUS-G16", Attached: true);
+        var folder = Path.Combine(_temp, "qa-ux");
+        Directory.CreateDirectory(Path.Combine(folder, ".git"));
+
+        // Without confirm: refused and nothing changes.
+        var refused = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "claude-code", folder, handle = "claude-qa-ux" }));
+        refused.StatusCode.ShouldBe(HttpStatusCode.Conflict);
+        var msg = await refused.Content.ReadAsStringAsync();
+        msg.ShouldContain("ZEPHYRUS-G16");
+        msg.ShouldContain("and attached now");
+        _api.ToolCalls.ShouldBeEmpty();
+
+        // With homeExisting=true: homes on this device without overwriting app.
+        var r = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "claude-code", folder, handle = "claude-qa-ux", homeExisting = true }));
+        r.StatusCode.ShouldBe(HttpStatusCode.OK, await r.Content.ReadAsStringAsync());
+        var j = await r.Content.ReadFromJsonAsync<JsonElement>();
+        j.GetProperty("handle").GetString().ShouldBe("claude-qa-ux");
+        var call = _api.ToolCalls.ShouldHaveSingleItem();
+        call.Tool.ShouldBe("agent_save");
+        JsonSerializer.Serialize(call.Args).ShouldNotContain("\"app\"");
+    }
+
+    private async Task<FakeProcess> WaitForProcessAsync()
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            if (_runner.Started.Count > 0)
+            {
+                return _runner.Started[0];
+            }
+
+            await Task.Delay(25);
+        }
+
+        throw new TimeoutException("git init was not started");
+    }
+}

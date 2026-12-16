@@ -13,6 +13,12 @@ namespace Coordboard.Client.Agents;
 public sealed class ClientReporter(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, AgentReportBuilder builder, TimeProvider clock, ActivityLog log)
 {
     public static readonly TimeSpan Refresh = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    /// CB-1310: while a test gate runs in an agent's folder the report is re-sent this often: each one is that agent's
+    /// activity, a heartbeat per lease/3 for claim leases down to 15 min (30 is the default).
+    /// </summary>
+    public static readonly TimeSpan GateRefresh = TimeSpan.FromMinutes(5);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly Lock _gate = new();
     private (string Body, DateTimeOffset At)? _sent;
@@ -28,9 +34,10 @@ public sealed class ClientReporter(IServerApi api, IDeviceTokenSource deviceToke
         var report = builder.BuildClient();
         var body = JsonSerializer.Serialize(report, Json);
         var now = clock.GetUtcNow();
+        var refresh = report.Agents.Any(a => a.Gate is not null) ? GateRefresh : Refresh;
         lock (_gate)
         {
-            if (_sent is { } last && last.Body == body && now - last.At < Refresh)
+            if (_sent is { } last && last.Body == body && now - last.At < refresh)
             {
                 return;
             }

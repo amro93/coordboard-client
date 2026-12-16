@@ -99,6 +99,7 @@ public static class DoctorChecks
         new Check("lost-run", LostRun),
         new Check("loop-stopped", LoopStopped),
         new Check("waiting-for-session", WaitingForSession),
+        new Check("fallback-failed", FallbackFailed),
         new Check("mixed-installs", MixedInstalls),
         new Check("adapter-missing", AdapterMissing),
         new Check("app-sessions", AppSessions),
@@ -490,12 +491,38 @@ public static class DoctorChecks
     {
         foreach (var a in c.Agents)
         {
+            // CB-721: the fallback-failed incident already names what was tried — don't also raise the generic one.
+            if (a.FallbackFailedAt is not null)
+            {
+                continue;
+            }
+
             if (a.WaitingForSessionSince is { } since && c.Now - since >= TimeSpan.FromMinutes(10))
             {
                 yield return new($"waiting-for-session:{a.Handle}", "waiting-for-session", a.Handle, Severities.Medium,
                     $"{a.Handle} has work waiting and no session",
                     $"wakes waiting since {since:u} ({(int)(c.Now - since).TotalMinutes} min); nothing was claimed",
                     $"Start {a.Handle}'s app on its last conversation: coordboard-client doctor restart {a.Handle} --yes.", FixKinds.Confirm, "CB-370");
+            }
+        }
+    }
+
+    /// <summary>
+    /// CB-721 slice 3: the client gave up starting this agent — it asked a connected agent how to run it, waited an
+    /// hour, and got no usable answer, or the answer's recipe failed to start serve. One incident naming what was
+    /// tried, instead of the repeated waiting-for-session one.
+    /// </summary>
+    public static IEnumerable<DoctorFinding> FallbackFailed(DoctorContext c)
+    {
+        foreach (var a in c.Agents)
+        {
+            if (a.FallbackFailedAt is { } failedAt && a.FallbackFailureDetail is { } detail)
+            {
+                yield return new($"fallback-failed:{a.Handle}", "fallback-failed", a.Handle, Severities.Medium,
+                    $"{a.Handle} cannot start: the client gave up",
+                    $"gave up {failedAt:u}: {detail}",
+                    $"Fix how {a.Handle} runs — a run recipe on the agent's page, or its app CLI installed — then start it: coordboard-client doctor restart {a.Handle} --yes.",
+                    FixKinds.Manual, "CB-721");
             }
         }
     }

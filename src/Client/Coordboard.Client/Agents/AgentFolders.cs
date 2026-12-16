@@ -1,0 +1,557 @@
+using System.Collections.Concurrent;
+using Coordboard.Client.Auth;
+using Coordboard.Client.Config;
+using Coordboard.Client.Doctor;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>What <see cref="AgentFolders.EnsureAsync"/> found: the agent's folder, or why there is none.</summary>
+/// <param name="Folder">The agent's work folder on this device (null: none, see <paramref name="Problem"/>).</param>
+/// <param name="Problem">Why there is no folder (null when there is one).</param>
+/// <param name="Created">True when this call set the folder up (made or adopted it, linked it and recorded it).</param>
+public sealed record AgentFolderResult(string? Folder, string? Problem, bool Created);
+
+/// <summary>
+/// CB-1254: an agent homed on this device works without hand edits to client.json. When the agent has no work folder
+/// here, the client sets one up:
+/// <list type="bullet">
+/// <item>the folder is <c>&lt;projects root&gt;/&lt;repo&gt;-&lt;handle&gt;</c>; the root is the common parent of the device's other
+/// agents' folders, else <c>~/projects</c>;</item>
+/// <item>when another agent's folder is in a git repository, it is a <c>git worktree</c> of that repository on the branch
+/// <c>agent/&lt;handle&gt;-home</c>, made from the remote's default branch; otherwise an empty folder;</item>
+/// <item>a folder already there is reused, never overwritten (a non-empty one is used as it is);</item>
+/// <item>it is linked to the board the way <c>coordboard-client link --folder</c> does (<see cref="AgentLink.Link"/>), and
+/// <c>agents.&lt;handle&gt;.workDir</c> and <c>app</c> are recorded through the config writer;</item>
+/// <item>one client log line and one board notice to the agent say so.</item>
+/// </list>
+/// A failure (git missing, no permission) leaves nothing half-written: what this call made is removed again, and the agent
+/// gets one health finding (sent by the doctor) that says how to fix it by hand. The finding goes once the agent has a
+/// folder. A failed set-up is tried again after <see cref="RetryAfter"/>, not on every wake.
+/// </summary>
+public sealed class AgentFolders(
+    ConfigStore config,
+    IGitCommands git,
+    string? clientExe = null,
+    string? configPath = null,
+    IServerApi? api = null,
+    IDeviceTokenSource? deviceTokens = null,
+    ActivityLog? log = null,
+    TimeProvider? clock = null,
+    string? userHome = null,
+    Func<string, bool>? canWrite = null)
+{
+    public const string FindingCheck = "agent work folder";
+
+    /// <summary>How long a failed set-up waits before the client tries again (a hand fix is seen at once).</summary>
+    public static readonly TimeSpan RetryAfter = TimeSpan.FromMinutes(10);
+
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly ConcurrentDictionary<string, (string Problem, DateTimeOffset At, string App)> _problems = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>CB-1327: the last check of each agent's recorded folder (kept <see cref="RetryAfter"/>, or until the folder changes).</summary>
+    private readonly ConcurrentDictionary<string, (string Folder, string? Problem, DateTimeOffset At)> _checked = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The device's name as the board knows it (the finding and the notice name it).</summary>
+    private string Device => config.Current.DeviceName is { Length: > 0 } name ? name : Environment.MachineName;
+
+    /// <summary>The branch a made worktree is on.</summary>
+    public static string HomeBranch(string handle) => $"agent/{FolderName(handle)}-home";
+
+    /// <summary>The <c>--app</c> value of <c>coordboard-client link</c> for an app key (claude-code: claude).</summary>
+    public static string LinkApp(string? app) => DefaultAdapters.NormalizeApp(string.IsNullOrWhiteSpace(app) ? "claude-code" : app) switch
+    {
+        "claude-code" => "claude",
+        "kilo-code" => "kilo",
+        var other => other,
+    };
+
+    /// <summary>The Open window refusal for an agent with no work folder on this computer (CB-1254 acceptance 1).</summary>
+    public static string NoFolderRefusal(string handle, string? app) =>
+        $"@{handle} has no work folder on this computer: set it up on this computer's local page, or run coordboard-client link {handle} --app {LinkApp(app)} --folder DIR";
+
+    /// <summary>How a person gives the agent a folder by hand: the command, or the local page.</summary>
+    public static string FixHint(string handle, string? app) =>
+        $"run coordboard-client link {handle} --app {LinkApp(app)} --folder DIR, or set it up on this computer's local page";
+
+    /// <summary>The finding's title: "@handle needs a work folder on &lt;device&gt;".</summary>
+    public static string FindingTitle(string handle, string device) => $"@{handle} needs a work folder on {device}";
+
+    /// <summary>The agent's work folder on this device, set up when it has none (see the class summary).</summary>
+    /// <param name="handle">The agent.</param>
+    /// <param name="app">The agent's app (client.json's, else the board's); recorded only when client.json has none.</param>
+    /// <param name="ct">Cancels the wait for another set-up.</param>
+    public async Task<AgentFolderResult> EnsureAsync(string handle, string? app, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        var appKey = RecordedApp(app);
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        AgentFolderResult result;
+        string? notice = null;
+        try
+        {
+            var cfg = config.Current;
+            var configured = cfg.Agents.GetValueOrDefault(handle)?.WorkDir;
+            if (configured is { Length: > 0 } own && Directory.Exists(own))
+            {
+                // CB-1304: a recorded folder that is the main checkout of a repository with worktrees is not the agent's
+                // work folder: nothing is linked there, and the finding says how to give the agent its own worktree.
+                // CB-1327: the check runs before every headless run, so a run never starts in the trunk or in a folder
+                // other agents share; its verdict is kept for RetryAfter (no git calls on every wake), and a new folder
+                // is checked at once.
+                // CB-1576: and for what a folder on a new device can be wrong about (not a repository, another repository,
+                // another agent's folder, no write access, linked to another project); one that only lacks the board link
+                // is linked here, the others are never changed.
+                var now = _clock.GetUtcNow();
+                if (!_checked.TryGetValue(handle, out var seen) || !GitCheckout.SamePath(seen.Folder, own) || now - seen.At >= RetryAfter)
+                {
+                    var ownApp = cfg.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } recordedApp ? recordedApp : appKey;
+                    seen = (own, FolderProblem(handle, own, cfg) ?? LinkProblem(handle, ownApp, own, cfg), now);
+                    _checked[handle] = seen;
+                }
+
+                if (seen.Problem is { } refused)
+                {
+                    result = Problem(handle, appKey, refused, out var isNew);
+                    notice = isNew ? $"@{handle} cannot run on {Device}: {refused} Fix: {FixHint(handle, appKey)}." : null;
+                }
+                else
+                {
+                    _problems.TryRemove(handle, out _);
+                    return new(own, null, false);
+                }
+            }
+            else if (_problems.TryGetValue(handle, out var last) && _clock.GetUtcNow() - last.At < RetryAfter)
+            {
+                return new(null, last.Problem, false);
+            }
+            else
+            {
+                result = SetUp(handle, appKey, cfg, configured);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        if (result.Folder is not null)
+        {
+            var text = $"set up a work folder for @{handle} on {Device}: {result.Folder}";
+            log?.Write(LogKinds.Info, handle, text);
+            await NoticeAsync(handle, text, ct).ConfigureAwait(false);
+        }
+        else if (notice is not null)
+        {
+            // CB-1576: the agent hears once per new reason that its recorded folder keeps it from running.
+            await NoticeAsync(handle, notice, ct, "high").ConfigureAwait(false);
+        }
+
+        return result;
+    }
+
+    /// <summary>One finding per agent the client could not give a folder (the doctor sends them to the board).</summary>
+    public IReadOnlyList<DoctorFinding> HealthFindings()
+    {
+        var agents = config.Current.Agents;
+        foreach (var handle in _problems.Keys.Where(h => agents.GetValueOrDefault(h)?.WorkDir is { Length: > 0 } w && Directory.Exists(w)
+                     && FolderProblem(h, w, config.Current) is null
+                     && WorkFolderCheck.BoardLink(agents.GetValueOrDefault(h)?.App, w, config.Current.Project, configPath).OtherProject is null).ToList())
+        {
+            _problems.TryRemove(handle, out _); // given a folder by hand (link, the local page): the finding goes
+        }
+
+        var device = Device;
+        return
+        [
+            .. _problems.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => new DoctorFinding(
+                $"agent-needs-work-folder:{p.Key}", FindingCheck, p.Key, Severities.High,
+                FindingTitle(p.Key, device), p.Value.Problem, FixHint(p.Key, p.Value.App), FixKinds.Manual)),
+        ];
+    }
+
+    private AgentFolderResult SetUp(string handle, string app, ClientConfig cfg, string? configured)
+    {
+        var others = cfg.Agents
+            .Where(a => !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.WorkDir is { Length: > 0 } w && Directory.Exists(w))
+            .OrderBy(a => a.Key, StringComparer.Ordinal)
+            .Select(a => Path.GetFullPath(a.Value.WorkDir!))
+            .ToList();
+        var repo = Repository(others.Concat(cfg.MergeWorker.WorkDir is { Length: > 0 } m && Directory.Exists(m) ? [Path.GetFullPath(m)] : []));
+        var name = repo?.Name ?? (cfg.Project is { Length: > 0 } p ? p.ToLowerInvariant() : "coordboard");
+        var folder = configured is { Length: > 0 } c
+            ? Path.GetFullPath(c) // client.json names a folder that is not there (yet): it is made there
+            : Path.Combine(ProjectsRoot(others), $"{FolderName(name)}-{FolderName(handle)}");
+
+        var undo = new List<Action>();
+        try
+        {
+            if (Directory.Exists(folder) && TrunkProblem(handle, folder) is { } trunk)
+            {
+                throw new InvalidOperationException(trunk); // CB-1304: never linked
+            }
+
+            MakeFolder(handle, folder, repo, undo);
+            if (LinkApp(app) is "claude" or "kilo")
+            {
+                Snapshot(LinkedFiles(app, folder), undo);
+                AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath);
+            }
+
+            config.Update(c =>
+            {
+                var entry = c.Agents.GetValueOrDefault(handle) ?? new AgentLocalConfig();
+                entry.WorkDir = folder;
+                if (string.IsNullOrWhiteSpace(entry.App))
+                {
+                    entry.App = app;
+                }
+
+                c.Agents[handle] = entry;
+            });
+            _problems.TryRemove(handle, out _);
+            return new(folder, null, true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            for (var i = undo.Count - 1; i >= 0; i--)
+            {
+                Try(undo[i]);
+            }
+
+            return Problem(handle, app, $"setting up {folder} failed: {e.Message}");
+        }
+    }
+
+    /// <summary>Records why the agent has no folder (logged once per new reason): the doctor sends it as the finding.</summary>
+    private AgentFolderResult Problem(string handle, string app, string problem) => Problem(handle, app, problem, out _);
+
+    private AgentFolderResult Problem(string handle, string app, string problem, out bool isNew)
+    {
+        isNew = !_problems.TryGetValue(handle, out var last) || last.Problem != problem;
+        if (isNew)
+        {
+            log?.Write(LogKinds.Error, handle, $"no work folder on this device, so no run starts: {problem}");
+        }
+
+        _problems[handle] = (problem, _clock.GetUtcNow(), app);
+        return new(null, problem, false);
+    }
+
+    /// <summary>
+    /// Every check of a recorded folder that changes nothing: the trunk (CB-1304), a shared default-branch folder (CB-1327),
+    /// then CB-1576's: not a repository, inside another agent's folder, another repository, no write access.
+    /// </summary>
+    private string? FolderProblem(string handle, string folder, ClientConfig cfg) =>
+        TrunkProblem(handle, folder)
+        ?? SharedProblem(handle, folder, cfg)
+        ?? WorkFolderCheck.NotARepository(git, folder)
+        ?? WorkFolderCheck.Nested(handle, folder, cfg)
+        ?? WorkFolderCheck.OtherRepository(git, folder, WorkFolderCheck.References(handle, cfg))
+        ?? WorkFolderCheck.NotWritable(folder, canWrite);
+
+    /// <summary>
+    /// CB-1576 check 3: a folder linked for another project is refused and left as it is; one with no board link is linked
+    /// the way CB-1254 links a folder it sets up (Claude Code and Kilo Code; Antigravity's setting is machine-wide).
+    /// </summary>
+    private string? LinkProblem(string handle, string app, string folder, ClientConfig cfg)
+    {
+        var link = WorkFolderCheck.BoardLink(app, folder, cfg.Project, configPath);
+        if (link.OtherProject is { } other)
+        {
+            return WorkFolderCheck.OtherProjectLink(folder, other, cfg.Project);
+        }
+
+        if (link.Linked || LinkApp(app) is not ("claude" or "kilo"))
+        {
+            return null;
+        }
+
+        try
+        {
+            AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath);
+            var text = $"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)";
+            log?.Write(LogKinds.Info, handle, text);
+            return null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return $"linking {folder} to the board failed: {e.Message}";
+        }
+    }
+
+
+    /// <summary>
+    /// CB-1304: why <paramref name="folder"/> is no work folder for the agent when it is the main checkout of a repository
+    /// with worktrees (a link there makes every session opened in the trunk attach as the agent); null otherwise.
+    /// </summary>
+    private string? TrunkProblem(string handle, string folder)
+    {
+        var checkout = GitCheckout.Classify(git, folder);
+        return checkout.IsTrunkWithWorktrees
+            ? $"{folder} is the main checkout of {GitCheckout.RepoName(checkout)}, not a worktree of its own: a board link there would make every session " +
+              $"opened in the trunk attach as @{handle} and take it over (CB-1304). Give @{handle} its own worktree."
+            : null;
+    }
+
+    /// <summary>
+    /// CB-1327: why <paramref name="folder"/> is no work folder for the agent when another agent on this device (or the
+    /// merge worker) records the same folder and it is on the repository's default branch: runs there overwrite each
+    /// other's work on the shared branch (claude-builder ran 11 times in the trunk on 2026-12-11). Null otherwise.
+    /// </summary>
+    private string? SharedProblem(string handle, string folder, ClientConfig cfg)
+    {
+        var sharers = cfg.Agents
+            .Where(a => !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.WorkDir is { Length: > 0 } w && GitCheckout.SamePath(w, folder))
+            .Select(a => "@" + a.Key)
+            .OrderBy(k => k, StringComparer.Ordinal)
+            .ToList();
+        if (cfg.MergeWorker.WorkDir is { Length: > 0 } m && GitCheckout.SamePath(m, folder))
+        {
+            sharers.Add("the merge worker");
+        }
+
+        if (sharers.Count == 0
+            || git.Run(folder, "rev-parse", "--show-toplevel") is not { Length: > 0 } top
+            || git.Run(folder, "rev-parse", "--abbrev-ref", "HEAD") is not { Length: > 0 } branch
+            || !string.Equals(branch, DefaultBranchName(top), StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return $"{folder} is on the default branch {branch} and is also the work folder of {string.Join(", ", sharers)} on this device: " +
+               $"runs there overwrite each other's work on the shared branch (CB-1327). Give @{handle} its own worktree.";
+    }
+
+    /// <summary>The default branch's local name (origin/main: main).</summary>
+    private string DefaultBranchName(string top)
+    {
+        var remote = DefaultRemoteBranch(top);
+        return remote.StartsWith("origin/", StringComparison.Ordinal) ? remote["origin/".Length..] : remote;
+    }
+
+    /// <summary>Makes (or adopts) the folder; every step it takes is undone on a later failure.</summary>
+    private void MakeFolder(string handle, string folder, (string Top, string Name)? repo, List<Action> undo)
+    {
+        var exists = Directory.Exists(folder);
+        if (exists && Directory.EnumerateFileSystemEntries(folder).Any())
+        {
+            return; // reused as it is: a worktree from before, or a folder someone made
+        }
+
+        if (repo is not { } r)
+        {
+            if (!exists)
+            {
+                var made = TopMissing(folder);
+                Directory.CreateDirectory(folder);
+                undo.Add(() => Directory.Delete(made, recursive: true));
+            }
+
+            return;
+        }
+
+        var parent = Path.GetDirectoryName(folder);
+        if (parent is not null && !Directory.Exists(parent))
+        {
+            var top = TopMissing(parent);
+            Directory.CreateDirectory(parent);
+            undo.Add(() => Directory.Delete(top, recursive: true));
+        }
+
+        var branch = HomeBranch(handle);
+        var newBranch = git.Run(r.Top, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch) is null;
+        var added = newBranch
+            ? git.Run(r.Top, "worktree", "add", "-b", branch, folder, DefaultRemoteBranch(r.Top))
+            : git.Run(r.Top, "worktree", "add", folder, branch);
+        if (added is null || !Directory.Exists(folder))
+        {
+            throw new InvalidOperationException($"git worktree add of {r.Top} on {branch} failed (is git installed, and may the client write to {parent}?)");
+        }
+
+        undo.Add(() =>
+        {
+            git.Run(r.Top, "worktree", "remove", "--force", folder);
+            if (newBranch)
+            {
+                git.Run(r.Top, "branch", "-D", branch);
+            }
+
+            if (!exists && Directory.Exists(folder))
+            {
+                Directory.Delete(folder, recursive: true);
+            }
+        });
+    }
+
+    /// <summary>The first of the folders that is in a git repository: its top folder and the repository's name.</summary>
+    private (string Top, string Name)? Repository(IEnumerable<string> folders)
+    {
+        foreach (var dir in folders)
+        {
+            if (git.Run(dir, "rev-parse", "--show-toplevel") is not { Length: > 0 } top)
+            {
+                continue;
+            }
+
+            top = Path.GetFullPath(top);
+            // A worktree's own folder is named after its agent: the repository's name is its main checkout's (or bare) folder.
+            var common = git.Run(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+            var name = common is { Length: > 0 }
+                ? Path.GetFileName(common.TrimEnd('/', '\\')) is var leaf && leaf.Equals(".git", StringComparison.OrdinalIgnoreCase)
+                    ? Path.GetFileName(Path.GetDirectoryName(common.TrimEnd('/', '\\')) ?? top)
+                    : Path.GetFileNameWithoutExtension(leaf)
+                : Path.GetFileName(top);
+            return (top, string.IsNullOrWhiteSpace(name) ? Path.GetFileName(top) : name);
+        }
+
+        return null;
+    }
+
+    /// <summary>The remote's default branch (origin/HEAD), else origin/main or origin/master, else the local HEAD.</summary>
+    private string DefaultRemoteBranch(string top)
+    {
+        if (git.Run(top, "rev-parse", "--abbrev-ref", "origin/HEAD") is { Length: > 0 } head && head != "origin/HEAD")
+        {
+            return head;
+        }
+
+        foreach (var candidate in new[] { "origin/main", "origin/master" })
+        {
+            if (git.Run(top, "rev-parse", "--verify", "--quiet", "refs/remotes/" + candidate) is not null)
+            {
+                return candidate;
+            }
+        }
+
+        return "HEAD";
+    }
+
+    /// <summary>The common parent of the other agents' folders, else ~/projects.</summary>
+    private string ProjectsRoot(List<string> others)
+    {
+        var parents = others.Select(Path.GetDirectoryName).OfType<string>().ToList();
+        if (parents.Count > 0)
+        {
+            var common = parents.Aggregate(CommonAncestor);
+            // Folders on different drives, or with only the drive root in common: the first agent's parent.
+            return string.IsNullOrEmpty(common) || Path.GetPathRoot(common) == common ? parents[0] : common;
+        }
+
+        var home = userHome ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return Path.Combine(home, "projects");
+    }
+
+    private static string CommonAncestor(string a, string b)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var x = a.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        while (!string.IsNullOrEmpty(x))
+        {
+            var y = b.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (y.Equals(x, comparison) || y.StartsWith(x + Path.DirectorySeparatorChar, comparison))
+            {
+                return x;
+            }
+
+            var up = Path.GetDirectoryName(x);
+            if (up is null)
+            {
+                return x; // a root
+            }
+
+            x = up;
+        }
+
+        return "";
+    }
+
+    /// <summary>The outermost missing folder on the way to <paramref name="dir"/> (what creating it makes).</summary>
+    private static string TopMissing(string dir)
+    {
+        var top = dir;
+        while (Path.GetDirectoryName(top) is { } up && !Directory.Exists(up))
+        {
+            top = up;
+        }
+
+        return top;
+    }
+
+    /// <summary>The folder's files <see cref="AgentLink.Link"/> writes for the app.</summary>
+    private static string[] LinkedFiles(string app, string folder) => LinkApp(app) switch
+    {
+        "claude" => [Path.Combine(folder, ".mcp.json"), Path.Combine(folder, ".claude", "settings.local.json")],
+        "kilo" => [Path.Combine(folder, "kilo.json")],
+        _ => [],
+    };
+
+    /// <summary>Keeps the files as they are, so a failed set-up puts them back (or removes the ones it wrote).</summary>
+    private static void Snapshot(string[] files, List<Action> undo)
+    {
+        foreach (var file in files)
+        {
+            if (File.Exists(file))
+            {
+                var bytes = File.ReadAllBytes(file);
+                undo.Add(() => File.WriteAllBytes(file, bytes));
+            }
+            else
+            {
+                var dir = Path.GetDirectoryName(file)!;
+                var dirExisted = Directory.Exists(dir);
+                undo.Add(() =>
+                {
+                    File.Delete(file);
+                    if (!dirExisted && Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+                    {
+                        Directory.Delete(dir);
+                    }
+                });
+            }
+        }
+    }
+
+    private static void Try(Action step)
+    {
+        try
+        {
+            step();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // best effort: the rest of the undo still runs
+        }
+    }
+
+    private async Task NoticeAsync(string handle, string text, CancellationToken ct, string priority = "info")
+    {
+        if (api is null || deviceTokens is null || config.Current.Project is not { } project)
+        {
+            return;
+        }
+
+        try
+        {
+            var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            await api.CallToolAsync(token, project, "board_post", new { to = handle, title = text.Length > 200 ? text[..200] : text, body = text, priority }, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log?.Write(LogKinds.Error, handle, $"the work-folder notice to the board failed: {e.Message}");
+        }
+    }
+
+    /// <summary>The app recorded for an agent with none in client.json: the board's agent app, else Claude Code.</summary>
+    private static string RecordedApp(string? app)
+    {
+        var key = string.IsNullOrWhiteSpace(app) ? "" : DefaultAdapters.NormalizeApp(app);
+        return key is "" or "generic" || key == AgentLocalConfig.AttachedSessionApp ? "claude-code" : key;
+    }
+
+    private static string FolderName(string name) =>
+        new([.. name.Select(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_' or '.' ? ch : '-')]);
+}

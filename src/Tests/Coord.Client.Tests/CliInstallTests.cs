@@ -1,0 +1,303 @@
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Microsoft.Extensions.Time.Testing;
+using Shouldly;
+using Xunit;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-656: an install asks the PO first, never runs without approval, names a missing prerequisite, and after approval
+/// runs the pinned package, checks --version, saves the path and refreshes the status. A fake runner does every process
+/// (no real install) and a fake approval answers the board's decision.
+/// </summary>
+public sealed class CliInstallTests
+{
+    [Fact]
+    public async Task An_approved_install_runs_the_pinned_package_saves_the_path_and_refreshes_the_status()
+    {
+        using var temp = new TempDir();
+        using var config = NewConfig(temp);
+        var runner = new ScriptedRunner(temp);
+        var registry = new AgentCliRegistry([new KiloCli()], runner,
+            find: _ => runner.Installed ? runner.InstalledPath : null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+        var store = AgentStateStore.InMemory();
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(config, registry), runner, approval, store, config,
+            new FakeTimeProvider(HostHarness.Start));
+
+        var result = await service.InstallAsync("kilo");
+
+        result.Outcome.ShouldBe(CliInstallService.Installed);
+        result.Path.ShouldBe(runner.InstalledPath);
+        config.Current.AgentClis["kilo-code"].Path.ShouldBe(runner.InstalledPath);
+        (await registry.CheckAllAsync()).Single().Available.ShouldBeTrue();
+        runner.Specs.Any(s => s.Args.Contains("@kilocode/cli@7.8.40")).ShouldBeTrue();
+        approval.Seen.ShouldNotBeNull();
+        approval.Seen!.Cli.ShouldBe("kilo-code");
+        approval.Seen.Source.ShouldContain("@kilocode/cli@7.8.40");
+        approval.Seen.Version.ShouldBe("7.8.40");
+        store.Actions("BIM", "cli:kilo-code").Select(a => a.Action).ShouldContain("install-requested");
+        store.Actions("BIM", "cli:kilo-code").Select(a => a.Action).ShouldContain("install");
+    }
+
+    [Fact]
+    public async Task A_refused_install_runs_nothing_and_saves_nothing()
+    {
+        using var temp = new TempDir();
+        using var config = NewConfig(temp);
+        var runner = new ScriptedRunner(temp);
+        var registry = new AgentCliRegistry([new KiloCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+        var service = new CliInstallService(registry, new CliPathService(config, registry), runner,
+            new FakeApproval(new InstallApproval(false, Message: "no")), AgentStateStore.InMemory(), config,
+            new FakeTimeProvider(HostHarness.Start));
+
+        var result = await service.InstallAsync("kilo");
+
+        result.Outcome.ShouldBe(CliInstallService.Refused);
+        result.Detail.ShouldContain("nothing was installed");
+        runner.Specs.Any(s => s.Args.Contains("install")).ShouldBeFalse();
+        config.Current.AgentClis.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_missing_prerequisite_is_named_and_nothing_is_asked_or_installed()
+    {
+        using var temp = new TempDir();
+        using var config = NewConfig(temp);
+        var runner = new ScriptedRunner(temp) { NpmAvailable = false };
+        var registry = new AgentCliRegistry([new KiloCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(config, registry), runner, approval,
+            AgentStateStore.InMemory(), config, new FakeTimeProvider(HostHarness.Start));
+
+        var result = await service.InstallAsync("kilo");
+
+        result.Outcome.ShouldBe(CliInstallService.MissingPrerequisite);
+        result.Detail.ShouldContain("npm");
+        result.Detail.ShouldContain("Node.js");
+        approval.Calls.ShouldBe(0);
+        runner.Specs.Any(s => s.Args.Contains("install")).ShouldBeFalse();
+        config.Current.AgentClis.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void The_permission_prompt_answer_is_read_as_allow_deny_or_pending()
+    {
+        BoardInstallApproval.Parse("""{"behavior":"allow"}""").Approved.ShouldBeTrue();
+        BoardInstallApproval.Parse("""{"behavior":"deny","message":"Asked the PO for approval #7 (install-cli). End your turn now."}""")
+            .ShouldBe(new InstallApproval(false, Pending: true, Number: 7, Message: "Asked the PO for approval #7 (install-cli). End your turn now."));
+        BoardInstallApproval.Parse("""{"behavior":"deny","message":"The PO refused approval #8"}""").Number.ShouldBe(8);
+    }
+
+    [Fact]
+    public void A_script_install_uses_the_vendors_official_url_and_passes_the_pinned_version()
+    {
+        var claude = CliInstallCatalog.TryGet("claude-code")!;
+        claude.Kind.ShouldBe(CliInstallKind.Script);
+        claude.Package.ShouldBeNull();
+        claude.Version.ShouldBe("2.1.332");
+        var spec = CliInstallCatalog.InstallSpec(claude);
+        var text = string.Join(' ', spec.Args);
+        text.ShouldContain("2.1.332");
+        if (OperatingSystem.IsWindows())
+        {
+            spec.FileName.ShouldBe("powershell");
+            text.ShouldContain("-ExecutionPolicy Bypass");
+            text.ShouldContain("https://claude.ai/install.ps1");
+        }
+        else
+        {
+            spec.FileName.ShouldBe("bash");
+            text.ShouldContain("https://claude.ai/install.sh");
+        }
+
+        CliInstallCatalog.InstallerText(claude).ShouldContain("2.1.332");
+        var kilo = CliInstallCatalog.TryGet("kilo")!;
+        kilo.Kind.ShouldBe(CliInstallKind.Npm);
+        CliInstallCatalog.InstallSpec(kilo).Args.ShouldContain("@kilocode/cli@7.8.40");
+    }
+
+    [Fact]
+    public void Antigravity_is_installable_with_winget_or_its_official_script_and_the_approval_names_the_package_agreements()
+    {
+        var agy = CliInstallCatalog.TryGet("agy")!;
+        agy.Cli.ShouldBe("antigravity");
+        agy.Package.ShouldBe("Google.AntigravityCLI");
+        agy.SignIn.ShouldContain("agy");
+        agy.Version.ShouldBe("1.5.22"); // CB-639: the version is pinned in docs/dev/cli-versions.md
+        var spec = CliInstallCatalog.InstallSpec(agy);
+        CliInstallCatalog.InstallerText(agy).ShouldContain("1.5.22");
+        if (OperatingSystem.IsWindows())
+        {
+            spec.FileName.ShouldBe("winget");
+            spec.Args.ShouldContain("Google.AntigravityCLI");
+            spec.Args.ShouldContain("--accept-source-agreements");
+            spec.Args.ShouldContain("--accept-package-agreements");
+            CliInstallCatalog.InstallerText(agy).ShouldContain("package agreements");
+        }
+        else
+        {
+            spec.FileName.ShouldBe("bash");
+            string.Join(' ', spec.Args).ShouldContain("https://antigravity.google/cli/install.sh");
+        }
+    }
+
+    [Fact]
+    public async Task An_approved_antigravity_install_works_before_its_adapter_saves_the_path_and_refreshes_the_status()
+    {
+        using var temp = new TempDir();
+        using var config = NewConfig(temp);
+        var installed = Path.Combine(temp.Path, OperatingSystem.IsWindows() ? "agy.exe" : "agy");
+        var runner = new AgyRunner(installed);
+        var registry = new AgentCliRegistry([new KiloCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(config, registry, runner), runner, approval,
+            AgentStateStore.InMemory(), config, new FakeTimeProvider(HostHarness.Start),
+            locations: (_, _) => Task.FromResult<IReadOnlyList<string>>([installed]));
+
+        var result = await service.InstallAsync("antigravity");
+
+        result.Outcome.ShouldBe(CliInstallService.Installed);
+        result.Path.ShouldBe(installed);
+        (result.SignIn ?? "").ShouldContain("agy");
+        config.Current.AgentClis["antigravity"].Path.ShouldBe(installed);
+        approval.Seen!.Cli.ShouldBe("antigravity");
+        approval.Seen.Package.ShouldBe("Google.AntigravityCLI");
+    }
+
+    private static ConfigStore NewConfig(TempDir temp)
+    {
+        var config = new ConfigStore(Path.Combine(temp.Path, "client.json"));
+        config.Update(c => c.Project = "BIM");
+        return config;
+    }
+
+    private sealed class FakeApproval(InstallApproval? answer = null) : IInstallApproval
+    {
+        public int Calls { get; private set; }
+
+        public CliInstallRecipe? Seen { get; private set; }
+
+        public Task<InstallApproval> RequestAsync(CliInstallRecipe recipe, CancellationToken ct = default)
+        {
+            Calls++;
+            Seen = recipe;
+            return Task.FromResult(answer ?? new InstallApproval(true, Number: 1));
+        }
+    }
+
+    /// <summary>npm's commands and the installed binary, without touching the machine.</summary>
+    private sealed class ScriptedRunner(TempDir temp) : IProcessRunner
+    {
+        public bool NpmAvailable { get; set; } = true;
+
+        public bool Installed { get; private set; }
+
+        public string InstalledPath { get; } = Path.Combine(temp.Path, OperatingSystem.IsWindows() ? "kilo.cmd" : "kilo");
+
+        public List<ProcessSpec> Specs { get; } = [];
+
+        public IAgentProcess Start(ProcessSpec spec)
+        {
+            lock (Specs) Specs.Add(spec);
+            var p = new FakeProcess(spec);
+            if (string.Equals(spec.FileName, "npm", StringComparison.OrdinalIgnoreCase))
+            {
+                if (spec.Args.SequenceEqual(["--version"]))
+                {
+                    if (NpmAvailable)
+                    {
+                        p.Emit("10.8.0");
+                        p.ExitWith(0);
+                    }
+                    else
+                    {
+                        p.ExitWith(1);
+                    }
+                }
+                else if (spec.Args.SequenceEqual(["prefix", "-g"]))
+                {
+                    p.Emit(temp.Path);
+                    p.ExitWith(0);
+                }
+                else if (spec.Args.FirstOrDefault() == "install")
+                {
+                    Installed = true;
+                    File.WriteAllText(InstalledPath, "");
+                    p.Emit($"added the package (binary at {InstalledPath})");
+                    p.ExitWith(0);
+                }
+                else
+                {
+                    p.ExitWith(2);
+                }
+            }
+            else
+            {
+                p.Emit("kilo 7.8.40");
+                p.ExitWith(0);
+            }
+
+            return p;
+        }
+    }
+
+    /// <summary>winget/script install of agy and the installed binary, without touching the machine.</summary>
+    private sealed class AgyRunner(string installed) : IProcessRunner
+    {
+        public IAgentProcess Start(ProcessSpec spec)
+        {
+            var p = new FakeProcess(spec);
+            if (spec.FileName == "winget" && spec.Args.SequenceEqual(["--version"]))
+            {
+                p.Emit("v1.7.0");
+                p.ExitWith(0);
+            }
+            else if (spec.FileName is "winget" or "bash" or "powershell")
+            {
+                File.WriteAllText(installed, "");
+                p.Emit("installed");
+                p.ExitWith(0);
+            }
+            else
+            {
+                p.Emit("agy 7.0.0");
+                p.ExitWith(0);
+            }
+
+            return p;
+        }
+    }
+
+    private sealed class TempDir : IDisposable
+    {
+        public TempDir()
+        {
+            Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "cb-install-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path);
+        }
+
+        public string Path { get; }
+
+        public void Dispose()
+        {
+            try
+            {
+                Directory.Delete(Path, recursive: true);
+            }
+            catch
+            {
+                // best effort
+            }
+        }
+    }
+}

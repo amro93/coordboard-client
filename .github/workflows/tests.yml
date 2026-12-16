@@ -1,0 +1,33 @@
+name: Tests
+
+# Runs the client's test suite (src/Tests/Coord.Client.Tests) on every push and pull request. The suite lives in this
+# repository with the client it tests, so a change to the client is tested where it is made. It runs on Windows: the
+# client is a Windows-first app and part of the suite reads Windows paths and process command lines.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Client tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Test
+        run: dotnet test src/Tests/Coord.Client.Tests/Coord.Client.Tests.csproj -c Release

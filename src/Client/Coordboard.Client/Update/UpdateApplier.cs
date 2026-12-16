@@ -258,7 +258,8 @@ public sealed class SystemUpdateProcesses : IUpdateProcesses
     }
 
     public int StartVisible(string exe, IReadOnlyList<string> args, string workDir) =>
-        _apps.StartVisible(exe, args, Directory.Exists(workDir) ? workDir : Path.GetDirectoryName(exe)!);
+        // The client itself, not an agent's app: started as before (a console window on Windows, detached elsewhere).
+        _apps.StartDetached(exe, args, Directory.Exists(workDir) ? workDir : Path.GetDirectoryName(exe)!);
 
     public bool IsRunning(int pid)
     {

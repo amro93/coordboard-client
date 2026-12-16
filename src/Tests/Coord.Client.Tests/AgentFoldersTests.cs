@@ -1,0 +1,770 @@
+using System.Text.Json;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Setup;
+using Microsoft.Extensions.Time.Testing;
+using Shouldly;
+using Xunit;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-1254: an agent homed on this device works without hand edits to client.json. With no work folder here, the client
+/// sets one up (a worktree of the project repository next to the other agents' folders, or an empty folder), links it to
+/// the board, records it, and posts one notice. When that fails, nothing is left behind, no headless run starts, and one
+/// finding says how to fix it. <c>link --folder</c> records the folder too. Git, processes and the board are fakes.
+/// </summary>
+public sealed class AgentFoldersTests : IDisposable
+{
+    private const string Agent = "claude-xu-2";
+    private const string Exe = "/opt/coordboard-client";
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "cb1254-" + Guid.NewGuid().ToString("N"));
+    private readonly string _projects;
+    private readonly string _repo;
+    private readonly string _builder;
+    private readonly FakeGit _git = new();
+    private readonly FakeServerApi _api = new();
+    private readonly FakeTimeProvider _clock = new(HostHarness.Start);
+
+    public AgentFoldersTests()
+    {
+        _projects = Path.Combine(_root, "projects");
+        _repo = Path.Combine(_projects, "coordboard");
+        _builder = Path.Combine(_projects, "coordboard-builder");
+        Directory.CreateDirectory(_repo);
+        Directory.CreateDirectory(_builder);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(_root, recursive: true);
+        }
+        catch (IOException)
+        {
+            // a locked temp file is left for the OS to clean
+        }
+    }
+
+    /// <summary>Another agent works in a worktree of ~/projects/coordboard (its repository).</summary>
+    private void BuilderInRepo() => _git.Repos[_builder] = (_builder, Path.Combine(_repo, ".git"));
+
+    private ConfigStore Config(bool withBuilder = true) =>
+        new(null, new ClientConfig
+        {
+            Project = "CB",
+            DeviceName = "amro-G3-3590",
+            DeviceId = Guid.NewGuid(),
+            Agents = withBuilder
+                ? new(StringComparer.OrdinalIgnoreCase) { ["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" } }
+                : new(StringComparer.OrdinalIgnoreCase),
+        });
+
+    private AgentFolders Folders(ConfigStore config, ActivityLog? log = null) =>
+        new(config, _git, Exe, null, _api, new FakeDeviceTokens(), log, _clock, userHome: Path.Combine(_root, "home"));
+
+    private List<(string Tool, object Args)> Notices() =>
+        [.. _api.ToolCalls.Where(c => c.Tool == "board_post" && JsonSerializer.Serialize(c.Args).Contains("\"priority\":\"info\"", StringComparison.Ordinal))];
+
+    [Fact]
+    public async Task An_agent_with_no_folder_gets_a_worktree_next_to_the_other_agents_folders_linked_and_recorded()
+    {
+        BuilderInRepo();
+        var config = Config();
+
+        var made = await Folders(config).EnsureAsync(Agent, "claude-code");
+
+        var expected = Path.Combine(_projects, "coordboard-" + Agent);
+        made.Problem.ShouldBeNull();
+        made.Folder.ShouldBe(expected);
+        made.Created.ShouldBeTrue();
+        var add = _git.CallsOf("worktree", "add").ShouldHaveSingleItem();
+        add.ShouldBe(["worktree", "add", "-b", $"agent/{Agent}-home", expected, "origin/main"]);
+        var mcp = File.ReadAllText(Path.Combine(expected, ".mcp.json"));
+        mcp.ShouldContain("\"coordboard\"");
+        mcp.ShouldContain(Agent);
+        File.Exists(Path.Combine(expected, ".claude", "settings.local.json")).ShouldBeTrue();
+        AgentLink.FolderLinksBoard(expected).ShouldBeTrue();
+        config.Current.Agents[Agent].WorkDir.ShouldBe(expected);
+        config.Current.Agents[Agent].App.ShouldBe("claude-code");
+        config.Current.Agents["claude-builder"].WorkDir.ShouldBe(_builder, "the other agent keeps its folder");
+    }
+
+    [Fact]
+    public async Task The_set_up_is_logged_once_and_posted_as_one_notice_on_the_agent()
+    {
+        BuilderInRepo();
+        var config = Config();
+        var log = new ActivityLog(_clock);
+        var folders = Folders(config, log);
+
+        await folders.EnsureAsync(Agent, "claude-code");
+        var again = await folders.EnsureAsync(Agent, "claude-code");
+
+        again.Created.ShouldBeFalse("the second call finds the recorded folder");
+        var expected = $"set up a work folder for @{Agent} on amro-G3-3590: {Path.Combine(_projects, "coordboard-" + Agent)}";
+        var notice = JsonSerializer.Serialize(Notices().ShouldHaveSingleItem().Args);
+        notice.ShouldContain($"\"to\":\"{Agent}\"");
+        notice.ShouldContain(JsonSerializer.Serialize(expected)[1..^1]);
+        log.Snapshot(e => e.Agent == Agent).ShouldHaveSingleItem().Message.ShouldBe(expected);
+    }
+
+    [Fact]
+    public async Task With_no_other_agents_an_empty_folder_is_made_under_the_home_projects_folder()
+    {
+        var config = Config(withBuilder: false);
+
+        var made = await Folders(config).EnsureAsync(Agent, null);
+
+        var expected = Path.Combine(_root, "home", "projects", "cb-" + Agent);
+        made.Folder.ShouldBe(expected);
+        _git.CallsOf("worktree").ShouldBeEmpty();
+        File.Exists(Path.Combine(expected, ".mcp.json")).ShouldBeTrue("linked to the board");
+        config.Current.Agents[Agent].WorkDir.ShouldBe(expected);
+        config.Current.Agents[Agent].App.ShouldBe("claude-code", "the default app");
+    }
+
+    [Fact]
+    public async Task The_boards_app_is_recorded_when_client_json_has_none()
+    {
+        var config = Config(withBuilder: false);
+
+        await Folders(config).EnsureAsync(Agent, "Kilo Code");
+
+        config.Current.Agents[Agent].App.ShouldBe("kilo-code");
+        File.Exists(Path.Combine(config.Current.Agents[Agent].WorkDir!, "kilo.json")).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task An_existing_folder_is_reused_as_it_is()
+    {
+        BuilderInRepo();
+        var folder = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "notes.txt"), "mine");
+        var config = Config();
+
+        var made = await Folders(config).EnsureAsync(Agent, "claude-code");
+
+        made.Folder.ShouldBe(folder);
+        _git.CallsOf("worktree").ShouldBeEmpty("a folder already there is never replaced");
+        File.ReadAllText(Path.Combine(folder, "notes.txt")).ShouldBe("mine");
+        File.Exists(Path.Combine(folder, ".mcp.json")).ShouldBeTrue();
+        config.Current.Agents[Agent].WorkDir.ShouldBe(folder);
+    }
+
+    [Fact]
+    public async Task A_recorded_folder_is_kept_nothing_is_set_up_and_only_its_missing_board_link_is_written()
+    {
+        // CB-1576 acceptance 3 changes CB-1254's "a chosen folder is not touched": a folder that only lacks the board link is
+        // linked, as the client links a folder it sets up. Nothing else in it changes, and no worktree is made.
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        var config = Config();
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+
+        var made = await Folders(config).EnsureAsync(Agent, "claude-code");
+
+        made.Folder.ShouldBe(own);
+        made.Created.ShouldBeFalse();
+        _git.CallsOf("worktree").ShouldBeEmpty();
+        AgentLink.FolderLinksBoard(own).ShouldBeTrue("the missing board link is written");
+        Directory.EnumerateFileSystemEntries(own).Select(Path.GetFileName).Order().ShouldBe([".claude", ".mcp.json"]);
+        Notices().ShouldBeEmpty();
+    }
+
+    // ---- CB-1576: a recorded folder is validated on every device (first sight and before every headless run) ----
+
+    private const string Upstream = "https://github.com/amro93/coordboard.git";
+
+    /// <summary>The builder's worktree of the project repository (origin <see cref="Upstream"/>) and the agent's recorded folder.</summary>
+    private (ConfigStore Config, string Own) Recorded(string? own = null)
+    {
+        _git.AddRepo(_repo, _builder);
+        _git.Heads[_builder] = "agent/claude-builder";
+        _git.Remotes[Path.Combine(_repo, ".git")] = Upstream;
+        own ??= Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(own);
+        var config = Config();
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        return (config, own);
+    }
+
+    [Fact]
+    public async Task A_recorded_folder_that_is_no_git_repository_is_refused_with_the_reason_and_a_worktree_is_accepted()
+    {
+        var (config, own) = Recorded();
+        File.WriteAllText(Path.Combine(own, "notes.txt"), "a folder someone typed by hand");
+        var folders = Folders(config);
+
+        var refused = await folders.EnsureAsync(Agent, "claude-code");
+
+        refused.Folder.ShouldBeNull();
+        refused.Problem.ShouldBe($"{own} is not a git repository or worktree, so the agent's commits have nowhere to go. Give it a worktree of the project's repository.");
+        File.Exists(Path.Combine(own, ".mcp.json")).ShouldBeFalse("a refused folder is never written to");
+        var finding = folders.HealthFindings().ShouldHaveSingleItem();
+        finding.Check.ShouldBe(AgentFolders.FindingCheck);
+        finding.Title.ShouldBe($"@{Agent} needs a work folder on amro-G3-3590");
+        finding.Evidence.ShouldBe(refused.Problem);
+        finding.Fix.ShouldBe(AgentFolders.FixHint(Agent, "claude-code"));
+
+        // Made a worktree of the project's repository: accepted at the next check (the verdict is kept for RetryAfter).
+        _git.AddRepo(_repo, _builder, own);
+        _clock.Advance(AgentFolders.RetryAfter);
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task An_empty_folder_with_no_repository_yet_stays_accepted_as_CB_1254_makes_it()
+    {
+        var (config, own) = Recorded();
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+    }
+
+    [Fact]
+    public async Task A_checkout_of_another_repository_is_refused_naming_the_expected_and_the_found_remote()
+    {
+        var (config, own) = Recorded();
+        _git.Repos[own] = (own, Path.Combine(own, ".git"));
+        _git.Remotes[Path.Combine(own, ".git")] = "git@github.com:someone/other-app.git";
+        var folders = Folders(config);
+
+        var refused = await folders.EnsureAsync(Agent, "claude-code");
+
+        refused.Folder.ShouldBeNull();
+        refused.Problem.ShouldBe($"{own} is a checkout of git@github.com:someone/other-app.git, not of the project's repository ({Upstream}, " +
+                                 "the repository the other agents on this device work in). Give the agent a worktree of the project's repository.");
+        File.Exists(Path.Combine(own, ".mcp.json")).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task The_merge_worker_is_a_reference_only_for_the_project_it_serves()
+    {
+        // Review of CB-1576 (claude-bell): a device serving two projects (CB-342) has one merge worker, for the first
+        // project. A second project's first agent in a right worktree of its own repository is not refused for it.
+        var a = Path.Combine(_projects, "a-merge");
+        var b = Path.Combine(_projects, "b-" + Agent);
+        Directory.CreateDirectory(a);
+        Directory.CreateDirectory(b);
+        _git.Repos[a] = (a, Path.Combine(_projects, "a.git"));
+        _git.Remotes[Path.Combine(_projects, "a.git")] = "https://github.com/acme/project-a.git";
+        _git.Repos[b] = (b, Path.Combine(_projects, "b.git"));
+        _git.Remotes[Path.Combine(_projects, "b.git")] = "https://github.com/acme/project-b.git";
+        ClientConfig View(string? enrolment) => new()
+        {
+            Project = enrolment is null ? "A" : "B",
+            DeviceName = "amro-G3-3590",
+            DeviceId = Guid.NewGuid(),
+            EnrolmentKey = enrolment,
+            MergeWorker = new MergeWorkerConfig { WorkDir = a },
+            Agents = new(StringComparer.OrdinalIgnoreCase) { [Agent] = new AgentLocalConfig { WorkDir = b, App = "claude-code" } },
+        };
+
+        var second = new ConfigStore(null, View("https://board/t1/B"));
+        (await Folders(second).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(b, "project B's agent in B's worktree");
+
+        var first = new ConfigStore(null, View(null));
+        (await Folders(first).EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull()
+            .ShouldContain("not of the project's repository (https://github.com/acme/project-a.git");
+        WorkFolderCheck.References(Agent, View("https://board/t1/B")).ShouldBeEmpty();
+        WorkFolderCheck.References(Agent, View(null)).ShouldBe([a]);
+    }
+
+    [Fact]
+    public void A_folder_inside_the_merge_worker_is_wrong_for_every_project()
+    {
+        var a = Path.Combine(_projects, "a-merge");
+        var inside = Path.Combine(a, "sub");
+        Directory.CreateDirectory(inside);
+        var cfg = new ClientConfig { Project = "B", EnrolmentKey = "https://board/t1/B", MergeWorker = new MergeWorkerConfig { WorkDir = a } };
+
+        WorkFolderCheck.Nested(Agent, inside, cfg).ShouldNotBeNull().ShouldContain("the work folder of the merge worker");
+    }
+
+    [Theory]
+    [InlineData("ssh://git@github.com:22/amro93/coordboard.git")]
+    [InlineData("git@github.com:amro93/coordboard.git")]
+    [InlineData("https://github.com/amro93/coordboard")]
+    [InlineData("https://amro@GitHub.com/amro93/coordboard/")]
+    [InlineData("ssh://git@github.com/amro93/coordboard.git")]
+    public async Task One_repository_spelled_another_way_is_the_same_repository(string spelling)
+    {
+        var (config, own) = Recorded();
+        _git.Repos[own] = (own, Path.Combine(own, ".git"));
+        _git.Remotes[Path.Combine(own, ".git")] = spelling;
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+    }
+
+    [Fact]
+    public async Task With_no_other_folder_on_the_device_the_remote_is_not_judged()
+    {
+        var own = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(own);
+        _git.Repos[own] = (own, Path.Combine(own, ".git"));
+        _git.Remotes[Path.Combine(own, ".git")] = "https://github.com/someone/anything.git";
+        var config = Config(withBuilder: false);
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own, "nothing to compare with: never guessed");
+    }
+
+    [Fact]
+    public async Task A_folder_linked_for_another_project_is_refused_and_left_as_it_is()
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        var otherConfig = Path.Combine(_root, "bim-client.json");
+        File.WriteAllText(otherConfig, """{ "project": "BIM" }""");
+        AgentLink.Link("claude", Agent, own, Exe, otherConfig);
+        var before = File.ReadAllText(Path.Combine(own, ".mcp.json"));
+        var folders = Folders(config);
+
+        var refused = await folders.EnsureAsync(Agent, "claude-code");
+
+        refused.Folder.ShouldBeNull();
+        refused.Problem.ShouldBe($"{own} is linked to the board for project BIM, not CB: an agent started there works on the other project. " +
+                                 "Link it again for this project, or give the agent a folder of its own.");
+        File.ReadAllText(Path.Combine(own, ".mcp.json")).ShouldBe(before, "the client never rewrites it");
+    }
+
+    [Fact]
+    public async Task A_folder_linked_as_an_agent_of_another_project_is_refused()
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        AgentLink.Link("claude", "BIM/" + Agent, own, Exe, null);
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull().ShouldContain("linked to the board for project BIM, not CB");
+    }
+
+    [Fact]
+    public async Task A_kilo_folder_with_no_board_link_is_linked_then_accepted()
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        config.Update(c => c.Agents[Agent].App = "kilo-code");
+        var log = new ActivityLog(_clock);
+
+        (await Folders(config, log).EnsureAsync(Agent, "kilo-code")).Folder.ShouldBe(own);
+
+        File.ReadAllText(Path.Combine(own, "kilo.json")).ShouldContain("\"coordboard\"");
+        WorkFolderCheck.BoardLink("kilo-code", own, "CB").ShouldBe(new FolderLink(true, null));
+        log.Snapshot(e => e.Agent == Agent).ShouldContain(e => e.Message.Contains("it had no board link"));
+    }
+
+    [Fact]
+    public async Task A_folder_the_client_cannot_write_to_is_refused_with_the_permission_reason()
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        var folders = new AgentFolders(config, _git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, Path.Combine(_root, "home"), canWrite: _ => false);
+
+        var refused = await folders.EnsureAsync(Agent, "claude-code");
+
+        refused.Folder.ShouldBeNull();
+        refused.Problem.ShouldBe($"the client cannot write to {own} (permission denied), so linking it or committing there fails. " +
+                                 "Give the client's user write access, or choose a folder it owns.");
+    }
+
+    [Fact]
+    public void The_write_check_passes_a_folder_the_client_can_write_to_and_leaves_nothing_behind()
+    {
+        var dir = Path.Combine(_root, "writable");
+        Directory.CreateDirectory(dir);
+
+        WorkFolderCheck.NotWritable(dir).ShouldBeNull();
+        Directory.EnumerateFileSystemEntries(dir).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_folder_inside_another_agents_folder_is_refused()
+    {
+        var (config, _) = Recorded();
+        var inside = Path.Combine(_builder, "sub", Agent);
+        Directory.CreateDirectory(inside);
+        config.Update(c => c.Agents[Agent].WorkDir = inside);
+        var folders = Folders(config);
+
+        var refused = await folders.EnsureAsync(Agent, "claude-code");
+
+        refused.Folder.ShouldBeNull();
+        refused.Problem.ShouldBe($"{inside} is inside {_builder}, the work folder of @claude-builder on this device: the two agents' runs and git state get in each other's way. " +
+                                 "Give the agent a folder of its own, next to the others.");
+    }
+
+    [Fact]
+    public async Task A_refused_folder_is_told_to_the_agent_once_per_reason_and_a_changed_folder_is_checked_at_once()
+    {
+        var (config, own) = Recorded();
+        File.WriteAllText(Path.Combine(own, "notes.txt"), "not a repository");
+        var folders = Folders(config);
+
+        await folders.EnsureAsync(Agent, "claude-code");
+        await folders.EnsureAsync(Agent, "claude-code");
+        _clock.Advance(AgentFolders.RetryAfter);
+        await folders.EnsureAsync(Agent, "claude-code");
+
+        var told = _api.ToolCalls.Where(c => c.Tool == "board_post").Select(c => JsonSerializer.Serialize(c.Args)).ToList();
+        told.ShouldHaveSingleItem("one notice per reason, not per wake");
+        told[0].ShouldContain($"\"to\":\"{Agent}\"");
+        told[0].ShouldContain("\"priority\":\"high\"");
+        told[0].ShouldContain("is not a git repository or worktree");
+
+        // Another folder recorded: checked at once, not after the kept verdict.
+        var fresh = Path.Combine(_projects, "coordboard-" + Agent + "-2");
+        Directory.CreateDirectory(fresh);
+        _git.AddRepo(_repo, _builder, fresh);
+        config.Update(c => c.Agents[Agent].WorkDir = fresh);
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(fresh);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_recorded_trunk_with_worktrees_is_not_linked_and_raises_the_finding()
+    {
+        // CB-1304: client.json names the main checkout (the repository has the builder's worktree): a link there would make
+        // every session opened in the trunk attach as the agent and take it over.
+        _git.AddRepo(_repo, _builder);
+        var config = Config();
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = _repo, App = "claude-code" });
+        var log = new ActivityLog(_clock);
+        var folders = Folders(config, log);
+
+        var made = await folders.EnsureAsync(Agent, "claude-code");
+        await folders.EnsureAsync(Agent, "claude-code");
+
+        made.Folder.ShouldBeNull();
+        made.Problem.ShouldNotBeNull().ShouldStartWith($"{_repo} is the main checkout of coordboard, not a worktree of its own");
+        File.Exists(Path.Combine(_repo, ".mcp.json")).ShouldBeFalse("the trunk is never linked");
+        _git.CallsOf("worktree", "add").ShouldBeEmpty();
+        config.Current.Agents[Agent].WorkDir.ShouldBe(_repo, "client.json is not rewritten");
+        var finding = folders.HealthFindings().ShouldHaveSingleItem();
+        finding.Title.ShouldBe($"@{Agent} needs a work folder on amro-G3-3590");
+        finding.Fix.ShouldBe(AgentFolders.FixHint(Agent, "claude-code"));
+        log.Snapshot(e => e.Agent == Agent && e.Kind == LogKinds.Error).ShouldHaveSingleItem("reported once");
+
+        // Given its own worktree, the finding goes (a worktree is on a branch of its own, so CB-1327's shared-folder
+        // check lets it be even though the builder's entry names it too).
+        _git.Heads[_builder] = "agent/claude-builder";
+        config.Update(c => c.Agents[Agent].WorkDir = _builder);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_recorded_trunk_of_a_repository_without_worktrees_is_kept()
+    {
+        _git.AddRepo(_repo);
+        var config = Config(withBuilder: false);
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = _repo, App = "claude-code" });
+        var folders = Folders(config);
+
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(_repo);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_failed_worktree_leaves_nothing_behind_and_raises_the_finding()
+    {
+        BuilderInRepo();
+        _git.FailWorktreeAdd = true;
+        var config = Config();
+        var folders = Folders(config);
+
+        var made = await folders.EnsureAsync(Agent, "claude-code");
+
+        made.Folder.ShouldBeNull();
+        made.Problem.ShouldNotBeNull();
+        Directory.Exists(Path.Combine(_projects, "coordboard-" + Agent)).ShouldBeFalse();
+        config.Current.Agents.ContainsKey(Agent).ShouldBeFalse("client.json is not written");
+        Notices().ShouldBeEmpty();
+        var finding = folders.HealthFindings().ShouldHaveSingleItem();
+        finding.Agent.ShouldBe(Agent);
+        finding.Title.ShouldBe($"@{Agent} needs a work folder on amro-G3-3590");
+        finding.Fix.ShouldBe($"run coordboard-client link {Agent} --app claude --folder DIR, or set it up on this computer's local page");
+        finding.FixKind.ShouldBe("manual");
+    }
+
+    [Fact]
+    public async Task A_failure_after_the_worktree_was_made_removes_the_worktree_and_its_branch()
+    {
+        BuilderInRepo();
+        // .claude is a file in the checkout: linking (.claude/settings.local.json) fails after the worktree was made.
+        _git.AfterWorktreeAdd = folder => File.WriteAllText(Path.Combine(folder, ".claude"), "not a folder");
+        var config = Config();
+        var folders = Folders(config);
+
+        var made = await folders.EnsureAsync(Agent, "claude-code");
+
+        var folder = Path.Combine(_projects, "coordboard-" + Agent);
+        made.Folder.ShouldBeNull();
+        _git.CallsOf("worktree", "remove").ShouldHaveSingleItem().ShouldContain(folder);
+        _git.Branches.ShouldNotContain($"agent/{Agent}-home");
+        Directory.Exists(folder).ShouldBeFalse();
+        config.Current.Agents.ContainsKey(Agent).ShouldBeFalse();
+        folders.HealthFindings().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task A_failed_set_up_is_not_tried_again_on_every_wake_and_its_finding_goes_once_the_agent_has_a_folder()
+    {
+        BuilderInRepo();
+        _git.FailWorktreeAdd = true;
+        var config = Config();
+        var folders = Folders(config);
+        await folders.EnsureAsync(Agent, "claude-code");
+
+        await folders.EnsureAsync(Agent, "claude-code");
+        _git.CallsOf("worktree", "add").Count().ShouldBe(1);
+        _clock.Advance(AgentFolders.RetryAfter);
+        await folders.EnsureAsync(Agent, "claude-code");
+        _git.CallsOf("worktree", "add").Count().ShouldBe(2);
+
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_headless_wake_with_no_folder_starts_no_run_counts_no_back_off_and_raises_one_finding()
+    {
+        using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
+        BuilderInRepo();
+        _git.FailWorktreeAdd = true;
+        h.AddAgent(Agent, app: "claude-code");
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+
+        var first = await h.Host.WakeAsync(Agent, "test");
+        var second = await h.Host.WakeAsync(Agent, "test");
+
+        first.Outcome.ShouldBe(WakeOutcome.NeedsFolder);
+        second.Outcome.ShouldBe(WakeOutcome.NeedsFolder);
+        h.Runner.Started.ShouldBeEmpty();
+        h.Api.ClaimCalls.ShouldBeEmpty("nothing is claimed for an agent that cannot run");
+        h.Host.Agents.Single(a => a.Handle == Agent).BackoffUntil.ShouldBeNull();
+        h.Host.Folders.HealthFindings().ShouldHaveSingleItem().Agent.ShouldBe(Agent);
+        h.Log.Snapshot(e => e.Agent == Agent && e.Kind == LogKinds.Error).ShouldHaveSingleItem("reported once, not on every wake");
+    }
+
+    [Fact]
+    public async Task A_headless_wake_whose_recorded_folder_is_the_trunk_starts_no_run_claims_nothing_and_raises_one_finding()
+    {
+        // CB-1327: on 2026-12-11 the client started claude-builder 11 times in D:\Repos\coordboard, the trunk checkout: a
+        // run that is not card-driven starts in the recorded folder as it is. The wake now refuses it before the claim.
+        using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
+        _git.AddRepo(_repo, _builder);
+        h.AddAgent(Agent, app: "claude-code");
+        h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = _repo, App = "claude-code" });
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+
+        var first = await h.Host.WakeAsync(Agent, "test");
+        var checks = _git.CallsOf("worktree", "list").Count();
+        var second = await h.Host.WakeAsync(Agent, "test");
+
+        first.Outcome.ShouldBe(WakeOutcome.NeedsFolder);
+        second.Outcome.ShouldBe(WakeOutcome.NeedsFolder);
+        h.Runner.Started.ShouldBeEmpty("no run starts in the trunk");
+        h.Api.ClaimCalls.ShouldBeEmpty("nothing is claimed for an agent that cannot run");
+        _git.CallsOf("worktree", "list").Count().ShouldBe(checks, "the verdict is kept: no git calls on every wake");
+        var finding = h.Host.Folders.HealthFindings().ShouldHaveSingleItem();
+        finding.Agent.ShouldBe(Agent);
+        finding.Evidence.ShouldStartWith($"{_repo} is the main checkout of coordboard, not a worktree of its own");
+        h.Log.Snapshot(e => e.Agent == Agent && e.Kind == LogKinds.Error).ShouldHaveSingleItem("reported once, not on every wake");
+
+        // Given its own worktree, the next wake runs there at once (a new folder is checked, not the kept verdict).
+        var own = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(own);
+        _git.AddRepo(_repo, _builder, own);
+        h.Config.Update(c => c.Agents[Agent].WorkDir = own);
+        var (_, process) = await h.StartRunAsync(Agent);
+        process.Spec.WorkDir.ShouldBe(own);
+        h.Host.Folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_headless_wake_in_the_agents_own_worktree_runs_there()
+    {
+        var own = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(own);
+        using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
+        _git.AddRepo(_repo, _builder, own);
+        h.AddAgent(Agent, app: "claude-code");
+        h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+
+        var (_, process) = await h.StartRunAsync(Agent);
+
+        process.Spec.WorkDir.ShouldBe(own);
+        h.Host.Folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_folder_another_agent_shares_on_the_default_branch_is_refused_and_kept_on_a_branch_of_its_own()
+    {
+        // CB-1327: no worktrees listed (so no trunk refusal), but the builder records the same folder, checked out on main.
+        _git.AddRepo(_repo);
+        var config = Config(withBuilder: false);
+        config.Update(c =>
+        {
+            c.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _repo, App = "claude-code" };
+            c.Agents[Agent] = new AgentLocalConfig { WorkDir = _repo, App = "claude-code" };
+        });
+        var folders = Folders(config);
+
+        var refused = await folders.EnsureAsync(Agent, "claude-code");
+
+        refused.Folder.ShouldBeNull();
+        refused.Problem.ShouldBe($"{_repo} is on the default branch main and is also the work folder of @claude-builder on this device: " +
+                                 $"runs there overwrite each other's work on the shared branch (CB-1327). Give @{Agent} its own worktree.");
+        folders.HealthFindings().ShouldHaveSingleItem().Agent.ShouldBe(Agent);
+
+        // Checked out on a branch of its own: kept, once the kept verdict is due again.
+        _git.Heads[_repo] = "agent/claude-xu-2";
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBeNull("the verdict is kept for RetryAfter");
+        _clock.Advance(AgentFolders.RetryAfter);
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(_repo);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_headless_wake_with_no_folder_runs_in_the_folder_the_client_set_up()
+    {
+        using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
+        BuilderInRepo();
+        h.AddAgent(Agent, app: "claude-code");
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+
+        var (_, process) = await h.StartRunAsync(Agent);
+
+        var folder = Path.Combine(_projects, "coordboard-" + Agent);
+        process.Spec.WorkDir.ShouldBe(folder);
+        h.Config.Current.Agents[Agent].WorkDir.ShouldBe(folder);
+        process.Spec.Args.ShouldNotContain("--mcp-config", "the folder is linked to the board");
+    }
+
+    [Fact]
+    public void An_unsupervised_claude_run_in_a_folder_not_linked_to_the_board_gets_the_board_server_inline()
+    {
+        var bare = Path.Combine(_root, "bare");
+        Directory.CreateDirectory(bare);
+        var adapter = new TemplateAdapter("claude-code", DefaultAdapters.All["claude-code"]);
+
+        var spec = adapter.Build(new RunContext(Agent, "CB", null, Guid.NewGuid(), true, "hi", bare, "local-token",
+            "http://127.0.0.1:7788/api/local/mcp?project=CB", IsSupervised: false));
+
+        var i = spec.Args.ToList().IndexOf("--mcp-config");
+        i.ShouldBeGreaterThanOrEqualTo(0, "without it the run has no approval_request and no board tools");
+        spec.Args[i + 1].ShouldContain("http://127.0.0.1:7788/api/local/mcp?project=CB");
+        spec.Args[i + 1].ShouldContain("${COORDBOARD_AGENT_TOKEN}");
+    }
+
+    [Fact]
+    public void An_unsupervised_claude_run_in_a_linked_folder_uses_the_folder_server()
+    {
+        var linked = Path.Combine(_root, "linked");
+        Directory.CreateDirectory(linked);
+        AgentLink.Link("claude", Agent, linked, Exe, null);
+        var adapter = new TemplateAdapter("claude-code", DefaultAdapters.All["claude-code"]);
+
+        var spec = adapter.Build(new RunContext(Agent, "CB", null, Guid.NewGuid(), true, "hi", linked, "local-token",
+            "http://127.0.0.1:7788/api/local/mcp?project=CB", IsSupervised: false));
+
+        spec.Args.ShouldNotContain("--mcp-config");
+    }
+
+    [Fact]
+    public async Task Link_records_the_folder_and_app_when_the_agent_has_none()
+    {
+        var folder = Path.Combine(_root, "linked");
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(_root, "client.json");
+        var config = new ConfigStore(path);
+
+        var code = await LinkCommand.ExecuteAsync([Agent, "--app", "claude", "--folder", folder], config, path, configGiven: true);
+
+        code.ShouldBe(0);
+        var saved = new ConfigStore(path).Current.Agents[Agent];
+        saved.WorkDir.ShouldBe(folder);
+        saved.App.ShouldBe("claude-code");
+    }
+
+    [Fact]
+    public async Task Link_keeps_a_different_recorded_folder_unless_forced()
+    {
+        var mine = Path.Combine(_root, "mine");
+        var other = Path.Combine(_root, "other");
+        Directory.CreateDirectory(mine);
+        Directory.CreateDirectory(other);
+        var path = Path.Combine(_root, "client.json");
+        var config = new ConfigStore(path);
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = mine, App = "claude-code" });
+
+        (await LinkCommand.ExecuteAsync([Agent, "--app", "claude", "--folder", other], config, path, configGiven: true)).ShouldBe(0);
+        new ConfigStore(path).Current.Agents[Agent].WorkDir.ShouldBe(mine);
+
+        (await LinkCommand.ExecuteAsync([Agent, "--app", "claude", "--folder", other, "--force"], config, path, configGiven: true)).ShouldBe(0);
+        new ConfigStore(path).Current.Agents[Agent].WorkDir.ShouldBe(other);
+    }
+
+    [Fact]
+    public async Task Link_refuses_a_folder_that_is_no_repository_before_writing_anything()
+    {
+        // CB-1576: link --folder runs the work-folder checks first; --force does not skip them.
+        var folder = Path.Combine(_root, "typed-by-hand");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "readme.txt"), "not a repository");
+        var path = Path.Combine(_root, "client.json");
+        var config = new ConfigStore(path);
+
+        var code = await LinkCommand.ExecuteAsync([Agent, "--app", "claude", "--folder", folder, "--force"], config, path, configGiven: true, git: _git);
+
+        code.ShouldBe(2);
+        File.Exists(Path.Combine(folder, ".mcp.json")).ShouldBeFalse("nothing is written");
+        new ConfigStore(path).Current.Agents.ContainsKey(Agent).ShouldBeFalse("nothing is recorded");
+    }
+
+    [Fact]
+    public void The_link_check_names_another_repository_and_a_nested_folder()
+    {
+        var (config, own) = Recorded();
+        _git.Repos[own] = (own, Path.Combine(own, ".git"));
+        _git.Remotes[Path.Combine(own, ".git")] = "https://github.com/someone/other-app.git";
+
+        LinkCommand.FolderCheck(_git, own, Agent, config.Current).ShouldNotBeNull().ShouldContain("not of the project's repository");
+        var inside = Path.Combine(_builder, "nested");
+        Directory.CreateDirectory(inside);
+        LinkCommand.FolderCheck(_git, inside, Agent, config.Current).ShouldNotBeNull().ShouldContain("the work folder of @claude-builder");
+        LinkCommand.FolderCheck(_git, Path.Combine(_root, "not-made-yet"), Agent, config.Current).ShouldBeNull("link makes a missing folder");
+    }
+
+    [Fact]
+    public void The_local_page_refuses_a_nested_or_unwritable_folder_and_leaves_a_new_repository_to_its_git_init()
+    {
+        var (config, own) = Recorded();
+        var inside = Path.Combine(_builder, "nested");
+        Directory.CreateDirectory(inside);
+
+        AgentSetupService.FolderRefusal(_git, inside, Agent, config.Current).ShouldNotBeNull().ShouldContain("the work folder of @claude-builder");
+        AgentSetupService.FolderRefusal(_git, own, Agent, config.Current, canWrite: _ => false).ShouldNotBeNull().ShouldStartWith("the client cannot write to");
+        File.WriteAllText(Path.Combine(own, "app.txt"), "a project with no git yet");
+        AgentSetupService.FolderRefusal(_git, own, Agent, config.Current).ShouldBeNull("the page runs git init in it");
+    }
+
+    [Fact]
+    public void Recording_a_folder_says_which_folder_it_kept()
+    {
+        var config = new ConfigStore(null, new ClientConfig());
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = "/work/mine" });
+
+        var (recorded, kept) = LinkCommand.RecordFolder(config, Agent, "/work/other", "claude-code", force: false);
+
+        recorded.ShouldBeFalse();
+        kept.ShouldBe("/work/mine");
+        config.Current.Agents[Agent].App.ShouldBe("claude-code", "the app is recorded when missing");
+    }
+}

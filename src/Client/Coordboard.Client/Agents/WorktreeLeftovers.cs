@@ -31,9 +31,11 @@ public interface IGitCommands
     string? Run(string dir, params string[] args);
 }
 
-/// <summary>The real git CLI (10 s per command; a failure is null, never an exception).</summary>
-public sealed class GitCli : IGitCommands
+/// <summary>The real git CLI (10 s per command unless given; a failure is null, never an exception).</summary>
+public sealed class GitCli(TimeSpan? timeout = null) : IGitCommands
 {
+    private readonly int _timeoutMs = (int)(timeout ?? TimeSpan.FromSeconds(10)).TotalMilliseconds;
+
     public string? Run(string dir, params string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
@@ -47,7 +49,7 @@ public sealed class GitCli : IGitCommands
             if (p is null) return null;
             var stdout = p.StandardOutput.ReadToEndAsync();
             var stderr = p.StandardError.ReadToEndAsync();
-            if (!p.WaitForExit(10_000))
+            if (!p.WaitForExit(_timeoutMs))
             {
                 p.Kill(true);
                 return null;

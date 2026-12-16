@@ -25,6 +25,7 @@ public sealed partial class AgentReportBuilder
     private readonly AgentCliRegistry? _clis;
     private readonly Func<string, bool?>? _kiloBusy;
     private readonly Func<string, string?>? _kiloModel;
+    private readonly GateProbe? _gates;
 
     /// <summary>CB-727: the model names Claude Code takes (<c>--model</c>), offered on the board's agent page.</summary>
     private static readonly string[] ClaudeModels = ["opus", "sonnet", "haiku"];
@@ -39,9 +40,11 @@ public sealed partial class AgentReportBuilder
     /// <param name="clis">Optional per-machine CLI registry (CB-501).</param>
     /// <param name="kiloBusy">CB-693: whether a turn is running in the agent's live Kilo session; null when unknown.</param>
     /// <param name="kiloModel">CB-705: the model the agent's live Kilo session runs ("provider/model"); null when unknown.</param>
+    /// <param name="gates">CB-1310: the machine's running test gate (its gate lock); null: none is read.</param>
     public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null, AgentCliRegistry? clis = null,
-        Func<string, bool?>? kiloBusy = null, Func<string, string?>? kiloModel = null)
+        Func<string, bool?>? kiloBusy = null, Func<string, string?>? kiloModel = null, GateProbe? gates = null)
     {
+        _gates = gates;
         _host = host;
         _config = config;
         _probe = probe;
@@ -81,6 +84,7 @@ public sealed partial class AgentReportBuilder
     {
         var now = _clock.GetUtcNow();
         var parts = new List<string>();
+        var gate = _gates?.Current();
         foreach (var a in _host.Agents.OrderBy(x => x.Handle, StringComparer.Ordinal))
         {
             string status;
@@ -91,7 +95,9 @@ public sealed partial class AgentReportBuilder
 
             var attached = _host.AttachedFor(a.Handle) is not null ? "a" : "-";
             var kilo = _host.KiloSession(a.Handle) is not null ? (_kiloBusy?.Invoke(a.Handle) == true ? "kb" : "k") : "-";
-            parts.Add($"{a.Handle}:{status}:{attached}:{kilo}");
+            // CB-1310: a gate starting or ending in the agent's folder is a change the board hears of at once.
+            var gated = GateFor(gate, a.Handle) is not null ? "g" : "-";
+            parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}");
         }
 
         return string.Join('|', parts);
@@ -135,6 +141,15 @@ public sealed partial class AgentReportBuilder
         var appName = AppName(appKey, serverApp);
         var workDir = string.IsNullOrWhiteSpace(local?.WorkDir) ? null : local!.WorkDir;
         var branch = workDir is null ? null : _probe.Branch(workDir);
+        // CB-1310: a test gate running in the agent's work folder is work, whatever the mode: an attached session running a
+        // long gate makes no board call for half an hour, and its card must keep its claim lease.
+        var gate = GateFor(_gates?.Current(), a.Handle);
+        if (gate is not null && status is "idle" or "listening")
+        {
+            status = "working";
+            reason = $"running a gate: {gate.Text}";
+        }
+
         var since = Since(a.Handle, status, reason, now);
 
         var mode = attached is not null
@@ -159,6 +174,11 @@ public sealed partial class AgentReportBuilder
                 // session is between turns. Paused, at limit and other guards keep their own status.
                 status = _kiloBusy?.Invoke(a.Handle) == true ? "working" : "listening";
                 reason = status == "working" ? "a turn is running in its Kilo session" : null;
+                if (gate is not null && status == "listening")
+                {
+                    status = "working";
+                    reason = $"running a gate: {gate.Text}";
+                }
             }
         }
 
@@ -181,7 +201,7 @@ public sealed partial class AgentReportBuilder
             // An interactive session: the app keeps its own conversation, the board can't start its next turn.
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
-                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied);
+                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text);
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
@@ -209,7 +229,15 @@ public sealed partial class AgentReportBuilder
         }
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
-            null, null, null, null, status, reason, since, nextWake, model, models, applied);
+            null, null, null, null, status, reason, since, nextWake, model, models, applied, gate?.Text);
+    }
+
+    /// <summary>CB-1310: the running gate when it runs in the agent's work folder (or below it), else null.</summary>
+    private GateProbe.Gate? GateFor(GateProbe.Gate? gate, string handle)
+    {
+        if (gate is null) return null;
+        var workDir = _config.Current.Agents.GetValueOrDefault(handle)?.WorkDir;
+        return string.IsNullOrWhiteSpace(workDir) || !GateProbe.InFolder(gate.Dir, workDir) ? null : gate;
     }
 
     /// <summary>The agent's status and why, in the words of the board's client page.</summary>

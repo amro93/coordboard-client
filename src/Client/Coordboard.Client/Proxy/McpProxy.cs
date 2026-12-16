@@ -29,10 +29,18 @@ public sealed class McpProxy(
     Security.ICredentialStore? credentials = null,
     McpSessionStore? sessions = null,
     TimeProvider? clock = null,
-    Hosting.ClientMetrics? metrics = null)
+    Hosting.ClientMetrics? metrics = null,
+    Agents.HandoverPreflight? handover = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
     public const string IdempotencyHeader = "Idempotency-Key";
+
+    /// <summary>CB-1094: the board marks an answer it may replay to a retry (a write deduped by its key) with this header.</summary>
+    public const string ReplayableHeader = "Mcp-Replayable";
+
+    /// <summary>CB-1094: whether a completed answer may be kept for a retry: only when the board said so.</summary>
+    internal static bool IsReplayable(CachedMcpResponse response) =>
+        response.Headers.Any(h => string.Equals(h.Name, ReplayableHeader, StringComparison.OrdinalIgnoreCase) && h.Values.Contains("1"));
     public const int MaxBodyBytes = 16 * 1024 * 1024;
 
     /// <summary>CB-404: SSE heartbeat comment interval on <c>GET /agents/{handle}/mcp</c>.</summary>
@@ -199,6 +207,14 @@ public sealed class McpProxy(
                 }
 
                 call.Completion.TrySetResult(cached);
+                // CB-1094: a retry that came while the call ran got this answer above; a completed answer stays for a
+                // later retry only when the board marked it replayable (a write it deduped). A read is never replayed:
+                // a client that reuses a request id in a long-lived session must see current data, not a 10-minute-old answer.
+                if (!IsReplayable(cached))
+                {
+                    session.RemoveCall(requestIdKey, call);
+                }
+
                 return;
             }
             catch (Exception e)
@@ -515,6 +531,22 @@ public sealed class McpProxy(
             return refusalCached;
         }
 
+        if (handover is not null && HandoverOf(body) is { } ho
+            && handover.Check(binding.Handle, ho.Card, ho.Note) is { } unpushed)
+        {
+            // CB-1262: a hand-over whose commits are not on GitHub is answered here; the board never sees it.
+            log.Write(LogKinds.Proxy, binding.Handle, $"task_update to code_review refused locally: {ho.Card} not pushed");
+            var unpushedBytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = ho.Id,
+                result = new { content = new[] { new { type = "text", text = unpushed } }, isError = true },
+            }));
+            var unpushedCached = new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], unpushedBytes);
+            await WriteCachedResponseAsync(ctx, unpushedCached, session.SessionId, ct);
+            return unpushedCached;
+        }
+
         var server = config.Current.ServerUri;
         if (server is null)
         {
@@ -786,6 +818,22 @@ public sealed class McpProxy(
             return null;
         }
 
+        if (handover is not null && HandoverOf(body) is { } ho
+            && handover.Check(binding.Handle, ho.Card, ho.Note) is { } unpushed)
+        {
+            // CB-1262: a hand-over whose commits are not on GitHub is answered here; the board never sees it.
+            log.Write(LogKinds.Proxy, binding.Handle, $"task_update to code_review refused locally: {ho.Card} not pushed");
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.WriteAsync(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = ho.Id,
+                result = new { content = new[] { new { type = "text", text = unpushed } }, isError = true },
+            }), ct);
+            return null;
+        }
+
         var (tracedBody, traceparent) = EnsureTraceParent(ctx.Request, body);
         var server = config.Current.ServerUri;
         if (server is null)
@@ -841,6 +889,36 @@ public sealed class McpProxy(
 
         var header = request.Headers[AgentHeader].ToString();
         return string.IsNullOrWhiteSpace(header) ? null : header.Trim();
+    }
+
+    /// <summary>
+    /// CB-1262: a single tools/call of task_update that hands a card to code review (status code_review): its id, the card
+    /// (key or card) and the note, else null.
+    /// </summary>
+    internal static (JsonElement? Id, string? Card, string? Note)? HandoverOf(byte[] body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var call = doc.RootElement;
+            if (call.ValueKind != JsonValueKind.Object
+                || !call.TryGetProperty("method", out var m) || m.GetString() != "tools/call"
+                || !call.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object
+                || !p.TryGetProperty("name", out var n) || n.GetString() != "task_update"
+                || !p.TryGetProperty("arguments", out var a) || a.ValueKind != JsonValueKind.Object
+                || !a.TryGetProperty("status", out var st) || st.ValueKind != JsonValueKind.String
+                || !string.Equals(st.GetString(), "code_review", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            static string? S(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            return (call.TryGetProperty("id", out var id) ? id.Clone() : null, S(a, "key") ?? S(a, "card"), S(a, "note"));
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     /// <summary>A single tools/call of merge_claim: its id and the card argument (card or key), else null.</summary>

@@ -63,7 +63,8 @@ public static class ProjectsApi
         if (string.IsNullOrWhiteSpace(server) || string.IsNullOrWhiteSpace(project)) return "server and project are required";
         if (!Uri.TryCreate(server.Trim(), UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             return "server must be the board's http(s) address, e.g. https://board.example.com";
-        var key = project.Trim();
+        if (Setup.ProjectKey.Problem(project) is { } keyProblem) return keyProblem;
+        var key = Setup.ProjectKey.Normalize(project);
         var cur = config.Current;
         if (string.Equals(cur.Project, key, StringComparison.OrdinalIgnoreCase)
             || cur.Projects.Any(p => string.Equals(p.Project, key, StringComparison.OrdinalIgnoreCase)))

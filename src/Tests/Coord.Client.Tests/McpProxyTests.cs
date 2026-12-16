@@ -1,0 +1,357 @@
+using System.Net;
+using System.Text;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Proxy;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Time.Testing;
+
+namespace Coord.Client.Tests;
+
+public sealed class McpProxyTests
+{
+    private sealed class RecordingHandler(Func<HttpRequestMessage, byte[], HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        public List<(HttpRequestMessage Request, byte[] Body)> Calls { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.Content is null ? [] : await request.Content.ReadAsByteArrayAsync(cancellationToken);
+            Calls.Add((request, body));
+            return respond(request, body);
+        }
+    }
+
+    private sealed class Rig
+    {
+        public Rig(Func<HttpRequestMessage, byte[], HttpResponseMessage>? respond = null)
+        {
+            Handler = new RecordingHandler(respond ?? ((_, _) => Json200("""{"jsonrpc":"2.0","id":1,"result":{}}""")));
+            var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM" });
+            Proxy = new McpProxy(new HttpClient(Handler), config, Tokens, AgentTokens, Loops, new ActivityLog(new FakeTimeProvider()));
+            Binding = new AgentBinding("BIM", "claude-web-1", Guid.NewGuid(), Guid.NewGuid());
+            Token = Tokens.Issue(Binding);
+        }
+
+        public RecordingHandler Handler { get; }
+
+        public LocalTokenRegistry Tokens { get; } = new();
+
+        public FakeAgentTokens AgentTokens { get; } = new();
+
+        public LoopDetector Loops { get; } = new();
+
+        public McpProxy Proxy { get; }
+
+        public AgentBinding Binding { get; }
+
+        public string Token { get; }
+
+        public async Task<DefaultHttpContext> SendAsync(byte[] body, string? bearer = null, string? agentHeader = null, string query = "?project=BIM", string? idempotencyKey = null)
+        {
+            var ctx = new DefaultHttpContext();
+            ctx.Request.Method = "POST";
+            ctx.Request.Path = "/mcp";
+            ctx.Request.QueryString = new QueryString(query);
+            ctx.Request.ContentType = "application/json";
+            ctx.Request.Headers.Accept = "application/json, text/event-stream";
+            ctx.Request.Headers["Mcp-Protocol-Version"] = "2025-06-18";
+            if (idempotencyKey is not null)
+            {
+                ctx.Request.Headers[McpProxy.IdempotencyHeader] = idempotencyKey;
+            }
+            if (bearer is not null)
+            {
+                ctx.Request.Headers.Authorization = $"Bearer {bearer}";
+            }
+
+            if (agentHeader is not null)
+            {
+                ctx.Request.Headers[McpProxy.AgentHeader] = agentHeader;
+            }
+
+            ctx.Request.Body = new MemoryStream(body);
+            ctx.Response.Body = new MemoryStream();
+            await Proxy.HandleAsync(ctx);
+            return ctx;
+        }
+    }
+
+    private static HttpResponseMessage Json200(string json) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+    private static string ResponseText(DefaultHttpContext ctx) => Encoding.UTF8.GetString(((MemoryStream)ctx.Response.Body).ToArray());
+
+    private static byte[] Call(string tool, string args, int id = 1) =>
+        Encoding.UTF8.GetBytes($$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"tools/call","params":{"name":"{{{tool}}}","arguments":{{{args}}}}}""");
+
+    [Fact]
+    public async Task Forwards_the_body_byte_for_byte_with_the_agent_jwt_to_the_project_endpoint()
+    {
+        var rig = new Rig();
+        // Odd whitespace, key order and unicode escapes must survive untouched.
+        var body = Encoding.UTF8.GetBytes("{ \"method\" :\"tools/list\",\n\t\"jsonrpc\":\"2.0\" , \"id\":7, \"x\":\"\\u00e9\" }  ");
+
+        var ctx = await rig.SendAsync(body, bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(200);
+        var (req, sent) = rig.Handler.Calls.Single();
+        sent.ShouldBe(body);
+        req.RequestUri!.ToString().ShouldBe("https://board.test/mcp?project=BIM");
+        req.Method.ShouldBe(HttpMethod.Post);
+        req.Headers.Authorization!.Scheme.ShouldBe("Bearer");
+        req.Headers.Authorization.Parameter.ShouldBe("agent-jwt-claude-web-1-0");
+        req.Headers.Authorization.Parameter.ShouldNotBe(rig.Token); // the local token never leaves the machine
+        req.Content!.Headers.ContentType!.ToString().ShouldBe("application/json");
+        req.Headers.GetValues("Mcp-Protocol-Version").ShouldBe(["2025-06-18"]);
+    }
+
+    [Fact]
+    public async Task Streams_the_server_response_back_unchanged()
+    {
+        const string sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n";
+        var rig = new Rig((_, _) =>
+        {
+            var r = new HttpResponseMessage(HttpStatusCode.Accepted) { Content = new StringContent(sse, Encoding.UTF8, "text/event-stream") };
+            r.Headers.Add("Mcp-Session-Id", "abc");
+            return r;
+        });
+
+        var ctx = await rig.SendAsync(Call("task_get", """{"key":"BIM-1"}"""), bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(202);
+        ctx.Response.ContentType.ShouldBe("text/event-stream; charset=utf-8");
+        ctx.Response.Headers["Mcp-Session-Id"].ToString().ShouldBe("abc");
+        ResponseText(ctx).ShouldBe(sse);
+    }
+
+    [Fact]
+    public async Task Server_errors_are_passed_through_unchanged()
+    {
+        var rig = new Rig((_, _) => new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("""{"detail":"paused: end your turn"}""", Encoding.UTF8, "application/problem+json") });
+        var ctx = await rig.SendAsync(Call("board_done", "{}"), bearer: rig.Token);
+        ctx.Response.StatusCode.ShouldBe(403);
+        ResponseText(ctx).ShouldBe("""{"detail":"paused: end your turn"}""");
+    }
+
+    [Fact]
+    public async Task Accepts_the_local_token_in_the_agent_header()
+    {
+        var rig = new Rig();
+        var ctx = await rig.SendAsync(Call("ping", "{}"), agentHeader: rig.Token, query: "");
+        ctx.Response.StatusCode.ShouldBe(200);
+        rig.Handler.Calls.Single().Request.RequestUri!.Query.ShouldBe("?project=BIM");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("cbl_not-a-real-token")]
+    [InlineData("some-server-jwt")]
+    public async Task Refuses_missing_or_unknown_local_tokens_without_calling_the_server(string? token)
+    {
+        var rig = new Rig();
+        var ctx = await rig.SendAsync(Call("ping", "{}"), bearer: token);
+        ctx.Response.StatusCode.ShouldBe(401);
+        rig.Handler.Calls.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Refuses_a_revoked_local_token()
+    {
+        var rig = new Rig();
+        rig.Tokens.RevokeAgent("claude-web-1");
+        (await rig.SendAsync(Call("ping", "{}"), bearer: rig.Token)).Response.StatusCode.ShouldBe(401);
+    }
+
+    [Fact]
+    public async Task Refuses_a_different_project_than_the_token_is_for()
+    {
+        var rig = new Rig();
+        var ctx = await rig.SendAsync(Call("ping", "{}"), bearer: rig.Token, query: "?project=OTHER");
+        ctx.Response.StatusCode.ShouldBe(403);
+        rig.Handler.Calls.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Fifth_identical_tool_call_is_a_loop_stops_the_run_and_is_not_forwarded()
+    {
+        var rig = new Rig();
+        var loops = new List<string>();
+        using var reg = rig.Loops.Register(rig.Binding.RunId, loops.Add);
+
+        for (var i = 1; i <= 4; i++)
+        {
+            // Same arguments in a different key order still count as the same call.
+            var args = i % 2 == 0 ? """{"key":"BIM-1","note":"x"}""" : """{"note":"x","key":"BIM-1"}""";
+            (await rig.SendAsync(Call("task_update", args, i), bearer: rig.Token)).Response.StatusCode.ShouldBe(200);
+        }
+
+        loops.ShouldBeEmpty();
+        var fifth = await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}""", 5), bearer: rig.Token);
+
+        loops.ShouldBe(["task_update"]);
+        rig.Handler.Calls.Count.ShouldBe(4);
+        var text = ResponseText(fifth);
+        text.ShouldContain("\"id\":5");
+        text.ShouldContain("Loop detected");
+    }
+
+    [Fact]
+    public async Task Repeated_board_wait_is_the_long_poll_not_a_loop()
+    {
+        // CB-403: an app the board can't wake calls board_wait again and again; each call sleeps on the board.
+        var rig = new Rig();
+        var loops = new List<string>();
+        using var reg = rig.Loops.Register(rig.Binding.RunId, loops.Add);
+        for (var i = 1; i <= 12; i++)
+        {
+            (await rig.SendAsync(Call("board_wait", "{}", i), bearer: rig.Token)).Response.StatusCode.ShouldBe(200);
+        }
+
+        loops.ShouldBeEmpty();
+        rig.Handler.Calls.Count.ShouldBe(12);
+    }
+
+    [Fact]
+    public async Task Different_arguments_or_tools_are_not_a_loop()
+    {
+        var rig = new Rig();
+        var loops = new List<string>();
+        using var reg = rig.Loops.Register(rig.Binding.RunId, loops.Add);
+        for (var i = 0; i < 10; i++)
+        {
+            await rig.SendAsync(Call("task_get", $$"""{"key":"BIM-{{i}}"}"""), bearer: rig.Token);
+            await rig.SendAsync(Call(i % 2 == 0 ? "board_inbox" : "board_status", $$"""{"page":{{i / 2}}}"""), bearer: rig.Token);
+        }
+
+        loops.ShouldBeEmpty();
+        rig.Handler.Calls.Count.ShouldBe(20);
+    }
+
+    [Fact]
+    public async Task Batched_requests_are_observed_too()
+    {
+        var rig = new Rig();
+        var loops = new List<string>();
+        using var reg = rig.Loops.Register(rig.Binding.RunId, loops.Add);
+        var one = """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_done","arguments":{"n":1}}}""";
+        var batch = Encoding.UTF8.GetBytes($"[{one},{one},{one},{one},{one}]");
+        await rig.SendAsync(batch, bearer: rig.Token);
+        loops.ShouldBe(["board_done"]);
+    }
+
+    [Fact]
+    public async Task Non_json_bodies_are_forwarded_as_is()
+    {
+        var rig = new Rig();
+        var body = Encoding.UTF8.GetBytes("not json at all");
+        await rig.SendAsync(body, bearer: rig.Token);
+        rig.Handler.Calls.Single().Body.ShouldBe(body);
+    }
+
+    [Fact]
+    public async Task A_401_from_the_server_refreshes_the_agent_jwt_once_and_retries()
+    {
+        var n = 0;
+        var rig = new Rig((_, _) => ++n == 1 ? new HttpResponseMessage(HttpStatusCode.Unauthorized) : Json200("{}"));
+        var body = Call("ping", "{}");
+        var ctx = await rig.SendAsync(body, bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(200);
+        rig.Handler.Calls.Count.ShouldBe(2);
+        rig.Handler.Calls[1].Body.ShouldBe(rig.Handler.Calls[0].Body);
+        rig.AgentTokens.Invalidations.ShouldBe(1);
+        rig.Handler.Calls[1].Request.Headers.Authorization!.Parameter.ShouldBe("agent-jwt-claude-web-1-1");
+    }
+
+    [Fact]
+    public async Task A_502_is_retried_with_back_off_then_succeeds_for_a_non_tool_call()
+    {
+        // CB-85: an API restart (502/503/504) must not break a read-only call.
+        var n = 0;
+        var rig = new Rig((_, _) => Interlocked.Increment(ref n) == 1
+            ? new HttpResponseMessage(HttpStatusCode.BadGateway)
+            : Json200("""{"jsonrpc":"2.0","id":1,"result":{}}"""));
+        rig.Proxy.RetryDelays = [TimeSpan.Zero];
+
+        var ctx = await rig.SendAsync(Encoding.UTF8.GetBytes("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""), bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(200);
+        rig.Handler.Calls.Count.ShouldBe(2);
+        ResponseText(ctx).ShouldContain("\"id\":1");
+    }
+
+    [Fact]
+    public async Task A_refused_connection_is_retried_for_a_tools_call_because_it_never_reached_the_board()
+    {
+        var n = 0;
+        var rig = new Rig((_, _) => Interlocked.Increment(ref n) == 1
+            ? throw new HttpRequestException("connection refused")
+            : Json200("""{"jsonrpc":"2.0","id":1,"result":{}}"""));
+        rig.Proxy.RetryDelays = [TimeSpan.Zero];
+
+        var ctx = await rig.SendAsync(Call("task_get", """{"key":"BIM-1"}"""), bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(200);
+        rig.Handler.Calls.Count.ShouldBe(2);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    public async Task A_tools_call_answered_502_or_504_is_not_retried_because_the_board_may_have_run_it(HttpStatusCode status)
+    {
+        // CB-85 review: board tools are not replay-safe; the board has no idempotency dedupe.
+        var rig = new Rig((_, _) => new HttpResponseMessage(status));
+        rig.Proxy.RetryDelays = [TimeSpan.Zero];
+
+        var ctx = await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}"""), bearer: rig.Token, idempotencyKey: "call-1");
+
+        ctx.Response.StatusCode.ShouldBe((int)status);
+        rig.Handler.Calls.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task A_tools_call_answered_503_with_Retry_After_is_retried()
+    {
+        // The API says it has not started yet: no work was done.
+        var n = 0;
+        var rig = new Rig((_, _) =>
+        {
+            if (Interlocked.Increment(ref n) == 1)
+            {
+                var busy = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                busy.Headers.TryAddWithoutValidation("Retry-After", "0");
+                return busy;
+            }
+
+            return Json200("""{"jsonrpc":"2.0","id":1,"result":{}}""");
+        });
+        rig.Proxy.RetryDelays = [TimeSpan.Zero];
+
+        var ctx = await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}"""), bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(200);
+        rig.Handler.Calls.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task Tools_call_adds_W3C_traceparent_to_meta_and_header_and_reuses_host_traceparent()
+    {
+        var rig = new Rig();
+        var ctx1 = await rig.SendAsync(Call("task_get", """{"key":"BIM-1"}""", 1), bearer: rig.Token);
+        ctx1.Response.StatusCode.ShouldBe(200);
+        var (req1, sent1) = rig.Handler.Calls[0];
+        var tp1 = req1.Headers.GetValues("traceparent").Single();
+        System.Diagnostics.ActivityContext.TryParse(tp1, null, out _).ShouldBeTrue();
+        Encoding.UTF8.GetString(sent1).ShouldContain($"\"traceparent\":\"{tp1}\"");
+
+        const string hostTp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        var withMeta = Encoding.UTF8.GetBytes($"{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"task_get\",\"arguments\":{{\"key\":\"BIM-2\"}},\"_meta\":{{\"traceparent\":\"{hostTp}\"}}}}}}");
+        var ctx2 = await rig.SendAsync(withMeta, bearer: rig.Token);
+        ctx2.Response.StatusCode.ShouldBe(200);
+        var (req2, sent2) = rig.Handler.Calls[1];
+        req2.Headers.GetValues("traceparent").Single().ShouldBe(hostTp);
+        Encoding.UTF8.GetString(sent2).ShouldContain(hostTp);
+    }
+}
