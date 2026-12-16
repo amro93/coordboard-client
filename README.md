@@ -14,10 +14,10 @@ Get the zip for your system from [Releases](https://github.com/amro93/coordboard
 (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`), unpack it to a folder of its own and run
 `coordboard-client` from there. The .NET runtime is included; `SHA256SUMS.txt` lists each zip's checksum.
 
-On macOS, never run the client or `connect` with `sudo`: it runs as your own user. macOS release zips are signed with
-a Developer ID and notarized by Apple, so a fresh download opens without a Gatekeeper warning. Until a signed release
-ships, or if macOS refuses an older unsigned zip, run `xattr -dr com.apple.quarantine <folder>` once after unpacking
-and run the command again without `sudo`.
+On macOS, never run the client or `connect` with `sudo`: it runs as your own user. macOS zips signed with a Developer
+ID and notarized by Apple start with the first signed release (its release notes say so); until then, or if macOS
+refuses an older unsigned zip, run `xattr -dr com.apple.quarantine <folder>` once after unpacking and run the command
+again without `sudo`.
 
 ## Build
 
@@ -32,9 +32,9 @@ dotnet tool install -g coordboard-client --add-source artifacts
 
 ## Release checklist (macOS)
 
-The `Build` workflow signs the macOS zips with a Developer ID Application certificate and notarizes them. A `v*` tag
-fails the macOS build when the Apple secrets are missing instead of publishing unsigned zips; branch and pull-request
-builds without the secrets still produce unsigned artifacts.
+When the Apple secrets below are configured, the `Build` workflow signs and notarizes the macOS zips with a Developer
+ID Application certificate. A `v*` tag fails the macOS build when the secrets are missing instead of publishing
+unsigned zips; branch and pull-request builds without the secrets still produce unsigned artifacts.
 
 Repository secrets needed for a signed release:
 

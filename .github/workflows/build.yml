@@ -7,9 +7,10 @@ name: Build
 # Each zip is one folder: coordboard-client(.exe) with the .NET runtime included (self-contained: nothing to install
 # first) and the local page in wwwroot. The same layout as the builds the board offers to its devices' updater.
 #
-# macOS release builds (CB-1567) are signed with a Developer ID Application certificate and notarized by Apple. The
-# zipped app carries the stapled ticket and a small `coordboard-client` wrapper keeps the documented command. The
-# release checklist job verifies codesign, the notarization staple and spctl before any GitHub Release is created.
+# When the Apple signing secrets are set, macOS release builds (CB-1567) are signed with a Developer ID Application
+# certificate and notarized by Apple. The zipped app carries the stapled ticket and a small `coordboard-client`
+# wrapper keeps the documented command. The release checklist job verifies codesign, the notarization staple and
+# spctl before any GitHub Release is created.
 
 on:
   push:
@@ -30,13 +31,6 @@ jobs:
     name: Build ${{ matrix.rid }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +77,12 @@ jobs:
       - name: Require Apple signing secrets on release tags
         if: ${{ matrix.macos && startsWith(github.ref, 'refs/tags/v') }}
         shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           missing=0
@@ -93,6 +93,27 @@ jobs:
             fi
           done
           exit "$missing"
+
+      - name: Detect Apple signing secrets
+        id: apple
+        if: ${{ matrix.macos }}
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          signed=false
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            signed=true
+          fi
+          echo "signed=$signed" >> "$GITHUB_OUTPUT"
+          if [ "$signed" = "false" ]; then
+            echo "Apple signing secrets are not configured: the macOS zips in this build are unsigned."
+          fi
 
       # The local page is served from the client's wwwroot; it is built, not committed.
       - name: Build the local page
@@ -107,8 +128,12 @@ jobs:
           test -f "$RUNNER_TEMP/publish/wwwroot/index.html"
 
       - name: Import Developer ID certificate (macOS)
-        if: ${{ matrix.macos && env.APPLE_CERTIFICATE != '' }}
+        if: ${{ matrix.macos && steps.apple.outputs.signed == 'true' }}
         shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           B64="$RUNNER_TEMP/apple-developer-id.b64"
@@ -136,8 +161,12 @@ jobs:
           echo "MACOS_KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD" >> "$GITHUB_ENV"
 
       - name: Sign, notarize and staple the macOS app
-        if: ${{ matrix.macos && env.APPLE_CERTIFICATE != '' }}
+        if: ${{ matrix.macos && steps.apple.outputs.signed == 'true' }}
         shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           VERSION="${{ steps.version.outputs.version }}"
@@ -253,10 +282,18 @@ jobs:
       - name: Release checklist - verify Developer ID signature, stapled notarization and spctl
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "$APPLE_CERTIFICATE" ]; then
+          configured=true
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "$(printenv "$name" || true)" ]; then configured=false; fi
+          done
+          if [ "$configured" != "true" ]; then
             if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
               echo "::error::release tag has no Apple signing secrets: cannot verify macOS codesign and notarization"
               exit 1
