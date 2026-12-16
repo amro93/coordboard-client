@@ -536,11 +536,19 @@ public sealed class KiloSessionManager(
                 $"cannot open a Kilo window: {consoleErr}. Nothing was stopped. Run by hand: {ManualStartCommand(handle)}");
         }
 
+        // A port another agent is registered on may be that agent's live server (two agents never share one: each has
+        // its own password), so nothing is killed on it and it is not chosen again: this agent gets a port of its own.
+        if (local.KiloSessionPort is { } registered && PortRegisteredToAnother(handle, registered))
+        {
+            log.Write(LogKinds.Error, handle,
+                $"kilo-session: port {registered.ToString(CultureInfo.InvariantCulture)} is also registered to another agent; starting this one on a port of its own");
+        }
+
         // CB-720 rule 3: kill the whole set (serve, attach, mcp) before starting again, so we never hit 409 or leave an orphan attach.
         await KillProcessSetAsync(handle, local.KiloSessionPort, workDir, ct).ConfigureAwait(false);
         await credentials.DeleteAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false);
 
-        var port = PickFreePort(local.KiloSessionPort);
+        var port = PickFreePort(handle, local.KiloSessionPort);
         if (port is null)
         {
             return new(handle, KiloSessionOutcomes.Failed, "no free port found in range 47800-47899");
@@ -796,6 +804,13 @@ public sealed class KiloSessionManager(
 
     private async Task KillProcessSetAsync(string handle, int? oldPort, string workDir, CancellationToken ct)
     {
+        // A port another agent is registered on may be that agent's live server: nothing is killed on it. This agent's
+        // own processes are still found by its handle (mcp) and its folder (attach) below.
+        if (oldPort is { } registered && PortRegisteredToAnother(handle, registered))
+        {
+            oldPort = null;
+        }
+
         if (_servePids.TryRemove(handle, out var trackedPid))
         {
             processes.KillTree(trackedPid);
@@ -894,16 +909,20 @@ public sealed class KiloSessionManager(
         return false;
     }
 
-    private int? PickFreePort(int? preferred)
+    /// <summary>
+    /// The agent's own port when it is free, else the first free one; never a port another agent's session is
+    /// registered on, whether or not that agent's server is running (it may come back at any moment).
+    /// </summary>
+    private int? PickFreePort(string handle, int? preferred)
     {
-        if (preferred is >= 1024 and <= 65535 && !_launcher.IsPortInUse(preferred.Value))
+        if (preferred is >= 1024 and <= 65535 && PortIsAvailable(handle, preferred.Value))
         {
             return preferred.Value;
         }
 
         for (var port = KiloSessionCommand.DefaultPort; port < KiloSessionCommand.DefaultPort + 100; port++)
         {
-            if (!_launcher.IsPortInUse(port))
+            if (PortIsAvailable(handle, port))
             {
                 return port;
             }
@@ -911,6 +930,14 @@ public sealed class KiloSessionManager(
 
         return null;
     }
+
+    private bool PortIsAvailable(string handle, int port) =>
+        !PortRegisteredToAnother(handle, port) && !_launcher.IsPortInUse(port);
+
+    /// <summary>Whether another agent's Kilo session is registered on this port (agents never share a server).</summary>
+    private bool PortRegisteredToAnother(string handle, int port) =>
+        config.Current.Agents.Any(a =>
+            !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.KiloSessionPort == port);
 
     private string? ResolveClientExe()
     {

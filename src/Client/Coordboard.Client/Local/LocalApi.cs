@@ -552,6 +552,14 @@ public static class LocalApi
                 return Results.NotFound(new { error = $"{handle} is not homed on this device" });
             }
 
+            // Agents never share a server (each has its own password): a port another agent's session is registered on is refused.
+            var owner = config.Current.Agents.FirstOrDefault(a =>
+                !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.KiloSessionPort == port).Key;
+            if (owner is not null)
+            {
+                return Results.BadRequest(new { error = $"port {port.ToString(System.Globalization.CultureInfo.InvariantCulture)} is registered to {owner}'s Kilo session" });
+            }
+
             var password = "kilo_" + Base64Url.Encode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
             await store.SetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), password, ct);
             var cfg = config.Update(c =>

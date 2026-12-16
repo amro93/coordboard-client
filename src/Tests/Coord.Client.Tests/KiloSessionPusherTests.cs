@@ -415,6 +415,50 @@ public sealed class KiloSessionPusherTests
     }
 
     [Fact]
+    public async Task Registering_on_the_port_of_another_agents_session_is_refused()
+    {
+        var api = new FakeServerApi();
+        api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "kilo-dev", "Kilo", "kilo-code", null, ["builder"], false, false, null));
+        api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "kilo-other", "Kilo", "kilo-code", null, ["builder"], false, false, null));
+        var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
+        config.Update(c => c.Agents["kilo-other"] = new AgentLocalConfig { App = "kilo-code", WorkDir = @"D:\work\kilo-other", KiloSessionPort = 47900 });
+        var store = new InMemoryCredentialStore();
+        var app = ClientApp.Build([], new ClientOverrides
+        {
+            Config = config,
+            CredentialStore = store,
+            ServerApi = api,
+            Clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(HostHarness.Start),
+            ProcessRunner = new FakeProcessRunner(),
+            Admin = new Coordboard.Client.Local.LocalAdmin("admin-secret", "cli-secret"),
+            RunWorker = false,
+            ConfigureWebHost = w => Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.UseTestServer(w),
+        });
+        await app.StartAsync();
+        try
+        {
+            var host = app.Services.GetRequiredService<AgentHost>();
+            host.SyncAgents(api.AgentList);
+            using var http = Microsoft.AspNetCore.TestHost.HostBuilderTestServerExtensions.GetTestClient(app);
+            http.BaseAddress = new Uri("http://127.0.0.1:7788");
+
+            using var register = new HttpRequestMessage(HttpMethod.Post, "/api/local/agents/kilo-dev/kilo-session?port=47900");
+            register.Headers.Add(Coordboard.Client.Local.LocalAdmin.CliHeader, "cli-secret");
+            using var res = await http.SendAsync(register);
+
+            res.StatusCode.ShouldBe(HttpStatusCode.BadRequest, await res.Content.ReadAsStringAsync());
+            (await res.Content.ReadAsStringAsync()).ShouldContain("kilo-other");
+            config.Current.Agents.GetValueOrDefault("kilo-dev")?.KiloSessionPort.ShouldBeNull();
+            config.Current.Agents["kilo-other"].KiloSessionPort.ShouldBe(47900);
+            (await store.GetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-dev"))).ShouldBeNull();
+        }
+        finally
+        {
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public async Task A_port_in_use_is_refused_before_anything_is_registered()
     {
         // CB-558: kilo serve could not bind a taken port, and the TUI would attach to whoever holds it.

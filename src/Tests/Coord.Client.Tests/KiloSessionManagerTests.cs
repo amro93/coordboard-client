@@ -146,6 +146,53 @@ public sealed class KiloSessionManagerTests
     }
 
     [Fact]
+    public async Task Start_never_takes_the_port_another_agent_is_registered_on_even_while_that_server_is_down()
+    {
+        var http = new FakeKiloHttp(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        var (h, mgr, _, launcher, _) = Create(http, c =>
+            c.Agents["kilo-2"] = new AgentLocalConfig { App = "kilo", WorkDir = @"C:\agents\kilo-2", KiloSessionPort = 47800 });
+        using var _ = h;
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: false);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Started);
+        res.Port.ShouldBe(47801);
+        launcher.ServesStarted.Single().Port.ShouldBe(47801);
+        h.Config.Current.Agents["kilo-2"].KiloSessionPort.ShouldBe(47800);
+    }
+
+    [Fact]
+    public async Task Restart_spares_the_agent_that_shares_the_port_and_moves_this_one_to_a_port_of_its_own()
+    {
+        // Two agents registered on one port: the server on it is the other agent's, which refuses this agent's password.
+        var refused = new FakeKiloHttp(_ => new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        var (h, mgr, creds, launcher, procs) = Create(refused, c =>
+        {
+            c.Agents["kilo-1"].KiloSessionPort = 47801;
+            c.Agents["kilo-2"] = new AgentLocalConfig { App = "kilo", WorkDir = @"C:\agents\kilo-2", KiloSessionPort = 47801 };
+        });
+        using var _ = h;
+        await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "old_pw");
+        procs.Snapshot = new SystemSnapshot(
+        [
+            new ProcessInfo(201, 0, "kilo", "kilo serve --port 47801", null),
+            new ProcessInfo(202, 0, "coordboard-client", "coordboard-client kilo-session kilo-2 --attach 47801 --session ses_2", null),
+            new ProcessInfo(203, 0, "kilo", @"kilo attach http://127.0.0.1:47801 --dir C:\agents\kilo-2 --session ses_2", null),
+            new ProcessInfo(204, 0, "coordboard-client", "coordboard-client mcp kilo-2", null),
+            new ProcessInfo(205, 0, "coordboard-client", "coordboard-client mcp kilo-1", null),
+        ], new Dictionary<int, IReadOnlyList<int>>());
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: true);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Restarted);
+        res.Port.ShouldNotBe(47801);
+        launcher.ServesStarted.Single().Port.ShouldNotBe(47801);
+        procs.KilledPids.ToList().ShouldBe(new[] { 205 }.ToList());
+        h.Config.Current.Agents["kilo-1"].KiloSessionPort.ShouldBe(res.Port);
+        h.Config.Current.Agents["kilo-2"].KiloSessionPort.ShouldBe(47801);
+    }
+
+    [Fact]
     public async Task Restart_refuses_when_session_is_mid_turn_without_killing_anything()
     {
         var http = new FakeKiloHttp(req =>

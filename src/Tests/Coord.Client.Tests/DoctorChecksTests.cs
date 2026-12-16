@@ -67,4 +67,39 @@ public sealed class DoctorChecksTests
         findings.ShouldHaveSingleItem();
         findings[0].Id.ShouldBe("waiting-for-session:kilo-1");
     }
+
+    [Fact]
+    public void SharedKiloSessionPort_names_the_agents_on_one_port_and_the_one_to_restart()
+    {
+        var config = new ClientConfig();
+        config.Agents["kilo-1"] = new AgentLocalConfig { KiloSessionPort = 47801 };
+        config.Agents["kilo-2"] = new AgentLocalConfig { KiloSessionPort = 47801 };
+        config.Agents["kilo-3"] = new AgentLocalConfig { KiloSessionPort = 47803 };
+        var processes = new SystemSnapshot(
+        [
+            new ProcessInfo(10, 0, "coordboard-client", "coordboard-client kilo-session kilo-2 --attach 47801 --session ses_2", null),
+        ], new Dictionary<int, IReadOnlyList<int>>());
+        var context = new DoctorContext(Now, config, null, [], [], [], "ok", "ok", processes, _ => null, _ => null);
+
+        var findings = DoctorChecks.SharedKiloSessionPort(context).ToList();
+
+        var finding = findings.ShouldHaveSingleItem();
+        finding.Id.ShouldBe("shared-kilo-session-port:47801");
+        finding.Agent.ShouldBe("kilo-1");
+        finding.Title.ShouldBe("kilo-1 and kilo-2 are registered on one Kilo session port (47801)");
+        finding.Evidence.ShouldContain("kiloSessionPort = 47801 for kilo-1, kilo-2");
+        finding.Fix.ShouldContain("coordboard-client kilo-session kilo-1 --restart");
+        finding.Fix.ShouldNotContain("kilo-session kilo-2");
+    }
+
+    [Fact]
+    public void SharedKiloSessionPort_is_empty_while_every_agent_has_its_own_port()
+    {
+        var config = new ClientConfig();
+        config.Agents["kilo-1"] = new AgentLocalConfig { KiloSessionPort = 47800 };
+        config.Agents["kilo-2"] = new AgentLocalConfig { KiloSessionPort = 47801 };
+
+        DoctorChecks.SharedKiloSessionPort(new DoctorContext(Now, config, null, [], [], [], "ok", "ok", SystemSnapshot.Empty, _ => null, _ => null))
+            .ShouldBeEmpty();
+    }
 }

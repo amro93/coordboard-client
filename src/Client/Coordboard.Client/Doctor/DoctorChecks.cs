@@ -105,6 +105,7 @@ public static class DoctorChecks
         new Check("app-sessions", AppSessions),
         new Check("packaged-appdata", PackagedAppData),
         new Check("stray-antigravity-entry", StrayAntigravityEntry),
+        new Check("shared-kilo-session-port", SharedKiloSessionPort),
     ];
 
     private sealed class Check(string name, Func<DoctorContext, IEnumerable<DoctorFinding>> run) : IDoctorCheck
@@ -302,6 +303,50 @@ public static class DoctorChecks
                 + "(either the app's own MCP setting, or `run`, not both).",
                 FixKinds.Manual, "CB-331");
         }
+    }
+
+    /// <summary>
+    /// Two agents are registered on one Kilo session port. Agents never share a Kilo server (each has its own
+    /// password), so the pushes of the one without a server on it reach the other's and are refused.
+    /// </summary>
+    public static IEnumerable<DoctorFinding> SharedKiloSessionPort(DoctorContext c)
+    {
+        var shared = c.Config.Agents
+            .Where(a => a.Value.KiloSessionPort is { })
+            .GroupBy(a => a.Value.KiloSessionPort!.Value)
+            .Where(g => g.Count() > 1);
+        foreach (var g in shared)
+        {
+            var names = g.Select(a => a.Key).ToList();
+            var down = names.Where(h => !HasSessionProcess(c, h)).ToList();
+            var port = g.Key.ToString(CultureInfo.InvariantCulture);
+            yield return new($"shared-kilo-session-port:{port}", "shared-kilo-session-port", down.FirstOrDefault() ?? names[0], Severities.High,
+                $"{string.Join(" and ", names)} are registered on one Kilo session port ({port})",
+                $"kiloSessionPort = {port} for {string.Join(", ", names)} in client.json",
+                "An agent whose Kilo server is not the one on this port gets every push refused. Restart the agent whose session is not running "
+                + string.Join(" ", down.Select(h => $"(`coordboard-client kilo-session {h} --restart`)"))
+                + ": it starts on a port of its own and leaves the other agent's session alone.",
+                FixKinds.Manual, "CB-720");
+        }
+    }
+
+    private static bool HasSessionProcess(DoctorContext c, string handle)
+    {
+        var wanted = handle.ToLowerInvariant();
+        return c.System.Processes.Any(p =>
+        {
+            if (p.CommandLine is null) return false;
+            var t = CommandLine.Split(p.CommandLine);
+            for (var i = 0; i < t.Count - 1; i++)
+            {
+                if ((t[i] is "mcp" or "kilo-session") && string.Equals(t[i + 1], wanted, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        });
     }
 
     /// <summary>
