@@ -168,6 +168,12 @@ public sealed partial class AgentReportBuilder
                 status = AgentModes.KiloPushFailed;
                 reason = pushError;
             }
+            else if (_host.SessionPusher?.PendingPermission(a.Handle) is { } perm)
+            {
+                // CB-1587: surface pending Kilo permission prompts so operators see why the turn is paused.
+                status = "waiting-permission";
+                reason = $"waiting for Kilo permission approval ({perm})";
+            }
             else if (status is "idle" or "working" or "listening")
             {
                 // CB-693: the client reads the live conversation, so "working" means a turn is running and otherwise the

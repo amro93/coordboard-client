@@ -213,7 +213,7 @@ public sealed class ClientBoardCommandActions(
     {
         if (IsKilo(handle))
         {
-            var r = await kilo.StartOrRestartAsync(handle, restart: false, fresh: false, ct).ConfigureAwait(false);
+            var r = await kilo.StartOrRestartAsync(handle, restart: false, fresh: false, force: false, ct).ConfigureAwait(false);
             if (r.Outcome is KiloSessionOutcomes.Failed or KiloSessionOutcomes.Refused) throw new InvalidOperationException(r.Detail);
             host.Resume(handle);
             return r.Detail;
@@ -235,7 +235,7 @@ public sealed class ClientBoardCommandActions(
     {
         if (IsKilo(handle))
         {
-            var r = await kilo.StartOrRestartAsync(handle, restart: true, fresh: false, ct).ConfigureAwait(false);
+            var r = await kilo.StartOrRestartAsync(handle, restart: true, fresh: false, force: false, ct).ConfigureAwait(false);
             return new(r.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted ? "done"
                 : r.Outcome == KiloSessionOutcomes.Refused ? "refused" : "failed", r.Detail);
         }

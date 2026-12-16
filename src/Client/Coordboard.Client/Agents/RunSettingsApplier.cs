@@ -72,6 +72,13 @@ public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log)
                     {
                         changed.Add($"kilo.json model {info.Model}");
                     }
+
+                    // CB-1583: never leave a Kilo workDir with only `model` in kilo.json (missing mcp.coordboard).
+                    var clientExe = Environment.ProcessPath is { Length: > 0 } ep ? ep : "coordboard-client";
+                    if (Setup.AgentLink.EnsureKiloMcp(dir, handle, clientExe))
+                    {
+                        changed.Add("kilo.json mcp.coordboard");
+                    }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
                 {
