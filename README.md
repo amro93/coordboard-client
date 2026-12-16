@@ -34,7 +34,8 @@ dotnet tool install -g coordboard-client --add-source artifacts
 
 When the Apple secrets below are configured, the `Build` workflow signs and notarizes the macOS zips with a Developer
 ID Application certificate. A `v*` tag fails the macOS build when the secrets are missing instead of publishing
-unsigned zips; branch and pull-request builds without the secrets still produce unsigned artifacts.
+unsigned zips; branch and pull-request builds without the secrets still produce unsigned artifacts. Until the
+secrets are configured, no `v*` tag can be published (Windows and Linux too, because the release needs the checklist).
 
 Repository secrets needed for a signed release:
 

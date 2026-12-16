@@ -158,7 +158,6 @@ jobs:
           fi
           echo "MACOS_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
           echo "MACOS_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
-          echo "MACOS_KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD" >> "$GITHUB_ENV"
 
       - name: Sign, notarize and staple the macOS app
         if: ${{ matrix.macos && steps.apple.outputs.signed == 'true' }}
@@ -269,6 +268,23 @@ jobs:
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: macos-latest
     steps:
+      - name: Detect Apple signing secrets
+        id: apple
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          configured=true
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "$(printenv "$name" || true)" ]; then configured=false; fi
+          done
+          echo "configured=$configured" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@v4
         with:
           name: coordboard-client-osx-x64
@@ -280,20 +296,10 @@ jobs:
           path: dist/osx-arm64
 
       - name: Release checklist - verify Developer ID signature, stapled notarization and spctl
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
           set -euo pipefail
-          configured=true
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
-            if [ -z "$(printenv "$name" || true)" ]; then configured=false; fi
-          done
-          if [ "$configured" != "true" ]; then
+          if [ "${{ steps.apple.outputs.configured }}" != "true" ]; then
             if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
               echo "::error::release tag has no Apple signing secrets: cannot verify macOS codesign and notarization"
               exit 1
