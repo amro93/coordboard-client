@@ -6,6 +6,11 @@ name: Build
 #
 # Each zip is one folder: coordboard-client(.exe) with the .NET runtime included (self-contained: nothing to install
 # first) and the local page in wwwroot. The same layout as the builds the board offers to its devices' updater.
+#
+# When the Apple signing secrets are set, macOS release builds (CB-1567) are signed with a Developer ID Application
+# certificate and notarized by Apple. The zipped app carries the stapled ticket and a small `coordboard-client`
+# wrapper keeps the documented command. The release checklist job verifies codesign, the notarization staple and
+# spctl before any GitHub Release is created.
 
 on:
   push:
@@ -24,12 +29,30 @@ concurrency:
 jobs:
   build:
     name: Build ${{ matrix.rid }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        rid: [win-x64, win-arm64, linux-x64, linux-arm64, osx-x64, osx-arm64]
+        include:
+          - rid: win-x64
+            os: ubuntu-latest
+            macos: false
+          - rid: win-arm64
+            os: ubuntu-latest
+            macos: false
+          - rid: linux-x64
+            os: ubuntu-latest
+            macos: false
+          - rid: linux-arm64
+            os: ubuntu-latest
+            macos: false
+          - rid: osx-x64
+            os: macos-latest
+            macos: true
+          - rid: osx-arm64
+            os: macos-latest
+            macos: true
     steps:
       - uses: actions/checkout@v4
 
@@ -51,6 +74,47 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "file=coordboard-client-${v}-${{ matrix.rid }}.zip" >> "$GITHUB_OUTPUT"
 
+      - name: Require Apple signing secrets on release tags
+        if: ${{ matrix.macos && startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "$(printenv "$name" || true)" ]; then
+              echo "::error::$name secret is not set in amro93/coordboard-client: refusing to publish an unsigned macOS release"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Detect Apple signing secrets
+        id: apple
+        if: ${{ matrix.macos }}
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          signed=false
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            signed=true
+          fi
+          echo "signed=$signed" >> "$GITHUB_OUTPUT"
+          if [ "$signed" = "false" ]; then
+            echo "Apple signing secrets are not configured: the macOS zips in this build are unsigned."
+          fi
+
       # The local page is served from the client's wwwroot; it is built, not committed.
       - name: Build the local page
         working-directory: clients/local
@@ -63,11 +127,132 @@ jobs:
             -o "$RUNNER_TEMP/publish"
           test -f "$RUNNER_TEMP/publish/wwwroot/index.html"
 
+      - name: Import Developer ID certificate (macOS)
+        if: ${{ matrix.macos && steps.apple.outputs.signed == 'true' }}
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          B64="$RUNNER_TEMP/apple-developer-id.b64"
+          CERT="$RUNNER_TEMP/apple-developer-id.p12"
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          printf '%s' "$APPLE_CERTIFICATE" > "$B64"
+          openssl base64 -d -in "$B64" -out "$CERT"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychain -d user -s "$KEYCHAIN" $(security list-keychain -d user)
+          IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+          if [ -z "$IDENTITY" ]; then
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)"
+          fi
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::no Developer ID Application identity found in the imported certificate"
+            exit 1
+          fi
+          echo "MACOS_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "MACOS_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
+      - name: Sign, notarize and staple the macOS app
+        if: ${{ matrix.macos && steps.apple.outputs.signed == 'true' }}
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          PACKAGE="$RUNNER_TEMP/package"
+          APP="$PACKAGE/coordboard-client.app"
+          MACOS_DIR="$APP/Contents/MacOS"
+          mkdir -p "$MACOS_DIR"
+          cp -R "$RUNNER_TEMP/publish/." "$MACOS_DIR/"
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>coordboard-client</string>
+            <key>CFBundleIdentifier</key><string>com.coordboard.client</string>
+            <key>CFBundleName</key><string>coordboard-client</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+          </dict>
+          </plist>
+          EOF
+
+          # The .NET runtime JIT needs these with the hardened runtime.
+          ENTITLEMENTS="$RUNNER_TEMP/entitlements.plist"
+          cat > "$ENTITLEMENTS" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.cs.allow-jit</key><true/>
+            <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Sign every Mach-O binary with the hardened runtime and a timestamp; the main executable and the bundle last.
+          find "$MACOS_DIR" -type f -print0 > "$RUNNER_TEMP/macho-candidates"
+          while IFS= read -r -d '' f; do
+            if [ "$(basename "$f")" = "coordboard-client" ]; then continue; fi
+            if file -b "$f" | grep -q "Mach-O"; then
+              codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$f"
+            fi
+          done < "$RUNNER_TEMP/macho-candidates"
+          codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$MACOS_SIGNING_IDENTITY" "$MACOS_DIR/coordboard-client"
+          codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$MACOS_SIGNING_IDENTITY" "$APP"
+
+          NOTARIZE_ZIP="$RUNNER_TEMP/notarize-${{ matrix.rid }}.zip"
+          ditto -c -k --keepParent "$APP" "$NOTARIZE_ZIP"
+          xcrun notarytool submit "$NOTARIZE_ZIP" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --wait
+          xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv --verbose=4 "$APP" > "$RUNNER_TEMP/codesign-details.txt" 2>&1
+          grep -q "Authority=Developer ID Application" "$RUNNER_TEMP/codesign-details.txt"
+          spctl --assess --type execute --verbose=4 "$APP"
+
+          # Keep `./coordboard-client connect` working from the unpacked folder; the wrapper runs the stapled app binary.
+          cat > "$PACKAGE/coordboard-client" <<'EOF'
+          #!/bin/sh
+          DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          exec "$DIR/coordboard-client.app/Contents/MacOS/coordboard-client" "$@"
+          EOF
+          chmod +x "$PACKAGE/coordboard-client"
+
+      - name: Remove the temporary signing keychain
+        if: ${{ always() && matrix.macos && env.MACOS_KEYCHAIN != '' }}
+        shell: bash
+        run: |
+          security delete-keychain "$MACOS_KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/apple-developer-id.b64" "$RUNNER_TEMP/apple-developer-id.p12"
+
       - name: Zip
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          (cd "$RUNNER_TEMP/publish" && zip -qr "$RUNNER_TEMP/out/${{ steps.version.outputs.file }}" .)
-          (cd "$RUNNER_TEMP/out" && sha256sum *.zip > "${{ steps.version.outputs.file }}.sha256" && cat *.sha256)
+          PKG="$RUNNER_TEMP/publish"
+          if [ -d "$RUNNER_TEMP/package" ]; then PKG="$RUNNER_TEMP/package"; fi
+          (cd "$PKG" && zip -qry "$RUNNER_TEMP/out/${{ steps.version.outputs.file }}" .)
+          cd "$RUNNER_TEMP/out"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ steps.version.outputs.file }}" > "${{ steps.version.outputs.file }}.sha256"
+          else
+            shasum -a 256 "${{ steps.version.outputs.file }}" > "${{ steps.version.outputs.file }}.sha256"
+          fi
+          cat "${{ steps.version.outputs.file }}.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -77,10 +262,74 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  verify-macos:
+    name: Release checklist (macOS codesign and notarization staple)
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: macos-latest
+    steps:
+      - name: Detect Apple signing secrets
+        id: apple
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          configured=true
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "$(printenv "$name" || true)" ]; then configured=false; fi
+          done
+          echo "configured=$configured" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: coordboard-client-osx-x64
+          path: dist/osx-x64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: coordboard-client-osx-arm64
+          path: dist/osx-arm64
+
+      - name: Release checklist - verify Developer ID signature, stapled notarization and spctl
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.apple.outputs.configured }}" != "true" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::release tag has no Apple signing secrets: cannot verify macOS codesign and notarization"
+              exit 1
+            fi
+            echo "Apple signing secrets are not configured: this branch/PR build is unsigned; skipping the macOS release checklist."
+            exit 0
+          fi
+          for rid in osx-x64 osx-arm64; do
+            dir="$RUNNER_TEMP/check-$rid"
+            mkdir -p "$dir"
+            unzip -q dist/$rid/*.zip -d "$dir"
+            app="$dir/coordboard-client.app"
+            wrapper="$dir/coordboard-client"
+            if [ ! -d "$app" ] || [ ! -x "$wrapper" ]; then
+              echo "::error::$rid: signed macOS package layout is missing"
+              exit 1
+            fi
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign -dv --verbose=4 "$app" > "$RUNNER_TEMP/codesign-$rid.txt" 2>&1
+            grep -q "Authority=Developer ID Application" "$RUNNER_TEMP/codesign-$rid.txt"
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+            "$wrapper" help >/dev/null
+            echo "$rid: release checklist passed (codesign Developer ID, stapler validate, spctl, client runs)"
+          done
+
   release:
     name: Publish the release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, verify-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
