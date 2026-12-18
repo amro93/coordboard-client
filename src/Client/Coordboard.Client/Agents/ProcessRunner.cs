@@ -269,7 +269,29 @@ public static class CommandResolver
 {
     // CB-655: the per-CLI path setting (by command name), so a run uses the same path the status shows. Seeded by
     // AgentCliRegistry and updated by CliPathService; every start/lookup goes through this one resolver.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Configured = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Shared = new(StringComparer.OrdinalIgnoreCase);
+
+    // CB-1318: an isolated set of configured paths for one async flow (tests): xUnit runs test classes in parallel, and
+    // every AgentCliRegistry seeds or clears these entries, so a test asserting the resolver saw another class's clear.
+    private static readonly AsyncLocal<System.Collections.Concurrent.ConcurrentDictionary<string, string>?> Scoped = new();
+
+    private static System.Collections.Concurrent.ConcurrentDictionary<string, string> Configured => Scoped.Value ?? Shared;
+
+    /// <summary>
+    /// CB-1318: until the returned scope is disposed, this async flow (and the tasks it starts) reads and writes its own
+    /// configured paths, starting empty; other flows keep the process-wide ones. Production code never calls it.
+    /// </summary>
+    public static IDisposable Isolate()
+    {
+        var outer = Scoped.Value;
+        Scoped.Value = new(StringComparer.OrdinalIgnoreCase);
+        return new Restore(() => Scoped.Value = outer);
+    }
+
+    private sealed class Restore(Action restore) : IDisposable
+    {
+        public void Dispose() => restore();
+    }
 
     public static void SetConfigured(string command, string? path)
     {
@@ -294,8 +316,30 @@ public static class CommandResolver
         }
 
         if (Configured.TryGetValue(command, out var configured) && File.Exists(configured)) return configured;
-        return OnPath(command) ?? (IsClaude(command) ? BundledClaude() : null);
+        return OnPath(command)
+            ?? (IsClaude(command) ? BundledClaude() : null)
+            ?? (IsKilo(command) ? UserInstalledKilo() : null);
     }
+
+    /// <summary>
+    /// CB-1588: the official Kilo Code CLI installer writes to <c>~/.kilo/bin/kilo</c> (and only appends it to
+    /// <c>~/.bashrc</c>), which non-interactive daemons do not source. Check that well-known user install path as a fallback.
+    /// </summary>
+    public static string? UserInstalledKilo(string? userProfile = null)
+    {
+        var home = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(home))
+        {
+            return null;
+        }
+
+        var exe = OperatingSystem.IsWindows() ? "kilo.exe" : "kilo";
+        var candidate = Path.Combine(home, ".kilo", "bin", exe);
+        return File.Exists(candidate) ? candidate : null;
+    }
+
+    private static bool IsKilo(string command) =>
+        Path.GetFileNameWithoutExtension(command).Equals("kilo", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The Claude desktop app's own Claude Code CLI (newest version): on Windows

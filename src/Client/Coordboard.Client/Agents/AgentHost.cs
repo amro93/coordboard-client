@@ -81,9 +81,15 @@ public sealed class AgentHost : IDisposable
         return idle;
     }
     private sealed class AttachedEntry(RunRecord run, string tokenHash, IDisposable loopReg, int? ownerPid, bool isMcpSession, string? mcpSessionId, DateTimeOffset lastHeartbeat,
-        string? via = null, string? command = null, string? restartReason = null)
+        string? via = null, string? command = null, string? restartReason = null, AttachOrigin? origin = null)
     {
         public RunRecord Run { get; } = run;
+
+        /// <summary>
+        /// CB-1304: the app above the session, its pid and the session's folder (null after a client restart: kept in
+        /// memory only). The refusal of a second session names them, for the local caller only.
+        /// </summary>
+        public AttachOrigin? Origin { get; } = origin;
         public string? RestartReason { get; } = restartReason;
 
         /// <summary>CB-357: which launcher attached the run (<see cref="AttachVia"/>); null after a client restart.</summary>
@@ -118,6 +124,12 @@ public sealed class AgentHost : IDisposable
 
     /// <summary>CB-334: how long an idle daemon-hosted MCP session stays attached without a request/heartbeat.</summary>
     public static readonly TimeSpan McpSessionTimeout = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// CB-1084: within this window after an MCP session took the agent over, another takeover is refused (409, naming the
+    /// session in use) while that session is calling; once it has been quiet this long, a new session takes over again.
+    /// </summary>
+    public static readonly TimeSpan McpLiveWindow = TimeSpan.FromSeconds(60);
 
     private readonly ConcurrentDictionary<Guid, AttachedEntry> _attached = new();
 
@@ -155,9 +167,11 @@ public sealed class AgentHost : IDisposable
         IWorkspaceProbe? workspace = null,
         WorktreeManager? worktrees = null,
         Hosting.SupervisorAlertEvents? alertEvents = null,
-        Hosting.SupervisorMetrics? supervisorMetrics = null)
+        Hosting.SupervisorMetrics? supervisorMetrics = null,
+        AgentFolders? folders = null)
     {
         Supervisor = supervisor;
+        Folders = folders;
         _metrics = metrics;
         _alertEvents = alertEvents ?? new Hosting.SupervisorAlertEvents(clock);
         _supervisorMetrics = supervisorMetrics ?? new Hosting.SupervisorMetrics(_alertEvents);
@@ -385,6 +399,9 @@ public sealed class AgentHost : IDisposable
     }
 
     /// <summary>CB-342: the provider (agent app) whose machine slots a client-started run of this agent uses.</summary>
+    /// <summary>The agent's app as its adapter is looked up (the local setting first).</summary>
+    private string AppOf(AgentState a) => _config.Current.Agents.GetValueOrDefault(a.Handle)?.App ?? a.App ?? "generic";
+
     private string ProviderOf(AgentState a)
     {
         var local = _config.Current.Agents.GetValueOrDefault(a.Handle);
@@ -401,6 +418,60 @@ public sealed class AgentHost : IDisposable
         }
     }
 
+    /// <summary>
+    /// CB-1254: a headless run needs the agent's work folder on this device; without one it ran in the client's own folder
+    /// (a Claude Code run there had no board tools and failed at once, then backed off for hours). Before a wake that would
+    /// start a headless run, an agent with no folder gets one set up (<see cref="AgentFolders"/>); when none can be set up,
+    /// the wake claims nothing and starts nothing, counts no back-off, and the doctor's finding tells the board. A wake
+    /// that starts no headless run (paused, at a limit, backing off, busy, a live Kilo session, a hand-attached agent) is
+    /// left as before. CB-1327: an agent with a recorded folder goes through the same check, so a headless run never
+    /// starts in a repository's main checkout (trunk) or in a folder other agents share on the default branch.
+    /// </summary>
+    private async Task<bool> NeedsFolderAsync(string handle, AgentState a, CancellationToken ct)
+    {
+        if (Folders is null)
+        {
+            return false;
+        }
+
+        var now = _clock.GetUtcNow();
+        lock (a.Gate)
+        {
+            if (a.Retired || a.Paused || a.Running || a.Waking || a.LimitUntil > now || a.BackoffUntil > now)
+            {
+                return false;
+            }
+        }
+
+        if (IsAttachedOnly(handle) || (SessionPusher is not null && KiloSession(handle) is not null))
+        {
+            return false;
+        }
+
+        return (await EnsureWorkFolderAsync(handle, ct).ConfigureAwait(false)).Folder is null;
+    }
+
+    private bool HasWorkFolder(string handle) =>
+        _config.Current.Agents.GetValueOrDefault(handle)?.WorkDir is { Length: > 0 } w && Directory.Exists(w);
+
+    /// <summary>
+    /// CB-1254: the agent's work folder on this device, set up when it has none (<see cref="AgentFolders.EnsureAsync"/>):
+    /// called when the board homes the agent here and before a headless run. Without <see cref="Folders"/> (tests, a
+    /// client without a client.json file) it only reports the configured folder. CB-1304: a configured folder goes through
+    /// <see cref="AgentFolders.EnsureAsync"/> too, which refuses a repository's main checkout that has worktrees.
+    /// </summary>
+    public async Task<AgentFolderResult> EnsureWorkFolderAsync(string handle, CancellationToken ct = default)
+    {
+        var local = _config.Current.Agents.GetValueOrDefault(handle);
+        if (Folders is not { } folders)
+        {
+            return new(HasWorkFolder(handle) ? local!.WorkDir : null, null, false);
+        }
+
+        var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : Find(handle)?.App;
+        return await folders.EnsureAsync(handle, app, ct).ConfigureAwait(false);
+    }
+
     public async Task<WakeResult> WakeAsync(string handle, string reason, CancellationToken ct = default)
     {
         if (_stopping || !_agents.TryGetValue(handle, out var a))
@@ -409,6 +480,11 @@ public sealed class AgentHost : IDisposable
         }
 
         _metrics?.Record(Hosting.MetricSeries.Wakes, handle);
+        if (await NeedsFolderAsync(handle, a, ct).ConfigureAwait(false))
+        {
+            return new WakeResult(WakeOutcome.NeedsFolder);
+        }
+
         var now = _clock.GetUtcNow();
         lock (a.Gate)
         {
@@ -530,14 +606,8 @@ public sealed class AgentHost : IDisposable
         Guid claimSession;
         lock (a.Gate)
         {
-            (preFresh, freshReason) = a switch
-            {
-                { SessionId: null } => (true, "first session"),
-                { ForceFresh: true } => (true, "fresh session requested"),
-                { LastStartFailed: true } => (true, "previous session failed to start"),
-                _ when a.LastContextTokens > cfg.ContextLimitTokens => (true, $"context {a.LastContextTokens} > {cfg.ContextLimitTokens} tokens"),
-                _ => (false, null),
-            };
+            // CB-32 (SOP 12): continue by default; fresh only when continuing is impossible or the PO asks.
+            (preFresh, freshReason) = SessionContinuity.Decide(cfg, AppOf(a), a);
             claimSession = preFresh ? Guid.CreateVersion7() : a.SessionId!.Value;
         }
 
@@ -691,22 +761,23 @@ public sealed class AgentHost : IDisposable
         // the hand-over notes (the previous CLI's session id means nothing to the new one).
         var checkpointCli = CheckpointCli(claim.CurrentCard);
         var appChanged = checkpointCli is { } lastApp && !string.Equals(lastApp, a.App, StringComparison.OrdinalIgnoreCase);
-        var fresh = preFresh || cardChanged || appChanged;
-        if (!preFresh && cardChanged)
-        {
-            freshReason = $"card changed {previousCard} → {claim.CurrentCard!.Key}";
-        }
-        else if (!preFresh && appChanged)
+        // CB-32: a new card continues the session; the prompt names the change instead.
+        var fresh = preFresh || appChanged;
+        if (!preFresh && appChanged)
         {
             freshReason = $"the agent app changed {checkpointCli} → {a.App}";
         }
+
+        var cardChange = !fresh && cardChanged ? new CardChange(previousCard!, claim.CurrentCard!.Key) : null;
 
         var sessionId = fresh ? (preFresh ? claimSession : Guid.CreateVersion7()) : claimSession;
         string? handover = null;
         string? roleBrief = null;
         if (fresh)
         {
-            if (previousSession is not null)
+            // CB-32: a first session on this device for an agent that already has a card (it moved here, or its state was
+            // lost) gets a hand-over note built from that card.
+            if (previousSession is not null || claim.CurrentCard is not null)
             {
                 handover = HandoverNote.Build(freshReason!, previousSession, previousCard, claim.CurrentCard, lastRun, a.LastProgressNote);
             }
@@ -765,7 +836,7 @@ public sealed class AgentHost : IDisposable
             }
         }
 
-        var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed);
+        var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed, cardChange);
         // CB-613: the same wake line the Kilo push uses, naming what the run was woken for (board-made fields only).
         if (WakePeekFor(claim) is { } wake)
         {
@@ -831,13 +902,15 @@ public sealed class AgentHost : IDisposable
             {
                 a.SessionId = sessionId;
                 a.CliSessionId = null;
+                a.CliSessionDir = null;
                 a.SessionStartedAt = now;
                 a.SessionCard = claim.CurrentCard?.Key;
                 a.ForceFresh = false;
                 a.LastStartFailed = false;
+                a.StartFailures = 0;
                 a.LastContextTokens = null;
             }
-            else if (a.SessionCard is null)
+            else if (a.SessionCard is null || cardChange is not null)
             {
                 a.SessionCard = claim.CurrentCard?.Key;
             }
@@ -867,6 +940,7 @@ public sealed class AgentHost : IDisposable
                 UnreadFingerprint = claim.UnreadFingerprint,
             };
             a.RunId = run.RunId;
+            a.RunDir = workDir;
             a.Runs.Add(run);
             if (a.Runs.Count > 200)
             {
@@ -874,7 +948,9 @@ public sealed class AgentHost : IDisposable
             }
         }
 
-        _log.Write(LogKinds.Wake, a.Handle, $"run started ({(fresh ? "fresh" : "continued")} session, {claim.Messages.Count} message(s))");
+        _log.Write(LogKinds.Wake, a.Handle, cardChange is null
+            ? $"run started ({(fresh ? "fresh" : "continued")} session, {claim.Messages.Count} message(s))"
+            : $"run started (continued session, card changed {cardChange.From} → {cardChange.To}, {claim.Messages.Count} message(s))");
         var task = RunAsync(a, run, app, workDir, prompt, project, driven);
         lock (a.Gate)
         {
@@ -990,6 +1066,9 @@ public sealed class AgentHost : IDisposable
         try
         {
             var adapter = _adapters.For(app);
+            // CB-1298: for an app whose output shows every tool call, a run that prints none made none (0, not unknown), so a
+            // silent nudge turn is blocked no_progress instead of being nudged on to max_nudges.
+            if (adapter.CountsToolCalls) usage.ToolCalls ??= 0;
             if (adapter is TemplateAdapter { InvalidLimitPatterns.Count: > 0 } t)
             {
                 // CB-435 review: a bad limitPatterns entry is skipped, and said, instead of failing every run.
@@ -999,9 +1078,11 @@ public sealed class AgentHost : IDisposable
 var readOnly = a.Card?.PlanRequired ?? false;
             var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl,
                 IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId, TraceParent: attempt?.TraceParent));
+            // CB-1204: an agent with an ACP command takes the turn over ACP; when it can't be opened, the same wake runs the CLI.
+            process = await StartAcpTurnAsync(a, workDir, prompt, token, mcpUrl, cfg).ConfigureAwait(false);
             try
             {
-                process = _runner.Start(spec);
+                process ??= _runner.Start(spec);
             }
             catch (Exception e)
             {
@@ -1009,6 +1090,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 lock (a.Gate)
                 {
                     a.LastStartFailed = true;
+                    run.StartFailed = true; // CB-32: counted once, when the run ends
                 }
 
                 throw;
@@ -1048,6 +1130,12 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 {
                     Interlocked.Exchange(ref lastOutputTicks, _clock.GetUtcNow().UtcTicks);
                     adapter.ParseLine(line, usage, _clock.GetUtcNow());
+                    // CB-1261: without the board's tools every board call fails and nothing is settled: stop now, not at the end.
+                    if (usage.BoardToolsMissing is { } missing)
+                    {
+                        StopRun(a, run.RunId, RunResults.Error, $"{NoBoardToolsReason}: {missing}");
+                    }
+
                     if (!string.IsNullOrWhiteSpace(line))
                     {
                         live.Add(line);
@@ -1314,11 +1402,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             duration = end - run.StartedAt;
-            fastFailure = run.Result is RunResults.Error or RunResults.Loop && duration < FastFailure && !usage.LimitHit;
+            // CB-1261: a run without the board's tools always backs off, however long it took to say so.
+            fastFailure = run.Result is RunResults.Error or RunResults.Loop && (duration < FastFailure || usage.BoardToolsMissing is not null) && !usage.LimitHit;
 
             if (!string.IsNullOrWhiteSpace(usage.ExternalSessionId))
             {
                 a.CliSessionId = usage.ExternalSessionId;
+                a.CliSessionDir = a.RunDir;
             }
 
             if (usage.ContextTokens is not null)
@@ -1331,11 +1421,25 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.LastProgressNote = usage.LastText.Length > 1200 ? usage.LastText[^1200..] : usage.LastText;
             }
 
+            // CB-32: a continued run that failed fast without the app reporting any session output did not resume; the
+            // first is retried in the same session, the second starts fresh (SOP 12).
+            if (run.StartFailed || (!run.FreshSession && stopResult is null && fastFailure && usage.ContextTokens is null
+                && string.IsNullOrWhiteSpace(usage.ExternalSessionId) && (usage.ToolCalls ?? 0) == 0))
+            {
+                a.StartFailures++;
+                _log.Write(LogKinds.Wake, a.Handle, $"the session did not start ({a.StartFailures} in a row): {run.Error}");
+            }
+            else if (run.Result == RunResults.Ok)
+            {
+                a.StartFailures = 0;
+            }
+
             if (run.Result == RunResults.Ok)
             {
                 a.LastRunFingerprint = run.UnreadFingerprint;
                 a.BackoffLevel = 0;
                 a.BackoffUntil = null;
+                a.BoardToolsReported = false;
             }
             else if (fastFailure)
             {
@@ -1411,6 +1515,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         Save(); // the run's end is on disk before it is reported
         await ReportAsync(run);
+        if (usage.BoardToolsMissing is { } noTools)
+        {
+            await ReportNoBoardToolsAsync(a, app, noTools, backoffUntil);
+        }
+
         if (usage.LimitHit)
         {
             _log.Write(LogKinds.Limit, a.Handle, $"usage limit until {usage.LimitUntil:u} ({usage.LimitWindow})");
@@ -1456,6 +1565,67 @@ var readOnly = a.Card?.PlanRequired ?? false;
         if (ok)
         {
             _ = WakeAsync(handle, "resumed");
+        }
+
+        return ok;
+    }
+
+    /// <summary>CB-1145: the agent's headless conversation (the app's session id) and the folder it was made in, or null.</summary>
+    public (string Id, string? Dir)? HeadlessConversation(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return null;
+        }
+
+        lock (a.Gate)
+        {
+            return a.CliSessionId is { Length: > 0 } id ? (id, a.CliSessionDir) : null;
+        }
+    }
+
+    /// <summary>CB-1145: paused on this device (Pause, or the console's toggle); the server's pause is apart.</summary>
+    public bool IsLocallyPaused(string handle) => _agents.TryGetValue(handle, out var a) && a.LocalPaused;
+
+    /// <summary>
+    /// CB-1145: ends the client's own (headless) run of the agent, recorded as taken over, so a window can attach on the
+    /// conversation; waits up to <paramref name="wait"/> for it to end. True when no headless run is going (any more).
+    /// </summary>
+    public async Task<bool> EndHeadlessRunAsync(string handle, string reason, TimeSpan wait, CancellationToken ct = default)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return true;
+        }
+
+        Guid? own;
+        lock (a.Gate)
+        {
+            own = a.Running && a.RunId is { } id && !_attached.ContainsKey(id) ? id : null;
+        }
+
+        if (own is not { } stop)
+        {
+            return true;
+        }
+
+        StopRun(a, stop, RunResults.TakenOver, reason);
+        var reads = Math.Max(1, (int)(wait.TotalMilliseconds / 100));
+        for (var i = 0; i < reads && IsRunGoing(a, stop); i++)
+        {
+            await Task.Delay(100, ct).ConfigureAwait(false);
+        }
+
+        return !IsRunGoing(a, stop);
+    }
+
+    /// <summary>CB-1145: lifts the device pause Open window set; wakes the agent when asked (the window did not attach).</summary>
+    public bool Unpause(string handle, bool wake)
+    {
+        var ok = Update(handle, a => a.LocalPaused = false, "resumed after Open window");
+        if (ok && wake)
+        {
+            _ = WakeAsync(handle, "Open window did not attach");
         }
 
         return ok;
@@ -1623,6 +1793,178 @@ var readOnly = a.Card?.PlanRequired ?? false;
         return true;
     }
 
+    /// <summary>
+    /// CB-721 slice 2: asks a connected agent how to run an agent this client cannot start. The ask goes to the
+    /// scrum-master role (the monitor), else the PM, with what was tried, the exact error and this machine. Returns
+    /// whether the ask was posted (CB-721 rework round 3: a post whose answer carries no message number is still
+    /// posted); the ask time, number and recipient are kept on the agent, for the one-ask-per-hour guard and the reply check.
+    /// Best effort: a failed post is logged, never thrown.
+    /// </summary>
+    public async Task<bool> AskForRunRecipeAsync(string handle, string tried, string error, string expectedCommand,
+        CancellationToken ct = default)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return false;
+        }
+
+        // CB-721 rework round 3: the recipient comes from the board's list of the project's agents (every device),
+        // not from the agents homed here, which rarely hold scrum_master.
+        var recipient = AgentStartAsk.PickRecipient(await ReadBoardParticipantsAsync(handle, ct).ConfigureAwait(false) ?? []);
+        var (title, body) = AgentStartAsk.BuildAsk(handle, Environment.MachineName, tried, error, expectedCommand);
+        try
+        {
+            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            var result = await _api.CallToolAsync(token, _config.Current.Project!, "board_post",
+                new { to = recipient, title, body, priority = "normal" }, ct).ConfigureAwait(false);
+            var number = AgentStartAsk.TryParseMessageNumber(result);
+            lock (a.Gate)
+            {
+                a.FallbackAskedAt = _clock.GetUtcNow();
+                a.FallbackAskMessage = number;
+                // CB-721 rework round 2: remember which role the ask went to, so a reply is only trusted
+                // from a holder of that role, a project manager, or a person.
+                a.FallbackAskRecipient = recipient["role:".Length..];
+            }
+
+            _log.Write(LogKinds.Info, handle,
+                number is null
+                    ? $"asked {recipient} how to run it (the board's answer carried no message number, so replies cannot be checked)"
+                    : $"asked {recipient} how to run it (message #{number.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)})");
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"asking the board how to run it failed: {e.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// CB-721 rework round 3: the project's participants as the board lists them (the <c>agents</c> tool): every
+    /// agent of every device and every person, with kind and roles. Null when the read fails, so a caller that
+    /// decides trust from it trusts no one.
+    /// </summary>
+    public async Task<IReadOnlyList<AgentStartAsk.BoardParticipant>?> ReadBoardParticipantsAsync(string handle,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            var text = await _api.CallToolAsync(token, _config.Current.Project!, "agents", new { }, ct).ConfigureAwait(false);
+            return AgentStartAsk.ParseParticipants(text);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"reading the project's agents from the board failed: {e.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>CB-1261: the start of a run's error when it started without the board's tools.</summary>
+    public const string NoBoardToolsReason = "no board tools";
+
+    /// <summary>
+    /// CB-1261: tells the board once (the scrum master, else the project manager) that this agent's runs start without the
+    /// board's tools, with the reason, the machine and the next try; again only after a run has ended well. Best effort:
+    /// a failed post is logged and tried at the next such run.
+    /// </summary>
+    private async Task ReportNoBoardToolsAsync(AgentState a, string app, string missing, DateTimeOffset? nextTry)
+    {
+        lock (a.Gate)
+        {
+            if (a.BoardToolsReported) return;
+            a.BoardToolsReported = true;
+        }
+
+        var recipient = AgentStartAsk.PickRecipient(await ReadBoardParticipantsAsync(a.Handle).ConfigureAwait(false) ?? []);
+        var title = $"{a.Handle} runs without the board's tools on {Environment.MachineName}";
+        var body = $"{a.Handle} ({app}) on {Environment.MachineName} started a run without the board's tools: {missing}. " +
+                   "Every board call of such a run fails, so the client stopped it" +
+                   (nextTry is { } t ? $" and tries again at {t:HH:mm} UTC, waiting longer after each failure (up to {MaxBackoff.TotalMinutes:0} min)." : ".") +
+                   " Whoever runs that machine: check the agent's MCP config (coordboard-client doctor) and the board server's start " +
+                   "(the client's Logs page). This is said once; the next run that works clears it.";
+        try
+        {
+            var token = await _deviceTokens.GetAsync(CancellationToken.None).ConfigureAwait(false);
+            await _api.CallToolAsync(token, _config.Current.Project!, "board_post",
+                new { to = recipient, title, body, priority = "high" }, CancellationToken.None).ConfigureAwait(false);
+            _log.Write(LogKinds.Info, a.Handle, $"told {recipient}: runs start without the board's tools ({missing})");
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            lock (a.Gate)
+            {
+                a.BoardToolsReported = false;
+            }
+
+            _log.Write(LogKinds.Error, a.Handle, $"telling the board about the missing board tools failed: {e.Message}");
+        }
+    }
+
+    /// <summary>CB-721 slice 2: reads the ask's thread (board_thread), for the reply check. Null when it fails.</summary>
+    public async Task<string?> ReadAskThreadAsync(long messageNumber, string handle, CancellationToken ct = default)
+    {
+        try
+        {
+            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            return await _api.CallToolAsync(token, _config.Current.Project!, "board_thread",
+                new { id = messageNumber.ToString(System.Globalization.CultureInfo.InvariantCulture) }, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle,
+                $"reading the run-recipe ask thread #{messageNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)} failed: {e.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>CB-721 slice 2: answers in the ask's thread (board_reply). False when the reply fails.</summary>
+    public async Task<bool> ReplyToAskAsync(long messageNumber, string handle, string body, CancellationToken ct = default)
+    {
+        try
+        {
+            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            await _api.CallToolAsync(token, _config.Current.Project!, "board_reply",
+                new { id = messageNumber.ToString(System.Globalization.CultureInfo.InvariantCulture), body }, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle,
+                $"replying in the run-recipe ask thread #{messageNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)} failed: {e.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// CB-721 slice 2: saves a working run recipe back to the board entry (agent_save), so the next failure needs no
+    /// one. Best effort: the client calls it with its device token like the other board posts, and the board may
+    /// refuse it (agent_save is a TeamAdmin tool); the caller keeps the recipe locally and tells the helper in the
+    /// ask thread when the save fails.
+    /// </summary>
+    public async Task<bool> TrySaveRunRecipeAsync(string handle, string command, CancellationToken ct = default)
+    {
+        if (!_agents.TryGetValue(handle, out _))
+        {
+            return false;
+        }
+
+        try
+        {
+            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            await _api.CallToolAsync(token, _config.Current.Project!, "agent_save",
+                new { handle, run_command = command, run_args = "" }, ct).ConfigureAwait(false);
+            _log.Write(LogKinds.Info, handle, $"saved the working run recipe back to the board ({command}, run as serve)");
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"saving the working run recipe back to the board failed: {e.Message}");
+            return false;
+        }
+    }
+
     // ───────────────────────── hand-started agents ─────────────────────────
 
     /// <summary>
@@ -1634,8 +1976,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>The process table for the lost-run sweep (CB-366); set by the worker, none in tests unless given.</summary>
     public Doctor.ISystemProbe? SystemProbe { get; set; }
 
+    /// <summary>CB-1254: makes a work folder for a Claude Code agent that has none here (null: runs go as configured).</summary>
+    public AgentFolders? Folders { get; set; }
+
     /// <summary>CB-545: posts board pushes into agents' live Kilo sessions (set by the worker).</summary>
     public KiloSessionPusher? SessionPusher { get; set; }
+
+    /// <summary>CB-1204: the ACP client a wake run uses for an agent with an <see cref="AgentLocalConfig.Acp"/> command (null: never).</summary>
+    public global::Coordboard.Client.Agents.Acp.IAcpSessionClient? AcpClient { get; set; }
 
     /// <summary>CB-727: called when the board says an agent's run settings changed (the worker re-reads the agent list).</summary>
     public Action? SettingsChanged { get; set; }
@@ -1767,6 +2115,102 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         return KiloSession(handle) is not null;
+    }
+
+    /// <summary>
+    /// CB-1204: the wake run's turn over ACP when the agent has an ACP command: the session opens in the agent's work folder
+    /// with the board's MCP (the run's URL and token; only to an agent that takes HTTP MCP servers). Null, after telling the
+    /// board, when it can't be opened: the caller then starts the headless CLI for the same wake (the MCP path).
+    /// </summary>
+    private async Task<IAgentProcess?> StartAcpTurnAsync(AgentState a, string? workDir, string prompt, string token, string mcpUrl, Config.ClientConfig cfg)
+    {
+        if (AcpClient is not { } acp || !cfg.Agents.TryGetValue(a.Handle, out var local)
+            || global::Coordboard.Client.Agents.Acp.AcpAgentCommand.Parse(local.Acp, local.AcpEnv) is not { } command)
+        {
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(workDir))
+        {
+            _log.Write(LogKinds.Wake, a.Handle, "ACP wake skipped: the agent has no work folder; the CLI runs this wake");
+            return null;
+        }
+
+        var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
+        var opened = await acp.OpenAsync(command, workDir, CancellationToken.None, [board],
+            (request, ct) => AskBoardPermissionAsync(a.Handle, request, ct)).ConfigureAwait(false);
+        if (opened.Session is not { } session)
+        {
+            var failure = opened.Failure!;
+            _log.Write(LogKinds.Wake, a.Handle, $"ACP wake failed ({failure.Failure}): {failure.Detail}; the CLI runs this wake (MCP)");
+            _ = ReportAcpAsync(a.Handle, $"ACP wake failed ({failure.Failure}): {Short(failure.Detail)}; this wake runs over MCP (headless CLI)");
+            return null;
+        }
+
+        _log.Write(LogKinds.Wake, a.Handle, $"wake over ACP ({session.Agent ?? command.Executable}; board MCP {(session.McpPassed ? "passed" : "not passed: the agent's own")})");
+        return new global::Coordboard.Client.Agents.Acp.AcpTurnProcess(session, prompt, TimeSpan.FromMinutes(cfg.MaxRunMinutes),
+            failure => _ = ReportAcpAsync(a.Handle, $"ACP turn failed ({failure.Failure}): {Short(failure.Detail)}; the run ended, the next wake tries again"));
+
+        static string Short(string? s) => s is null ? "" : s.Length <= 200 ? s : s[..200];
+    }
+
+    /// <summary>
+    /// CB-1204: an ACP wake turn's permission request goes to the board's approval_request as the agent, the same policy a
+    /// headless Claude Code run gets through its permission-prompt tool (SOP 05, CB-358): the board allows, asks the PO or
+    /// refuses. Anything but an explicit allow is a rejection.
+    /// </summary>
+    private async Task<bool> AskBoardPermissionAsync(string handle, global::Coordboard.Client.Agents.Acp.AcpPermissionRequest request, CancellationToken ct)
+    {
+        System.Text.Json.Nodes.JsonNode? input = null;
+        if (request.InputJson is { } json)
+        {
+            try
+            {
+                input = System.Text.Json.Nodes.JsonNode.Parse(json);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                input = System.Text.Json.Nodes.JsonValue.Create(json);
+            }
+        }
+
+        var token = await _agentTokens.GetAsync(handle, Guid.Empty, ct).ConfigureAwait(false);
+        var answer = await _api.CallToolAsync(token, _config.Current.Project!, "approval_request",
+            new { tool_name = request.ToolName ?? request.Title ?? "tool", input, kind = "tool" }, ct).ConfigureAwait(false);
+        var allowed = AllowedBy(answer);
+        _log.Write(LogKinds.Run, handle, $"ACP permission for {request.ToolName ?? request.Title ?? "a tool"}: {(allowed ? "allowed" : "refused")} by the board");
+        return allowed;
+    }
+
+    /// <summary>CB-1204: true only for approval_request's {"behavior":"allow"} answer.</summary>
+    internal static bool AllowedBy(string? answer)
+    {
+        if (string.IsNullOrWhiteSpace(answer)) return false;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(answer);
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("behavior", out var b) && b.ValueKind == System.Text.Json.JsonValueKind.String
+                && b.GetString() == "allow";
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>CB-1204: tells the board, as the agent (board_status), how an ACP wake went wrong.</summary>
+    private async Task ReportAcpAsync(string handle, string text)
+    {
+        try
+        {
+            var token = await _agentTokens.GetAsync(handle, Guid.Empty, CancellationToken.None).ConfigureAwait(false);
+            await _api.CallToolAsync(token, _config.Current.Project!, "board_status", new { text }, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"report ACP failure failed: {e.Message}");
+        }
     }
 
     /// <summary>CB-675: tell the board the Kilo session got a fresh conversation after its context filled up.</summary>
@@ -1957,8 +2401,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// "stopped by takeover"); without it such a run refuses the attach and names the run going.
     /// </param>
     /// <param name="restartReason">CB-722: reason when restarted automatically by the client.</param>
+    /// <param name="origin">CB-1304: the launcher app, its pid and the session's folder (named when a second session is refused).</param>
     public async Task<(string Token, Guid SessionId, Guid RunId)> AttachAsync(string handle, int? ownerPid = null, bool takeover = false, string? via = null, string? command = null,
-        bool stopHeadless = false, string? restartReason = null)
+        bool stopHeadless = false, string? restartReason = null, AttachOrigin? origin = null)
     {
         if (!_agents.TryGetValue(handle, out var a))
         {
@@ -2005,7 +2450,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (headless is { } stop)
             {
                 // CB-528: stop the client's own run (recorded as stopped by takeover), then attach once it has ended.
-                StopRun(a, stop, RunResults.Killed, TakeoverReason);
+                StopRun(a, stop, RunResults.TakenOver, TakeoverReason);
                 for (var i = 0; i < 300 && IsRunGoing(a, stop); i++)
                 {
                     await Task.Delay(100).ConfigureAwait(false);
@@ -2041,8 +2486,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     }
                     else
                     {
-                        throw new InvalidOperationException(
-                            $"Agent '{handle}' is already running: attached by process {entry.OwnerPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"} since {entry.Run.StartedAt:u}. Attach with takeover to replace that session.");
+                        throw new InvalidOperationException(HeldRefusal(handle, entry));
                     }
                 }
 
@@ -2100,7 +2544,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var hash = LocalTokenRegistry.HashOf(token);
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
         via = via is AttachVia.Mcp ? AttachVia.Mcp : AttachVia.Run;
-        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now, via, ReportRedactor.Redact(command), restartReason)
+        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now, via, ReportRedactor.Redact(command), restartReason, origin)
         {
             Displaced = displaced,
         };
@@ -2113,6 +2557,50 @@ var readOnly = a.Card?.PlanRequired ?? false;
         Save();
         _log.Write(LogKinds.Wake, handle, "hand-started run attached");
         return (token, run.SessionId, run.RunId);
+    }
+
+    /// <summary>
+    /// CB-1304: the refusal of a second session (without takeover) names the session holding the agent: its app and pid,
+    /// the mcp (or run wrapper) pid, its folder and since when (local HH:mm; the full time when it started on an earlier
+    /// day), and the agent's own work folder. Unknown parts are left out: a run restored after a client restart names
+    /// only its pid and the time. Only the local caller (loopback) gets this text.
+    /// </summary>
+    private string HeldRefusal(string handle, AttachedEntry entry)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var parts = new List<string>();
+        var o = entry.Origin;
+        if (o?.LauncherApp is { Length: > 0 } app)
+        {
+            parts.Add(o.LauncherPid is { } lp ? $"{app} pid {lp.ToString(inv)}" : app);
+        }
+        else if (o?.LauncherPid is { } lp)
+        {
+            parts.Add($"app pid {lp.ToString(inv)}");
+        }
+
+        if (entry.OwnerPid is { } pid)
+        {
+            var kind = entry.Via switch
+            {
+                AttachVia.Mcp => "mcp pid",
+                AttachVia.Run => "run pid",
+                _ => "pid",
+            };
+            parts.Add($"{kind} {pid.ToString(inv)}");
+        }
+
+        if (o?.WorkDir is { Length: > 0 } cwd)
+        {
+            parts.Add($"cwd {cwd}");
+        }
+
+        var zone = _clock.LocalTimeZone;
+        var started = TimeZoneInfo.ConvertTime(entry.Run.StartedAt, zone);
+        var today = TimeZoneInfo.ConvertTime(_clock.GetUtcNow(), zone);
+        parts.Add(started.Date == today.Date ? $"since {started.ToString("HH:mm", inv)}" : $"since {entry.Run.StartedAt.ToString("u", inv)}");
+        var own = _config.Current.Agents.GetValueOrDefault(handle)?.WorkDir is { Length: > 0 } w ? $", or run from {handle}'s own worktree {w}" : "";
+        return $"{handle} is attached by another session ({string.Join(", ", parts)}): close it{own}.";
     }
 
     /// <summary>
@@ -2261,6 +2749,31 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     return new Proxy.AgentBinding(project, handle, entry.Run.SessionId, entry.Run.RunId);
                 }
 
+                // CB-1084: two MCP sessions for one agent took it over from each other in a loop: each initialize took
+                // the agent over, the displaced session got 404, re-initialized and took it back (muse-builder: 12 killed
+                // runs in 4 min). One takeover stays allowed (an app that reloads starts a new session), but a second one
+                // within McpLiveWindow, while the session that took over is in use, is refused and names that session.
+                // The live session's own id re-initializing joins its run.
+                if (entry.IsMcpSession)
+                {
+                    var live = entry.McpSessionId;
+                    if (isInitialize && live is not null && string.Equals(live, mcpSessionId, StringComparison.Ordinal))
+                    {
+                        entry.LastHeartbeat = _clock.GetUtcNow();
+                        return new Proxy.AgentBinding(project, handle, entry.Run.SessionId, entry.Run.RunId);
+                    }
+
+                    var at = _clock.GetUtcNow();
+                    var quiet = at - entry.LastHeartbeat;
+                    if (quiet < McpLiveWindow && a.LastMcpTakeoverAt is { } took && at - took < McpLiveWindow)
+                    {
+                        throw new InvalidOperationException(
+                            $"Agent '{handle}' is in use by MCP session {live ?? "(still initializing)"} " +
+                            $"(last call {(int)Math.Max(0, quiet.TotalSeconds)} s ago): one MCP session per agent. " +
+                            $"Use that session, end it, or retry after it has been quiet for {(int)McpLiveWindow.TotalSeconds} s.");
+                    }
+                }
+
                 previous = id;
                 a.PendingWake = false;
             }
@@ -2268,6 +2781,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (await DetachAsync(previous.Value, TakenOverExitCode).ConfigureAwait(false))
             {
                 _log.Write(LogKinds.Wake, handle, "mcp session taken over by a new session");
+                lock (a.Gate)
+                {
+                    a.LastMcpTakeoverAt = _clock.GetUtcNow();
+                }
             }
         }
 
@@ -2458,7 +2975,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
-    /// <summary>CB-528: why a run a session took over ended (shown by status and on the Connected client page).</summary>
+    /// <summary>
+    /// CB-528: why a run a session took over ended (shown by status and on the Connected client page). CB-1100: the board
+    /// reads the result <see cref="RunResults.TakenOver"/>, not this text; it starts with the prefix boards of the previous
+    /// release still match (Coord.Client.Tests (ClientServerWireTests) checks it).
+    /// </summary>
     public const string TakeoverReason = "stopped by takeover: a session took the agent over";
 
     private static bool IsRunGoing(AgentState a, Guid runId)
@@ -2512,7 +3033,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         run.LoopDetected = _loops.IsLooping(runId);
         run.Result = result ?? (run.LoopDetected ? RunResults.Loop
             : exitCode == 0 ? RunResults.Ok
-            : exitCode == TakenOverExitCode ? RunResults.Killed
+            : exitCode == TakenOverExitCode ? RunResults.TakenOver
             : RunResults.Error);
         // CB-528: a run that ends without a note says why (status and the Connected client page show it).
         run.Error ??= error ?? exitCode switch
@@ -2782,11 +3303,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 SessionId = a.SessionId,
                 CliSessionId = a.CliSessionId,
+                CliSessionDir = a.CliSessionDir,
                 SessionStartedAt = a.SessionStartedAt,
                 SessionCard = a.SessionCard,
                 LastContextTokens = a.LastContextTokens,
                 ForceFresh = a.ForceFresh,
                 LastStartFailed = a.LastStartFailed,
+                StartFailures = a.StartFailures,
                 LastProgressNote = a.LastProgressNote,
                 LastRunFingerprint = a.LastRunFingerprint,
                 SameUnreadRepeats = a.SameUnreadRepeats,
@@ -2924,11 +3447,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
     {
         a.SessionId = s.SessionId;
         a.CliSessionId = s.CliSessionId;
+        a.CliSessionDir = s.CliSessionDir;
         a.SessionStartedAt = s.SessionStartedAt;
         a.SessionCard = s.SessionCard;
         a.LastContextTokens = s.LastContextTokens;
         a.ForceFresh = s.ForceFresh;
         a.LastStartFailed = s.LastStartFailed;
+        a.StartFailures = s.StartFailures is 0 && s.LastStartFailed ? 1 : s.StartFailures; // state saved before CB-32
         a.LastProgressNote = s.LastProgressNote;
         a.LastRunFingerprint = s.LastRunFingerprint;
         a.SameUnreadRepeats = s.SameUnreadRepeats;
@@ -3187,3 +3712,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
         r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected,
         r.Card, r.Summary, r.CostUsd, r.TranscriptPath, r.HandStarted);
 }
+
+/// <summary>
+/// CB-1304: where an attaching session comes from: the app above it (CB-697), that app's pid and the session's folder
+/// (CB-1254). Kept with the attached run in memory only, to name the holder when a second session is refused.
+/// </summary>
+public sealed record AttachOrigin(string? LauncherApp, int? LauncherPid, string? WorkDir);

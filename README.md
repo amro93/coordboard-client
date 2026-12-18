@@ -22,12 +22,14 @@ again without `sudo`.
 ## Build
 
 Requires the .NET 11 SDK and Node.js. [Build](.github/workflows/build.yml) builds every push, and publishes a release for
-each version tag (`git tag v1.2.3 && git push origin v1.2.3`).
+each version tag (`git tag v1.2.3 && git push origin v1.2.3`). [Tests](.github/workflows/tests.yml) runs the client's
+test suite (`src/Tests/Coord.Client.Tests`) on every push and pull request.
 
 ```bash
 cd clients/local && npm ci && npm run build   # the local page, built into the client's wwwroot
 cd ../.. && dotnet pack src/Client/Coordboard.Client -c Release -o artifacts
 dotnet tool install -g coordboard-client --add-source artifacts
+dotnet test src/Tests/Coord.Client.Tests      # the client's test suite
 ```
 
 ## Release checklist (macOS)

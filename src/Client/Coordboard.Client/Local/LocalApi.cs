@@ -46,6 +46,52 @@ public sealed record AttachRequest(string Handle, int? Pid = null, bool Takeover
 public static class AttachRefusals
 {
     public const string WrongApp = "wrong-app";
+
+    /// <summary>
+    /// CB-1304: the problem title of an <c>mcp</c> attach refused because the session runs in the main checkout of the
+    /// repository the agent has its own worktree of (final: not retried).
+    /// </summary>
+    public const string WrongFolder = "wrong-folder";
+
+    /// <summary>
+    /// CB-1304: the refusal of an <c>mcp</c> attach from <paramref name="cwd"/> when the agent's recorded work folder
+    /// <paramref name="workDir"/> is a worktree and <paramref name="cwd"/> is the main checkout of the same repository
+    /// (the trunk's .mcp.json linking the agent made every session there take it over). Any other folder (inside the
+    /// work folder, a parent folder, another repository, no git) is null: it attaches as before. Antigravity is exempt
+    /// (its MCP config is global, CB-412).
+    /// </summary>
+    public static string? WrongFolderRefusal(IGitCommands git, string handle, string? app, string? launcherApp, string? cwd, string? workDir)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        if (string.IsNullOrWhiteSpace(cwd) || string.IsNullOrWhiteSpace(workDir)
+            || IsAntigravity(launcherApp) || IsAntigravity(app)
+            || !Directory.Exists(cwd) || !Directory.Exists(workDir))
+        {
+            return null;
+        }
+
+        var here = Path.GetFullPath(cwd).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var own = Path.GetFullPath(workDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (here.Equals(own, comparison) || here.StartsWith(own + Path.DirectorySeparatorChar, comparison))
+        {
+            return null; // the agent's own folder
+        }
+
+        var agent = GitCheckout.Classify(git, own);
+        if (!agent.Repo || agent.Main)
+        {
+            return null; // the agent works in no worktree: nothing to tell apart
+        }
+
+        var session = GitCheckout.Classify(git, here);
+        return session.Repo && session.Main && session.SameRepo(agent)
+            ? $"{handle} works in {workDir} on this device; this session runs in the main checkout {cwd}. " +
+              $"Open {handle} from its own worktree, or run coordboard-client link {handle} --app {Agents.AgentFolders.LinkApp(app)} --folder {cwd} --force to move it."
+            : null;
+    }
+
+    private static bool IsAntigravity(string? app) => !string.IsNullOrWhiteSpace(app) && DefaultAdapters.NormalizeApp(app) == "antigravity";
 }
 
 public sealed record DetachRequest(int ExitCode, bool StoppedByUser = false);
@@ -120,18 +166,22 @@ public static class LocalApi
             return Results.Redirect("/");
         });
 
-        app.MapGet("/callback", async (HttpContext ctx, SignInService signIn, DeviceService device, ClientWorker worker, ActivityLog log, LocalAdmin admin) =>
+        app.MapGet("/callback", async (HttpContext ctx, SignInService signIn, DeviceService device, ClientWorker worker, ActivityLog log, LocalAdmin admin,
+            IServerApi api, ConfigStore config) =>
         {
             var q = ctx.Request.Query;
             if (q.TryGetValue("error", out var error))
             {
                 log.Write(LogKinds.Error, null, $"sign-in failed: {error} {q["error_description"]}");
-                return Results.Content(Page("Sign-in failed", $"{error}: {q["error_description"]}"), "text/html");
+                return Results.Content(EnrolRecovery.Render(config.Current, EnrolRecovery.SignInTitle, $"{error}: {q["error_description"]}",
+                    intro: "The browser sign-in did not complete, so this device was not enrolled."), "text/html");
             }
 
+            var signedIn = false;
             try
             {
                 await signIn.CompleteAsync(q["code"].ToString(), q["state"].ToString(), ctx.RequestAborted);
+                signedIn = true;
                 log.Write(LogKinds.Info, null, "signed in");
                 if (device.Status is DeviceStatuses.NotEnrolled or DeviceStatuses.SignedOut or DeviceStatuses.NotConfigured)
                 {
@@ -148,7 +198,16 @@ public static class LocalApi
             catch (Exception e) when (e is InvalidOperationException or ServerApiException or HttpRequestException)
             {
                 log.Write(LogKinds.Error, null, $"sign-in failed: {e.Message}");
-                return Results.Content(Page("Sign-in failed", e.Message), "text/html");
+                // CB-1568: the signed-in person's own claims and accessible projects, to tell a typo, a wrong tenant
+                // and missing access apart without asking the board whether an inaccessible project exists.
+                var (tokenTenant, accessible, lookupProblem) = signedIn
+                    ? await EnrolContextAsync(signIn, api, ctx.RequestAborted)
+                    : (null, null, null);
+                var title = signedIn ? EnrolRecovery.EnrolTitle : EnrolRecovery.SignInTitle;
+                var intro = signedIn
+                    ? "You are signed in, but the board refused to enrol this device in the project below."
+                    : "The sign-in did not complete, so this device was not enrolled.";
+                return Results.Content(EnrolRecovery.Render(config.Current, title, e.Message, tokenTenant, accessible, lookupProblem, intro), "text/html");
             }
         });
 
@@ -157,6 +216,7 @@ public static class LocalApi
         api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialStore store, AgentCliRegistry clis, CliPathService paths, CancellationToken ct) =>
         {
             var cfg = config.Current;
+            var signedIn = await signIn.IsSignedInAsync(ct);
             return Results.Json(new
             {
                 device = new
@@ -168,11 +228,15 @@ public static class LocalApi
                     name = cfg.DeviceName ?? Environment.MachineName,
                     status = device.Status,
                     fingerprint = cfg.Fingerprint,
-                    lastError = device.LastError,
+                    // CB-292: the page shows lastError; after single logout it carries the "Signed out" notice.
+                    lastError = device.LastError ?? signIn.SignedOutReason,
                     push = push.State,
                     pushConnectedAt = push.ConnectedAt,
                     pushReconnects = push.Reconnects,
-                    signedIn = await signIn.IsSignedInAsync(ct),
+                    signedIn,
+                    // CB-292: "Signed out" once the board refused the sign-in (single logout); the notice says how to sign in again.
+                    signInState = signedIn ? "Signed in" : signIn.SignedOutReason is not null ? SignInService.SignedOutText : "Not signed in",
+                    signInNotice = signIn.SignedOutReason,
                     approvalUrl = device.ApprovalUrl(),
                     credentialStore = store.Name,
                     contextLimitTokens = cfg.ContextLimitTokens,
@@ -488,6 +552,14 @@ public static class LocalApi
                 return Results.NotFound(new { error = $"{handle} is not homed on this device" });
             }
 
+            // Agents never share a server (each has its own password): a port another agent's session is registered on is refused.
+            var owner = config.Current.Agents.FirstOrDefault(a =>
+                !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.KiloSessionPort == port).Key;
+            if (owner is not null)
+            {
+                return Results.BadRequest(new { error = $"port {port.ToString(System.Globalization.CultureInfo.InvariantCulture)} is registered to {owner}'s Kilo session" });
+            }
+
             var password = "kilo_" + Base64Url.Encode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
             await store.SetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), password, ct);
             var cfg = config.Update(c =>
@@ -498,8 +570,8 @@ public static class LocalApi
             return Results.Json(new { password, port, workDir = cfg.Agents[handle].WorkDir, url = $"http://127.0.0.1:{port}" }, Json);
         });
 
-        api.MapPost("/agents/{handle}/kilo-session/start", async (string handle, bool? restart, bool? fresh, KiloSessionManager manager, CancellationToken ct) =>
-            Results.Json(await manager.StartOrRestartAsync(handle, restart ?? false, fresh ?? false, ct), Json))
+        api.MapPost("/agents/{handle}/kilo-session/start", async (string handle, bool? restart, bool? fresh, bool? force, KiloSessionManager manager, CancellationToken ct) =>
+            Results.Json(await manager.StartOrRestartAsync(handle, restart ?? false, fresh ?? false, force ?? false, ct), Json))
             .Audited("kilo-session-start", c => c.HttpContext.GetRouteValue("handle")?.ToString());
 
         api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialStore store, CancellationToken ct) =>
@@ -621,13 +693,25 @@ public static class LocalApi
         api.MapPost("/device/rotate", async (DeviceService device, CancellationToken ct) =>
             await Try(async () => Results.Json(new { fingerprint = await device.RotateAsync(ct) }, Json))).Audited("rotate-key");
 
-        api.MapPost("/device/enroll", async (DeviceService device, ClientWorker worker, CancellationToken ct) =>
-            await Try(async () =>
+        api.MapPost("/device/enroll", async (DeviceService device, ClientWorker worker, SignInService signIn, IServerApi api, ConfigStore config, CancellationToken ct) =>
+        {
+            try
             {
                 var r = await device.EnrollAsync(ct);
                 worker.Kick();
                 return Results.Json(r, Json);
-            })).Audited("enroll");
+            }
+            catch (ServerApiException e)
+            {
+                var (tenant, accessible, problem) = await EnrolContextAsync(signIn, api, ct);
+                return Results.Problem(detail: EnrolRecovery.Summary(config.Current, e.Message, tenant, accessible, problem), statusCode: 502);
+            }
+            catch (Exception e) when (e is InvalidOperationException or NotSignedInException or HttpRequestException or IOException or UnauthorizedAccessException)
+            {
+                var (tenant, accessible, problem) = await EnrolContextAsync(signIn, api, ct);
+                return Results.Problem(detail: EnrolRecovery.Summary(config.Current, e.Message, tenant, accessible, problem), statusCode: 409);
+            }
+        }).Audited("enroll");
 
         api.MapPost("/drain", (SupervisorState supervisor) =>
         {
@@ -659,8 +743,15 @@ public static class LocalApi
                 return Results.Problem(detail: "The board web address must be an absolute URL.", statusCode: 400);
             }
 
+            // CB-1568: refuse a malformed project key here too, before the page starts the browser sign-in.
+            if (!string.IsNullOrWhiteSpace(dto.Project) && Setup.ProjectKey.Problem(dto.Project) is { } keyProblem)
+            {
+                return Results.Problem(detail: keyProblem, statusCode: 400);
+            }
+
             var before = config.Current;
-            var target = (dto.Server?.TrimEnd('/'), dto.Project);
+            var project = string.IsNullOrWhiteSpace(dto.Project) ? dto.Project : Setup.ProjectKey.Normalize(dto.Project);
+            var target = (Server: dto.Server?.TrimEnd('/'), Project: project);
             var retarget = !string.Equals(before.Server, target.Item1, StringComparison.OrdinalIgnoreCase)
                            || !string.Equals(before.Project, target.Project, StringComparison.Ordinal);
             if (retarget && before.EnrolmentKey is not null)
@@ -680,7 +771,7 @@ public static class LocalApi
             {
                 c.Server = target.Item1;
                 c.Tenant = dto.Tenant;
-                c.Project = dto.Project;
+                c.Project = project;
                 c.DeviceName = dto.DeviceName;
                 c.BoardWebUrl = dto.BoardWebUrl?.TrimEnd('/');
                 if (dto.ContextLimitTokens is > 0)
@@ -740,9 +831,9 @@ public static class LocalApi
             .Audited("restart", c => c.HttpContext.GetRouteValue("handle")?.ToString(), ConsoleAudit.RestartOutcome); // CB-420 (review r1)
 
         // coordboard-client run <handle> -- <command>
-        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, Coordboard.Client.Hosting.HandAttachedRestarter? handAttached, CancellationToken ct) =>
+        api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, IGitCommands git, Coordboard.Client.Hosting.HandAttachedRestarter? handAttached, CancellationToken ct) =>
         {
-            var result = await AttachAsync(req, host, worker, server, deviceTokens, config, antigravity, handAttached, ct);
+            var result = await AttachAsync(req, host, worker, server, deviceTokens, config, antigravity, git, handAttached, ct);
             if (result is IStatusCodeHttpResult { StatusCode: 409 })
             {
                 watchdog.Trigger($"attach refused: {req.Handle}"); // CB-371
@@ -755,7 +846,7 @@ public static class LocalApi
             return result;
         });
 
-        static async Task<IResult> AttachAsync(AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, Coordboard.Client.Hosting.HandAttachedRestarter? handAttached, CancellationToken ct)
+        static async Task<IResult> AttachAsync(AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, IGitCommands git, Coordboard.Client.Hosting.HandAttachedRestarter? handAttached, CancellationToken ct)
         {
             try
             {
@@ -778,7 +869,18 @@ public static class LocalApi
                     return Results.Problem(detail: wrongApp, statusCode: 409, title: AttachRefusals.WrongApp);
                 }
 
-                var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid, req.Takeover, req.Via, req.Command, stopHeadless: req.Force);
+                // CB-1304: a session in the trunk of the repository the agent has its own worktree of would take the agent
+                // over from its real session (the trunk's .mcp.json linked it): refused for good, never retried.
+                if (req.Via == AttachVia.Mcp && host.Find(req.Handle) is { } held
+                    && AttachRefusals.WrongFolderRefusal(git, req.Handle,
+                        config.Current.Agents.GetValueOrDefault(req.Handle)?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : held.App,
+                        req.LauncherApp, req.WorkDir, config.Current.Agents.GetValueOrDefault(req.Handle)?.WorkDir) is { } wrongFolder)
+                {
+                    return Results.Problem(detail: wrongFolder, statusCode: 409, title: AttachRefusals.WrongFolder);
+                }
+
+                var (token, sessionId, runId) = await host.AttachAsync(req.Handle, req.Pid, req.Takeover, req.Via, req.Command, stopHeadless: req.Force,
+                    origin: new AttachOrigin(req.LauncherApp, req.LauncherPid, req.WorkDir));
                 if (req.Via == AttachVia.Run && !string.IsNullOrWhiteSpace(req.FileName))
                 {
                     handAttached?.Remember(req.Handle, req.FileName, req.Args ?? [], req.WorkDir ?? "");
@@ -983,6 +1085,38 @@ public static class LocalApi
         Results.File(System.Text.Encoding.UTF8.GetPreamble().Concat(System.Text.Encoding.UTF8.GetBytes(Csv.Write(rows))).ToArray(),
             "text/csv; charset=utf-8", $"{name}-{clock.GetUtcNow():yyyyMMdd-HHmm}.csv");
 
+    /// <summary>
+    /// CB-1568: the signed-in tenant and the projects this sign-in can open, for an enrolment failure page. Best
+    /// effort: an unsigned-in client or an unreachable board leaves them unknown and the page shows the entered
+    /// project and tenant with the general guidance.
+    /// </summary>
+    private static async Task<(string? Tenant, IReadOnlyList<AccessibleProject>? Accessible, string? Problem)> EnrolContextAsync(
+        SignInService signIn, IServerApi api, CancellationToken ct)
+    {
+        string? tenant = null;
+        IReadOnlyList<AccessibleProject>? accessible = null;
+        string? problem = null;
+        try
+        {
+            var token = await signIn.GetAccessTokenAsync(ct);
+            tenant = EnrolRecovery.TokenTenant(token);
+            try
+            {
+                accessible = await api.GetAccessibleProjectsAsync(token, ct);
+            }
+            catch (Exception lookup) when (lookup is not OperationCanceledException)
+            {
+                problem = lookup.Message;
+            }
+        }
+        catch (Exception token) when (token is not OperationCanceledException)
+        {
+            // Not signed in (the sign-in itself failed): the caller still names the entered project and tenant.
+        }
+
+        return (tenant, accessible, problem);
+    }
+
     private static async Task<IResult> Try(Func<Task<IResult>> action)
     {
         try
@@ -1001,11 +1135,6 @@ public static class LocalApi
 
     private static async Task WriteEvent(HttpContext ctx, LogEntry e, CancellationToken ct) =>
         await ctx.Response.WriteAsync($"event: log\ndata: {JsonSerializer.Serialize(e, Json)}\n\n", ct);
-
-    private static string Page(string title, string message) =>
-        $"<!doctype html><meta charset=utf-8><title>{System.Net.WebUtility.HtmlEncode(title)}</title>"
-        + $"<body style=\"font-family:system-ui;margin:3rem\"><h1>{System.Net.WebUtility.HtmlEncode(title)}</h1>"
-        + $"<p>{System.Net.WebUtility.HtmlEncode(message)}</p><p><a href=\"/\">Back to the client</a></p>";
 }
 
 public interface IBrowserLauncher

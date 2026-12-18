@@ -81,6 +81,63 @@ public static class AgentLink
         return root.ToJsonString(Pretty) + "\n";
     }
 
+    /// <summary>
+    /// CB-1583: idempotently ensures <c>mcp.coordboard</c> and <c>permission["coordboard_*"] = "allow"</c> exist in
+    /// <paramref name="folder"/>/kilo.json without clobbering existing fields (such as <c>model</c> or user permissions).
+    /// Returns true when the file was created or updated.
+    /// </summary>
+    public static bool EnsureKiloMcp(string folder, string handle, string exe, string? configPath = null, bool autoAllowAll = false)
+    {
+        var path = Path.Combine(folder, "kilo.json");
+        var existing = File.Exists(path) ? File.ReadAllText(path) : null;
+        var root = Parse(existing, "kilo.json");
+        var changed = false;
+
+        if (root["mcp"] is not JsonObject mcp)
+        {
+            mcp = [];
+            root["mcp"] = mcp;
+            changed = true;
+        }
+
+        if (mcp[ServerName] is not JsonObject)
+        {
+            var (command, args) = StdioCommand(exe, handle, configPath);
+            mcp[ServerName] = new JsonObject { ["type"] = "local", ["command"] = Array([command, .. args]), ["enabled"] = true };
+            changed = true;
+        }
+
+        if (root["permission"] is not JsonObject permission)
+        {
+            permission = [];
+            root["permission"] = permission;
+            changed = true;
+        }
+
+        if (permission[ServerName + "_*"] is null)
+        {
+            permission[ServerName + "_*"] = "allow";
+            changed = true;
+        }
+
+        if (autoAllowAll && permission["*"] is null)
+        {
+            permission["*"] = "allow";
+            changed = true;
+        }
+
+        if (!changed)
+        {
+            return false;
+        }
+
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(path, root.ToJsonString(Pretty) + "\n", new UTF8Encoding(false));
+        ExcludeFromGit(folder, "/kilo.json");
+        ExcludeFromGit(folder, "/kilo.json*");
+        return true;
+    }
+
     /// <summary>Antigravity's user-level <c>mcp_config.json</c>: server <c>coordboard-&lt;handle&gt;</c>.</summary>
     public static string AntigravityMcpConfig(string? existing, string exe, string handle, string? configPath, string? workspace = null)
     {
@@ -106,6 +163,25 @@ public static class AgentLink
         var gemini = Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini");
         var homes = new[] { "config", "antigravity", "antigravity-ide" }.Select(n => Path.Combine(gemini, n)).Where(Directory.Exists).ToList();
         return homes.Count > 0 ? homes : [Path.Combine(gemini, "antigravity")];
+    }
+
+    /// <summary>True when the folder's .mcp.json has the board server (CB-1145; CB-1254: headless runs check it too).</summary>
+    public static bool FolderLinksBoard(string? folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder)) return false;
+        try
+        {
+            var path = Path.Combine(folder, ".mcp.json");
+            return File.Exists(path) && File.ReadAllText(path).Contains($"\"{ServerName}\"", StringComparison.Ordinal);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>

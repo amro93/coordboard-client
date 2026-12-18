@@ -9,7 +9,7 @@ using Coordboard.Client.Config;
 namespace Coordboard.Client.Server;
 
 /// <summary>HTTP implementation of <see cref="IServerApi"/> against the configured server.</summary>
-public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan? retryBase = null) : IServerApi
+public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan? retryBase = null, TimeSpan? pushHeadersTimeout = null) : IServerApi
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     // CB-514 (sop-v2/07 §4): 5 retries with jittered exponential back-off from 500 ms; never on 409 or 422.
@@ -42,6 +42,15 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
 
     public Task<EnrollResponse> EnrollDeviceAsync(string userToken, string project, EnrollRequest request, CancellationToken ct) =>
         PostAsync<EnrollResponse>($"/api/v1/coord/projects/{Esc(project)}/devices/enroll", userToken, request, ct);
+
+    /// <summary>CB-1568: the projects this person can open (their own list only; the server never names others).</summary>
+    public async Task<IReadOnlyList<AccessibleProject>?> GetAccessibleProjectsAsync(string userToken, CancellationToken ct)
+    {
+        var list = await GetAsync<List<ProjectRow>>("/api/v1/coord/projects", userToken, ct);
+        return [.. list.Where(p => !string.IsNullOrWhiteSpace(p.Key)).Select(p => new AccessibleProject(p.Key, p.Name))];
+    }
+
+    private sealed record ProjectRow(string Key, string? Name);
 
     public Task<DeviceInfo> GetDeviceAsync(string bearer, string project, Guid deviceId, CancellationToken ct) =>
         GetAsync<DeviceInfo>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}", bearer, ct);
@@ -85,14 +94,23 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     /// </summary>
     public static readonly TimeSpan PushIdleTimeout = TimeSpan.FromSeconds(45);
 
+    /// <summary>
+    /// CB-1101: the longest the push request waits for the board's response headers. The idle limit above starts only once
+    /// the stream is open, so without this a request the board never answers waited forever, with no reconnect.
+    /// </summary>
+    public static readonly TimeSpan PushHeadersTimeout = TimeSpan.FromSeconds(30);
+
+    private readonly TimeSpan _pushHeadersTimeout = pushHeadersTimeout ?? PushHeadersTimeout;
+
     public async IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, long? lastSeq,
         [EnumeratorCancellation] CancellationToken ct)
     {
         // CB-352: resume from the last sequence the client applied; absent = a new client starts at the board's head.
-        var query = lastSeq is { } seq ? $"?lastSeq={seq}" : "";
+        // CB-30: digest=1 asks for a long gap coalesced to the latest state (this client accepts the gaps it announces).
+        var query = lastSeq is { } seq ? $"?lastSeq={seq}&digest=1" : "?digest=1";
         using var req = Request(HttpMethod.Get, $"/api/v1/coord/projects/{Esc(project)}/push{query}", deviceToken);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-        using var resp = await SendAsync(req, ct, HttpCompletionOption.ResponseHeadersRead);
+        using var resp = await PushHeadersAsync(req, ct);
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
         await foreach (var (name, id, data) in SseReader.ReadAsync(stream, ct, PushIdleTimeout))
         {
@@ -182,6 +200,11 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
 
     public Task RecordClientActionAsync(string deviceToken, string project, Guid deviceId, ClientActionReport action, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/actions", deviceToken, action, ct);
+
+    public Task<DeviceCommandProgressAnswer> ReportDeviceCommandAsync(string deviceToken, string project, Guid deviceId, Guid commandId,
+        string status, string? detail, CancellationToken ct) =>
+        PostAsync<DeviceCommandProgressAnswer>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/commands/{commandId}/progress",
+            deviceToken, new { status, detail }, ct);
 
     public async Task<ClientBuildManifest?> GetLatestClientBuildAsync(string deviceToken, string project, string os, CancellationToken ct)
     {
@@ -298,6 +321,28 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         return text.Length == 0 ? null : text.ToString().Trim();
     }
 
+    public async Task<PushPollResult> PollEventsAsync(string deviceToken, string project, long after, int waitSeconds, CancellationToken ct)
+    {
+        var body = await GetAsync<JsonElement>(
+            $"/api/v1/coord/projects/{Esc(project)}/events?after={after}&wait={waitSeconds}&digest=1", deviceToken, ct);
+        var events = new List<PushEvent>();
+        if (body.TryGetProperty("events", out var list) && list.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var e in list.EnumerateArray())
+            {
+                var kind = e.TryGetProperty("kind", out var k) ? k.GetString() : null;
+                if (string.IsNullOrEmpty(kind)) continue;
+                long? seq = e.TryGetProperty("seq", out var s) && s.TryGetInt64(out var n) ? n : null;
+                events.Add(new PushEvent(kind, e.TryGetProperty("data", out var d) ? d.Clone() : default, seq));
+            }
+        }
+        JsonElement? digest = body.TryGetProperty("digest", out var dg) && dg.ValueKind == JsonValueKind.Object ? dg.Clone() : null;
+        return new PushPollResult(
+            body.TryGetProperty("head", out var h) && h.TryGetInt64(out var head) ? head : 0,
+            body.TryGetProperty("resync", out var r) && r.ValueKind == JsonValueKind.True,
+            digest, events);
+    }
+
     private async Task<T> GetAsync<T>(string path, string? bearer, CancellationToken ct)
     {
         using var req = Request(HttpMethod.Get, path, bearer);
@@ -337,6 +382,22 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         if (!string.IsNullOrWhiteSpace(tenant))
         {
             req.Headers.TryAddWithoutValidation("tenant", tenant);
+        }
+    }
+
+    /// <summary>CB-1101: sends the push request and waits at most the headers timeout for the answer.</summary>
+    private async Task<HttpResponseMessage> PushHeadersAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        using var headers = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        headers.CancelAfter(_pushHeadersTimeout);
+        try
+        {
+            return await SendAsync(req, headers.Token, HttpCompletionOption.ResponseHeadersRead);
+        }
+        catch (OperationCanceledException) when (headers.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new TimeoutException(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"the board did not answer the push request within {_pushHeadersTimeout.TotalSeconds:0} s"));
         }
     }
 

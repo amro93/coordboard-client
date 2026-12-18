@@ -27,6 +27,9 @@ public enum WakeOutcome
 
     /// <summary>CB-494: the supervisor's card was fenced out (reaped, reclaimed or released): dropped, no turn.</summary>
     Fenced,
+
+    /// <summary>CB-1254: the agent has no work folder here and none could be made: nothing claimed, no run, a finding says why.</summary>
+    NeedsFolder,
 }
 
 public sealed record WakeResult(WakeOutcome Outcome, Task<RunRecord>? Run = null);
@@ -39,6 +42,9 @@ public sealed class RunRecord
     public required string Handle { get; init; }
 
     public required Guid SessionId { get; init; }
+
+    /// <summary>CB-32: the agent app's process did not start.</summary>
+    public bool StartFailed { get; set; }
 
     public required DateTimeOffset StartedAt { get; init; }
 
@@ -210,6 +216,38 @@ public sealed class AgentState(string handle)
 
     public string? RunArgs { get; set; }
 
+    /// <summary>CB-721: when the client last asked a connected agent how to run this agent (one ask per hour).</summary>
+    public DateTimeOffset? FallbackAskedAt { get; set; }
+
+    /// <summary>CB-721: the ask's board message number (null when the post's answer carried none).</summary>
+    public long? FallbackAskMessage { get; set; }
+
+    /// <summary>
+    /// CB-721 rework round 2: the role the run-recipe ask was posted to ("scrum_master" or "project_manager").
+    /// A reply is only trusted from a holder of this role, a project manager, or a person. Null for asks posted
+    /// before this was recorded.
+    /// </summary>
+    public string? FallbackAskRecipient { get; set; }
+
+    /// <summary>
+    /// CB-721: a working run recipe learned from an answer, kept until the board entry has it. The board stays the
+    /// source of truth for <see cref="RunCommand"/> / <see cref="RunArgs"/> (SyncAgents overwrites those); this is
+    /// only consulted when the board has no usable recipe, so the next failure needs no one.
+    /// </summary>
+    public string? FallbackRecipeCommand { get; set; }
+
+    public string? FallbackRecipeArgs { get; set; }
+
+    /// <summary>
+    /// CB-721 slice 3: when the client gave up starting this agent (an hour with no usable answer to the ask, or
+    /// the answer's recipe failed to start serve). The doctor raises one incident naming what was tried; cleared
+    /// when the agent starts.
+    /// </summary>
+    public DateTimeOffset? FallbackFailedAt { get; set; }
+
+    /// <summary>CB-721 slice 3: what the fallback tried before giving up (for the doctor incident).</summary>
+    public string? FallbackFailureDetail { get; set; }
+
     /// <summary>CB-727: the board's run-settings version this client applied (reported back, so the board shows it).</summary>
     public int AppliedSettingsVersion { get; set; }
 
@@ -235,6 +273,9 @@ public sealed class AgentState(string handle)
 
     public bool PendingWake { get; set; }
 
+    /// <summary>CB-1084: when a new MCP session last took this agent over (an initialize while a session was live).</summary>
+    public DateTimeOffset? LastMcpTakeoverAt { get; set; }
+
     /// <summary>CB-496: the prompt of the nudge turn the check step asked for (null: none, or lost in a restart).</summary>
     public string? NudgePrompt { get; set; }
 
@@ -256,6 +297,15 @@ public sealed class AgentState(string handle)
     public Guid? SessionId { get; set; }
     public string? CliSessionId { get; set; }
 
+    /// <summary>
+    /// CB-1145: the folder <see cref="CliSessionId"/> was made in (the card's worktree or the work folder): Claude Code resumes
+    /// a conversation only from its own folder, so Open window starts there.
+    /// </summary>
+    public string? CliSessionDir { get; set; }
+
+    /// <summary>CB-1145: the folder the current or last headless run works in.</summary>
+    public string? RunDir { get; set; }
+
     public DateTimeOffset? SessionStartedAt { get; set; }
 
     public string? SessionCard { get; set; }
@@ -265,6 +315,9 @@ public sealed class AgentState(string handle)
     public bool ForceFresh { get; set; }
 
     public bool LastStartFailed { get; set; }
+
+    /// <summary>CB-32: failed starts in a row of the current session (the first is retried in it, the second starts fresh).</summary>
+    public int StartFailures { get; set; }
 
     public string? LastProgressNote { get; set; }
 
@@ -286,6 +339,9 @@ public sealed class AgentState(string handle)
     public int SameUnreadRepeats { get; set; }
 
     public bool StuckReported { get; set; }
+
+    /// <summary>CB-1261: the board was told this agent's runs start without the board's tools; cleared by a run that ends well.</summary>
+    public bool BoardToolsReported { get; set; }
 
     public string? StuckReason { get; set; }
 

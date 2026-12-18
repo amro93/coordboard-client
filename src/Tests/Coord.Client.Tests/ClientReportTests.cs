@@ -1,0 +1,498 @@
+using System.Text.Json;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Server;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-357: the client reports how each agent homed on it runs (run by the client headless, attached by hand with
+/// <c>run</c>, or connected by board-connect with <c>mcp</c>), its command, session, folder and how to open it. Paths and
+/// command lines only: never a token or a secret.
+/// </summary>
+public sealed class ClientReportTests : IDisposable
+{
+    private const string Builder = "claude-builder-1";
+    private const string Ba = "claude-ba";
+    private const string Antigravity = "antigravity-dev";
+    private const string Home = @"C:\Users\amr";
+    private const string Folder = @"D:\Repos\coordboard-worktrees\claude-builder-1";
+
+    private readonly string _tmp = Directory.CreateTempSubdirectory("cb357-").FullName;
+
+    public void Dispose() => Directory.Delete(_tmp, recursive: true);
+
+    private sealed class BranchProbe : IWorkspaceProbe
+    {
+        public WorkspaceFacts Probe(string dir) => new(true, null, "abc1234");
+
+        public bool HasCommit(string dir, string hash) => false;
+
+        public (string Branch, string Ref, string Head)? Trunk(string dir) => null;
+
+        public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
+
+        public string? Branch(string dir) => "agent/" + Path.GetFileName(dir);
+    }
+
+    private static HostHarness Harness(params (string Handle, string? WorkDir, bool AttachedOnly)[] agents) =>
+        new(cfg =>
+        {
+            cfg.Port = 7789;
+            foreach (var (handle, dir, attachedOnly) in agents)
+            {
+                cfg.Agents[handle] = new AgentLocalConfig { WorkDir = dir, AttachedOnly = attachedOnly };
+            }
+        });
+
+    private static AgentReportBuilder Reports(HostHarness h, Func<string, string?>? find = null, string home = Home) =>
+        new(h.Host, h.Config, new BranchProbe(), h.Clock, find ?? (c => c == "claude" ? @"C:\Users\amr\AppData\Roaming\npm\claude.cmd" : null), home);
+
+    private static Guid Add(HostHarness h, string handle, string app, bool paused = false)
+    {
+        var id = Guid.NewGuid();
+        h.Host.SyncAgents([.. h.Host.Agents.Select(a => new AgentInfo(a.ParticipantId, a.Handle, a.Name, a.App, a.Model, a.Roles, a.ServerPaused, a.Retired, a.LimitUntil)),
+            new AgentInfo(id, handle, handle, app, null, ["builder"], paused, false, null)]);
+        return id;
+    }
+
+    private static PushEvent Control(string kind, Guid participant) =>
+        new("control", JsonSerializer.SerializeToElement(new { kind, participantId = participant }));
+
+    [Fact]
+    public async Task An_agent_run_by_the_client_reports_its_headless_command_session_folder_transcript_and_how_to_open_it()
+    {
+        using var h = Harness((Builder, Folder, false));
+        var id = Add(h, Builder, "Claude Code");
+        var run = await h.RunOnceAsync(0, TimeSpan.FromMinutes(3), Builder);
+        h.Clock.Advance(TimeSpan.FromMinutes(20));
+        h.Host.HandleControl(Control("pause", id));
+        var pausedAt = h.Clock.GetUtcNow();
+
+        var r = Reports(h).Build(h.Host.Find(Builder)!);
+
+        r.Mode.ShouldBe(AgentModes.ClientRun);
+        r.App.ShouldBe("Claude Code");
+        var sid = run.SessionId;
+        r.SessionId.ShouldBe(sid);
+        r.Command.ShouldBe($"claude -p --output-format stream-json --verbose --session-id {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
+        r.ResumeRunCommand.ShouldBe($"claude -p --output-format stream-json --verbose --resume {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
+        r.CliFoundVia.ShouldBe(CliFoundVia.Path);
+        r.CliFoundAt.ShouldBe(@"C:\Users\amr\AppData\Roaming\npm\claude.cmd");
+        r.WorkDir.ShouldBe(Folder);
+        r.Branch.ShouldBe("agent/claude-builder-1");
+        r.TranscriptPath.ShouldBe(Path.Combine(Home, ".claude", "projects", "D--Repos-coordboard-worktrees-claude-builder-1", $"{sid}.jsonl"));
+        r.ResumeCommand.ShouldBe($"claude --resume {sid}");
+        r.Status.ShouldBe("paused");
+        r.StatusReason.ShouldBe("paused by the board");
+        r.StatusSince.ShouldBe(pausedAt);
+        r.WrapperPid.ShouldBeNull();
+        r.WrapperCommand.ShouldBeNull();
+
+        // The status keeps its "since" while it does not change.
+        h.Clock.Advance(TimeSpan.FromMinutes(5));
+        var reports = Reports(h);
+        reports.Build(h.Host.Find(Builder)!);
+        h.Clock.Advance(TimeSpan.FromMinutes(5));
+        reports.Build(h.Host.Find(Builder)!).StatusSince.ShouldBe(pausedAt.AddMinutes(5));
+    }
+
+    [Fact]
+    public async Task A_transcript_path_the_run_reported_wins_over_the_computed_one()
+    {
+        using var h = Harness((Builder, Folder, false));
+        Add(h, Builder, "claude-code");
+        await h.RunOnceAsync(0, TimeSpan.FromMinutes(1), Builder,
+            """{"type":"result","transcript_path":"E:\\elsewhere\\s.jsonl","result":"done"}""");
+
+        Reports(h).Build(h.Host.Find(Builder)!).TranscriptPath.ShouldBe(@"E:\elsewhere\s.jsonl");
+    }
+
+    [Fact]
+    public void The_claude_desktop_apps_bundled_cli_is_named_with_its_path_and_used_in_the_open_command()
+    {
+        using var h = Harness((Builder, Folder, false));
+        Add(h, Builder, "claude-code");
+        var bundled = @"C:\Users\amr\AppData\Local\Claude-Data\acc\claude-code\2.1.3\x64\claude.exe";
+        var session = Guid.NewGuid();
+        var a = h.Host.Find(Builder)!;
+        lock (a.Gate)
+        {
+            a.SessionId = session;
+        }
+
+        var r = Reports(h, find: c => c == "claude" ? bundled : null).Build(a);
+
+        r.CliFoundVia.ShouldBe(CliFoundVia.ClaudeDesktop);
+        r.CliFoundAt.ShouldBe(bundled);
+        r.ResumeCommand.ShouldBe($"{bundled} --resume {session}");
+        r.Status.ShouldBe("idle");
+    }
+
+    [Fact]
+    public void Without_a_session_yet_the_command_shows_where_the_session_id_goes()
+    {
+        using var h = Harness((Builder, Folder, false));
+        Add(h, Builder, "claude-code");
+
+        var r = Reports(h).Build(h.Host.Find(Builder)!);
+
+        r.Command!.ShouldContain("--session-id <session>");
+        r.TranscriptPath.ShouldBeNull();
+        r.ResumeCommand.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task An_agent_attached_by_hand_reports_the_wrapper_its_pid_and_since_when()
+    {
+        using var h = Harness((Ba, @"D:\Repos\coordboard-worktrees\claude-ba", true));
+        Add(h, Ba, "claude-code");
+        h.Host.IsOwnerAlive = (_, _) => true;
+        var at = h.Clock.GetUtcNow();
+        await h.Host.AttachAsync(Ba, 4242, via: AttachVia.Run, command: "claude --model opus");
+
+        var r = Reports(h).Build(h.Host.Find(Ba)!);
+
+        r.Mode.ShouldBe(AgentModes.RunAttached);
+        r.App.ShouldBe("Claude Code");
+        r.WrapperPid.ShouldBe(4242);
+        r.WrapperCommand.ShouldBe("claude --model opus");
+        r.AttachedAt.ShouldBe(at);
+        r.Status.ShouldBe("working");
+        r.Command.ShouldBeNull(); // the client runs nothing for it
+        r.ResumeCommand.ShouldBeNull();
+        r.WorkDir.ShouldBe(@"D:\Repos\coordboard-worktrees\claude-ba");
+        r.Branch.ShouldBe("agent/claude-ba");
+    }
+
+    [Fact]
+    public async Task An_agent_connected_by_board_connect_reports_the_mcp_settings_file_link_wrote()
+    {
+        var home = Path.Combine(_tmp, "home");
+        var settings = Path.Combine(home, ".gemini", "config", "mcp_config.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+        await File.WriteAllTextAsync(settings, """{"mcpServers":{"coordboard":{"command":"coordboard-client","args":["mcp","antigravity-dev"]}}}""");
+        using var h = Harness((Antigravity, Path.Combine(_tmp, "antigravity-dev"), true));
+        Add(h, Antigravity, "antigravity");
+        h.Host.IsOwnerAlive = (_, _) => true;
+
+        // Before a session attaches, the mode is still known from the settings file.
+        var reports = Reports(h, home: home);
+        reports.Build(h.Host.Find(Antigravity)!).Mode.ShouldBe(AgentModes.McpAttached);
+
+        await h.Host.AttachAsync(Antigravity, 777, via: AttachVia.Mcp, command: "coordboard-client mcp antigravity-dev");
+        var r = reports.Build(h.Host.Find(Antigravity)!);
+
+        r.Mode.ShouldBe(AgentModes.McpAttached);
+        r.App.ShouldBe("Antigravity");
+        r.McpSettingsFile.ShouldBe(settings);
+        r.WrapperCommand.ShouldBe("coordboard-client mcp antigravity-dev");
+        r.WrapperPid.ShouldBe(777);
+        r.AttachedAt.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task A_claude_code_session_on_the_clients_http_mcp_is_mcp_attached()
+    {
+        var folder = Path.Combine(_tmp, "claude-ui");
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, ".mcp.json"), "{}");
+        using var h = Harness(("claude-ui", folder, false));
+        Add(h, "claude-ui", "claude-code");
+
+        await h.Host.EnsureMcpSessionAsync("claude-ui", "mcp-1", isInitialize: true);
+        var r = Reports(h).Build(h.Host.Find("claude-ui")!);
+
+        r.Mode.ShouldBe(AgentModes.McpAttached);
+        r.McpSettingsFile.ShouldBe(Path.Combine(folder, ".mcp.json"));
+        r.WrapperPid.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task No_token_or_secret_reaches_the_report()
+    {
+        using var h = Harness((Ba, @"D:\w\claude-ba", true), (Builder, Folder, false));
+        Add(h, Ba, "claude-code");
+        Add(h, Builder, "claude-code");
+        h.Host.IsOwnerAlive = (_, _) => true;
+        var (localToken, _, _) = await h.Host.AttachAsync(Ba, 1, via: AttachVia.Run,
+            command: "claude --api-key sk-ant-api03-SECRETSECRET --token=hunter2hunter2 -H \"Authorization: Bearer eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl\" PASSWORD=pw123456 --model opus");
+        await h.RunOnceAsync(0, TimeSpan.FromMinutes(1), Builder);
+
+        var report = Reports(h).BuildClient();
+        var json = JsonSerializer.Serialize(report, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        json.ShouldNotContain(localToken);
+        json.ShouldNotContain("cbl_");
+        json.ShouldNotContain("SECRETSECRET");
+        json.ShouldNotContain("hunter2");
+        json.ShouldNotContain("eyJhbGciOi");
+        json.ShouldNotContain("pw123456");
+        json.ShouldNotContain("COORDBOARD_AGENT_TOKEN");
+        json.ShouldNotContain("agent-jwt"); // the cached agent JWT of the builder's run
+        json.ShouldContain("--model opus");
+        report.Agents.Single(a => a.Handle == Ba).WrapperCommand.ShouldBe(
+            "claude --api-key [REDACTED] --token=[REDACTED] -H \"Authorization: Bearer [REDACTED]\" PASSWORD=[REDACTED] --model opus");
+    }
+
+    [Theory]
+    [InlineData("tool --secret abc123", "tool --secret [REDACTED]")]
+    [InlineData("tool --github-token=ghp_abcdefghijkl", "tool --github-token=[REDACTED]")]
+    [InlineData("tool ghp_abcdefghijklmnop", "tool [REDACTED]")]
+    [InlineData("tool xoxb-1234567890-abc", "tool [REDACTED]")]
+    [InlineData("tool cbs_Q2hlY2tUaGlzU2VjcmV0", "tool [REDACTED]")] // CB-357 review: the board's own local MCP secret
+    [InlineData("tool cbp_abcdefghijklmnop", "tool [REDACTED]")] // and a personal token
+    [InlineData("tool --resume 0199a3c1-1111-7000-8000-000000000001", "tool --resume 0199a3c1-1111-7000-8000-000000000001")]
+    [InlineData("claude -p --output-format stream-json --verbose", "claude -p --output-format stream-json --verbose")]
+    public void The_redactor_masks_secrets_and_keeps_ordinary_arguments(string input, string expected) =>
+        ReportRedactor.Redact(input).ShouldBe(expected);
+
+    [Fact]
+    public async Task The_report_is_sent_once_again_on_a_change_and_after_the_refresh_with_the_clients_version_port_and_root()
+    {
+        // (a folder with no MCP settings file in it: an attached-only agent never attached counts as run-attached)
+        using var h = Harness((Builder, Folder, false), (Ba, @"D:\Repos\coordboard-worktrees\cb357-no-such-folder", true));
+        var id = Add(h, Builder, "claude-code");
+        Add(h, Ba, "claude-code");
+        var reporter = new ClientReporter(h.Api, h.DeviceTokens, h.Config, Reports(h), h.Clock, new ActivityLog(h.Clock));
+
+        await reporter.ReportAsync(default);
+        await reporter.ReportAsync(default);
+        h.Api.ClientReports.Count.ShouldBe(1);
+        var first = h.Api.ClientReports[0];
+        first.DeviceId.ShouldBe(h.Config.Current.DeviceId!.Value);
+        first.Report.Port.ShouldBe(7789);
+        first.Report.ClientVersion.ShouldNotBeNullOrWhiteSpace();
+        first.Report.WorkRoot.ShouldBe(@"D:\Repos\coordboard-worktrees");
+        first.Report.Agents.Select(a => (a.Handle, a.Mode)).ShouldBe([(Ba, AgentModes.RunAttached), (Builder, AgentModes.ClientRun)]);
+
+        h.Host.HandleControl(Control("pause", id));
+        await reporter.ReportAsync(default);
+        h.Api.ClientReports.Count.ShouldBe(2);
+        h.Api.ClientReports[^1].Report.Agents.Single(a => a.Handle == Builder).StatusReason.ShouldBe("paused by the board");
+
+        h.Clock.Advance(ClientReporter.Refresh);
+        await reporter.ReportAsync(default);
+        h.Api.ClientReports.Count.ShouldBe(3);
+    }
+
+    /// <summary>CB-1310: a gate lock in a temp folder: info (what, started_at, dir) and a beat <paramref name="beatAge"/> old.</summary>
+    private GateProbe Gate(HostHarness h, string? dir, TimeSpan? beatAge, string what = "coord tests")
+    {
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        Directory.CreateDirectory(lockDir);
+        File.WriteAllLines(Path.Combine(lockDir, "info"),
+            ["pid=4242", "who=amro", $"what={what}", "started=1", "started_at=2026-11-26T07:42:00Z", .. dir is null ? Array.Empty<string>() : [$"dir={dir}"]]);
+        var beat = Path.Combine(lockDir, "beat");
+        if (beatAge is { } age)
+        {
+            File.WriteAllText(beat, "");
+            File.SetLastWriteTimeUtc(beat, (h.Clock.GetUtcNow() - age).UtcDateTime);
+        }
+        else if (File.Exists(beat))
+        {
+            File.Delete(beat);
+        }
+        return new GateProbe(lockDir, h.Clock);
+    }
+
+    [Fact]
+    public void A_gate_in_an_attached_agents_folder_reports_it_working_with_the_gate_and_others_stay_idle()
+    {
+        // CB-1310: CB-513's lease lapsed while a hand-attached session ran a 40-min gate: the client now reports the gate.
+        using var h = Harness((Builder, Folder, true), (Ba, @"D:\Repos\coordboard-worktrees\claude-ba", true));
+        Add(h, Builder, "claude-code");
+        Add(h, Ba, "claude-code");
+        var gates = Gate(h, "D:/Repos/coordboard-worktrees/claude-builder-1", TimeSpan.FromSeconds(40));
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, gates: gates);
+
+        var builder = reports.Build(h.Host.Find(Builder)!);
+        builder.Gate.ShouldBe("coord tests since 07:42 UTC");
+        builder.Status.ShouldBe("working");
+        builder.StatusReason.ShouldBe("running a gate: coord tests since 07:42 UTC");
+        var ba = reports.Build(h.Host.Find(Ba)!);
+        ba.Gate.ShouldBeNull();
+        ba.Status.ShouldBe("idle");
+
+        // A beat older than 3 min: the holder died, no gate.
+        Gate(h, "D:/Repos/coordboard-worktrees/claude-builder-1", TimeSpan.FromMinutes(4));
+        reports.Build(h.Host.Find(Builder)!).Gate.ShouldBeNull();
+        // No beat (an older gate-lock.sh) or no dir: no gate either.
+        Gate(h, "D:/Repos/coordboard-worktrees/claude-builder-1", null);
+        reports.Build(h.Host.Find(Builder)!).Gate.ShouldBeNull();
+        Gate(h, null, TimeSpan.FromSeconds(10));
+        reports.Build(h.Host.Find(Builder)!).Gate.ShouldBeNull();
+        new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock).Build(h.Host.Find(Builder)!).Gate.ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData("D:/Repos/coordboard-worktrees/claude-builder-1", true)]
+    [InlineData("D:/Repos/coordboard-worktrees/claude-builder-1/src/Tests", true)]
+    [InlineData("/d/Repos/coordboard-worktrees/claude-builder-1", true)]
+    [InlineData("d:\\repos\\COORDBOARD-WORKTREES\\claude-builder-1\\", true)]
+    [InlineData("D:/Repos/coordboard-worktrees/claude-builder-10", false)]
+    [InlineData("D:/Repos/coordboard-worktrees", false)]
+    [InlineData("", false)]
+    public void A_gate_folder_counts_for_the_work_folder_and_below(string gateDir, bool inFolder)
+    {
+        if (!OperatingSystem.IsWindows() && (gateDir.StartsWith("/d/", StringComparison.Ordinal) || gateDir.StartsWith("d:", StringComparison.Ordinal)))
+            return; // drive letters and case-insensitive paths are Windows only
+        GateProbe.InFolder(gateDir, Folder).ShouldBe(inFolder);
+    }
+
+    [Fact]
+    public async Task While_a_gate_runs_the_report_is_resent_every_five_minutes_and_its_start_changes_the_signature()
+    {
+        // CB-1310: each report is the agent's activity on the board, a heartbeat per lease/3 (lease 30 min by default).
+        using var h = Harness((Builder, Folder, true));
+        Add(h, Builder, "claude-code");
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, gates: new GateProbe(lockDir, h.Clock));
+        var before = reports.StatusSignature();
+        Gate(h, Folder, TimeSpan.Zero);
+        reports.StatusSignature().ShouldNotBe(before);
+
+        var reporter = new ClientReporter(h.Api, h.DeviceTokens, h.Config, reports, h.Clock, new ActivityLog(h.Clock));
+        await reporter.ReportAsync(default);
+        h.Clock.Advance(TimeSpan.FromMinutes(4));
+        File.SetLastWriteTimeUtc(Path.Combine(lockDir, "beat"), h.Clock.GetUtcNow().UtcDateTime);
+        await reporter.ReportAsync(default);
+        h.Api.ClientReports.Count.ShouldBe(1);
+        h.Clock.Advance(ClientReporter.GateRefresh - TimeSpan.FromMinutes(4));
+        File.SetLastWriteTimeUtc(Path.Combine(lockDir, "beat"), h.Clock.GetUtcNow().UtcDateTime);
+        await reporter.ReportAsync(default);
+        h.Api.ClientReports.Count.ShouldBe(2);
+        h.Api.ClientReports[^1].Report.Agents.Single().Gate.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public void A_kilo_session_reports_working_or_listening_from_its_live_conversation()
+    {
+        // CB-693: a registered Kilo session knows whether a turn is running; the page must not call an idle session working.
+        using var h = Harness(("kilo-dev", Folder, false));
+        h.Config.Current.Agents["kilo-dev"].KiloSessionPort = 47800;
+        Add(h, "kilo-dev", "kilo");
+
+        bool? busy = true;
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, kiloBusy: _ => busy);
+        var agent = h.Host.Find("kilo-dev")!;
+
+        var report = reports.Build(agent);
+        report.Mode.ShouldBe(AgentModes.KiloSession);
+        report.Status.ShouldBe("working");
+
+        busy = false;
+        reports.Build(agent).Status.ShouldBe("listening");
+
+        // Not probed yet (or the server did not answer): a registered session is listening, not working.
+        busy = null;
+        reports.Build(agent).Status.ShouldBe("listening");
+    }
+
+    [Fact]
+    public void A_kilo_session_reports_the_model_it_really_runs()
+    {
+        // CB-705: the board shows the session's model (the window's pick) instead of the model given at agent_connect.
+        using var h = Harness(("kilo-dev", Folder, false));
+        h.Config.Current.Agents["kilo-dev"].KiloSessionPort = 47800;
+        Add(h, "kilo-dev", "kilo");
+
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock,
+            kiloBusy: _ => false, kiloModel: _ => "alibaba-2/glm-5.3");
+
+        var report = reports.Build(h.Host.Find("kilo-dev")!);
+
+        report.Mode.ShouldBe(AgentModes.KiloSession);
+        report.Model.ShouldBe("alibaba-2/glm-5.3");
+    }
+
+    [Fact]
+    public void A_settings_change_from_the_board_is_applied_on_sync_reported_back_and_reads_the_agent_list_at_once()
+    {
+        // CB-727: the board pushes a 'settings' control; the client re-reads the agent list at once, applies a pending
+        // version (the folder into client.json), keeps the run recipe, and reports the version and its model list.
+        var folder = Directory.CreateDirectory(Path.Combine(_tmp, "claude-builder-1")).FullName;
+        using var h = Harness((Builder, Folder, false));
+        // CB-1463: the board's folder must lie under this machine's agent work roots; this machine allows the temp root.
+        h.Config.Update(c => c.AgentWorkRoots.Add(_tmp));
+        var id = Add(h, Builder, "claude-code");
+        var kicked = 0;
+        h.Host.SettingsChanged = () => kicked++;
+
+        h.Host.HandleControl(Control("settings", id));
+        kicked.ShouldBe(1);
+
+        h.Host.SyncAgents([new AgentInfo(id, Builder, Builder, "claude-code", "sonnet", ["builder"], false, false, null,
+            folder, "claude", "--verbose", SettingsVersion: 3, AppliedSettingsVersion: 2)]);
+
+        h.Config.Current.Agents[Builder].WorkDir.ShouldBe(folder);
+        var agent = h.Host.Find(Builder)!;
+        agent.RunCommand.ShouldBe("claude");
+        agent.RunArgs.ShouldBe("--verbose");
+        agent.AppliedSettingsVersion.ShouldBe(3);
+        var report = Reports(h).Build(agent);
+        report.SettingsVersion.ShouldBe(3);
+        report.Models.ShouldBe(["opus", "sonnet", "haiku"]);
+
+        // A later sync of the same version applies nothing again (the folder a person changes here stays theirs).
+        h.Config.Update(c => c.Agents[Builder].WorkDir = Folder);
+        h.Host.SyncAgents([new AgentInfo(id, Builder, Builder, "claude-code", "sonnet", ["builder"], false, false, null,
+            folder, "claude", "--verbose", SettingsVersion: 3, AppliedSettingsVersion: 3)]);
+        h.Config.Current.Agents[Builder].WorkDir.ShouldBe(Folder);
+    }
+
+    [Fact]
+    public void A_client_run_agent_does_not_report_a_session_model()
+    {
+        // CB-705: only a live Kilo session's real model replaces the board's model; a client-run agent keeps the board's.
+        using var h = Harness((Builder, Folder, false));
+        Add(h, Builder, "claude-code");
+
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, kiloModel: _ => "should/not-appear");
+
+        reports.Build(h.Host.Find(Builder)!).Model.ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(new[] { @"D:\Repos\wt\a", @"D:\Repos\wt\b" }, @"D:\Repos\wt")]
+    [InlineData(new[] { @"D:\Repos\wt\a" }, @"D:\Repos\wt")]
+    [InlineData(new[] { @"C:\a", @"D:\b" }, null)]
+    [InlineData(new[] { @"D:\a", @"D:\b" }, @"D:\")]
+    public void The_work_folder_root_is_the_folder_every_agent_folder_sits_in(string[] dirs, string? root) =>
+        AgentReportBuilder.CommonRoot(dirs).ShouldBe(root);
+
+    [Fact]
+    public async Task Closing_an_attached_agents_window_sends_the_report_on_the_next_status_pulse()
+    {
+        // CB-724: the board's Devices page shows "Stopped (needs you)" within seconds, not at the next 30 s sync.
+        using var h = Harness((Ba, @"D:\Repos\coordboard-worktrees\cb724-no-such-folder", true));
+        Add(h, Ba, "claude-code");
+        var alive = true;
+        h.Host.IsOwnerAlive = (_, _) => alive;
+        await h.Host.AttachAsync(Ba, 4242, via: AttachVia.Run, command: "claude --model opus");
+        var builder = Reports(h);
+        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.DeviceTokens, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
+            h.Clock, new ActivityLog(h.Clock));
+
+        (await pulse.TickAsync(default)).ShouldBeFalse(); // the first pulse only remembers the state
+        (await pulse.TickAsync(default)).ShouldBeFalse(); // nothing changed: nothing sent
+        h.Api.ClientReports.ShouldBeEmpty();
+
+        alive = false; // the window was closed
+        (await pulse.TickAsync(default)).ShouldBeTrue();
+
+        var sent = h.Api.ClientReports.ShouldHaveSingleItem().Report.Agents.Single(a => a.Handle == Ba);
+        sent.Mode.ShouldBe(AgentModes.RunAttached);
+        sent.AttachedAt.ShouldBeNull();
+        sent.WrapperPid.ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData("10.0.0+5f3c3cdd565e17f3c32f73e46d121192b0f3d9d7", "10.0.0+5f3c3cd")]
+    [InlineData("10.0.0+abc", "10.0.0+abc")]
+    [InlineData("10.0.0+", "10.0.0")]
+    [InlineData("10.0.0", "10.0.0")]
+    public void The_client_version_carries_the_short_commit_so_the_board_can_compare_builds(string informational, string expected) =>
+        AgentReportBuilder.ShortVersion(informational).ShouldBe(expected);
+}

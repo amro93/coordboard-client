@@ -17,7 +17,8 @@ public sealed class DoctorService(
     TimeProvider clock,
     Hosting.ClientMetrics? metrics = null,
     AntigravityHomesSource? antigravity = null,
-    Hosting.HandAttachedRestarter? handAttached = null)
+    Hosting.HandAttachedRestarter? handAttached = null,
+    AgentFolders? folders = null)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -53,6 +54,8 @@ public sealed class DoctorService(
                         "Restart the client; if it persists, report it on the board.", FixKinds.Manual)]
                     : Array.Empty<DoctorFinding>())
                 .Concat(handAttached?.HealthFindings() ?? [])
+                // CB-1254: an agent homed here that has no work folder (and none could be set up); one finding per agent.
+                .Concat((folders?.HealthFindings() ?? []).Where(f => context.HomedAgents.Contains(f.Agent!, StringComparer.OrdinalIgnoreCase)))
                 .OrderBy(f => Severities.Rank(f.Severity))
                 .ThenBy(f => f.Agent, StringComparer.Ordinal)
                 .ThenBy(f => f.Id, StringComparer.Ordinal)

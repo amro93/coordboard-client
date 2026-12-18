@@ -24,6 +24,9 @@ public sealed class SupervisorLoop(
     /// <summary>How often the supervisor looks for work when nothing pushed it (sop-v2/04: 15 s, plus up to half again of jitter).</summary>
     public static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(15);
 
+    /// <summary>CB-513: test-only, the chaos suite's shorter poll (seconds instead of 15 s). Never set in production.</summary>
+    internal static TimeSpan? PollIntervalForTests { get; set; }
+
     private int _turn;
     private readonly Dictionary<AgentHost, string> _lastWoken = [];
 
@@ -42,7 +45,7 @@ public sealed class SupervisorLoop(
 
             try
             {
-                await Task.Delay(Jitter(PollInterval), clock, stoppingToken).ConfigureAwait(false);
+                await Task.Delay(Jitter(PollIntervalForTests ?? PollInterval), clock, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

@@ -84,6 +84,14 @@ public sealed class RunUsage
     public string? ExternalSessionId { get; set; }
     /// <summary>CB-503: error message from the last parsed JSON error event, used for limit-pattern matching.</summary>
     public string? LastErrorMessage { get; set; }
+
+    /// <summary>
+    /// CB-1261: the run started without the board's tools (why, e.g. "the coordboard MCP server failed"), as the app's own
+    /// start line says (Claude Code's <c>system/init</c>). Every board call of such a run fails, so the host stops it at
+    /// once, backs off and tells the board once, instead of restarting it into the same failure. Null when the tools are
+    /// there or the app's output doesn't say.
+    /// </summary>
+    public string? BoardToolsMissing { get; set; }
 }
 
 public interface IAgentAdapter
@@ -93,6 +101,13 @@ public interface IAgentAdapter
     ProcessSpec Build(RunContext ctx);
 
     void ParseLine(string line, RunUsage usage, DateTimeOffset now);
+
+    /// <summary>
+    /// CB-1298: the app's output shows every tool call, so a run that printed none made none. The host starts such a run's
+    /// <see cref="RunUsage.ToolCalls"/> at 0, not null: a silent turn (an app that exits at once, or prints nothing it
+    /// parses) is then a turn with no tool calls, which the no-progress guard counts, instead of an app that can't tell.
+    /// </summary>
+    bool CountsToolCalls { get; }
 }
 
 public interface IAdapterFactory
@@ -148,7 +163,10 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
         var canResume = !ctx.FreshSession && template.ResumeArgs.Count > 0 && (!needsCliSession || !string.IsNullOrWhiteSpace(ctx.CliSessionId));
         var argTemplate = canResume ? template.ResumeArgs : template.FreshArgs;
         var args = argTemplate.Select(a => Fill(a, values)).ToList();
-        if (ctx.IsSupervised && string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
+        // CB-1254: an unsupervised run uses the folder's .mcp.json; a folder without the board server gets it inline too,
+        // or the run has no board tools and no approval_request (its permission-prompt tool) and fails at once.
+        if ((ctx.IsSupervised || !Setup.AgentLink.FolderLinksBoard(ctx.WorkDir))
+            && string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
         {
             args.Add("--mcp-config");
             args.Add(BuildMcpConfigJson(ctx.McpUrl));
@@ -191,6 +209,8 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
         var stdin = string.Equals(template.PromptVia, "stdin", StringComparison.OrdinalIgnoreCase) ? ctx.Prompt : null;
         return new ProcessSpec(template.Command, args, ctx.WorkDir, env, stdin);
     }
+
+    public bool CountsToolCalls => OutputParsers.CountsToolCalls(template.Parser);
 
     public void ParseLine(string line, RunUsage usage, DateTimeOffset now)
     {
@@ -290,6 +310,13 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
 public static partial class OutputParsers
 {
     /// <summary>
+    /// CB-1298: the parsers whose app output shows every tool call (each sets <see cref="RunUsage.ToolCalls"/> on its
+    /// first line and counts each call). Codex and plain text don't, so their count stays unknown (null).
+    /// </summary>
+    public static bool CountsToolCalls(string? parser) =>
+        (parser ?? "").ToLowerInvariant() is "claude-stream-json" or "kilo-json" or "antigravity-stream-json";
+
+    /// <summary>
     /// Claude Code <c>--output-format stream-json</c>: <c>assistant</c> lines carry per-turn usage (the
     /// context size = input + cache read + cache creation); the final <c>result</c> line carries totals.
     /// </summary>
@@ -302,7 +329,11 @@ public static partial class OutputParsers
 
         var type = Str(root, "type");
         usage.ToolCalls ??= 0; // CB-496: Claude Code's stream shows every tool call
-        if (type == "assistant" && root.TryGetProperty("message", out var msg))
+        if (type == "system" && Str(root, "subtype") == "init")
+        {
+            usage.BoardToolsMissing = ClaudeBoardToolsMissing(root);
+        }
+        else if (type == "assistant" && root.TryGetProperty("message", out var msg))
         {
             if (msg.TryGetProperty("usage", out var u))
             {
@@ -387,6 +418,42 @@ public static partial class OutputParsers
                 usage.LastText = text;
             }
         }
+    }
+
+    /// <summary>
+    /// CB-1261: why Claude Code's <c>system/init</c> line shows the run without the board's tools, or null. The line lists
+    /// <c>mcp_servers</c> (name and status) and <c>tools</c>. The board server counts as missing when it failed, needs
+    /// sign-in or is turned off, or when it is not listed and no <c>mcp__coordboard__</c> tool is there. Pending (still
+    /// starting) and connected are fine; a line without <c>mcp_servers</c> says nothing.
+    /// </summary>
+    public static string? ClaudeBoardToolsMissing(JsonElement init)
+    {
+        if (!init.TryGetProperty("mcp_servers", out var servers) || servers.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        foreach (var server in servers.EnumerateArray())
+        {
+            if (!string.Equals(Str(server, "name"), Setup.McpConfigWriter.ServerName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var status = (Str(server, "status") ?? "").ToLowerInvariant();
+            return status is "failed" or "needs-auth" or "disabled"
+                ? $"the {Setup.McpConfigWriter.ServerName} MCP server {(status == "needs-auth" ? "needs sign-in" : status)}"
+                : null;
+        }
+
+        var boardTool = $"mcp__{Setup.McpConfigWriter.ServerName}__";
+        if (init.TryGetProperty("tools", out var tools) && tools.ValueKind == JsonValueKind.Array
+            && tools.EnumerateArray().Any(t => t.ValueKind == JsonValueKind.String && (t.GetString() ?? "").StartsWith(boardTool, StringComparison.Ordinal)))
+        {
+            return null;
+        }
+
+        return $"the {Setup.McpConfigWriter.ServerName} MCP server is not in the run's MCP config";
     }
 
     /// <summary>Codex <c>exec --json</c>: <c>turn.completed</c> carries usage; <c>agent_message</c> items carry text.</summary>

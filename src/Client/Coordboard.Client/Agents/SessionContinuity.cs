@@ -1,0 +1,68 @@
+using Coordboard.Client.Config;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>
+/// CB-32 (SOP 12 "Fresh session or continue"): a wake continues the agent's working session by default; it starts fresh
+/// only when continuing is impossible or the PO asks. A new card is not a reason (the prompt names the change).
+/// </summary>
+public static class SessionContinuity
+{
+    /// <summary>The first failed start is retried in the same session; this many in a row start a fresh one.</summary>
+    public const int StartFailuresBeforeFresh = 2;
+
+    /// <summary>Whether the app compacts its own context (set per adapter; unset: Claude Code only).</summary>
+    public static bool CanCompact(ClientConfig config, string app) =>
+        DefaultAdapters.Resolve(config, app).CanCompact ?? DefaultAdapters.NormalizeApp(app) == "claude-code";
+
+    /// <summary>The context size past which the next wake starts fresh; 0 = never because of size.</summary>
+    public static int ContextLimit(ClientConfig config, string app) =>
+        DefaultAdapters.Resolve(config, app).ContextLimitTokens is { } limit
+            ? Math.Max(0, limit)
+            : CanCompact(config, app) ? 0 : config.ContextLimitTokens;
+
+    /// <summary>Why the session cannot be resumed, or null when it can.</summary>
+    public static string? CannotResume(ClientConfig config, string app, string? cliSessionId)
+    {
+        var template = DefaultAdapters.Resolve(config, app);
+        if (template.ResumeArgs.Count == 0)
+        {
+            return "the agent app cannot resume a session";
+        }
+
+        var needsCliSession = template.ResumeArgs.Any(a => a.Contains("{cliSessionId}", StringComparison.Ordinal));
+        return needsCliSession && string.IsNullOrWhiteSpace(cliSessionId) ? "no resumable conversation was recorded" : null;
+    }
+
+    /// <summary>Fresh or continue, from what the client knows before the claim.</summary>
+    public static (bool Fresh, string? Reason) Decide(ClientConfig config, string app, AgentState a)
+    {
+        if (a.SessionId is null)
+        {
+            return (true, "first session");
+        }
+
+        if (a.ForceFresh)
+        {
+            return (true, "fresh session requested");
+        }
+
+        if (a.StartFailures >= StartFailuresBeforeFresh)
+        {
+            return (true, $"the session failed to start {a.StartFailures} times in a row");
+        }
+
+        if (CannotResume(config, app, a.CliSessionId) is { } why)
+        {
+            return (true, why);
+        }
+
+        var limit = ContextLimit(config, app);
+        if (limit > 0 && a.LastContextTokens > limit)
+        {
+            return (true, $"context {a.LastContextTokens} > {limit} tokens");
+        }
+
+        return (false, null);
+    }
+}

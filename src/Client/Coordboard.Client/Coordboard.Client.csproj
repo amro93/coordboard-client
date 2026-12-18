@@ -26,9 +26,13 @@
 		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" />
 		<!-- CB-414, D11: event streams (metrics pipeline) with R3. -->
 		<PackageReference Include="R3" />
+		<!-- CB-1207: ACP v1 sessions with local agents (Agents/Acp). -->
+		<PackageReference Include="SalmonEgg.Acp" />
 	</ItemGroup>
 	<ItemGroup>
 		<InternalsVisibleTo Include="Coord.Client.Tests" />
+		<!-- CB-513: the chaos suite sets the test-only timing overrides (seconds instead of minutes). -->
+		<InternalsVisibleTo Include="Coord.Chaos.Tests" />
 	</ItemGroup>
   <ItemGroup>
     <!-- The board-connect skill for Claude Code, Kilo Code and Antigravity (deploy/skills), installed by `skills install`. -->
@@ -38,4 +42,8 @@
     <!-- The local UI (clients/local builds into wwwroot) is served from the output folder. -->
     <None Include="wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" LinkBase="wwwroot" />
   </ItemGroup>
+  <!-- CB-1586: clean stale hashed wwwroot/assets from previous builds before copying/packing so old bundles are never shipped. -->
+  <Target Name="CleanStaleWwwrootAssets" BeforeTargets="BeforeBuild;ComputeFilesToPublish">
+    <RemoveDir Directories="$(OutputPath)wwwroot\assets" Condition="Exists('$(OutputPath)wwwroot\assets')" />
+  </Target>
 </Project>

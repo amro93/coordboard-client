@@ -99,11 +99,13 @@ public static class DoctorChecks
         new Check("lost-run", LostRun),
         new Check("loop-stopped", LoopStopped),
         new Check("waiting-for-session", WaitingForSession),
+        new Check("fallback-failed", FallbackFailed),
         new Check("mixed-installs", MixedInstalls),
         new Check("adapter-missing", AdapterMissing),
         new Check("app-sessions", AppSessions),
         new Check("packaged-appdata", PackagedAppData),
         new Check("stray-antigravity-entry", StrayAntigravityEntry),
+        new Check("shared-kilo-session-port", SharedKiloSessionPort),
     ];
 
     private sealed class Check(string name, Func<DoctorContext, IEnumerable<DoctorFinding>> run) : IDoctorCheck
@@ -304,6 +306,50 @@ public static class DoctorChecks
     }
 
     /// <summary>
+    /// Two agents are registered on one Kilo session port. Agents never share a Kilo server (each has its own
+    /// password), so the pushes of the one without a server on it reach the other's and are refused.
+    /// </summary>
+    public static IEnumerable<DoctorFinding> SharedKiloSessionPort(DoctorContext c)
+    {
+        var shared = c.Config.Agents
+            .Where(a => a.Value.KiloSessionPort is { })
+            .GroupBy(a => a.Value.KiloSessionPort!.Value)
+            .Where(g => g.Count() > 1);
+        foreach (var g in shared)
+        {
+            var names = g.Select(a => a.Key).ToList();
+            var down = names.Where(h => !HasSessionProcess(c, h)).ToList();
+            var port = g.Key.ToString(CultureInfo.InvariantCulture);
+            yield return new($"shared-kilo-session-port:{port}", "shared-kilo-session-port", down.FirstOrDefault() ?? names[0], Severities.High,
+                $"{string.Join(" and ", names)} are registered on one Kilo session port ({port})",
+                $"kiloSessionPort = {port} for {string.Join(", ", names)} in client.json",
+                "An agent whose Kilo server is not the one on this port gets every push refused. Restart the agent whose session is not running "
+                + string.Join(" ", down.Select(h => $"(`coordboard-client kilo-session {h} --restart`)"))
+                + ": it starts on a port of its own and leaves the other agent's session alone.",
+                FixKinds.Manual, "CB-720");
+        }
+    }
+
+    private static bool HasSessionProcess(DoctorContext c, string handle)
+    {
+        var wanted = handle.ToLowerInvariant();
+        return c.System.Processes.Any(p =>
+        {
+            if (p.CommandLine is null) return false;
+            var t = CommandLine.Split(p.CommandLine);
+            for (var i = 0; i < t.Count - 1; i++)
+            {
+                if ((t[i] is "mcp" or "kilo-session") && string.Equals(t[i + 1], wanted, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        });
+    }
+
+    /// <summary>
     /// The app runs under a <c>run</c> wrapper, its folder's MCP setting starts <c>coordboard-client mcp</c>, but no such
     /// server runs under the app: it has no board tools (kilo-dev 2026-11-27, kilo.exe pid 36848).
     /// </summary>
@@ -490,12 +536,38 @@ public static class DoctorChecks
     {
         foreach (var a in c.Agents)
         {
+            // CB-721: the fallback-failed incident already names what was tried — don't also raise the generic one.
+            if (a.FallbackFailedAt is not null)
+            {
+                continue;
+            }
+
             if (a.WaitingForSessionSince is { } since && c.Now - since >= TimeSpan.FromMinutes(10))
             {
                 yield return new($"waiting-for-session:{a.Handle}", "waiting-for-session", a.Handle, Severities.Medium,
                     $"{a.Handle} has work waiting and no session",
                     $"wakes waiting since {since:u} ({(int)(c.Now - since).TotalMinutes} min); nothing was claimed",
                     $"Start {a.Handle}'s app on its last conversation: coordboard-client doctor restart {a.Handle} --yes.", FixKinds.Confirm, "CB-370");
+            }
+        }
+    }
+
+    /// <summary>
+    /// CB-721 slice 3: the client gave up starting this agent — it asked a connected agent how to run it, waited an
+    /// hour, and got no usable answer, or the answer's recipe failed to start serve. One incident naming what was
+    /// tried, instead of the repeated waiting-for-session one.
+    /// </summary>
+    public static IEnumerable<DoctorFinding> FallbackFailed(DoctorContext c)
+    {
+        foreach (var a in c.Agents)
+        {
+            if (a.FallbackFailedAt is { } failedAt && a.FallbackFailureDetail is { } detail)
+            {
+                yield return new($"fallback-failed:{a.Handle}", "fallback-failed", a.Handle, Severities.Medium,
+                    $"{a.Handle} cannot start: the client gave up",
+                    $"gave up {failedAt:u}: {detail}",
+                    $"Fix how {a.Handle} runs — a run recipe on the agent's page, or its app CLI installed — then start it: coordboard-client doctor restart {a.Handle} --yes.",
+                    FixKinds.Manual, "CB-721");
             }
         }
     }

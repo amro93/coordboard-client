@@ -71,13 +71,13 @@ export function DevicePanel({ device }: { device: DeviceState }) {
             [t("device.fingerprint"), <code key="f" className="font-mono text-xs">{device.fingerprint ?? t("common.none")}</code>],
             [t("device.push"), device.push],
             [t("device.credentialStore"), device.credentialStore],
-            [t("device.signedIn"), device.signedIn ? t("device.signedIn") : t("device.signedOut")],
+            [t("device.signedIn"), device.signedIn ? t("device.signedIn") : device.signInState === "Signed out" ? t("device.signedOutByBoard") : t("device.signedOut")],
           ]}
         />
       )}
       {device.status === "pending" && <p className="mt-3 text-sm text-status-waiting-text">{t("device.pendingHint")}</p>}
-      {device.lastError && <p className="mt-3 text-xs text-status-stuck-text">{device.lastError}</p>}
-      {error && <p className="mt-3 text-xs text-status-stuck-text">{t("common.error", { message: error.message })}</p>}
+      {device.lastError && <p className="mt-3 whitespace-pre-line text-xs text-status-stuck-text">{device.lastError}</p>}
+      {error && <p className="mt-3 whitespace-pre-line text-xs text-status-stuck-text">{t("common.error", { message: error.message })}</p>}
     </Card>
   );
 }

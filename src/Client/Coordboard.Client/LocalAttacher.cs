@@ -66,6 +66,12 @@ public sealed class LocalAttacher : IAsyncDisposable
     public McpLauncher? Launcher { get; set; }
 
     /// <summary>
+    /// CB-1304: the folder this server (and the app session above it) runs in, sent with each attach so the client can
+    /// refuse a session in the trunk of the repository the agent has its own worktree of.
+    /// </summary>
+    public string WorkDir { get; set; } = Environment.CurrentDirectory;
+
+    /// <summary>
     /// CB-697: the client refused this server for good (another app started it): no attempt is made again for the life of
     /// this process, and every call is answered with <see cref="LastReason"/>.
     /// </summary>
@@ -166,7 +172,7 @@ public sealed class LocalAttacher : IAsyncDisposable
             using var request = new HttpRequestMessage(HttpMethod.Post, _prefix + "/api/local/attach")
             {
                 Content = JsonContent.Create(new AttachRequest(_handle, Environment.ProcessId, takeover, Agents.AttachVia.Mcp, $"coordboard-client mcp {_name}",
-                    LauncherApp: Launcher?.App, LauncherProcess: Launcher?.Process, LauncherPid: Launcher?.Pid)),
+                    LauncherApp: Launcher?.App, LauncherProcess: Launcher?.Process, LauncherPid: Launcher?.Pid, WorkDir: WorkDir)),
             };
             request.Headers.Add(LocalAdmin.CliHeader, secret);
             response = await _http.SendAsync(request, ct).ConfigureAwait(false);
@@ -194,10 +200,12 @@ public sealed class LocalAttacher : IAsyncDisposable
             }
 
             var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (response.StatusCode == HttpStatusCode.Conflict && WrongApp(body) is { } wrongApp)
+            if (response.StatusCode == HttpStatusCode.Conflict && FinalRefusal(body) is { } final)
             {
-                _final = true; // CB-697: another app started this server: final for this process, never retried with takeover
-                return Fail(wrongApp, retry: false);
+                // CB-697: another app started this server; CB-1304: this session runs in the trunk, not the agent's
+                // worktree. Final for this process, never retried with takeover.
+                _final = true;
+                return Fail(final, retry: false);
             }
 
             // 401/403: the CLI secret is stale (the client restarted between reading it and calling): read it again.
@@ -206,15 +214,18 @@ public sealed class LocalAttacher : IAsyncDisposable
         }
     }
 
-    /// <summary>The detail of a CB-697 wrong-app refusal (problem title <see cref="AttachRefusals.WrongApp"/>), else null.</summary>
-    private static string? WrongApp(string body)
+    /// <summary>
+    /// The detail of a refusal retrying can't fix: CB-697 wrong app (<see cref="AttachRefusals.WrongApp"/>) or CB-1304 wrong
+    /// folder (<see cref="AttachRefusals.WrongFolder"/>); else null.
+    /// </summary>
+    private static string? FinalRefusal(string body)
     {
         try
         {
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
             return root.ValueKind == JsonValueKind.Object
-                && root.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String && title.GetString() == AttachRefusals.WrongApp
+                && root.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String && title.GetString() is AttachRefusals.WrongApp or AttachRefusals.WrongFolder
                 && root.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String
                 ? detail.GetString()
                 : null;

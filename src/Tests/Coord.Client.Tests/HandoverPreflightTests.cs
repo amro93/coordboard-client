@@ -1,0 +1,289 @@
+using System.Diagnostics;
+using System.Net;
+using System.Text;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Proxy;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Time.Testing;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-1262 (retro action of CB-1171, decisions #94/#95): an agent's hand-over to code review goes through only when the
+/// commits its note names are on GitHub (origin), so the review and the merge never wait on the builder's device.
+/// </summary>
+public sealed class HandoverPreflightTests
+{
+    private const string Repo = @"D:\Repos\coordboard-worktrees\claude-bell-cb1";
+    private const string Pushed = "4a4d481c";
+    private const string Unpushed = "ae9f7e6c";
+    private const string Unknown = "0badc0de";
+
+    private sealed class FakeProbe : IWorkspaceProbe
+    {
+        public WorkspaceFacts Probe(string dir) => new(dir == Repo, dir == Repo ? "https://example.test/coordboard.git" : null, dir == Repo ? Pushed : null);
+
+        public bool HasCommit(string dir, string hash) => hash is Pushed or Unpushed;
+
+        public (string Branch, string Ref, string Head)? Trunk(string dir) => null;
+
+        public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
+
+        public string? Branch(string dir) => "agent/claude-bell-cb1";
+
+        public bool? IsOnRemote(string dir, string hash) => hash switch
+        {
+            Pushed => true,
+            Unpushed => false,
+            _ => null,
+        };
+
+        /// <summary>CB-1598: origin's branches and their tips (a missing key: origin has no such branch).</summary>
+        public Dictionary<string, string> Remote { get; } = new(StringComparer.Ordinal) { ["agent/claude-bell-cb1"] = Pushed + "00000000" };
+
+        public bool Reachable { get; set; } = true;
+
+        public string? RemoteBranchTip(string dir, string branch) => !Reachable ? null : Remote.GetValueOrDefault(branch, "");
+
+        /// <summary>A tip has itself and <see cref="Older"/> in its history.</summary>
+        public bool? Contains(string dir, string tip, string hash) =>
+            tip.StartsWith(hash, StringComparison.OrdinalIgnoreCase) || hash == Older;
+    }
+
+    private const string Older = "5eedbeef";
+
+    private static ConfigStore Config() => new(null, new ClientConfig
+    {
+        Server = "https://board.test",
+        Project = "CB",
+        Agents =
+        {
+            ["claude-bell"] = new AgentLocalConfig { WorkDir = Repo },
+            ["kilo-dev"] = new AgentLocalConfig(),
+        },
+    });
+
+    private static HandoverPreflight Preflight(FakeProbe? probe = null) => new(Config(), probe ?? new FakeProbe(), new ActivityLog(new FakeTimeProvider()));
+
+    // ---- CB-1598: the branch the note names must be on origin ----
+
+    [Fact]
+    public void A_note_names_its_branches_but_not_another_repositorys_or_a_remote_tracking_ref()
+    {
+        HandoverPreflight.Branches("Hand-over: 4a4d481c on agent/kilo-xu-1-home. Also coordboard-client:agent/kilo-xu-1-CB-1567, " +
+                                   "rebased onto origin/main; old branch (agent/claude-bell-cb1), refs/remotes/origin/agent/x")
+            .ShouldBe(["agent/kilo-xu-1-home", "agent/claude-bell-cb1"]);
+    }
+
+    [Fact]
+    public void The_agents_own_branch_missing_on_origin_refuses_the_hand_over_even_for_a_commit_this_folder_lacks()
+    {
+        // CB-1569/CB-1573: "commit c48ab804 on agent/kilo-xu-1-home"; origin had no agent/kilo-xu-1* branch.
+        var refusal = Preflight().Check("claude-bell", "CB-1", $"Hand-over: {Unknown} on agent/claude-bell-home");
+
+        refusal.ShouldNotBeNull();
+        refusal.ShouldStartWith("CB-1: branch agent/claude-bell-home is not on GitHub (origin)");
+        refusal.ShouldContain("git push origin agent/claude-bell-home");
+        refusal.ShouldContain("git ls-remote origin agent/claude-bell-home");
+        refusal.ShouldEndWith("task_update was not sent.");
+    }
+
+    [Fact]
+    public void A_branch_on_origin_at_an_older_tip_than_the_named_commit_refuses_the_hand_over()
+    {
+        var probe = new FakeProbe();
+        probe.Remote["agent/claude-bell-cb1"] = Older + "00000000";
+
+        var refusal = Preflight(probe).Check("claude-bell", "CB-1", $"Hand-over: {Pushed} on agent/claude-bell-cb1");
+
+        refusal.ShouldNotBeNull();
+        refusal.ShouldContain($"branch agent/claude-bell-cb1 on GitHub (origin) is at {Older}, which does not have {Pushed}");
+        refusal.ShouldContain("never force");
+    }
+
+    [Theory]
+    [InlineData("Hand-over: " + Pushed + " on agent/claude-bell-cb1")]                              // the pushed tip
+    [InlineData("Hand-over: " + Older + " on agent/claude-bell-cb1 (older, in the tip's history)")]  // in the history
+    [InlineData("Hand-over: " + Unknown + " on agent/kilo-dev-cb2 (another agent's branch)")]          // not this agent's
+    [InlineData("Hand-over: " + Unknown + " on coordboard-client:agent/claude-bell-cb9")]             // another repository
+    public void A_branch_the_check_cannot_fault_goes_through(string note) =>
+        Preflight().Check("claude-bell", "CB-1", note).ShouldBeNull();
+
+    [Fact]
+    public void Origin_unreachable_lets_the_hand_over_through()
+    {
+        var probe = new FakeProbe { Reachable = false };
+
+        Preflight(probe).Check("claude-bell", "CB-1", $"Hand-over: {Unknown} on agent/claude-bell-home").ShouldBeNull();
+    }
+
+    [Fact]
+    public void A_note_names_hashes_but_never_counts_or_words()
+    {
+        HandoverPreflight.Hashes("Hand-over: ae9f7e6c on agent/claude-bell-cb1 (pushed), rebased onto bef6cd57; Coord.Tests 1829 passed, " +
+                                 "Architecture 81/81, 2170 passed; full 4a4d481ca396b1f2bf5eb4e93d3bdc8fcf4979a2; facade, decade, 12345678")
+            .ShouldBe(["ae9f7e6c", "bef6cd57", "4a4d481ca396b1f2bf5eb4e93d3bdc8fcf4979a2"]);
+        HandoverPreflight.Hashes("no code, Coord.Tests 1777 passed").ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void A_commit_that_is_not_on_origin_refuses_the_hand_over_and_says_how_to_push()
+    {
+        var refusal = Preflight().Check("claude-bell", "CB-1", $"Hand-over: {Pushed} and {Unpushed} on agent/claude-bell-cb1");
+
+        refusal.ShouldNotBeNull();
+        refusal.ShouldStartWith($"CB-1: commit {Unpushed} is not on GitHub (origin) yet");
+        refusal.ShouldNotContain(Pushed);
+        refusal.ShouldContain("git push origin agent/claude-bell-cb1");
+        refusal.ShouldContain("never force");
+        refusal.ShouldEndWith("task_update was not sent.");
+    }
+
+    [Theory]
+    [InlineData("claude-bell", "Hand-over: " + Pushed + " on agent/claude-bell-cb1")]        // on origin
+    [InlineData("claude-bell", "Hand-over: " + Unknown + " (another device's commit)")]    // can't tell: let the board decide
+    [InlineData("claude-bell", "no code; docs only")]                                      // no hash
+    [InlineData("claude-bell", null)]
+    [InlineData("kilo-dev", "Hand-over: " + Unpushed)]                                     // no work folder on this device
+    [InlineData("someone-else", "Hand-over: " + Unpushed)]                                 // not an agent of this device
+    public void What_the_client_cannot_show_to_be_unpushed_goes_through(string handle, string? note) =>
+        Preflight().Check(handle, "CB-1", note).ShouldBeNull();
+
+    [Fact]
+    public async Task The_proxy_answers_an_unpushed_hand_over_itself_and_forwards_the_rest()
+    {
+        var calls = 0;
+        var handler = new Handler(() =>
+        {
+            calls++;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"jsonrpc":"2.0","id":1,"result":{}}""", Encoding.UTF8, "application/json") };
+        });
+        var config = Config();
+        var tokens = new LocalTokenRegistry();
+        var log = new ActivityLog(new FakeTimeProvider());
+        var proxy = new McpProxy(new HttpClient(handler), config, tokens, new FakeAgentTokens(), new LoopDetector(), log,
+            handover: new HandoverPreflight(config, new FakeProbe(), log));
+        var token = tokens.Issue(new AgentBinding("CB", "claude-bell", Guid.NewGuid(), Guid.NewGuid()));
+
+        string Update(int id, string status, string hash) =>
+            System.Text.Json.JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id,
+                method = "tools/call",
+                @params = new { name = "task_update", arguments = new { key = "CB-1", status, note = "Hand-over: " + hash, release_note = "x" } },
+            });
+
+        var refused = await Send(proxy, token, Update(7, "code_review", Unpushed));
+        calls.ShouldBe(0);
+        refused.ShouldContain("\"id\":7");
+        refused.ShouldContain("\"isError\":true");
+        refused.ShouldContain("task_update was not sent");
+
+        await Send(proxy, token, Update(8, "code_review", Pushed));     // pushed: the board decides
+        calls.ShouldBe(1);
+        await Send(proxy, token, Update(9, "todo", Unpushed));          // not a hand-over
+        calls.ShouldBe(2);
+    }
+
+    [Fact]
+    public void The_git_probe_sees_a_commit_on_origin_only_once_it_is_pushed()
+    {
+        var root = Directory.CreateTempSubdirectory("cb1262-").FullName;
+        try
+        {
+            var origin = Path.Combine(root, "origin.git");
+            var work = Path.Combine(root, "work");
+            Git(root, "init", "-q", "--bare", origin);
+            Git(root, "clone", "-q", origin, work);
+            Git(work, "config", "user.email", "t@example.test");
+            Git(work, "config", "user.name", "t");
+            Git(work, "checkout", "-q", "-b", "agent/claude-bell-cb1");
+            File.WriteAllText(Path.Combine(work, "a.txt"), "a");
+            Git(work, "add", "a.txt");
+            Git(work, "commit", "-q", "-m", "CB-1: first");
+            var first = Git(work, "rev-parse", "HEAD");
+            File.WriteAllText(Path.Combine(work, "b.txt"), "b");
+            Git(work, "add", "b.txt");
+            Git(work, "commit", "-q", "-m", "CB-1: second");
+            var second = Git(work, "rev-parse", "HEAD");
+            var probe = new GitWorkspaceProbe();
+
+            probe.IsOnRemote(work, second).ShouldBe(false);             // only on this device
+            Git(work, "push", "-q", "origin", "agent/claude-bell-cb1");
+            probe.IsOnRemote(work, second).ShouldBe(true);              // the branch tip
+            probe.IsOnRemote(work, first[..8]).ShouldBe(true);          // in the branch's history, by its short hash
+            probe.IsOnRemote(work, "0badc0de0badc0de").ShouldBeNull(); // not in this folder: can't tell
+            // CB-1598: the branch's tip on origin, read live; a branch origin lacks is "".
+            probe.RemoteBranchTip(work, "agent/claude-bell-cb1").ShouldBe(second);
+            probe.RemoteBranchTip(work, "agent/claude-bell-never-pushed").ShouldBe("");
+            probe.Contains(work, second, first).ShouldBe(true);
+            probe.Contains(work, first, second).ShouldBe(false);
+            probe.Contains(work, second, "0badc0de0badc0de").ShouldBeNull();
+
+            // CB-1262 review: origin has hundreds of branches (686 on the day); the check costs a fixed few git calls, not one
+            // or two per branch. 300 branches on origin, then an unpushed commit and an earlier pushed one.
+            Git(work, "update-ref", "--stdin", Enumerable.Range(0, 300).Select(i => $"create refs/heads/many-{i:000} {first}").ToArray());
+            Git(work, "push", "-q", "origin", "refs/heads/many-*:refs/heads/many-*");
+            File.WriteAllText(Path.Combine(work, "c.txt"), "c");
+            Git(work, "add", "c.txt");
+            Git(work, "commit", "-q", "-m", "CB-1: third, not pushed");
+            var third = Git(work, "rev-parse", "HEAD");
+            var clock = Stopwatch.StartNew();
+            probe.IsOnRemote(work, third).ShouldBe(false);
+            probe.IsOnRemote(work, first).ShouldBe(true);
+            clock.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(5)); // a call per branch: about 300 x 2 x 30-50 ms on Windows
+            Git(work, "remote", "remove", "origin");
+            probe.IsOnRemote(work, second).ShouldBeNull();              // no origin: can't tell
+            probe.RemoteBranchTip(work, "agent/claude-bell-cb1").ShouldBeNull(); // no origin: can't tell
+        }
+        finally
+        {
+            foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static string Git(string dir, params string[] args) => Git(dir, args, stdin: null);
+
+    /// <summary>git with <paramref name="stdin"/> lines on its input (update-ref --stdin).</summary>
+    private static string Git(string dir, string command, string flag, string[] stdin) => Git(dir, [command, flag], stdin);
+
+    private static string Git(string dir, string[] args, string[]? stdin)
+    {
+        var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = stdin is not null, UseShellExecute = false, WorkingDirectory = dir };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi)!;
+        if (stdin is not null)
+        {
+            foreach (var line in stdin) p.StandardInput.Write(line + "\n"); // LF: git reads a CR as part of the line
+            p.StandardInput.Close();
+        }
+        var output = p.StandardOutput.ReadToEnd();
+        var error = p.StandardError.ReadToEnd();
+        p.WaitForExit();
+        p.ExitCode.ShouldBe(0, $"git {string.Join(' ', args)}: {error}");
+        return output.Trim();
+    }
+
+    private sealed class Handler(Func<HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(respond());
+    }
+
+    private static async Task<string> Send(McpProxy proxy, string token, string json)
+    {
+        var ctx = new DefaultHttpContext();
+        ctx.Request.Method = "POST";
+        ctx.Request.Path = "/mcp";
+        ctx.Request.QueryString = new QueryString("?project=CB");
+        ctx.Request.ContentType = "application/json";
+        ctx.Request.Headers.Authorization = $"Bearer {token}";
+        ctx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(json));
+        ctx.Response.Body = new MemoryStream();
+        await proxy.HandleAsync(ctx);
+        return Encoding.UTF8.GetString(((MemoryStream)ctx.Response.Body).ToArray());
+    }
+}

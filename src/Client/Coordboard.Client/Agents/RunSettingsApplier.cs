@@ -35,14 +35,19 @@ public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log)
 
         if (!string.IsNullOrWhiteSpace(info.WorkDir) && !SamePath(info.WorkDir, local?.WorkDir))
         {
-            if (Directory.Exists(info.WorkDir))
+            if (!Directory.Exists(info.WorkDir))
             {
-                config.Update(c => Entry(c, handle).WorkDir = info.WorkDir);
-                changed.Add($"folder {info.WorkDir}");
+                log.Write(LogKinds.Error, handle, $"the board's folder {info.WorkDir} does not exist on this device: the agent keeps {local?.WorkDir ?? "its folder"}");
+            }
+            else if (!InsideWorkRoot(config.Current, info.WorkDir))
+            {
+                // CB-1463: the board never points an agent outside this machine's work roots (another user's profile).
+                log.Write(LogKinds.Error, handle, $"the board's folder {info.WorkDir} is outside this device's agent work roots ({string.Join(", ", WorkRoots(config.Current))}; agentWorkRoots in client.json): the agent keeps {local?.WorkDir ?? "its folder"}");
             }
             else
             {
-                log.Write(LogKinds.Error, handle, $"the board's folder {info.WorkDir} does not exist on this device: the agent keeps {local?.WorkDir ?? "its folder"}");
+                config.Update(c => Entry(c, handle).WorkDir = info.WorkDir);
+                changed.Add($"folder {info.WorkDir}");
             }
         }
 
@@ -67,6 +72,13 @@ public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log)
                     {
                         changed.Add($"kilo.json model {info.Model}");
                     }
+
+                    // CB-1583: never leave a Kilo workDir with only `model` in kilo.json (missing mcp.coordboard).
+                    var clientExe = Environment.ProcessPath is { Length: > 0 } ep ? ep : "coordboard-client";
+                    if (Setup.AgentLink.EnsureKiloMcp(dir, handle, clientExe))
+                    {
+                        changed.Add("kilo.json mcp.coordboard");
+                    }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
                 {
@@ -85,6 +97,56 @@ public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log)
             ? $"run settings v{info.SettingsVersion} from the board: nothing to change on this device"
             : $"run settings v{info.SettingsVersion} from the board applied: {string.Join(", ", changed)}");
         return changed;
+    }
+
+    /// <summary>
+    /// CB-1463: the folders the board may put an agent's work folder under: <c>agentWorkRoots</c>, else the parent folders
+    /// of this machine's agents' own work folders. Empty when neither exists (nothing is accepted then).
+    /// </summary>
+    internal static IReadOnlyList<string> WorkRoots(ClientConfig c)
+    {
+        var configured = c.AgentWorkRoots.Where(r => !string.IsNullOrWhiteSpace(r)).ToList();
+        if (configured.Count > 0)
+        {
+            return configured;
+        }
+
+        return c.Agents.Values
+            .Select(a => a.WorkDir)
+            .Where(d => !string.IsNullOrWhiteSpace(d) && Path.IsPathFullyQualified(d))
+            .Select(d => Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(d!))))
+            .Where(p => !string.IsNullOrEmpty(p))
+            .Select(p => p!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>True when <paramref name="folder"/> is one of the work roots or inside one (after resolving '..').</summary>
+    internal static bool InsideWorkRoot(ClientConfig c, string folder)
+    {
+        if (!Path.IsPathFullyQualified(folder))
+        {
+            return false;
+        }
+
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        foreach (var root in WorkRoots(c))
+        {
+            if (!Path.IsPathFullyQualified(root))
+            {
+                continue;
+            }
+
+            var r = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            if (string.Equals(full, r, StringComparison.OrdinalIgnoreCase)
+                || full.StartsWith(r + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || full.StartsWith(r + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Sets <c>model</c> in a kilo.json, keeping every other setting. Returns false when it already named it.</summary>

@@ -1,0 +1,289 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Auth;
+using Coordboard.Client.Config;
+using Coordboard.Client.Doctor;
+using Coordboard.Client.Server;
+using Coordboard.Client.Update;
+
+namespace Coordboard.Client.Hosting;
+
+/// <summary>CB-725: one board command as the push carries it.</summary>
+public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? Agent, bool Force)
+{
+    /// <summary>The command in a <c>control</c> push (<c>{kind:"command", id, deviceId, command, agent, force}</c>), or null.</summary>
+    public static BoardCommand? From(PushEvent e)
+    {
+        ArgumentNullException.ThrowIfNull(e);
+        var d = e.Data;
+        if (e.Kind != "command" || d.ValueKind != JsonValueKind.Object) return null;
+        if (!d.TryGetProperty("id", out var id) || !id.TryGetGuid(out var commandId)) return null;
+        if (!d.TryGetProperty("deviceId", out var dev) || !dev.TryGetGuid(out var deviceId)) return null;
+        if (!d.TryGetProperty("command", out var c) || c.ValueKind != JsonValueKind.String) return null;
+        var agent = d.TryGetProperty("agent", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null;
+        var force = d.TryGetProperty("force", out var f) && f.ValueKind == JsonValueKind.True;
+        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force);
+    }
+}
+
+/// <summary>What a command did: its final step (done, failed, refused) and a plain reason.</summary>
+public sealed record BoardCommandOutcome(string Status, string Detail);
+
+/// <summary>The client actions a board command runs (the console's own; a fake in tests).</summary>
+public interface IBoardCommandActions
+{
+    /// <summary>True while the agent is in a turn (a supervised run, or a busy Kilo session).</summary>
+    bool InTurn(string handle);
+
+    bool IsKilo(string handle);
+
+    bool IsHandAttached(string handle);
+
+    bool Knows(string handle);
+
+    Task<string> StartAsync(string handle, CancellationToken ct);
+
+    string Stop(string handle);
+
+    Task<BoardCommandOutcome> RestartAsync(string handle, CancellationToken ct);
+
+    Task<BoardCommandOutcome> OpenWindowAsync(string handle, CancellationToken ct);
+
+    string Fresh(string handle);
+
+    Task<BoardCommandOutcome> FixAsync(CancellationToken ct);
+
+    /// <summary>False when this project's services cannot restart the client (a second project on the same client).</summary>
+    bool CanRestartClient => true;
+
+    /// <summary>Starts the restart helper and stops this client shortly after (the done step goes out first).</summary>
+    void RestartClient();
+}
+
+/// <summary>
+/// CB-725: runs the commands the board sends to this device. Each command goes received (the board may answer "do not
+/// run": expired or already finished, e.g. a replayed push), working, then done / failed / refused with a plain reason.
+/// Stop and restart are refused while the agent is in a turn unless the command says "stop anyway" (force). Every command
+/// also goes to the local action log.
+/// </summary>
+public sealed class BoardCommandRunner(
+    IServerApi api,
+    IDeviceTokenSource deviceTokens,
+    ConfigStore config,
+    IBoardCommandActions actions,
+    ActivityLog log,
+    AgentStateStore? state = null,
+    TimeProvider? clock = null)
+{
+    private readonly ConcurrentDictionary<Guid, byte> _seen = new();
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _lanes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+
+    /// <summary>Starts the command in the background when it is for this device (the push loop is never held up).</summary>
+    public Task? Handle(PushEvent e)
+    {
+        if (BoardCommand.From(e) is not { } c || config.Current.DeviceId != c.DeviceId || !_seen.TryAdd(c.Id, 0)) return null;
+        return Task.Run(() => RunAsync(c, CancellationToken.None));
+    }
+
+    /// <summary>
+    /// Runs one command. Commands for one agent (or for the client itself) run one at a time in the order they came, so a
+    /// Stop then a Start never interleave; different agents run side by side.
+    /// </summary>
+    public async Task<BoardCommandOutcome?> RunAsync(BoardCommand c, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(c);
+        if (config.Current is not { Project: { } project, DeviceId: { } device }) return null;
+        var lane = _lanes.GetOrAdd(c.Agent ?? "", _ => new SemaphoreSlim(1, 1));
+        await lane.WaitAsync(ct).ConfigureAwait(false);
+        string? token = null;
+        var started = false;
+        try
+        {
+            token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            var go = await api.ReportDeviceCommandAsync(token, project, device, c.Id, "received", null, ct).ConfigureAwait(false);
+            if (!go.Run)
+            {
+                log.Write(LogKinds.Push, c.Agent, $"board command {c.Kind} not run: {go.Reason ?? go.Status}");
+                return null;
+            }
+
+            started = true;
+            var outcome = await ExecuteAsync(c, token, project, device, ct).ConfigureAwait(false);
+            log.Write(outcome.Status == "done" ? LogKinds.Info : LogKinds.Error, c.Agent, $"board command {c.Kind}: {outcome.Status}: {outcome.Detail}");
+            state?.AddAction(project, c.Agent ?? "device", _clock.GetUtcNow(), "board:" + c.Kind, outcome.Detail, outcome.Status == "done", "board");
+            started = false; // the final step is being reported: a failure from here on is the report's, not the action's
+            await api.ReportDeviceCommandAsync(token, project, device, c.Id, outcome.Status, outcome.Detail, ct).ConfigureAwait(false);
+            if (c.Kind == "client.restart" && outcome.Status == "done") actions.RestartClient();
+            return outcome;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.Write(LogKinds.Error, c.Agent, $"board command {c.Kind} could not be run or reported: {e.Message}");
+            if (started && token is not null)
+            {
+                // The action threw after the command was taken: say so on the board, else it reads "expired" later.
+                state?.AddAction(project, c.Agent ?? "device", _clock.GetUtcNow(), "board:" + c.Kind, e.Message, false, "board");
+                try
+                {
+                    await api.ReportDeviceCommandAsync(token, project, device, c.Id, "failed", e.Message, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception report) when (report is not OperationCanceledException)
+                {
+                    log.Write(LogKinds.Error, c.Agent, $"board command {c.Kind}: the failure could not be reported either: {report.Message}");
+                }
+            }
+
+            return new BoardCommandOutcome("failed", e.Message);
+        }
+        finally
+        {
+            lane.Release();
+        }
+    }
+
+    private async Task<BoardCommandOutcome> ExecuteAsync(BoardCommand c, string token, string project, Guid device, CancellationToken ct)
+    {
+        var h = c.Agent;
+        if (c.Kind.StartsWith("agent.", StringComparison.Ordinal) && (h is null || !actions.Knows(h)))
+            return new("refused", $"@{h} is not homed on this client");
+
+        async Task Working(string what) =>
+            await api.ReportDeviceCommandAsync(token, project, device, c.Id, "working", what, ct).ConfigureAwait(false);
+
+        switch (c.Kind)
+        {
+            case "agent.start":
+                await Working($"starting @{h}").ConfigureAwait(false);
+                return new("done", await actions.StartAsync(h!, ct).ConfigureAwait(false));
+            case "agent.stop":
+                if (!c.Force && actions.InTurn(h!))
+                    return new("refused", $"a turn is running: stopping @{h} now loses that turn's unsaved work. Send \"stop anyway\" to stop it.");
+                return new("done", actions.Stop(h!));
+            case "agent.restart":
+                if (!c.Force && actions.InTurn(h!))
+                    return new("refused", $"a turn is running: restarting @{h} now loses that turn's unsaved work. Send \"stop anyway\" to restart it.");
+                await Working($"restarting @{h} on its conversation").ConfigureAwait(false);
+                return await actions.RestartAsync(h!, ct).ConfigureAwait(false);
+            case "agent.open_window":
+                await Working($"opening a window for @{h}").ConfigureAwait(false);
+                return await actions.OpenWindowAsync(h!, ct).ConfigureAwait(false);
+            case "agent.fresh":
+                return new("done", actions.Fresh(h!));
+            case "client.fix":
+                await Working("running the health fix (doctor --fix)").ConfigureAwait(false);
+                return await actions.FixAsync(ct).ConfigureAwait(false);
+            case "client.restart":
+                if (!actions.CanRestartClient)
+                    return new("refused", "this client serves several projects: restart it from its first project's Connected client page");
+                return new("done", "the client is restarting; it is back in a few seconds with the same agents");
+            default:
+                return new("refused", $"this client does not know the command {c.Kind}: update it");
+        }
+    }
+}
+
+/// <summary>CB-725: the real actions: the same calls the client's console makes.</summary>
+public sealed class ClientBoardCommandActions(
+    AgentHost host,
+    ConfigStore config,
+    KiloSessionManager kilo,
+    KiloSessionPusher pusher,
+    AppRestarter restarter,
+    DoctorFixer fixer,
+    DoctorReporter reporter,
+    ClientRestarter? clientRestarter = null,
+    AgentWindowOpener? windows = null) : IBoardCommandActions
+{
+    public bool Knows(string handle) => host.Find(handle) is not null;
+
+    public bool InTurn(string handle) => host.Find(handle)?.Running == true || pusher.IsBusy(handle) == true;
+
+    public bool IsKilo(string handle)
+    {
+        var local = config.Current.Agents.GetValueOrDefault(handle);
+        var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : host.Find(handle)?.App ?? "";
+        return DefaultAdapters.NormalizeApp(app) == "kilo-code";
+    }
+
+    public bool IsHandAttached(string handle) => host.IsAttachedOnly(handle) && !IsKilo(handle);
+
+    public async Task<string> StartAsync(string handle, CancellationToken ct)
+    {
+        if (IsKilo(handle))
+        {
+            var r = await kilo.StartOrRestartAsync(handle, restart: false, fresh: false, force: false, ct).ConfigureAwait(false);
+            if (r.Outcome is KiloSessionOutcomes.Failed or KiloSessionOutcomes.Refused) throw new InvalidOperationException(r.Detail);
+            host.Resume(handle);
+            return r.Detail;
+        }
+
+        host.Resume(handle);
+        var w = await host.WakeAsync(handle, "started from the board", ct).ConfigureAwait(false);
+        return $"@{handle} resumed; wake: {w.Outcome}";
+    }
+
+    public string Stop(string handle)
+    {
+        host.Pause(handle); // stays stopped until Start (or Resume) on the board
+        host.StopAgent(handle, kill: false);
+        return $"@{handle} stopped and paused; Start brings it back";
+    }
+
+    public async Task<BoardCommandOutcome> RestartAsync(string handle, CancellationToken ct)
+    {
+        if (IsKilo(handle))
+        {
+            var r = await kilo.StartOrRestartAsync(handle, restart: true, fresh: false, force: false, ct).ConfigureAwait(false);
+            return new(r.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted ? "done"
+                : r.Outcome == KiloSessionOutcomes.Refused ? "refused" : "failed", r.Detail);
+        }
+
+        if (IsHandAttached(handle))
+        {
+            var r = await restarter.RestartAsync(handle, confirmed: true, ct: ct).ConfigureAwait(false);
+            return new(r.Outcome == RestartOutcomes.Restarted ? "done" : r.Outcome == RestartOutcomes.Refused ? "refused" : "failed", r.Detail);
+        }
+
+        host.StopAgent(handle, kill: false);
+        host.Resume(handle);
+        var w = await host.WakeAsync(handle, "restarted from the board", ct).ConfigureAwait(false);
+        return new("done", $"@{handle} stopped and woken again on its conversation; wake: {w.Outcome}");
+    }
+
+    public async Task<BoardCommandOutcome> OpenWindowAsync(string handle, CancellationToken ct)
+    {
+        if (!IsKilo(handle))
+        {
+            // CB-1145: Claude Code opens on its conversation, Antigravity on its folder; other apps say why not.
+            if (windows is null)
+                return new("refused", $"@{handle} runs in the background without a window of its own; Restart starts its app again on the conversation");
+            var w = await windows.OpenAsync(handle, ct).ConfigureAwait(false);
+            return new(w.Status, w.Detail);
+        }
+
+        var r = await kilo.OpenWindowAsync(handle, ct).ConfigureAwait(false);
+        return new(r.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted or KiloSessionOutcomes.AlreadyRunning ? "done"
+            : r.Outcome == KiloSessionOutcomes.Refused ? "refused" : "failed", r.Detail);
+    }
+
+    public string Fresh(string handle) =>
+        host.RequestFreshSession(handle) ? $"@{handle} starts a fresh conversation on its next wake" : $"@{handle} is not homed here";
+
+    public async Task<BoardCommandOutcome> FixAsync(CancellationToken ct)
+    {
+        var report = await fixer.FixAsync(confirm: true, ct).ConfigureAwait(false);
+        await reporter.ReportFixesAsync(report, ct).ConfigureAwait(false);
+        var fixedOnes = report.Results.Count(r => r.Outcome == "fixed");
+        var left = report.After.Findings.Count;
+        return new(left == 0 ? "done" : "failed", report.Results.Count == 0 && left == 0
+            ? "the health check found nothing to fix"
+            : $"{fixedOnes} fixed of {report.Results.Count}; {(left == 0 ? "healthy now" : $"{left} problem(s) left: {string.Join("; ", report.After.Findings.Take(3).Select(f => f.Title))}")}");
+    }
+
+    /// <summary>A project served next to the first one has no restarter of its own; its Restart client is refused before this.</summary>
+    public bool CanRestartClient => clientRestarter is not null;
+
+    public void RestartClient() => clientRestarter?.Restart();
+}

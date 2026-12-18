@@ -1,0 +1,58 @@
+using Coordboard.Client.Agents;
+using Coordboard.Client.Server;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-434: 2026-11-28 06:09 a kilo-dev headless run (text parser) ended ok, but its prose mentioned a usage limit, and the
+/// client reported a 1-hour limit: the board took kilo-dev off its card. Only a failed run can report a limit.
+/// </summary>
+public sealed class FalseLimitTests
+{
+    private const string Agent = "kilo-dev";
+
+    private static HostHarness TextApp() => new(cfg => cfg.Adapters["fake"].Parser = "text");
+
+    [Fact]
+    public async Task A_successful_run_that_talks_about_a_usage_limit_reports_no_limit()
+    {
+        using var h = TextApp();
+        h.AddAgent(Agent);
+
+        var run = await h.RunOnceAsync(0, TimeSpan.FromMinutes(3), Agent,
+            "Reviewed CB-425: the client now reports a usage limit only from the app's error output.",
+            "Done.");
+
+        run.Result.ShouldBe(RunResults.Ok);
+        h.Api.Limits.ShouldBeEmpty();
+        h.Host.Find(Agent)!.LimitUntil.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task A_failed_run_that_says_usage_limit_still_reports_the_limit()
+    {
+        using var h = TextApp();
+        h.AddAgent(Agent);
+
+        var run = await h.RunOnceAsync(1, TimeSpan.FromSeconds(5), Agent, "Error: usage limit reached, try again in 2 hours");
+
+        run.Result.ShouldBe(RunResults.Error);
+        await HostHarness.Eventually(() => h.Api.Limits.Count == 1);
+        h.Api.Limits.Single().Handle.ShouldBe(Agent);
+        h.Host.Find(Agent)!.LimitUntil.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task A_limit_the_board_cleared_is_cleared_in_the_client_too()
+    {
+        using var h = TextApp();
+        var id = h.AddAgent(Agent);
+        await h.RunOnceAsync(1, TimeSpan.FromSeconds(5), Agent, "Error: usage limit reached, try again in 2 hours");
+        h.Host.Find(Agent)!.LimitUntil.ShouldNotBeNull();
+
+        // The board no longer has a limit for the agent (a project admin cleared it): the next sync clears it here.
+        h.Host.SyncAgents([new AgentInfo(id, Agent, Agent, "fake", "opus", ["web"], false, false, null)]);
+
+        h.Host.Find(Agent)!.LimitUntil.ShouldBeNull();
+    }
+}

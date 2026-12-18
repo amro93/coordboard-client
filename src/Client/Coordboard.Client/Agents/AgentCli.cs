@@ -422,9 +422,18 @@ public sealed class KiloCli : IAgentCli
 /// </summary>
 public sealed class AntigravityCli : IAgentCli
 {
+    /// <summary>The Antigravity desktop app's launcher (a GUI: opened detached on a folder).</summary>
+    public const string AppCommand = "antigravity";
+
+    /// <summary>
+    /// The Antigravity CLI (a terminal app: runs in its working folder). On Linux the install puts only this one on
+    /// PATH (CB-1577).
+    /// </summary>
+    public const string CliCommand = "agy";
+
     public string Name => "antigravity";
     public string Provider => "google";
-    public string Command => "agy";
+    public string Command => CliCommand;
 
     public CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null)
     {
@@ -614,7 +623,7 @@ public sealed class FakeAgentCli(string? command = null) : IAgentCli
 {
     /// <summary>The modes fake-agent knows (kept equal to Coordboard.FakeAgent.Program.Modes; a test checks it).</summary>
     public static readonly string[] Modes =
-        ["happy", "no_ack", "hang", "crash", "loop", "ack_blocked", "rate_limit", "usage_limit", "bad_scope", "failing_tests", "slow_ack"];
+        ["happy", "no_ack", "hang", "crash", "loop", "ack_blocked", "rate_limit", "usage_limit", "bad_scope", "failing_tests", "slow_ack", "disk_full"];
 
     public const string LabelPrefix = "fake-mode:";
 

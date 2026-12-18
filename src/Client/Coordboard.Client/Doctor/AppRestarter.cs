@@ -45,12 +45,40 @@ public interface IAppProcesses
 
     /// <summary>Starts the app in its own visible console in <paramref name="workDir"/>; answers its process id.</summary>
     int StartVisible(string fileName, IReadOnlyList<string> args, string workDir);
+
+    /// <summary>
+    /// Starts a GUI app (Antigravity) that needs no terminal: on Windows like <see cref="StartVisible"/>, elsewhere as a
+    /// plain detached process, never inside a terminal emulator (CB-1256).
+    /// </summary>
+    int StartDetached(string fileName, IReadOnlyList<string> args, string workDir);
 }
 
 /// <summary>The real processes of this device.</summary>
-public sealed class AppProcesses(ISystemProbe probe) : IAppProcesses
+public sealed class AppProcesses : IAppProcesses
 {
-    public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) => probe.SnapshotAsync(ct);
+    private readonly ISystemProbe _probe;
+    private readonly ConsoleHost _host;
+    private readonly Func<string, string?> _env;
+    private readonly Func<string, string?> _find;
+    private readonly Func<ProcessStartInfo, int> _start;
+
+    public AppProcesses(ISystemProbe probe)
+        : this(probe, VisibleConsole.Current, Environment.GetEnvironmentVariable, VisibleConsole.FindOnPath, StartProcess)
+    {
+    }
+
+    /// <summary>Tests choose the OS, the environment, what is on PATH and what "start a process" does.</summary>
+    public AppProcesses(ISystemProbe probe, ConsoleHost host, Func<string, string?> env, Func<string, string?> find,
+        Func<ProcessStartInfo, int> start)
+    {
+        _probe = probe;
+        _host = host;
+        _env = env;
+        _find = find;
+        _start = start;
+    }
+
+    public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) => _probe.SnapshotAsync(ct);
 
     public void KillTree(int pid)
     {
@@ -73,11 +101,46 @@ public sealed class AppProcesses(ISystemProbe probe) : IAppProcesses
 
     public int StartVisible(string fileName, IReadOnlyList<string> args, string workDir)
     {
-        // Windows: shell-execute opens the console app (or npm's .cmd) in a console window of its own, like a person would.
-        var psi = OperatingSystem.IsWindows()
+        if (_host == ConsoleHost.Windows)
+        {
+            return StartDetached(fileName, args, workDir);
+        }
+
+        // CB-1256: elsewhere a plain child has no terminal (Claude Code then drops to print mode and exits): start the app
+        // inside the system's terminal, or refuse with the reason (no desktop session, no terminal) before starting anything.
+        var launch = VisibleConsole.For(_host, fileName, args, workDir, _env, _find);
+        var psi = new ProcessStartInfo(launch.FileName) { UseShellExecute = false, WorkingDirectory = launch.WorkDir };
+        foreach (var a in launch.Args)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        return _start(psi);
+    }
+
+    /// <summary>
+    /// Starts the exe itself: on Windows in a console window of its own (shell execute opens the console app, or npm's
+    /// .cmd, like a person would); elsewhere as a plain detached process. The client update uses it to start the new build.
+    /// </summary>
+    public int StartDetached(string fileName, IReadOnlyList<string> args, string workDir)
+    {
+        var psi = _host == ConsoleHost.Windows
             ? new ProcessStartInfo(fileName, JoinArgs(args)) { UseShellExecute = true, WorkingDirectory = workDir, WindowStyle = ProcessWindowStyle.Normal }
-            : new ProcessStartInfo(fileName, JoinArgs(args)) { UseShellExecute = false, WorkingDirectory = workDir };
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{fileName} did not start");
+            : new ProcessStartInfo(fileName) { UseShellExecute = false, WorkingDirectory = workDir };
+        if (_host != ConsoleHost.Windows)
+        {
+            foreach (var a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+        }
+
+        return _start(psi);
+    }
+
+    private static int StartProcess(ProcessStartInfo psi)
+    {
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{psi.FileName} did not start");
         return p.Id;
     }
 

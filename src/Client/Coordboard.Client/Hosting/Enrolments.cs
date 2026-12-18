@@ -134,6 +134,7 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         Share<Setup.IAppLocator>(s);
         Share<Doctor.ISystemProbe>(s);
         Share<Doctor.AntigravityHomesSource>(s); // CB-697
+        Share<Agents.IGitCommands>(s); // CB-1304: the attach's wrong-folder check
         Share<IHostApplicationLifetime>(s);
         Share<ClientOverrides>(s);
         s.AddSingleton<IServerApi>(sp => overrides.EnrolmentServerApi?.Invoke(e.Key) ?? new HttpServerApi(sp.GetRequiredService<HttpClient>(), view));

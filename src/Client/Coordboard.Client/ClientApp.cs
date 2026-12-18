@@ -43,6 +43,9 @@ public sealed class ClientOverrides
     /// <summary>CB-697: the Antigravity settings folders the doctor reads and fixes; tests point it at a temp folder.</summary>
     public Func<IReadOnlyList<string>>? AntigravityHomes { get; init; }
 
+    /// <summary>CB-1304: the git the attach's wrong-folder check runs (main checkout or worktree); tests pass a fake.</summary>
+    public IGitCommands? Git { get; init; }
+
     /// <summary>CB-654/CB-656: where the CLI self-check looks on PATH and its install places; tests replace both so no real CLI is probed.</summary>
     public Func<string, string?>? CliFind { get; init; }
 
@@ -103,7 +106,7 @@ public static class ClientApp
         s.AddSingleton(o.Admin ?? LocalAdmin.LoadOrCreateAsync(credentials, config.Current.Port).GetAwaiter().GetResult());
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
         s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
-        s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
+        s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? Server.BoardHttp.Handler()) // CB-1101: bounded connects, TCP keepalive
         {
             Timeout = Timeout.InfiniteTimeSpan,
         });
@@ -126,11 +129,16 @@ public static class ClientApp
         s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
         s.AddSingleton(o.SystemProbe ?? new Doctor.SystemProbe());
         s.AddSingleton(o.AntigravityHomes is { } homes ? new Doctor.AntigravityHomesSource(homes) : Doctor.AntigravityHomesSource.Real); // CB-697
+        s.AddSingleton(o.Git ?? new GitCli()); // CB-1304: the attach tells a repository's main checkout from its worktrees
         // CB-557: the agent CLIs are the machine's: one registry and one self-check for every project (CB-501), each
         // enrolment's report reads the shared statuses.
         s.AddSingleton<IAgentCli, ClaudeCodeCli>();
         s.AddSingleton<IAgentCli, KiloCli>();
         s.AddSingleton<IAgentCli, AntigravityCli>(); // CB-504
+        // CB-1207: ACP v1 sessions with local agents (SalmonEgg.Acp); used by the nudge bridge (CB-1204), MCP stays the fallback.
+        s.AddSingleton<Agents.Acp.AcpOptions>();
+        s.AddSingleton<Agents.Acp.IAcpTransportFactory, Agents.Acp.StdioAcpTransportFactory>();
+        s.AddSingleton<Agents.Acp.IAcpSessionClient, Agents.Acp.AcpSessionClient>();
         s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
             find: o.CliFind, installs: o.CliInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null));
@@ -145,11 +153,13 @@ public static class ClientApp
         s.AddSingleton(_ => Update.ClientUpdateContext.ForThisProcess(config));
         s.AddSingleton(sp => new Update.ClientUpdater(sp.GetRequiredService<Update.IClientBuildFeed>(), sp.GetRequiredService<Update.IUpdateLauncher>(),
             sp.GetRequiredService<Update.ClientUpdateContext>(), sp.GetRequiredService<ActivityLog>()));
+        s.AddSingleton<Update.ClientRestarter>(); // CB-725: the board's Restart client (one per client, like the updater)
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         if (o.RunWorker)
         {
             s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
+            s.AddHostedService<AttachedLimitWatch>(); // CB-794: a usage limit in an attached Claude Code / Antigravity session
             s.AddHostedService<ClientStatusPulse>(); // CB-724: a closed agent window shows on the board's Devices page within seconds
             s.AddHostedService(sp => sp.GetRequiredService<Enrolments>()); // the other projects' workers
             s.AddHostedService<SupervisorLoop>(); // CB-494: claims for supervised agents of every project, under one machine gate
@@ -194,6 +204,7 @@ public static class ClientApp
             sp.GetRequiredService<TimeProvider>())); // CB-545
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
+        s.AddSingleton<HandoverPreflight>(); // CB-1262
         s.AddSingleton<TrunkVerifier>();
         // CB-676: the client takes a merge turn only when mergeWorker.enabled is on and the board names this device.
         s.AddSingleton<MergeWorker>();
@@ -204,10 +215,17 @@ public static class ClientApp
         // CB-357: how each agent runs here (the board's Connected client page and the local page).
         s.AddSingleton(sp => new AgentReportBuilder(sp.GetRequiredService<AgentHost>(), config, sp.GetRequiredService<IWorkspaceProbe>(), sp.GetRequiredService<TimeProvider>(),
             clis: sp.GetRequiredService<AgentCliRegistry>(), kiloBusy: sp.GetRequiredService<KiloSessionPusher>().IsBusy,
-            kiloModel: sp.GetRequiredService<KiloSessionPusher>().CurrentModel));
+            kiloModel: sp.GetRequiredService<KiloSessionPusher>().CurrentModel,
+            gates: new GateProbe(null, sp.GetRequiredService<TimeProvider>()))); // CB-1310: a running gate is its agent's activity
         s.AddSingleton<ClientReporter>();
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
+        // CB-725: a second project's services have no restarter (one per client); its Restart client is refused.
+        s.AddSingleton<IBoardCommandActions>(sp => new ClientBoardCommandActions(sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<ConfigStore>(),
+            sp.GetRequiredService<KiloSessionManager>(), sp.GetRequiredService<KiloSessionPusher>(), sp.GetRequiredService<Doctor.AppRestarter>(),
+            sp.GetRequiredService<Doctor.DoctorFixer>(), sp.GetRequiredService<Doctor.DoctorReporter>(), sp.GetService<Update.ClientRestarter>(),
+            sp.GetRequiredService<AgentWindowOpener>()));
+        s.AddSingleton<BoardCommandRunner>();
         s.AddSingleton<PushListener>();
         s.AddSingleton<SupervisorAlertService>(); // CB-681: R1-R10 alerts, read by the console and the CLI
         s.AddSingleton<ClientWorker>();
@@ -232,6 +250,22 @@ public static class ClientApp
         s.AddSingleton<AppConversationLocator>(_ => new AppConversationLocator());
         s.AddSingleton<Doctor.IAppProcesses>(sp => new Doctor.AppProcesses(sp.GetRequiredService<Doctor.ISystemProbe>()));
         s.AddSingleton<Doctor.AppRestarter>();
+        // CB-1145: Open window for Claude Code (its conversation) and Antigravity (its folder).
+        s.AddSingleton(sp => new AgentWindowOpener(config, sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<AgentStateStore>(),
+            sp.GetRequiredService<AppConversationLocator>(), sp.GetRequiredService<Doctor.IAppProcesses>(), sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<ActivityLog>()));
+        // CB-1254: an agent homed here with no work folder gets one set up and recorded in client.json. A client without a
+        // client.json file (an in-memory config) has nowhere to record it, so it sets up nothing.
+        if (config.FilePath is { } file)
+        {
+            s.AddSingleton(sp => new AgentFolders(config, new GitCli(TimeSpan.FromMinutes(2)),
+                configPath: !string.Equals(Path.GetFullPath(file), Path.GetFullPath(ConfigStore.DefaultPath()), StringComparison.Ordinal)
+                    ? Path.GetFullPath(file)
+                    : null,
+                api: sp.GetRequiredService<IServerApi>(), deviceTokens: sp.GetRequiredService<IDeviceTokenSource>(),
+                log: sp.GetRequiredService<ActivityLog>(), clock: sp.GetRequiredService<TimeProvider>()));
+        }
+
         s.AddSingleton<KiloSessionManager>();
         s.AddSingleton<Doctor.DoctorReporter>(); // CB-371
         s.AddSingleton<Doctor.DoctorWatchdog>();
@@ -376,13 +410,43 @@ public static class ClientApp
         LocalApi.Map(app);
         ProjectsApi.Map(app); // CB-342
 
+        // CB-1585: browsers isolate cookies between localhost and 127.0.0.1; since SignInLink sets the cookie on
+        // 127.0.0.1, redirect unauthenticated browser page loads on localhost to 127.0.0.1 so users aren't stuck on
+        // the "Open the client link" gate.
+        app.Use(async (ctx, next) =>
+        {
+            if (HttpMethods.IsGet(ctx.Request.Method)
+                && string.Equals(ctx.Request.Host.Host, "localhost", StringComparison.OrdinalIgnoreCase)
+                && !ctx.Request.Path.StartsWithSegments("/api")
+                && !ctx.Request.Path.StartsWithSegments("/mcp")
+                && !admin.IsAdmin(ctx.Request))
+            {
+                var target = $"http://127.0.0.1:{config.Current.Port}{ctx.Request.PathBase}{ctx.Request.Path}{ctx.Request.QueryString}";
+                ctx.Response.Redirect(target, permanent: false);
+                return;
+            }
+
+            await next();
+        });
+
         app.UseDefaultFiles();
-        app.UseStaticFiles();
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            OnPrepareResponse = ctx =>
+            {
+                // CB-1585: never cache index.html so client updates load the new hashed bundle immediately.
+                if (ctx.File.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx.Context.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+                }
+            },
+        });
         app.MapFallback(async ctx =>
         {
             var index = Path.Combine(app.Environment.WebRootPath ?? "", "index.html");
             if (File.Exists(index))
             {
+                ctx.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
                 ctx.Response.ContentType = "text/html; charset=utf-8";
                 await ctx.Response.SendFileAsync(index);
                 return;

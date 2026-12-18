@@ -72,6 +72,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public string? LastPostedFingerprint;
         public string? LastCard; // CB-675: the card in progress at the last push, to reset once when it leaves
         public string? LastError;
+        public string? PendingPermission; // CB-1587: set when kilo serve pauses waiting for interactive permission approval
         public DateTimeOffset? LastPushedAt;
         public bool? Busy; // CB-693: what the last status read saw (null: not read, or the session did not answer)
         public string? Model; // CB-705: the model the session really runs, for the board's participant
@@ -119,6 +120,22 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
 
     /// <summary>The last push error for an agent (null after a push that worked), shown on the Connected client page.</summary>
     public string? LastError(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastError : null;
+
+    /// <summary>CB-1587: the permission prompt currently blocking this Kilo session, or null when not waiting.</summary>
+    public string? PendingPermission(string handle) => _loops.TryGetValue(handle, out var l) ? l.PendingPermission : null;
+
+    /// <summary>CB-1589: clears stale push error and pending permission state (e.g. immediately after a clean restart).</summary>
+    public void ClearError(string handle)
+    {
+        if (_loops.TryGetValue(handle, out var loop))
+        {
+            lock (loop.Gate)
+            {
+                loop.LastError = null;
+                loop.PendingPermission = null;
+            }
+        }
+    }
 
     public DateTimeOffset? LastPushedAt(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastPushedAt : null;
 
@@ -190,7 +207,18 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             {
                 using var http = Client(t, password);
                 var latest = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
-                loop.Busy = latest is not null && await BusyAsync(http, latest.Id, ct).ConfigureAwait(false);
+                loop.Busy = latest is not null && await BusyAsync(http, ct).ConfigureAwait(false);
+                if (loop.Busy != true)
+                {
+                    loop.PendingPermission = null;
+                }
+
+                // CB-1589: kilo serve answered cleanly, so clear any stale connection-refused push error from a restart gap.
+                if (loop.LastError is { } err && err.Contains("can't be reached", StringComparison.OrdinalIgnoreCase))
+                {
+                    loop.LastError = null;
+                }
+
                 // CB-705: the model the session really runs, so the board can show it (the window's pick included).
                 loop.Model = latest is null ? null : await SessionModelAsync(http, latest, ct).ConfigureAwait(false);
                 // CB-727: what the session's providers offer, for the board's model list (kept when the read fails).
@@ -301,8 +329,26 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                     while (await reader.ReadLineAsync(stop).ConfigureAwait(false) is { } line)
                     {
                         if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                        var payload = line[5..].Trim();
+                        // CB-1587: track interactive permission prompts so status reports waiting-permission instead of hanging silently as working.
+                        if (TryPermissionEvent(payload, out var asked, out var permDetail))
+                        {
+                            var loop = _loops.GetOrAdd(t.Handle, _ => new Loop());
+                            lock (loop.Gate)
+                            {
+                                loop.PendingPermission = asked ? permDetail : null;
+                            }
+
+                            if (asked)
+                            {
+                                log.Write(LogKinds.Wake, t.Handle, $"kilo session: waiting for permission approval ({permDetail})");
+                            }
+
+                            continue;
+                        }
+
                         // MUST 1: only the session-level end of a turn, never a tool/message part that carries an error.
-                        if (!TrySessionError(line[5..].Trim(), out var sessionId, out var error, out var key)) continue;
+                        if (!TrySessionError(payload, out var sessionId, out var error, out var key)) continue;
                         // MUST 3: one resume cycle per failure.
                         if (key == lastFailure) continue;
                         lastFailure = key;
@@ -400,7 +446,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                             var latest = await LatestConversationAsync(http, t, stop).ConfigureAwait(false);
                             if (latest is null || (sessionId is not null && sessionId != latest.Id)) { resumed = true; break; }
                             // MUST 2: the person/Kilo may have continued it; only an idle session gets a prompt.
-                            if (await BusyAsync(http, latest.Id, stop).ConfigureAwait(false)) { resumed = true; break; }
+                            if (await BusyAsync(http, stop).ConfigureAwait(false)) { resumed = true; break; }
                             if (await TryPromptAsync(http, t, $"continue {card}: your last turn failed with {Short(error)}", stop).ConfigureAwait(false))
                             {
                                 resumed = true;
@@ -630,14 +676,19 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         // Wait for the turn going on to end: a prompt is posted only to an idle session. The reset is decided after this
         // (review r2): replacing the conversation while its turn still runs would prompt a fresh one alongside it, two
         // turns in the same worktree. The turn also adds tokens, so the latest conversation is read again after it.
+        // A turn can run for hours (a test gate waiting for the machine's lock, a long review). The prompt is not
+        // dropped after a while and the session is not reported failed meanwhile: it waits for the turn, however long,
+        // and the open work is read again after it.
         var waitedFrom = clock.GetUtcNow();
-        while (await BusyAsync(http, latest.Id, ct).ConfigureAwait(false))
+        var saidLong = false;
+        while (await BusyAsync(http, ct).ConfigureAwait(false))
         {
-            if (clock.GetUtcNow() - waitedFrom > MaxBusyWait)
+            loop.LastError = null;
+            if (!saidLong && clock.GetUtcNow() - waitedFrom > MaxBusyWait)
             {
-                loop.LastError = $"the Kilo session stayed busy for {MaxBusyWait.TotalMinutes:0} min: no prompt posted";
-                log.Write(LogKinds.Wake, t.Handle, $"kilo session push: {loop.LastError}");
-                return;
+                saidLong = true;
+                log.Write(LogKinds.Wake, t.Handle,
+                    $"kilo session push: the turn has run for more than {MaxBusyWait.TotalMinutes:0} min; the prompt waits for it to end");
             }
 
             await Task.Delay(PollEvery, clock, ct).ConfigureAwait(false);
@@ -836,26 +887,66 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     /// </summary>
     private static async Task<KiloConversation?> LatestConversationAsync(HttpClient http, KiloSessionTarget t, CancellationToken ct)
     {
-        var query = t.WorkDir is null ? "?roots=true&limit=1" : $"?roots=true&limit=1&directory={Uri.EscapeDataString(t.WorkDir)}";
+        var query = t.WorkDir is null ? "?roots=true&limit=50" : $"?roots=true&limit=50&directory={Uri.EscapeDataString(t.WorkDir)}";
         using var res = await http.GetAsync("/session" + query, ct).ConfigureAwait(false);
         Ensure(res, t);
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        if (doc.RootElement.ValueKind != JsonValueKind.Array)
-        {
-            return null;
-        }
+        return doc.RootElement.ValueKind == JsonValueKind.Array ? PickLatest(doc.RootElement, t.WorkDir) : null;
+    }
 
-        foreach (var session in doc.RootElement.EnumerateArray())
+    /// <summary>
+    /// The conversation to prompt: the most recently used one whose folder is the agent's. The server answers a folder
+    /// query with what it matches for that folder, first entry first, and that entry can be an older conversation in a
+    /// folder the agent used to have; without one in the agent's folder, the most recently used of the answer.
+    /// </summary>
+    internal static KiloConversation? PickLatest(JsonElement sessions, string? workDir)
+    {
+        KiloConversation? own = null, other = null;
+        long ownUpdated = -1, otherUpdated = -1;
+        foreach (var session in sessions.EnumerateArray())
         {
-            if (session.ValueKind == JsonValueKind.Object
-                && session.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() is { } sid)
+            if (session.ValueKind != JsonValueKind.Object
+                || !session.TryGetProperty("id", out var id)
+                || id.ValueKind != JsonValueKind.String
+                || id.GetString() is not { } sid)
             {
-                return new KiloConversation(sid, ContextTokensOf(session), SessionModel(session));
+                continue;
+            }
+
+            var updated = session.TryGetProperty("time", out var time)
+                && time.ValueKind == JsonValueKind.Object
+                && time.TryGetProperty("updated", out var stamp)
+                && stamp.TryGetInt64(out var value)
+                    ? value
+                    : 0;
+            var conversation = new KiloConversation(sid, ContextTokensOf(session), SessionModel(session));
+            if (workDir is not null
+                && session.TryGetProperty("directory", out var directory)
+                && directory.ValueKind == JsonValueKind.String
+                && SameFolder(directory.GetString(), workDir))
+            {
+                if (updated > ownUpdated)
+                {
+                    own = conversation;
+                    ownUpdated = updated;
+                }
+            }
+            else if (updated > otherUpdated)
+            {
+                other = conversation;
+                otherUpdated = updated;
             }
         }
 
-        return null;
+        return own ?? other;
     }
+
+    private static bool SameFolder(string? a, string b) =>
+        a is not null
+        && string.Equals(
+            a.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            b.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            StringComparison.OrdinalIgnoreCase);
 
     /// <summary>CB-675: Kilo's per-session <c>tokens</c> as the context size (input + cached input + output).</summary>
     internal static long ContextTokensOf(JsonElement session)
@@ -1154,13 +1245,82 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                "with no card in progress, run task_claim.";
     }
 
-    private static async Task<bool> BusyAsync(HttpClient http, string session, CancellationToken ct)
+    /// <summary>
+    /// CB-1587: detects Kilo SSE permission events (<c>permission.asked</c> / <c>permission.updated</c> vs
+    /// <c>permission.replied</c> / <c>session.idle</c>) so the client can surface <c>waiting-permission</c>.
+    /// </summary>
+    internal static bool TryPermissionEvent(string json, out bool asked, out string detail)
+    {
+        asked = false;
+        detail = "";
+        if (string.IsNullOrWhiteSpace(json) || json[0] != '{')
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            var type = root.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+            if (type is "permission.asked" or "permission.updated")
+            {
+                asked = true;
+                var props = root.TryGetProperty("properties", out var p) && p.ValueKind == JsonValueKind.Object ? p : root;
+                var perm = props.TryGetProperty("permission", out var pm) && pm.ValueKind == JsonValueKind.String ? pm.GetString()
+                    : props.TryGetProperty("type", out var pt) && pt.ValueKind == JsonValueKind.String ? pt.GetString()
+                    : "tool";
+                var title = props.TryGetProperty("title", out var tl) && tl.ValueKind == JsonValueKind.String ? tl.GetString() : null;
+                detail = string.IsNullOrWhiteSpace(title) ? perm ?? "tool" : $"{perm}: {title}";
+                return true;
+            }
+
+            if (type is "permission.replied" or "session.idle")
+            {
+                asked = false;
+                return true;
+            }
+        }
+        catch (JsonException)
+        {
+            // non-JSON SSE payload
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether a turn is going on anywhere in this agent's session server. Each agent has a server of its own, and the
+    /// turn may run in a conversation other than the one the server lists first for the agent's folder.
+    /// </summary>
+    private static async Task<bool> BusyAsync(HttpClient http, CancellationToken ct)
     {
         using var res = await http.GetAsync("/session/status", ct).ConfigureAwait(false);
         res.EnsureSuccessStatusCode();
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
         // A session missing from the map is idle; "busy" and "retry" mean a turn is going on.
-        return doc.RootElement.TryGetProperty(session, out var s) && s.TryGetProperty("type", out var type)
+        return doc.RootElement.ValueKind == JsonValueKind.Object
+            && doc.RootElement.EnumerateObject().Any(s =>
+                s.Value.ValueKind == JsonValueKind.Object
+                && s.Value.TryGetProperty("type", out var type)
+                && type.GetString() is "busy" or "retry");
+    }
+
+    /// <summary>Whether a turn is going on in this one conversation (a session missing from the map is idle).</summary>
+    private static async Task<bool> BusyAsync(HttpClient http, string session, CancellationToken ct)
+    {
+        using var res = await http.GetAsync("/session/status", ct).ConfigureAwait(false);
+        res.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        return doc.RootElement.ValueKind == JsonValueKind.Object
+            && doc.RootElement.TryGetProperty(session, out var s)
+            && s.ValueKind == JsonValueKind.Object
+            && s.TryGetProperty("type", out var type)
             && type.GetString() is "busy" or "retry";
     }
 

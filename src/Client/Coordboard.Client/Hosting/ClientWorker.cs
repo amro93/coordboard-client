@@ -27,14 +27,18 @@ public sealed class ClientWorker(
     Doctor.DoctorWatchdog? watchdog = null,
     SupervisorState? supervisor = null,
     KiloSessionManager? kiloManager = null,
-    HandAttachedRestarter? handAttached = null) : BackgroundService
+    HandAttachedRestarter? handAttached = null,
+    Agents.Acp.IAcpSessionClient? acp = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
     private readonly Agents.OpenWorkCheck _openWork = new(api, log, TimeProvider.System); // CB-894
     private CancellationTokenSource? _pushCts;
     private Task? _pushTask;
-    private bool _registered;
+    // CB-1294: read by StopAsync on the stopping thread.
+    private volatile bool _registered;
+    // CB-1294: a register was sent and not refused; it may have reached the board even if its answer never came back.
+    private volatile bool _registerStarted;
     private bool _conflictShown;
 
     /// <summary>Re-check now (after sign-in, enrolment, settings change).</summary>
@@ -66,10 +70,17 @@ public sealed class ClientWorker(
         }
         // CB-498: room for the graceful stop (5 s polite, 10 s SIGTERM) inside the host's 20 s shutdown.
         await host.ShutdownAsync(TimeSpan.FromSeconds(17), cancellationToken);
-        if (_registered && supervisor is not null && config.Current is { Project: { } proj, DeviceId: { } did })
+        // CB-1294: the loop is stopped first, so no register or heartbeat can land after the unregister and the flags are
+        // final. Before, a stop during the first register (sent, answer not yet back) skipped the unregister and the device
+        // stayed held for the board's live window (~75 s), refusing a restarted client.
+        await base.StopAsync(cancellationToken);
+        // A register that was sent may have reached the board even when its answer never came back (cancelled by this
+        // stop), so a started one is deregistered too: the board's unregister is idempotent for this instance.
+        if ((_registered || _registerStarted) && supervisor is not null && config.Current is { Project: { } proj, DeviceId: { } did })
         {
             try
             {
+                // Its own short budget (the loop's stopping token is cancelled by now), inside the host's shutdown time.
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 cts.CancelAfter(TimeSpan.FromSeconds(3));
                 var token = await deviceTokens.GetAsync(cts.Token);
@@ -80,7 +91,6 @@ public sealed class ClientWorker(
                 // Best effort on shutdown; board live window also expires silent instances.
             }
         }
-        await base.StopAsync(cancellationToken);
     }
 
     public override void Dispose()
@@ -179,10 +189,12 @@ public sealed class ClientWorker(
         // and woken below; with no pusher yet that wake became "waiting for a session" and the running Kilo sessions
         // heard nothing until a fresh board push happened to arrive.
         host.SessionPusher ??= kiloPusher;
+        host.AcpClient ??= acp; // CB-1204: wake runs of agents with an ACP command go over ACP
         if (supervisor is not null)
         {
             try
             {
+                if (!_registered) _registerStarted = true;
                 var supState = _registered
                     ? await api.HeartbeatSupervisorAsync(token, cfg.Project!, cfg.DeviceId!.Value, supervisor.InstanceId, ct)
                     : await api.RegisterSupervisorAsync(token, cfg.Project!, cfg.DeviceId!.Value, supervisor.InstanceId, ct);
@@ -200,6 +212,8 @@ public sealed class ClientWorker(
                 // instance was the holder, another one has taken the device over: stop the agents it is still running
                 // (two supervisors must not drive the same cards) and go back to registering. Otherwise keep the local
                 // API up and retry the registration; a clean stop already deregisters above.
+                // A conflict is the board's clear answer: this instance does not hold the device (any more).
+                _registerStarted = false;
                 if (_registered)
                 {
                     _registered = false;
@@ -233,7 +247,7 @@ public sealed class ClientWorker(
         foreach (var handle in added)
         {
             log.Write(LogKinds.Info, handle, "agent homed on this device");
-            _ = host.WakeAsync(handle, "client start", ct);
+            _ = HomedAsync(handle, ct);
         }
 
         // The agents' workspaces, so the board offers merges only to agents that can merge (SOP 17, CB-97).
@@ -273,6 +287,24 @@ public sealed class ClientWorker(
             _pushCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             _pushTask = Task.Run(() => push.RunAsync(_pushCts.Token), ct);
         }
+    }
+
+    /// <summary>
+    /// An agent homed here: CB-1254 gives it a work folder when client.json names none (paused and hand-attached agents
+    /// too, so Open window has one), then wakes it.
+    /// </summary>
+    private async Task HomedAsync(string handle, CancellationToken ct)
+    {
+        try
+        {
+            await host.EnsureWorkFolderAsync(handle, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.Write(LogKinds.Error, handle, $"work folder set-up failed: {e.Message}");
+        }
+
+        await host.WakeAsync(handle, "client start", ct).ConfigureAwait(false);
     }
 
     private async Task StopPushAsync()
