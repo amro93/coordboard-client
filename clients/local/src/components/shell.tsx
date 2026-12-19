@@ -2,12 +2,12 @@
 // page area. The navigation is real links on the URL hash, so back/forward and deep links work without a
 // routing dependency; aria-current marks the page.
 
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import type { DeviceState } from "@/api/local";
 import { NAV_ITEMS, type ConsoleRoute } from "@/lib/router";
-import type { Theme } from "@/lib/theme";
+import { AppearanceSection } from "@/components/appearance-section";
 import { cn } from "@/lib/cn";
 
 function NavLink({ route, label, current }: { route: ConsoleRoute; label: string; current: boolean }) {
@@ -39,8 +39,6 @@ export function Shell({
   device,
   agentCount,
   metricsLive,
-  theme,
-  onToggleTheme,
   onOpenPalette,
   onOpenHelp,
   children,
@@ -49,14 +47,22 @@ export function Shell({
   device: DeviceState | null;
   agentCount: number;
   metricsLive: boolean;
-  theme: Theme;
-  onToggleTheme: () => void;
   onOpenPalette: () => void;
   onOpenHelp: () => void;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
   const conn = connection(device, t);
+
+  useEffect(() => {
+    if (!appearanceOpen) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setAppearanceOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [appearanceOpen]);
   const nav = NAV_ITEMS.map((item) => ({ ...item, label: t(item.labelKey) }));
 
   return (
@@ -129,15 +135,18 @@ export function Shell({
                 </button>
                 <button
                   type="button"
-                  onClick={onToggleTheme}
-                  aria-label={theme === "dark" ? t("shell.theme.toLight") : t("shell.theme.toDark")}
+                  onClick={() => setAppearanceOpen((open) => !open)}
+                  aria-expanded={appearanceOpen}
+                  aria-controls="appearance-panel"
                   className="inline-flex items-center gap-2 rounded-md border bg-card px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                 >
-                  <span aria-hidden>{theme === "dark" ? "☀" : "☾"}</span>
-                  <span>{theme === "dark" ? t("shell.theme.light") : t("shell.theme.dark")}</span>
+                  <span aria-hidden>◐</span>
+                  <span>{t("shell.appearance")}</span>
                 </button>
               </div>
             </div>
+
+            {appearanceOpen && <AppearanceSection />}
 
             <nav aria-label={t("shell.nav.aria")} className="mt-2 flex gap-1 overflow-x-auto md:hidden">
               {nav.map((item) => (

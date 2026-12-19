@@ -13,9 +13,11 @@ public interface IAcpSessionClient
     /// <remarks>
     /// CB-1204: <paramref name="permissions"/> answers the agent's permission requests (true = allow once); without one,
     /// or when it fails, a request is rejected, so a turn never waits on a question nobody can answer.
+    /// <paramref name="mode"/> is sent as <c>session/set_mode</c> after session/new (e.g. Goose's <c>approve</c>); null
+    /// keeps the agent's default mode. A mode the agent refuses fails the open, so the caller falls back to the CLI.
     /// </remarks>
     Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
-        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null);
+        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null);
 
     /// <summary>Opens a session, sends one prompt, waits for its stop reason and closes the session (the agent stops).</summary>
     Task<AcpDelivery> DeliverAsync(AcpAgentCommand agent, string folder, string text, CancellationToken ct = default);
@@ -40,6 +42,12 @@ public interface IAcpSession : IAsyncDisposable
 
     /// <summary>Asks the agent to stop the current turn (session/cancel); the running prompt then ends with "cancelled".</summary>
     Task CancelAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// Raised for each normalized turn event while a prompt runs (agent text, usage, tool call, error). Subscribe before
+    /// <see cref="PromptAsync"/>; handlers run on the transport's read thread and must not block it.
+    /// </summary>
+    event Action<AcpSessionEvent>? TurnEvent;
 }
 
 /// <summary>CB-1207: an opened session, or why it could not be opened.</summary>

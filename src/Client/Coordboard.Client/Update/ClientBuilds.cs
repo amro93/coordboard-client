@@ -112,7 +112,7 @@ public static class ClientBuilds
     public static int Run(string exe, IReadOnlyList<string> args)
     {
         ArgumentNullException.ThrowIfNull(args);
-        var psi = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Environment.CurrentDirectory };
+        var psi = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Environment.CurrentDirectory, InheritedHandles = [] };
         foreach (var a in args)
         {
             psi.ArgumentList.Add(a);
@@ -120,8 +120,7 @@ public static class ClientBuilds
 
         psi.Environment[NoTrampolineVariable] = "1";
         Console.CancelKeyPress += (_, e) => e.Cancel = true; // the child handles Ctrl-C; this one waits for it
-        using var child = Process.Start(psi) ?? throw new InvalidOperationException($"{exe} did not start");
-        child.WaitForExit();
-        return child.ExitCode;
+        using var child = Process.Start(psi)!;
+        return child.WaitForExitStatus().ExitCode;
     }
 }

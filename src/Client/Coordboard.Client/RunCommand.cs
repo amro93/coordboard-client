@@ -104,7 +104,7 @@ public static class RunCommand
         }
 
         var runId = info.GetProperty("runId").GetGuid();
-        var psi = new ProcessStartInfo(CommandResolver.Resolve(args[sep + 1])) { UseShellExecute = false };
+        var psi = new ProcessStartInfo(CommandResolver.Resolve(args[sep + 1])) { UseShellExecute = false, InheritedHandles = [] };
         foreach (var a in args[(sep + 2)..])
         {
             psi.ArgumentList.Add(a);
@@ -139,10 +139,16 @@ public static class RunCommand
             if (Interlocked.Exchange(ref endPosted, 1) != 0) return;
             try
             {
+                // The Windows close handler runs synchronously inside the OS window: use the synchronous HttpClient API,
+                // never block an async call with .Result/.GetAwaiter().GetResult().
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                using var _ = http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(code, StoppedByUser: userStopped || code == 0), cts.Token).GetAwaiter().GetResult();
+                using var request = new HttpRequestMessage(HttpMethod.Post, $"{address.Prefix}/api/local/attach/{runId}/end")
+                {
+                    Content = JsonContent.Create(new DetachRequest(code, StoppedByUser: userStopped || code == 0)),
+                };
+                using var _ = http.Send(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             }
-            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException)
             {
                 Console.Error.WriteLine($"coordboard-client was not reachable to end the run (exit {code}): {e.Message}");
             }
@@ -167,8 +173,8 @@ public static class RunCommand
                 () => stoppedByUser = true,
                 () => KillTree(process),
                 userStopped => PostEndSync(ReadExitCode(process, exit), userStopped));
-            await process.WaitForExitAsync();
-            exit = process.ExitCode;
+            var status = await process.WaitForExitStatusAsync(CancellationToken.None);
+            exit = status.ExitCode;
         }
         finally
         {
@@ -218,8 +224,7 @@ public static class RunCommand
     {
         try
         {
-            child.WaitForExit(1000);
-            return child.HasExited ? child.ExitCode : fallback;
+            return child.TryWaitForExitStatus(TimeSpan.FromSeconds(1), out var status) ? status.ExitCode : fallback;
         }
         catch (InvalidOperationException)
         {
@@ -231,7 +236,11 @@ public static class RunCommand
     {
         try
         {
-            if (!child.HasExited) child.Kill(entireProcessTree: true);
+            child.Kill(entireProcessTree: true);
+            if (!child.TryWaitForExitStatus(TimeSpan.FromSeconds(5), out _))
+            {
+                // The OS will reap it; the child could not be confirmed gone here.
+            }
         }
         catch (InvalidOperationException)
         {

@@ -60,14 +60,16 @@ test.describe("console shell", () => {
     await page.goto("/");
 
     await expect(page.locator("html")).not.toHaveClass(/dark/);
-    await page.getByRole("button", { name: "Switch to the dark theme" }).click();
+    await page.getByRole("button", { name: "Appearance" }).click();
+    await expect(page.getByRole("region", { name: "Appearance" })).toBeVisible();
+    await page.getByRole("button", { name: "Dark", exact: true }).click();
     await expect(page.locator("html")).toHaveClass(/dark/);
-    await expect(page.getByRole("button", { name: "Switch to the light theme" })).toBeVisible();
-    await expect.poll(() => page.evaluate(() => localStorage.getItem("coordboard.console.theme"))).toBe("dark");
+    await expect.poll(() => page.evaluate(() => localStorage.getItem("fsh.theme"))).toBe("dark");
 
     await page.reload();
     await expect(page.locator("html")).toHaveClass(/dark/);
-    await page.getByRole("button", { name: "Switch to the light theme" }).click();
+    await page.getByRole("button", { name: "Appearance" }).click();
+    await page.getByRole("button", { name: "Light", exact: true }).click();
     await expect(page.locator("html")).not.toHaveClass(/dark/);
   });
 

@@ -131,8 +131,8 @@ public static class KiloSessionCommand
                 ? ["attach", attachUrl, "--dir", attachDir]
                 : ["attach", attachUrl, "--dir", attachDir, "--session", sessionId];
             using var attachTui = Start(kiloExe, attachArgs, attachDir, pw, redirect: false);
-            await attachTui.WaitForExitAsync(ct).ConfigureAwait(false);
-            return attachTui.ExitCode;
+            var attachStatus = await attachTui.WaitForExitStatusAsync(ct).ConfigureAwait(false);
+            return attachStatus.ExitCode;
         }
 
         var port = DefaultPort;
@@ -208,17 +208,25 @@ public static class KiloSessionCommand
                                ?? await NewConversationAsync(port, reg.Password, dir, ct).ConfigureAwait(false);
             string[] attach = conversation is null ? ["attach", reg.Url, "--dir", dir] : ["attach", reg.Url, "--dir", dir, "--session", conversation];
             using var tui = Start(kilo, attach, dir, reg.Password, redirect: false);
-            await tui.WaitForExitAsync(ct).ConfigureAwait(false);
-            return tui.ExitCode;
+            var tuiStatus = await tui.WaitForExitStatusAsync(ct).ConfigureAwait(false);
+            return tuiStatus.ExitCode;
         }
         finally
         {
-            if (server is { HasExited: false })
+            if (server is not null)
             {
-                server.Kill(entireProcessTree: true);
-            }
+                try
+                {
+                    server.Kill(entireProcessTree: true);
+                    await server.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is InvalidOperationException or TimeoutException or OperationCanceledException)
+                {
+                    // already exited, or the OS will reap it
+                }
 
-            server?.Dispose();
+                server.Dispose();
+            }
             try
             {
                 using var end = await local.DeleteAsync(path, CancellationToken.None).ConfigureAwait(false);
@@ -235,7 +243,7 @@ public static class KiloSessionCommand
     /// <summary>The password goes to kilo through its environment only (KILO_SERVER_PASSWORD), never on a command line.</summary>
     private static Process Start(string kilo, string[] args, string dir, string password, bool redirect)
     {
-        var psi = new ProcessStartInfo(kilo) { WorkingDirectory = dir, UseShellExecute = false, RedirectStandardOutput = redirect, RedirectStandardError = redirect };
+        var psi = new ProcessStartInfo(kilo) { WorkingDirectory = dir, UseShellExecute = false, RedirectStandardOutput = redirect, RedirectStandardError = redirect, InheritedHandles = [] };
         foreach (var a in args)
         {
             psi.ArgumentList.Add(a);
@@ -243,7 +251,7 @@ public static class KiloSessionCommand
 
         psi.Environment["KILO_SERVER_PASSWORD"] = password;
         psi.Environment["KILO_SERVER_USERNAME"] = "kilo";
-        var p = Process.Start(psi) ?? throw new InvalidOperationException($"could not start {kilo}");
+        var p = Process.Start(psi)!;
         if (redirect)
         {
             p.OutputDataReceived += (_, _) => { };

@@ -30,6 +30,7 @@ public sealed class SystemHandAttachedLauncher : IHandAttachedLauncher
         {
             UseShellExecute = false,
             WorkingDirectory = string.IsNullOrWhiteSpace(run.WorkDir) ? Environment.CurrentDirectory : run.WorkDir,
+            InheritedHandles = [],
         };
         foreach (var a in run.Args)
         {
@@ -42,7 +43,7 @@ public sealed class SystemHandAttachedLauncher : IHandAttachedLauncher
         psi.Environment["COORDBOARD_AGENT"] = run.Handle;
         psi.Environment["COORDBOARD_SESSION_ID"] = sessionId.ToString();
 
-        var process = Process.Start(psi) ?? throw new InvalidOperationException($"Could not start '{run.FileName}'.");
+        var process = Process.Start(psi)!;
         ChildProcessJob.Add(process);
         return new SystemProcess(process);
     }
@@ -53,20 +54,21 @@ public sealed class SystemHandAttachedLauncher : IHandAttachedLauncher
 
         public async Task<int> WaitForExitAsync(CancellationToken ct = default)
         {
-            await process.WaitForExitAsync(ct).ConfigureAwait(false);
-            return process.ExitCode;
+            var status = await process.WaitForExitStatusAsync(ct).ConfigureAwait(false);
+            return status.ExitCode;
         }
 
         public void Kill()
         {
             try
             {
-                if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+                if (!process.TryWaitForExitStatus(TimeSpan.FromSeconds(5), out _))
                 {
-                    process.Kill(entireProcessTree: true);
+                    // the process could not be confirmed gone; the OS will reap it
                 }
             }
-            catch (InvalidOperationException)
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
                 // already exited
             }

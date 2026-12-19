@@ -22,36 +22,43 @@ public sealed class AppConversationLocator
     private readonly string _userProfile;
     private readonly Func<string, string?> _find;
     private readonly RunCommand _run;
+    private readonly IAgentAppCatalog _apps;
 
     /// <param name="userProfile">The user's home folder (Claude Code's transcripts); tests replace it.</param>
     /// <param name="find">Finds an app's executable (<see cref="CommandResolver.TryFind"/>); tests replace it.</param>
     /// <param name="run">Runs <c>kilo session list</c>; tests replace it.</param>
-    public AppConversationLocator(string? userProfile = null, Func<string, string?>? find = null, RunCommand? run = null)
+    /// <param name="apps">The app catalog (tests may replace it).</param>
+    public AppConversationLocator(string? userProfile = null, Func<string, string?>? find = null, RunCommand? run = null, IAgentAppCatalog? apps = null)
     {
         _userProfile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         _find = find ?? CommandResolver.TryFind;
         _run = run ?? RunAsync;
+        _apps = apps ?? AgentAppCatalog.Default;
     }
 
     /// <summary>The apps a restart can resume on their conversation.</summary>
-    public static bool CanResume(string app) => DefaultAdapters.NormalizeApp(app) is "claude-code" or "kilo-code";
+    public static bool CanResume(string app) => AgentAppCatalog.Default.For(app).CanResumeConversation;
 
     /// <summary>The arguments that open the app on <paramref name="conversation"/> (interactive, in its own console).</summary>
-    public static IReadOnlyList<string> ResumeArgs(string app, string conversation) => DefaultAdapters.NormalizeApp(app) switch
+    public static IReadOnlyList<string> ResumeArgs(string app, string conversation)
     {
-        "claude-code" => ["--resume", conversation],
-        "kilo-code" => ["--session", conversation],
-        _ => throw new ArgumentException($"{app} can't be resumed on a conversation", nameof(app)),
-    };
+        var profile = AgentAppCatalog.Default.Find(app);
+        if (profile is null || profile.ConversationResumeArgs.Count == 0)
+        {
+            throw new ArgumentException($"{app} can't be resumed on a conversation", nameof(app));
+        }
+
+        return [.. profile.ConversationResumeArgs.Select(a => a.Replace("{conversation}", conversation, StringComparison.Ordinal))];
+    }
 
     /// <summary>The app's current conversation in <paramref name="workDir"/>, or null when none is found.</summary>
     public async Task<string?> LocateAsync(string app, string workDir, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(workDir);
-        return DefaultAdapters.NormalizeApp(app) switch
+        return _apps.For(app).Conversations switch
         {
-            "claude-code" => LatestClaudeSession(workDir),
-            "kilo-code" => await LatestKiloSessionAsync(workDir, ct).ConfigureAwait(false),
+            AgentConversationKind.ClaudeCode => LatestClaudeSession(workDir),
+            AgentConversationKind.KiloCode => await LatestKiloSessionAsync(workDir, ct).ConfigureAwait(false),
             _ => null,
         };
     }
@@ -150,6 +157,7 @@ public sealed class AppConversationLocator
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
+            InheritedHandles = [],
         };
         foreach (var a in args)
         {
@@ -158,27 +166,17 @@ public sealed class AppConversationLocator
 
         try
         {
-            using var p = Process.Start(psi);
-            if (p is null)
-            {
-                return null;
-            }
-
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
-            var stdout = p.StandardOutput.ReadToEndAsync(timeout.Token);
-            _ = p.StandardError.ReadToEndAsync(timeout.Token);
             try
             {
-                await p.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                var result = await Process.RunAndCaptureTextAsync(psi, timeout.Token).ConfigureAwait(false);
+                return !result.ExitStatus.Canceled && result.ExitStatus.ExitCode == 0 ? result.StandardOutput : null;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                p.Kill(entireProcessTree: true);
                 return null;
             }
-
-            return p.ExitCode == 0 ? await stdout.ConfigureAwait(false) : null;
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {

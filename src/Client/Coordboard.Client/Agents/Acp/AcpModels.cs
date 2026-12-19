@@ -69,6 +69,46 @@ public sealed record AcpDelivery(bool Ok, string? StopReason, string? Agent, Acp
     public static AcpDelivery Failed(AcpFailure failure, string detail, string? agent = null) => new(false, null, agent, failure, detail);
 }
 
+/// <summary>
+/// A normalized ACP turn event: what an agent told the session during a prompt (<c>session/update</c> notifications and
+/// the prompt response's usage), independent of the agent app. <see cref="AcpTurnProcess"/> writes the same neutral lines
+/// a headless parser would read, so reports, metrics and limit detection treat ACP runs and headless runs the same.
+/// </summary>
+public abstract record AcpSessionEvent;
+
+/// <summary>The agent's streamed message text (an <c>agent_message_chunk</c>).</summary>
+public sealed record AcpTextEvent(string Text) : AcpSessionEvent;
+
+/// <summary>
+/// Usage: the standard ACP <c>usage_update</c> (context tokens used and window size, cost) and/or the prompt response's
+/// usage extension (<c>inputTokens</c>/<c>outputTokens</c>/<c>totalTokens</c>, as Goose 1.64 sends).
+/// </summary>
+public sealed record AcpUsageEvent(
+    long? ContextTokens = null,
+    long? ContextLimit = null,
+    decimal? CostUsd = null,
+    long? InputTokens = null,
+    long? OutputTokens = null) : AcpSessionEvent;
+
+/// <summary>
+/// One state of a tool call (<c>tool_call</c>/<c>tool_call_update</c>), named and normalized by kind (the raw input's
+/// command or path, output text capped for signals).
+/// </summary>
+public sealed record AcpToolCallEvent(
+    string? Id,
+    string? Name,
+    string? Title,
+    string? Kind,
+    string? Status,
+    string? Command,
+    IReadOnlyList<string> Files,
+    bool IsError,
+    string? Error,
+    string? Output) : AcpSessionEvent;
+
+/// <summary>An error the ACP client or agent reported; its text goes to limit detection like a headless error line.</summary>
+public sealed record AcpErrorEvent(string Message) : AcpSessionEvent;
+
 /// <summary>CB-1207: timeouts per ACP step (an agent may drop a frame without answering: CB-1206, so every request has one).</summary>
 public sealed class AcpOptions
 {

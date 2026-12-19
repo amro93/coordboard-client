@@ -1049,7 +1049,8 @@ public sealed class AgentHost : IDisposable
         var usage = new RunUsage();
         // CB-670: the run's denied tools, read once from its work folder, let the Kilo parser read "I have no Bash tool"
         // as a permission denial (7.8.40 removes a denied tool instead of failing the call).
-        usage.DeniedTools = string.IsNullOrWhiteSpace(workDir) ? null : KiloCli.ContextFromProject(workDir).DeniedTools;
+        usage.DeniedTools = string.IsNullOrWhiteSpace(workDir) ? null
+            : (app == "opencode" ? OpenCodeCli.ContextFromProject(workDir) : KiloCli.ContextFromProject(workDir)).DeniedTools;
         // CB-680: a supervised attempt is one trace, and its traceparent goes to the child (sop-v2/09 §2).
         using var attempt = driven is not null ? _supervisorMetrics.BeginAttempt(project, driven.Key, driven.Fence) : null;
         // CB-496: the no-progress guard compares the commit before and after a supervised turn.
@@ -2124,8 +2125,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// </summary>
     private async Task<IAgentProcess?> StartAcpTurnAsync(AgentState a, string? workDir, string prompt, string token, string mcpUrl, Config.ClientConfig cfg)
     {
-        if (AcpClient is not { } acp || !cfg.Agents.TryGetValue(a.Handle, out var local)
-            || global::Coordboard.Client.Agents.Acp.AcpAgentCommand.Parse(local.Acp, local.AcpEnv) is not { } command)
+        cfg.Agents.TryGetValue(a.Handle, out var local);
+        var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App;
+        var commandLine = local?.Acp ?? DefaultAdapters.DefaultAcp(app);
+        if (AcpClient is not { } acp || global::Coordboard.Client.Agents.Acp.AcpAgentCommand.Parse(commandLine, local?.AcpEnv) is not { } command)
         {
             return null;
         }
@@ -2137,8 +2140,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
+        var mode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         var opened = await acp.OpenAsync(command, workDir, CancellationToken.None, [board],
-            (request, ct) => AskBoardPermissionAsync(a.Handle, request, ct)).ConfigureAwait(false);
+            (request, ct) => AskBoardPermissionAsync(a.Handle, request, ct), mode).ConfigureAwait(false);
         if (opened.Session is not { } session)
         {
             var failure = opened.Failure!;
@@ -2147,7 +2151,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             return null;
         }
 
-        _log.Write(LogKinds.Wake, a.Handle, $"wake over ACP ({session.Agent ?? command.Executable}; board MCP {(session.McpPassed ? "passed" : "not passed: the agent's own")})");
+        _log.Write(LogKinds.Wake, a.Handle, $"wake over ACP ({session.Agent ?? command.Executable}; mode {mode ?? "default"}; board MCP {(session.McpPassed ? "passed" : "not passed: the agent's own")})");
         return new global::Coordboard.Client.Agents.Acp.AcpTurnProcess(session, prompt, TimeSpan.FromMinutes(cfg.MaxRunMinutes),
             failure => _ = ReportAcpAsync(a.Handle, $"ACP turn failed ({failure.Failure}): {Short(failure.Detail)}; the run ended, the next wake tries again"));
 
@@ -2290,6 +2294,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
         {
             using var p = System.Diagnostics.Process.GetProcessById(pid);
             p.Kill(entireProcessTree: true);
+            if (!p.TryWaitForExitStatus(TimeSpan.FromSeconds(5), out _))
+            {
+                // the process could not be confirmed gone; the OS will reap it
+            }
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {

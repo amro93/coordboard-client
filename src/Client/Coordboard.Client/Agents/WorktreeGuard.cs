@@ -237,12 +237,11 @@ public static class WorktreeGuard
 
     private static async Task RunGitDirAsync(string gitDir, IReadOnlyDictionary<string, string>? gitEnv, CancellationToken ct, params string[] args)
     {
-        var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, InheritedHandles = [] };
         psi.ArgumentList.Add("--git-dir");
         psi.ArgumentList.Add(gitDir);
         if (gitEnv is not null) foreach (var (key, value) in gitEnv) psi.Environment[key] = value;
         foreach (var a in args) psi.ArgumentList.Add(a);
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException("git could not be started");
-        await p.WaitForExitAsync(ct).ConfigureAwait(false);
+        _ = await Process.RunAndCaptureTextAsync(psi, ct).ConfigureAwait(false);
     }
 }

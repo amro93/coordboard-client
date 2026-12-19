@@ -19,9 +19,11 @@ public sealed class CliDetectionTests : IDisposable
     public async Task An_npm_prefix_outside_appdata_is_found()
     {
         var prefix = Path.Combine(_root, "Program Files", "nodejs");
-        Directory.CreateDirectory(prefix);
+        // npm puts global binaries directly in the prefix on Windows and in its bin/ folder elsewhere.
+        var bin = OperatingSystem.IsWindows() ? prefix : Path.Combine(prefix, "bin");
+        Directory.CreateDirectory(bin);
         var command = OperatingSystem.IsWindows() ? "kilo.cmd" : "kilo";
-        var path = Path.Combine(prefix, command);
+        var path = Path.Combine(bin, command);
         File.WriteAllText(path, "#!/bin/sh\n");
 
         var runner = new Runner(spec =>
@@ -33,6 +35,82 @@ public sealed class CliDetectionTests : IDisposable
         });
 
         var found = await CliDetection.FindAsync(new KiloCli(), runner, CancellationToken.None);
+
+        found.ShouldContain(i => i.Path == path && i.Source == "npm global");
+    }
+
+    [Fact]
+    public async Task Goose_is_looked_for_in_local_bin_and_the_git_bash_folder()
+    {
+        var places = CliDetection.KnownPlaces(new GooseCli());
+        places.ShouldContain("~/.local/bin");
+        places.ShouldContain("Git Bash goose");
+
+        var runner = new Runner(spec =>
+        {
+            var p = new FakeProcess(spec);
+            p.ExitWith(1);
+            return p;
+        });
+        var found = await CliDetection.FindAsync(new GooseCli(), runner, CancellationToken.None);
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (File.Exists(Path.Combine(home, ".local", "bin", OperatingSystem.IsWindows() ? "goose.exe" : "goose")))
+        {
+            found.ShouldContain(i => i.Source == "~/.local/bin");
+        }
+        else
+        {
+            found.ShouldBeEmpty();
+        }
+    }
+
+    [Fact]
+    public async Task Codex_is_found_in_npm_global()
+    {
+        var places = CliDetection.KnownPlaces(new CodexCli());
+        places.ShouldContain("npm global");
+
+        var prefix = Path.Combine(_root, "codex-npm-prefix");
+        var bin = OperatingSystem.IsWindows() ? prefix : Path.Combine(prefix, "bin");
+        Directory.CreateDirectory(bin);
+        var name = OperatingSystem.IsWindows() ? "codex.cmd" : "codex";
+        var path = Path.Combine(bin, name);
+        File.WriteAllText(path, "#!/bin/sh\n");
+        var runner = new Runner(spec =>
+        {
+            var p = new FakeProcess(spec);
+            p.Emit(spec.FileName.StartsWith("npm", StringComparison.OrdinalIgnoreCase) ? prefix : "x");
+            p.ExitWith(0);
+            return p;
+        });
+
+        var found = await CliDetection.FindAsync(new CodexCli(), runner, CancellationToken.None);
+
+        found.ShouldContain(i => i.Path == path && i.Source == "npm global");
+    }
+
+    [Fact]
+    public async Task OpenCode_is_found_in_npm_global_and_its_installer_folder()
+    {
+        var places = CliDetection.KnownPlaces(new OpenCodeCli());
+        places.ShouldContain("npm global");
+        places.ShouldContain("~/.opencode/bin");
+
+        var prefix = Path.Combine(_root, "npm-prefix");
+        var bin = OperatingSystem.IsWindows() ? prefix : Path.Combine(prefix, "bin");
+        Directory.CreateDirectory(bin);
+        var name = OperatingSystem.IsWindows() ? "opencode.cmd" : "opencode";
+        var path = Path.Combine(bin, name);
+        File.WriteAllText(path, "#!/bin/sh\n");
+        var runner = new Runner(spec =>
+        {
+            var p = new FakeProcess(spec);
+            p.Emit(spec.FileName.StartsWith("npm", StringComparison.OrdinalIgnoreCase) ? prefix : "x");
+            p.ExitWith(0);
+            return p;
+        });
+
+        var found = await CliDetection.FindAsync(new OpenCodeCli(), runner, CancellationToken.None);
 
         found.ShouldContain(i => i.Path == path && i.Source == "npm global");
     }

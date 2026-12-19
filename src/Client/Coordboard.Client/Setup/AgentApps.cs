@@ -28,13 +28,12 @@ public sealed class PathAppLocator : IAppLocator
 /// <summary>The agent apps of the wizard and their project-level MCP settings.</summary>
 public static class AgentApps
 {
-    public static readonly IReadOnlyList<AgentApp> Known =
-    [
-        new("claude-code", "Claude Code", "claude", ["claude"], ".mcp.json"),
-        new("gemini-cli", "Gemini CLI", "gemini", ["gemini"], ".gemini/settings.json"),
-        new("codex", "Codex CLI", "codex", ["codex"], ".codex/config.toml"),
-        new("kilo-code", "Kilo Code", "kilo", ["kilo", "kilocode"], "kilo.json"),
-    ];
+    public static readonly IReadOnlyList<AgentApp> Known = [.. AgentAppCatalog.Default.All.Select(a => new AgentApp(
+        a.Key,
+        a.DisplayName,
+        a.HandlePrefix,
+        a.Commands,
+        a.ProjectSettingsFile ?? (a.UserSettingsFiles.FirstOrDefault() is { Length: > 0 } rel ? "~/" + rel : "")))];
 
     public static AgentApp? Find(string key) =>
         Known.FirstOrDefault(a => a.Key == Config.DefaultAdapters.NormalizeApp(key ?? ""));
@@ -75,6 +74,15 @@ public static class McpConfigWriter
     /// <summary>Writes (or updates) the setting and returns its path relative to the folder.</summary>
     public static string Write(AgentApp app, string folder, string localMcpUrl)
     {
+        if (app.Key == "goose")
+        {
+            // No safe YAML merge: goose configure is interactive and the client has no YAML library. Link prints the step.
+            throw new InvalidOperationException(
+                "Goose's MCP settings are YAML in ~/.config/goose/config.yaml and are not rewritten by the client: run " +
+                "`coordboard-client link <handle> --app goose` for the exact manual step, or use ACP (`goose acp`), which " +
+                "receives the board's MCP server from the client in session/new.");
+        }
+
         var path = System.IO.Path.Combine(folder, app.ConfigFile.Replace('/', System.IO.Path.DirectorySeparatorChar));
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
         var existing = File.Exists(path) ? File.ReadAllText(path) : null;
@@ -161,6 +169,11 @@ public static class McpConfigWriter
     /// <summary>The JSON settings (Claude Code, Gemini CLI, Kilo Code) with the coordboard server merged in.</summary>
     public static string Json(string appKey, string? existing)
     {
+        if (appKey == "goose")
+        {
+            throw new InvalidOperationException("Goose's MCP settings are YAML in ~/.config/goose/config.yaml: no JSON writer applies.");
+        }
+
         JsonObject root;
         try
         {

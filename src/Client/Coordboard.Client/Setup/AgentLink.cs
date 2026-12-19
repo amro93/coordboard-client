@@ -138,6 +138,88 @@ public static class AgentLink
         return true;
     }
 
+    /// <summary>
+    /// OpenCode 2's project <c>opencode.json</c>: a local server under <c>mcp.servers.coordboard</c> (the verified 2.6 shape;
+    /// V2 does not put server names directly under <c>mcp</c>) and an allow permission for <c>coordboard_*</c>. Existing
+    /// servers and permissions are kept; a file that is not valid JSON is refused by <see cref="Parse"/>.
+    /// </summary>
+    public static string OpenCodeJson(string? existing, string exe, string handle, string? configPath)
+    {
+        var root = Parse(existing, "opencode.json");
+        var mcp = root["mcp"] as JsonObject ?? [];
+        root["mcp"] = mcp;
+        var servers = mcp["servers"] as JsonObject ?? [];
+        mcp["servers"] = servers;
+        var (command, args) = StdioCommand(exe, handle, configPath);
+        servers[ServerName] = new JsonObject { ["type"] = "local", ["command"] = Array([command, .. args]) };
+        var permissions = root["permissions"] as JsonArray ?? [];
+        root["permissions"] = permissions;
+        var action = ServerName + "_*";
+        var allowed = permissions.Any(p => p is JsonObject o
+            && StringOf(o["action"]) == action && StringOf(o["resource"]) == "*"
+            && string.Equals(StringOf(o["effect"]), "allow", StringComparison.OrdinalIgnoreCase));
+        if (!allowed)
+        {
+            permissions.Add(new JsonObject { ["action"] = action, ["resource"] = "*", ["effect"] = "allow" });
+        }
+
+        return root.ToJsonString(Pretty) + "\n";
+    }
+
+    /// <summary>
+    /// Codex CLI's user-level <c>~/.codex/config.toml</c>: a stdio server under <c>[mcp_servers.coordboard-&lt;handle&gt;]</c>
+    /// (command and args). Verified with codex-cli 0.179.0: a project-level <c>.codex/config.toml</c> is only read when the
+    /// project is trusted (<c>--trust</c>); the user-level file is read in every session, so link writes it per handle as
+    /// Antigravity does. Other settings and servers are kept.
+    /// </summary>
+    public static string CodexConfigToml(string? existing, string exe, string handle, string? configPath) =>
+        CodexTomlSection(existing, $"{ServerName}-{handle.Replace('/', '-')}", exe, handle, configPath);
+
+    /// <summary>
+    /// Codex CLI's project-level <c>.codex/config.toml</c> writer (server <c>coordboard</c>): kept for a trusted project;
+    /// link writes the user-level file instead because Codex 0.179.0 disables untrusted project configuration.
+    /// </summary>
+    public static string CodexProjectToml(string? existing, string exe, string handle, string? configPath) =>
+        CodexTomlSection(existing, ServerName, exe, handle, configPath);
+
+    private static string CodexTomlSection(string? existing, string server, string exe, string handle, string? configPath)
+    {
+        var (command, args) = StdioCommand(exe, handle, configPath);
+        var header = $"[mcp_servers.{TomlKey(server)}]";
+        var section = new StringBuilder()
+            .Append(header).Append('\n')
+            .Append("command = ").Append(TomlString(command)).Append('\n')
+            .Append("args = [").Append(string.Join(", ", args.Select(TomlString))).Append("]\n")
+            .ToString();
+        var text = (existing ?? "").Replace("\r\n", "\n", StringComparison.Ordinal);
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return section;
+        }
+
+        var lines = text.Split('\n').ToList();
+        var start = lines.FindIndex(l => string.Equals(l.Trim(), header, StringComparison.Ordinal));
+        if (start < 0)
+        {
+            return text.TrimEnd('\n') + "\n\n" + section;
+        }
+
+        var end = start + 1;
+        while (end < lines.Count && !lines[end].TrimStart().StartsWith('['))
+        {
+            end++;
+        }
+
+        lines.RemoveRange(start, end - start);
+        lines.InsertRange(start, section.TrimEnd('\n').Split('\n'));
+        return string.Join('\n', lines).TrimEnd('\n') + "\n";
+    }
+
+    private static string TomlKey(string key) =>
+        key.Length > 0 && key.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-') ? key : TomlString(key);
+
+    private static string TomlString(string value) => JsonSerializer.Serialize(value);
+
     /// <summary>Antigravity's user-level <c>mcp_config.json</c>: server <c>coordboard-&lt;handle&gt;</c>.</summary>
     public static string AntigravityMcpConfig(string? existing, string exe, string handle, string? configPath, string? workspace = null)
     {
@@ -215,11 +297,48 @@ public static class AgentLink
                 }
 
                 break;
+            case "opencode":
+                Write(Path.Combine(folder, "opencode.json"), e => OpenCodeJson(e, exe, handle, configPath));
+                ExcludeFromGit(folder, "/opencode.json");
+                ExcludeFromGit(folder, "/opencode.json*");
+                break;
+            case "codex":
+                Write(Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "config.toml"),
+                    e => CodexConfigToml(e, exe, handle, configPath));
+                break;
+            case "goose":
+                // Goose has no non-interactive way to add an MCP server and its config is YAML (no YAML library here):
+                // refuse rather than risk a broken merge, and print the exact manual step.
+                throw new InvalidOperationException(GooseManualStep(exe, handle, configPath));
             default:
-                throw new ArgumentException($"--app is claude, kilo or antigravity, not '{app}'");
+                throw new ArgumentException($"--app is claude, kilo, antigravity, codex, opencode or goose, not '{app}'");
         }
 
         return written;
+    }
+
+    /// <summary>
+    /// The exact manual step for Goose (<c>link</c> refuses): its extensions are YAML in <c>~/.config/goose/config.yaml</c>
+    /// and <c>goose configure</c> is interactive, so the client hands over the stdio server entry instead of editing it.
+    /// </summary>
+    public static string GooseManualStep(string exe, string handle, string? configPath)
+    {
+        var (command, args) = StdioCommand(exe, handle, configPath);
+        var argsYaml = string.Join("\n", args.Select(a => $"      - {a}"));
+        return "Goose's MCP settings are YAML in ~/.config/goose/config.yaml and `goose configure` is interactive, so link does not edit it.\n" +
+            "Add the board server by hand: run `goose configure` -> Add Extension -> Command-line Extension, name `coordboard`, command:\n" +
+            $"    {command} {string.Join(' ', args)}\n" +
+            "or add this under `extensions:` in ~/.config/goose/config.yaml:\n" +
+            "  coordboard:\n" +
+            "    enabled: true\n" +
+            "    type: stdio\n" +
+            "    name: coordboard\n" +
+            "    display_name: Coordboard\n" +
+            "    timeout: 300\n" +
+            "    bundled: null\n" +
+            "    available_tools: []\n" +
+            $"    cmd: {command}\n" +
+            "    args:\n" + argsYaml;
     }
 
     /// <summary>
@@ -323,6 +442,9 @@ public static class AgentLink
     }
 
     private static JsonArray Array(IEnumerable<string> items) => new([.. items.Select(i => (JsonNode)JsonValue.Create(i))]);
+
+    private static string? StringOf(JsonNode? node) =>
+        node is JsonValue value && value.TryGetValue<string>(out var s) ? s : null;
 
     /// <summary>Unused; keeps the assembly reference explicit for the embedded skills.</summary>
     internal static Assembly Self => typeof(AgentLink).Assembly;

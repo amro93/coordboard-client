@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Coordboard.Client;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -33,7 +34,7 @@ public sealed class ClientReportTests : IDisposable
 
         public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
 
-        public string? Branch(string dir) => "agent/" + Path.GetFileName(dir);
+        public string? Branch(string dir) => "agent/" + CrossPath.FileName(dir);
     }
 
     private static HostHarness Harness(params (string Handle, string? WorkDir, bool AttachedOnly)[] agents) =>
@@ -190,6 +191,24 @@ public sealed class ClientReportTests : IDisposable
         r.WrapperCommand.ShouldBe("coordboard-client mcp antigravity-dev");
         r.WrapperPid.ShouldBe(777);
         r.AttachedAt.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task A_goose_agent_reports_its_name_and_its_settings_file()
+    {
+        var home = Path.Combine(_tmp, "goose-home");
+        var settings = Path.Combine(home, ".config", "goose", "config.yaml");
+        Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+        await File.WriteAllTextAsync(settings, "extensions: {}\n");
+        using var h = Harness(("goose-dev", Path.Combine(_tmp, "goose-dev"), true));
+        Add(h, "goose-dev", "goose");
+        h.Host.IsOwnerAlive = (_, _) => true;
+        await h.Host.AttachAsync("goose-dev", 778, via: AttachVia.Mcp, command: "coordboard-client mcp goose-dev");
+
+        var r = Reports(h, home: home).Build(h.Host.Find("goose-dev")!);
+
+        r.App.ShouldBe("Goose");
+        r.McpSettingsFile.ShouldBe(settings);
     }
 
     [Fact]

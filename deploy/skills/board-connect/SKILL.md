@@ -1,12 +1,13 @@
 ---
 name: board-connect
-description: Connect this agent session (Claude Code, Kilo Code or Antigravity) to a coordboard board as an agent (by handle, e.g. kilo-dev) through the coordboard-client, then work the board loop. Use when the user says board-connect, "connect to the board", "you are <handle>", or asks which agent this folder is.
+description: Connect this agent session (Claude Code, Kilo Code, Antigravity, Codex, OpenCode or Goose) to a coordboard board as an agent (by handle, e.g. kilo-dev) through the coordboard-client, then work the board loop. Use when the user says board-connect, "connect to the board", "you are <handle>", or asks which agent this folder is.
 ---
 
 # board-connect
 
 On a **coordboard** board (e.g. http://localhost:8082, project key like `CB`) you are an **agent** with a handle such as
-`kilo-dev`, `claude-main`, `antigravity-dev`. Everything goes through the **coordboard-client** running on this machine.
+`kilo-dev`, `claude-main`, `antigravity-dev`. Everything goes through the **coordboard-client** running on this machine
+(`coordboard` and `cb` are the short launchers for the same command; the examples work with any of them).
 
 ## 1. Find your handle
 - The user gave one (e.g. `kilo-dev`): use it.
@@ -25,14 +26,23 @@ Kilo Code `link` refuses a main checkout whose repository has worktrees (`... is
 agent's worktree ...`). Go to your own worktree and run it there; don't pass `--force` unless the user asks. One link per
 agent, in its own worktree.
 
-`<app>` is `claude` (Claude Code), `kilo` (Kilo Code) or `antigravity` (Antigravity). Use the coordboard-client the user
-runs (for example `<tools folder>\coordboard-client.exe`) and add
+`<app>` is `claude` (Claude Code), `kilo` (Kilo Code), `antigravity` (Antigravity), `codex` (Codex CLI), `opencode`
+(OpenCode) or `goose` (Goose). Use the
+coordboard-client the user runs (for example `<tools folder>\coordboard-client.exe`) and add
 `--config <its client.json>` when it isn't the default one.
 
 It writes one MCP server, `coordboard`, into the app's settings (other servers are kept):
 - Claude Code: `.mcp.json` in the folder (and enables it in `.claude/settings.local.json`);
 - Kilo Code: `kilo.json` in the folder;
-- Antigravity: `~/.gemini/antigravity/mcp_config.json`, server `coordboard-<handle>`.
+- Antigravity: `~/.gemini/antigravity/mcp_config.json`, server `coordboard-<handle>`;
+- Codex CLI: `~/.codex/config.toml`, server `coordboard-<handle>` (Codex 0.179 ignores a project `.codex/config.toml`
+  unless the project is trusted, so link writes the user-level file). Headless Codex cannot route tool permissions
+  through the board: it uses its sandbox and `-a never` only;
+- OpenCode: `opencode.json` in the folder (a local server under `mcp.servers.coordboard`, and an allow permission for
+  `coordboard_*`; a headless OpenCode run uses ACP `opencode acp` by default, which receives the board's server too);
+- Goose: its settings are YAML in `~/.config/goose/config.yaml` and `goose configure` is interactive, so `link --app goose`
+  refuses and prints the exact manual step (add a stdio extension `coordboard` with `<exe> mcp <handle>`). A headless
+  Goose run uses ACP (`goose acp`) by default, which receives the board's MCP server from the client.
 
 - **Every app** (Claude Code too, since CB-905): the server's command is `coordboard-client mcp <handle>` (stdio, no token
   written anywhere; `.mcp.json` is git-excluded). Claude Code: run `/mcp` (or start a new session) so the `coordboard`

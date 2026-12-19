@@ -15,17 +15,20 @@ public sealed class AcpWakeTests
 {
     private const string Handle = "claude-web-1";
 
-    private static HostHarness Make(FakeAcp acp, string? acpCommand = "claude-agent-acp", string? workDir = null)
+    private static HostHarness Make(FakeAcp acp, string? acpCommand = "claude-agent-acp", string? workDir = null,
+        string app = "fake", string? handle = null, string? acpMode = null)
     {
         var dir = workDir ?? Path.GetTempPath();
-        var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig
+        var who = handle ?? Handle;
+        var h = new HostHarness(cfg => cfg.Agents[who] = new AgentLocalConfig
         {
             WorkDir = dir,
             Acp = acpCommand,
+            AcpMode = acpMode,
             AcpEnv = new Dictionary<string, string> { ["CLAUDE_CODE_EXECUTABLE"] = "c:/tools/claude.exe" },
         });
         h.Host.AcpClient = acp;
-        h.AddAgent(Handle);
+        h.AddAgent(who, app: app);
         return h;
     }
 
@@ -139,6 +142,51 @@ public sealed class AcpWakeTests
         acp.Opens.ShouldBeEmpty();
     }
 
+    [Fact]
+    public async Task A_Goose_agent_without_an_acp_setting_opens_goose_acp_with_mode_approve()
+    {
+        var acp = new FakeAcp();
+        using var h = Make(acp, acpCommand: null, app: "goose");
+
+        var wake = await h.Host.WakeAsync(Handle, "test");
+        var run = await wake.Run!;
+
+        run.Result.ShouldBe(RunResults.Ok);
+        h.Runner.Started.ShouldBeEmpty();
+        var open = acp.Opens.ShouldHaveSingleItem();
+        open.Command.Executable.ShouldBe("goose");
+        open.Command.Arguments.ShouldBe(["acp"]);
+        open.Mode.ShouldBe("approve");
+    }
+
+    [Fact]
+    public async Task An_explicit_Acp_and_AcpMode_win_over_the_Goose_defaults()
+    {
+        var acp = new FakeAcp();
+        using var h = Make(acp, acpCommand: "custom-acp --flag", app: "goose", acpMode: "auto");
+
+        var wake = await h.Host.WakeAsync(Handle, "test");
+        (await wake.Run!).Result.ShouldBe(RunResults.Ok);
+
+        var open = acp.Opens.ShouldHaveSingleItem();
+        open.Command.Executable.ShouldBe("custom-acp");
+        open.Command.Arguments.ShouldBe(["--flag"]);
+        open.Mode.ShouldBe("auto");
+    }
+
+    [Fact]
+    public async Task An_app_without_a_default_ACP_command_runs_the_CLI()
+    {
+        var acp = new FakeAcp();
+        using var h = Make(acp, acpCommand: null, app: "claude-code");
+
+        var (wake, process) = await h.StartRunAsync(Handle);
+        process.ExitWith(0);
+        (await wake.Run!).Result.ShouldBe(RunResults.Ok);
+
+        acp.Opens.ShouldBeEmpty();
+    }
+
     private static List<string> StatusTexts(HostHarness h)
     {
         lock (h.Api.ToolCalls)
@@ -150,7 +198,7 @@ public sealed class AcpWakeTests
 
     private sealed class FakeAcp : IAcpSessionClient
     {
-        public List<(AcpAgentCommand Command, string Folder, IReadOnlyList<AcpMcpServer> Servers)> Opens { get; } = [];
+        public List<(AcpAgentCommand Command, string Folder, IReadOnlyList<AcpMcpServer> Servers, string? Mode)> Opens { get; } = [];
 
         public Func<AcpPermissionRequest, CancellationToken, Task<bool>>? Permissions { get; private set; }
 
@@ -163,9 +211,9 @@ public sealed class AcpWakeTests
         public FakeSession? Session { get; private set; }
 
         public Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
-            Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null)
+            Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null)
         {
-            lock (Opens) Opens.Add((agent, folder, mcpServers ?? []));
+            lock (Opens) Opens.Add((agent, folder, mcpServers ?? [], mode));
             Permissions = permissions;
             if (OpenFailure is not null) return Task.FromResult(new AcpOpenResult(null, OpenFailure));
             Session = new FakeSession(this);
@@ -178,6 +226,10 @@ public sealed class AcpWakeTests
         public sealed class FakeSession(FakeAcp owner) : IAcpSession
         {
             private readonly TaskCompletionSource<AcpDelivery> _cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public event Action<AcpSessionEvent>? TurnEvent;
+
+            public void Raise(AcpSessionEvent ev) => TurnEvent?.Invoke(ev);
 
             public List<string> Prompts { get; } = [];
 

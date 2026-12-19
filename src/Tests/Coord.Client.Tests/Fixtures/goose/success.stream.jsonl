@@ -1,0 +1,7 @@
+# goose 1.64.0 | goose run --output-format stream-json --text "Reply with one word: pong" (non-quiet: banner carries the session id) | captured 2026-12-19
+
+    __( O)>  ● new session · openai <model>
+   \____)    20261219_2 · <workspace>
+     L L     goose is ready
+{"type":"message","message":{"id":"b65df01b-64bc-9cb3-9a80-7be6cea230b3","role":"assistant","created":1797639758,"content":[{"type":"text","text":"pong"}],"metadata":{"userVisible":true,"agentVisible":true,"inference":{"provider":"openai","requestedModel":"<model>"}}}}
+{"type":"complete","total_tokens":8607,"input_tokens":8603,"output_tokens":4,"cache_read_input_tokens":8512,"cache_write_input_tokens":0}

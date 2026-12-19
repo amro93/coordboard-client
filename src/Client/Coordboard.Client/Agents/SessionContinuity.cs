@@ -13,7 +13,7 @@ public static class SessionContinuity
 
     /// <summary>Whether the app compacts its own context (set per adapter; unset: Claude Code only).</summary>
     public static bool CanCompact(ClientConfig config, string app) =>
-        DefaultAdapters.Resolve(config, app).CanCompact ?? DefaultAdapters.NormalizeApp(app) == "claude-code";
+        DefaultAdapters.Resolve(config, app).CanCompact ?? AgentAppCatalog.Default.For(app).DefaultCanCompact;
 
     /// <summary>The context size past which the next wake starts fresh; 0 = never because of size.</summary>
     public static int ContextLimit(ClientConfig config, string app) =>

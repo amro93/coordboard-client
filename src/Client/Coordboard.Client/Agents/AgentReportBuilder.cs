@@ -22,6 +22,7 @@ public sealed partial class AgentReportBuilder
     private readonly TimeProvider _clock;
     private readonly Func<string, string?> _find;
     private readonly string _userProfile;
+    private readonly IAgentAppCatalog _apps;
     private readonly AgentCliRegistry? _clis;
     private readonly Func<string, bool?>? _kiloBusy;
     private readonly Func<string, string?>? _kiloModel;
@@ -41,8 +42,9 @@ public sealed partial class AgentReportBuilder
     /// <param name="kiloBusy">CB-693: whether a turn is running in the agent's live Kilo session; null when unknown.</param>
     /// <param name="kiloModel">CB-705: the model the agent's live Kilo session runs ("provider/model"); null when unknown.</param>
     /// <param name="gates">CB-1310: the machine's running test gate (its gate lock); null: none is read.</param>
+    /// <param name="apps">The app catalog (names and settings files); tests may replace it.</param>
     public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null, AgentCliRegistry? clis = null,
-        Func<string, bool?>? kiloBusy = null, Func<string, string?>? kiloModel = null, GateProbe? gates = null)
+        Func<string, bool?>? kiloBusy = null, Func<string, string?>? kiloModel = null, GateProbe? gates = null, IAgentAppCatalog? apps = null)
     {
         _gates = gates;
         _host = host;
@@ -51,6 +53,7 @@ public sealed partial class AgentReportBuilder
         _clock = clock;
         _find = find ?? CommandResolver.TryFind;
         _userProfile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        _apps = apps ?? AgentAppCatalog.Default;
         _clis = clis;
         _kiloBusy = kiloBusy;
         _kiloModel = kiloModel;
@@ -138,7 +141,7 @@ public sealed partial class AgentReportBuilder
         }
 
         var appKey = DefaultAdapters.NormalizeApp(local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : serverApp ?? "generic");
-        var appName = AppName(appKey, serverApp);
+        var appName = _apps.DisplayName(appKey, serverApp);
         var workDir = string.IsNullOrWhiteSpace(local?.WorkDir) ? null : local!.WorkDir;
         var branch = workDir is null ? null : _probe.Branch(workDir);
         // CB-1310: a test gate running in the agent's work folder is work, whatever the mode: an attached session running a
@@ -282,29 +285,8 @@ public sealed partial class AgentReportBuilder
     public static string ProjectSlug(string workDir) => NotAlphanumeric().Replace(workDir.TrimEnd('\\', '/'), "-");
 
     /// <summary>The MCP settings file <c>link</c> writes for the app (only when it exists): never its contents.</summary>
-    public string? McpSettingsFile(string appKey, string? workDir)
-    {
-        IEnumerable<string> candidates = appKey switch
-        {
-            "claude-code" when workDir is not null => [Path.Combine(workDir, ".mcp.json")],
-            "kilo-code" when workDir is not null => [Path.Combine(workDir, "kilo.json")],
-            "antigravity" => AgentLink.AntigravityHomes(_userProfile).Select(h => Path.Combine(h, "mcp_config.json")),
-            "gemini-cli" when workDir is not null => [Path.Combine(workDir, ".gemini", "settings.json")],
-            "codex" when workDir is not null => [Path.Combine(workDir, ".codex", "config.toml")],
-            _ => [],
-        };
-        return candidates.FirstOrDefault(File.Exists);
-    }
-
-    private static string AppName(string appKey, string? serverApp) => appKey switch
-    {
-        "claude-code" => "Claude Code",
-        "codex" => "Codex",
-        "gemini-cli" => "Gemini CLI",
-        "kilo-code" => "Kilo",
-        "antigravity" => "Antigravity",
-        _ => serverApp ?? appKey,
-    };
+    public string? McpSettingsFile(string appKey, string? workDir) =>
+        _apps.ExistingSettingsFile(appKey, workDir, _userProfile);
 
     /// <summary>The folder every agent work folder sits in (the machine's agent work-folder root), or null.</summary>
     public static string? CommonRoot(IReadOnlyList<string> dirs)
@@ -317,7 +299,7 @@ public sealed partial class AgentReportBuilder
         var parts = dirs.Select(d => d.TrimEnd('\\', '/').Split('\\', '/')).ToList();
         if (parts.Count == 1)
         {
-            return Path.GetDirectoryName(dirs[0].TrimEnd('\\', '/'));
+            return CrossPath.DirectoryName(dirs[0]);
         }
 
         var n = 0;

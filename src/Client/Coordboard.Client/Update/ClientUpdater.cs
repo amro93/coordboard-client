@@ -95,14 +95,14 @@ public sealed class ProcessUpdateLauncher(IHostApplicationLifetime lifetime) : I
     public void StartHelper(string exe, IReadOnlyList<string> args, string workDir)
     {
         ArgumentNullException.ThrowIfNull(args);
-        var psi = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = workDir };
+        var psi = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = workDir, InheritedHandles = [] };
         foreach (var a in args)
         {
             psi.ArgumentList.Add(a);
         }
 
         psi.Environment[ClientBuilds.NoTrampolineVariable] = "1";
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{exe} did not start");
+        _ = Process.StartAndForget(psi);
     }
 
     public void StopClient() => _ = Task.Run(async () =>

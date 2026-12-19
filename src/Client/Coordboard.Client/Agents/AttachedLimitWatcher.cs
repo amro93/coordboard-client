@@ -20,14 +20,13 @@ public sealed record AttachedLimitHit(string Error, DateTimeOffset Until);
 /// </summary>
 public sealed partial class AttachedLimitWatcher
 {
-    /// <summary>The built-in places, per app, when its adapter names no <see cref="AdapterConfig.SessionLogs"/>.</summary>
-    public static readonly IReadOnlyDictionary<string, string[]> DefaultSessionLogs = new Dictionary<string, string[]>(StringComparer.Ordinal)
-    {
-        // Every conversation of the work folder; an API error is an entry with isApiErrorMessage (CB-794 fixtures).
-        ["claude-code"] = ["{home}/.claude/projects/{workdirSlug}/*.jsonl"],
-        // The IDE's language server and the agy CLI log the model's RESOURCE_EXHAUSTED / quota errors.
-        ["antigravity"] = ["{appdata}/Antigravity/logs/*.log", "{home}/.gemini/antigravity-cli/log/*.log", "{home}/.gemini/antigravity-cli/cli.log"],
-    };
+    /// <summary>
+    /// The built-in places, per app, when its adapter names no <see cref="AdapterConfig.SessionLogs"/>: the app catalog's
+    /// entries (Claude Code's transcripts, Antigravity's logs).
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string[]> DefaultSessionLogs = AgentAppCatalog.Default.All
+        .Where(p => p.SessionLogs.Count > 0)
+        .ToDictionary(p => p.Key, p => p.SessionLogs.ToArray(), StringComparer.Ordinal);
 
     /// <summary>Files older than this are not read (an old conversation's limit is long over).</summary>
     public static readonly TimeSpan Recent = TimeSpan.FromHours(1);
@@ -46,11 +45,12 @@ public sealed partial class AttachedLimitWatcher
     private readonly string _home;
     private readonly string _appData;
     private readonly string _localAppData;
+    private readonly IAgentAppCatalog _apps;
     private readonly DateTime _startedUtc = DateTime.UtcNow;
     private readonly Dictionary<(string Handle, string Path), long> _offsets = [];
 
     public AttachedLimitWatcher(AgentHost host, ConfigStore config, TimeProvider clock, ActivityLog log,
-        string? home = null, string? appData = null, string? localAppData = null)
+        string? home = null, string? appData = null, string? localAppData = null, IAgentAppCatalog? apps = null)
     {
         _host = host;
         _config = config;
@@ -59,6 +59,7 @@ public sealed partial class AttachedLimitWatcher
         _home = home ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         _appData = appData ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         _localAppData = localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        _apps = apps ?? AgentAppCatalog.Default;
     }
 
     /// <summary>One pass over every attached Claude Code / Antigravity agent; returns the handles it limited.</summary>
@@ -81,7 +82,10 @@ public sealed partial class AttachedLimitWatcher
                 continue;
             }
 
-            IEnumerable<string>? logs = template.SessionLogs.Count > 0 ? template.SessionLogs : DefaultSessionLogs.GetValueOrDefault(app);
+            var profile = _apps.For(app);
+            IEnumerable<string>? logs = template.SessionLogs.Count > 0 ? template.SessionLogs
+                : profile.SessionLogs.Count > 0 ? profile.SessionLogs
+                : DefaultSessionLogs.GetValueOrDefault(app);
             if (logs is null)
             {
                 continue;
@@ -89,7 +93,7 @@ public sealed partial class AttachedLimitWatcher
 
             var workDir = string.IsNullOrWhiteSpace(local?.WorkDir) ? null : local!.WorkDir;
             var patterns = OutputParsers.CompileLimitPatterns(template.LimitPatterns, out _);
-            var hit = Scan(a.Handle, app, logs, workDir, patterns);
+            var hit = Scan(a.Handle, app, profile, logs, workDir, patterns);
             var now = _clock.GetUtcNow();
             string? card;
             lock (a.Gate)
@@ -110,8 +114,9 @@ public sealed partial class AttachedLimitWatcher
         return limited;
     }
 
-    private AttachedLimitHit? Scan(string handle, string app, IEnumerable<string> logs, string? workDir, Regex[] patterns)
+    private AttachedLimitHit? Scan(string handle, string app, AgentAppProfile profile, IEnumerable<string> logs, string? workDir, Regex[] patterns)
     {
+        var claudeTranscript = profile.Conversations == AgentConversationKind.ClaudeCode;
         AttachedLimitHit? hit = null;
         foreach (var pattern in logs)
         {
@@ -125,10 +130,10 @@ public sealed partial class AttachedLimitWatcher
             {
                 foreach (var line in NewLines(handle, file))
                 {
-                    var found = app == "claude-code" && file.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)
+                    var found = claudeTranscript && file.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)
                         ? ClaudeEntry(line, patterns, _clock.GetUtcNow())
                         : TextLine(line, patterns, _clock.GetUtcNow());
-                    if (found is null && app != "claude-code" && IsTransient(line) && Matches(line, patterns))
+                    if (found is null && !claudeTranscript && IsTransient(line) && Matches(line, patterns))
                     {
                         _log.Write(LogKinds.Limit, handle, $"attached {app} session: a transient rate limit (retried by the app), not a usage limit");
                     }

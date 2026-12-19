@@ -161,7 +161,7 @@ public sealed class MergeWorker
     private async Task<(int Code, string Out, string Err)> GitEnvAsync(string dir, IReadOnlyDictionary<string, string>? env,
         CancellationToken ct, params string[] args)
     {
-        var psi = new ProcessStartInfo("git") { WorkingDirectory = dir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        var psi = new ProcessStartInfo("git") { WorkingDirectory = dir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, InheritedHandles = [] };
         if (env is not null) foreach (var (key, value) in env) psi.Environment[key] = value;
         foreach (var arg in args) psi.ArgumentList.Add(arg);
         return await RunAsync(psi, ct).ConfigureAwait(false);
@@ -180,7 +180,7 @@ public sealed class MergeWorker
     {
         var psi = new ProcessStartInfo(OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh")
         {
-            WorkingDirectory = dir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = dir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, InheritedHandles = [],
         };
         psi.ArgumentList.Add(OperatingSystem.IsWindows() ? "/c" : "-c");
         psi.ArgumentList.Add(command);
@@ -189,21 +189,30 @@ public sealed class MergeWorker
 
     private async Task<(int Code, string Out, string Err)> RunAsync(ProcessStartInfo psi, CancellationToken ct)
     {
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{psi.FileName} could not be started");
+        using var p = Process.Start(psi)!;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(CommandTimeout);
         var output = p.StandardOutput.ReadToEndAsync(timeout.Token);
         var error = p.StandardError.ReadToEndAsync(timeout.Token);
         try
         {
-            await p.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            var status = await p.WaitForExitStatusAsync(timeout.Token).ConfigureAwait(false);
+            return (status.ExitCode, await output.ConfigureAwait(false), await error.ConfigureAwait(false));
         }
         catch (OperationCanceledException)
         {
-            try { p.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            try
+            {
+                p.Kill(entireProcessTree: true);
+                await p.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException)
+            {
+                // already exited
+            }
+
             return (-1, "", "the merge command timed out");
         }
-        return (p.ExitCode, await output.ConfigureAwait(false), await error.ConfigureAwait(false));
     }
 
     private static string Tail(string text) => text.Length <= 4000 ? text.Trim() : text[^4000..].Trim();

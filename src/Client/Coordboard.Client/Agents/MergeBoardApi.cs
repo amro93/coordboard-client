@@ -180,23 +180,31 @@ public sealed partial class MergeBoardApi(
     {
         var psi = new ProcessStartInfo("git")
         {
-            WorkingDirectory = dir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = dir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, InheritedHandles = [],
         };
         foreach (var arg in args) psi.ArgumentList.Add(arg);
-        using var p = Process.Start(psi);
-        if (p is null) return (-1, "");
+        using var p = Process.Start(psi)!;
         var output = p.StandardOutput.ReadToEndAsync(ct);
         var error = p.StandardError.ReadToEndAsync(ct);
         try
         {
-            await p.WaitForExitAsync(ct).ConfigureAwait(false);
+            var status = await p.WaitForExitStatusAsync(ct).ConfigureAwait(false);
+            _ = await error.ConfigureAwait(false);
+            return (status.ExitCode, await output.ConfigureAwait(false));
         }
         catch (OperationCanceledException)
         {
-            try { p.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            try
+            {
+                p.Kill(entireProcessTree: true);
+                await p.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException)
+            {
+                // already exited
+            }
+
             return (-1, "");
         }
-        _ = await error.ConfigureAwait(false);
-        return (p.ExitCode, await output.ConfigureAwait(false));
     }
 }

@@ -371,6 +371,92 @@ public sealed class AgentCliTests
         h.Runner.Started[1].Spec.Args.ShouldContain("ses_kilo_abc123");
     }
 
+    [Fact]
+    public void Goose_build_produces_fresh_and_resumed_arguments_and_parses_its_fixtures()
+    {
+        var goose = new GooseCli();
+        (goose.Name, goose.Provider, goose.Command).ShouldBe(("goose", "goose", "goose"));
+        goose.Build("/work", "do work").ArgumentList.ShouldBe(["run", "--output-format", "stream-json", "--text", "do work"]);
+        goose.Build("/work", "next", sessionId: "20261219_2", model: "m1").ArgumentList
+            .ShouldBe(["run", "--output-format", "stream-json", "--resume", "--session-id", "20261219_2", "--text", "next", "--model", "m1"]);
+
+        var success = ParseAll(goose, "goose", "success.stream.jsonl");
+        success.ShouldContain(e => e.SessionId == "20261219_2");
+        success.ShouldContain(e => e.Text == "pong");
+        var done = success.Single(e => e.TurnCompleted);
+        (done.IsError, done.TokensIn, done.TokensOut).ShouldBe((false, 8603L, 4L));
+
+        var tools = ParseAll(goose, "goose", "tool-use.stream.jsonl");
+        // One line of this fixture carries two toolRequest blocks (write, shell); a CLI event carries the first, while
+        // GooseAdapterTests reads every block through the adapter parser.
+        tools.Where(e => e.ToolName is not null).Select(e => e.ToolName).ShouldBe(["write"]);
+        tools.ShouldContain(e => e.ToolName == "write" && e.ToolTarget == "<workspace>/combined.txt");
+        tools.ShouldContain(e => e.Text == "done");
+
+        var failure = ParseAll(goose, "goose", "failure.stream.jsonl");
+        failure.ShouldContain(e => e.IsError && e.FailureKind != CliFailureKind.None);
+        failure.Where(e => e.IsError).ShouldAllBe(e => e.ErrorMessage!.Contains("Model not exist"));
+        new GooseCli().ClassifyStderr(File.ReadLines(FixturePath("goose", "failure.stream.jsonl")).Last())
+            .ShouldBe(CliFailureKind.None); // the stderr text is a provider error, not a known limit
+        new AgentCliRegistry([new GooseCli()]).Get("Goose").ShouldBeOfType<GooseCli>();
+    }
+
+    [Fact]
+    public void OpenCode_build_produces_fresh_and_resumed_arguments_and_parses_its_fixtures()
+    {
+        var opencode = new OpenCodeCli();
+        (opencode.Name, opencode.Provider, opencode.Command).ShouldBe(("opencode", "opencode", "opencode"));
+        opencode.Build("/work", "do work").ArgumentList.ShouldBe(["run", "--format", "json", "--auto", "do work"]);
+        opencode.Build("/work", "next", sessionId: "ses_1", model: "p/m").ArgumentList
+            .ShouldBe(["run", "--format", "json", "--auto", "--session", "ses_1", "--model", "p/m", "next"]);
+
+        var success = ParseAll(opencode, "opencode", "success.stream.jsonl");
+        success.ShouldContain(e => e.SessionId == "ses_d743fc874ffeY8cYqpPcp0TB4q");
+        success.ShouldContain(e => e.Text == "pong");
+        var done = success.Single(e => e.TurnCompleted);
+        (done.IsError, done.TokensIn, done.TokensOut).ShouldBe((false, 9904L, 27L));
+
+        var tools = ParseAll(opencode, "opencode", "tool-use.stream.jsonl");
+        tools.Where(e => e.ToolName is not null).Select(e => e.ToolName).ShouldBe(["write", "shell"]);
+
+        var failure = ParseAll(opencode, "opencode", "failure.stream.jsonl");
+        failure.ShouldContain(e => e.IsError && e.ErrorMessage!.Contains("Model unavailable: no-such/model-x"));
+
+        var denied = ParseAll(opencode, "opencode", "permission-denied.stream.jsonl", new CliRunContext(null, ["shell"]));
+        denied.ShouldContain(e => e.PermissionDenied && e.FailureKind == CliFailureKind.PermissionDenied);
+        new AgentCliRegistry([new OpenCodeCli()]).Get("OpenCode").ShouldBeOfType<OpenCodeCli>();
+    }
+
+    [Fact]
+    public void Codex_build_produces_fresh_and_resumed_arguments_and_parses_its_fixtures()
+    {
+        var codex = new CodexCli();
+        (codex.Name, codex.Provider, codex.Command).ShouldBe(("codex", "openai", "codex"));
+        var fresh = codex.Build("/work", "do work");
+        fresh.ArgumentList.ShouldBe(["exec", "--json", "-"]);
+        fresh.StdIn.ShouldBe("do work");
+        codex.Build("/work", "next", sessionId: "019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b", model: "m").ArgumentList
+            .ShouldBe(["exec", "resume", "019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b", "--json", "--model", "m", "-"]);
+
+        var success = ParseAll(codex, "codex", "success.stream.jsonl");
+        success.ShouldContain(e => e.SessionId == "019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b");
+        success.ShouldContain(e => e.Text == "pong");
+        var done = success.Single(e => e.TurnCompleted);
+        (done.IsError, done.TokensIn, done.TokensOut).ShouldBe((false, 24763L, 122L));
+
+        var tools = ParseAll(codex, "codex", "tool-use.stream.jsonl");
+        tools.Where(e => e.ToolName is not null).Select(e => e.ToolName)
+            .ShouldBe(["command_execution", "file_change", "mcp_tool_call"]);
+        tools.ShouldContain(e => e.ToolName == "command_execution" && e.ToolTarget == "/bin/bash -lc 'echo codex-tool-ok'");
+        tools.ShouldContain(e => e.ToolName == "file_change" && e.ToolTarget == "/work/hello.txt");
+        tools.ShouldContain(e => e.ToolName == "mcp_tool_call" && e.ToolTarget == "coordboard.board_status");
+
+        var failure = ParseAll(codex, "codex", "failure.stream.jsonl");
+        failure.ShouldContain(e => e.IsError && e.ErrorMessage == "stream error: exceeded retry limit");
+        codex.ClassifyStderr("Error: Not logged in. Run `codex login` or set CODEX_API_KEY.").ShouldBe(CliFailureKind.Auth);
+        new AgentCliRegistry([new CodexCli()]).Get("Codex").ShouldBeOfType<CodexCli>();
+    }
+
     private sealed class StubProcessRunner(Func<ProcessSpec, FakeProcess> onStart) : IProcessRunner
     {
         public IAgentProcess Start(ProcessSpec spec) => onStart(spec);

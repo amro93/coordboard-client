@@ -1,0 +1,9 @@
+# codex-cli 0.179.0 | codex exec --json - (command_execution, file_change, mcp_tool_call) — NOT captured: `codex login status` is 'Not logged in'; shapes from the Codex CLI 0.179.0 docs | written 2026-12-19
+{"type":"thread.started","thread_id":"019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5c"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'echo codex-tool-ok'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'echo codex-tool-ok'","aggregated_output":"codex-tool-ok\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[{"path":"/work/hello.txt","kind":"update"}],"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"mcp_tool_call","server":"coordboard","tool":"board_status","arguments":{"status":"working"},"result":{"content":[{"type":"text","text":"ok"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_4","type":"agent_message","text":"done"}}
+{"type":"turn.completed","usage":{"input_tokens":15000,"cached_input_tokens":12000,"output_tokens":90}}

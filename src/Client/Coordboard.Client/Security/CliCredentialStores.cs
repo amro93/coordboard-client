@@ -21,23 +21,25 @@ public sealed class SystemCommandRunner : ICommandRunner
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
+            InheritedHandles = [],
         };
         foreach (var a in args)
         {
             psi.ArgumentList.Add(a);
         }
 
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"Could not start {fileName}.");
+        using var p = Process.Start(psi)!;
+        // Drain the output pipes while stdin is written, then wait for the exit status.
+        var outTask = p.StandardOutput.ReadToEndAsync(ct);
+        var errTask = p.StandardError.ReadToEndAsync(ct);
         if (stdin is not null)
         {
             await p.StandardInput.WriteAsync(stdin.AsMemory(), ct);
         }
 
         p.StandardInput.Close();
-        var outTask = p.StandardOutput.ReadToEndAsync(ct);
-        var errTask = p.StandardError.ReadToEndAsync(ct);
-        await p.WaitForExitAsync(ct);
-        return new CommandResult(p.ExitCode, await outTask, await errTask);
+        var status = await p.WaitForExitStatusAsync(ct);
+        return new CommandResult(status.ExitCode, await outTask, await errTask);
     }
 }
 

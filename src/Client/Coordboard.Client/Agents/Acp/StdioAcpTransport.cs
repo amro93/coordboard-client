@@ -88,6 +88,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
+            InheritedHandles = [],
         };
         if (shim)
         {
@@ -100,7 +101,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         foreach (var (name, value) in _agent.Environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
         try
         {
-            _proc = Process.Start(psi) ?? throw new AcpStartException(AcpFailure.StartFailed, $"'{_agent}' did not start");
+            _proc = Process.Start(psi)!;
         }
         catch (Win32Exception ex)
         {
@@ -222,7 +223,14 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
 
         try
         {
-            if (_proc is { HasExited: false }) _proc.Kill(entireProcessTree: true);
+            if (_proc is not null)
+            {
+                _proc.Kill(entireProcessTree: true);
+                if (!_proc.TryWaitForExitStatus(TimeSpan.FromSeconds(2), out _))
+                {
+                    // the agent tree did not confirm exit in 2 s; disposal continues
+                }
+            }
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
         {

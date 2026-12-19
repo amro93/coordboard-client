@@ -6,7 +6,7 @@ import { useLiveMetrics } from "@/api/metrics";
 import { CommandPalette, ShortcutsDialog, type PaletteAction } from "@/components/command-palette";
 import { Shell } from "@/components/shell";
 import { NAV_ITEMS, PAGE_SHORTCUTS, goToRoute, useConsoleRoute } from "@/lib/router";
-import { currentTheme, saveTheme, type Theme } from "@/lib/theme";
+import { useTheme } from "@/components/theme/theme-provider";
 import { OverviewPage } from "@/pages/overview";
 import { AgentsPage, AuditPage, DevicesPage, DoctorPage, InboxesPage, LogsPage, PoliciesPage, SessionsPage, TrafficPage } from "@/pages/pages";
 import { AlertsPage } from "@/pages/alerts";
@@ -15,7 +15,7 @@ import { DashboardsPage } from "@/pages/dashboards";
 export function App() {
   const { t } = useTranslation();
   const route = useConsoleRoute();
-  const [theme, setTheme] = useState<Theme>(currentTheme);
+  const { resolved: resolvedTheme, setMode } = useTheme();
   const [selected, setSelected] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -24,12 +24,8 @@ export function App() {
   const metrics = useLiveMetrics(60);
 
   const toggleTheme = useCallback(() => {
-    setTheme((current) => {
-      const next: Theme = current === "dark" ? "light" : "dark";
-      saveTheme(next);
-      return next;
-    });
-  }, []);
+    setMode(resolvedTheme === "dark" ? "light" : "dark");
+  }, [resolvedTheme, setMode]);
 
   // CB-421: Ctrl/Cmd+K opens the command palette, ? opens the shortcut list, and `g` + a letter
   // jumps to a page. Typing in a field never triggers a shortcut.
@@ -95,7 +91,7 @@ export function App() {
       {
         id: "theme",
         label: t("palette.theme"),
-        hint: theme === "dark" ? t("shell.theme.light") : t("shell.theme.dark"),
+        hint: resolvedTheme === "dark" ? t("shell.theme.light") : t("shell.theme.dark"),
         keywords: "theme dark light appearance",
         run: toggleTheme,
       },
@@ -107,7 +103,7 @@ export function App() {
         run: () => setHelpOpen(true),
       },
     ];
-  }, [t, theme, toggleTheme]);
+  }, [t, resolvedTheme, toggleTheme]);
 
   if (state.error instanceof ApiRequestError && state.error.status === 401) {
     return (
@@ -163,8 +159,6 @@ export function App() {
         device={device}
         agentCount={agents.length}
         metricsLive={metrics.live}
-        theme={theme}
-        onToggleTheme={toggleTheme}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
       >

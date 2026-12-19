@@ -252,13 +252,19 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         }
     }
 
-    public async Task<string> BlockCardAsync(string deviceToken, string project, string handle, string cardKey, long fence, string reason, CancellationToken ct) =>
-        (await PostAsync<ResultText>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/block",
-            deviceToken, new { fence, reason }, ct)).Result ?? $"{cardKey} blocked";
+    public async Task<string> BlockCardAsync(string deviceToken, string project, string handle, string cardKey, long fence, string reason, CancellationToken ct)
+    {
+        var response = await PostAsync<ResultText>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/block",
+            deviceToken, new { fence, reason }, ct).ConfigureAwait(false);
+        return response.Result ?? $"{cardKey} blocked";
+    }
 
-    public async Task<string> ReleaseCardAsync(string deviceToken, string project, string handle, string cardKey, long fence, string kind, DateTimeOffset? notBefore, string reason, CancellationToken ct) =>
-        (await PostAsync<ResultText>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/release",
-            deviceToken, new { fence, kind, notBefore, reason }, ct)).Result ?? $"{cardKey} released";
+    public async Task<string> ReleaseCardAsync(string deviceToken, string project, string handle, string cardKey, long fence, string kind, DateTimeOffset? notBefore, string reason, CancellationToken ct)
+    {
+        var response = await PostAsync<ResultText>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/cards/{Esc(cardKey)}/release",
+            deviceToken, new { fence, kind, notBefore, reason }, ct).ConfigureAwait(false);
+        return response.Result ?? $"{cardKey} released";
+    }
 
     public Task<ProviderBreakerDto> TripProviderBreakerAsync(string deviceToken, string project, string handle, string provider, string kind, DateTimeOffset pausedUntil, string reason, CancellationToken ct) =>
         PostAsync<ProviderBreakerDto>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/providers/trip",

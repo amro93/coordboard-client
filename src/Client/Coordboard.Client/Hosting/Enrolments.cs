@@ -128,6 +128,8 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         Share<SupervisorMetrics>(s);
         Share<WorktreeManager>(s);
         Share<AgentCliRegistry>(s); // CB-557: one CLI registry and self-check per machine
+        Share<IOutputParserRegistry>(s);
+        Share<IAgentAppCatalog>(s);
         Share<AgentStateStore>(s);
         Share<ClientActionQueue>(s); // CB-583: one board-reporting queue for every project this client serves
         Share<IWorkspaceProbe>(s);

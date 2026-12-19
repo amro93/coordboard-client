@@ -62,6 +62,16 @@ public static class CliDetection
             case "agy":
                 if (local.Length > 0) Add(found, Path.Combine(local, "Microsoft", "WinGet", "Links", "agy.exe"), "winget links");
                 break;
+            case "opencode":
+                // The curl installer's default (~/.opencode/bin); npm global is checked above.
+                Add(found, Path.Combine(home, ".opencode", "bin", "opencode" + exe), "~/.opencode/bin");
+                Add(found, Path.Combine(home, ".opencode", "bin", "opencode.exe"), "~/.opencode/bin");
+                break;
+            case "goose":
+                // Windows Git Bash / MSYS2 install default (download_cli.sh): %USERPROFILE%\goose\goose.exe.
+                Add(found, Path.Combine(home, "goose", "goose.exe"), "Git Bash goose");
+                Add(found, Path.Combine(home, "goose", "goose"), "Git Bash goose");
+                break;
         }
         return found;
     }
@@ -72,6 +82,8 @@ public static class CliDetection
         var places = new List<string> { "setting", "PATH", "~/.local/bin", "npm global", "Homebrew" };
         if (cli.Command == "kilo") places.AddRange(["~/.kilo/bin", "Kilo Desktop"]);
         if (cli.Command == "agy") places.Add("winget links");
+        if (cli.Command == "opencode") places.Add("~/.opencode/bin");
+        if (cli.Command == "goose") places.Add("Git Bash goose");
         return places;
     }
 

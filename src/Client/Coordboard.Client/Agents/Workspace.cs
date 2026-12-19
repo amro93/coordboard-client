@@ -147,22 +147,21 @@ public sealed class GitWorkspaceProbe : IWorkspaceProbe
     {
         try
         {
-            var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+            // .NET 11: drains stdout and stderr together (a child flooding stderr cannot deadlock), with a 10 s timeout.
+            var psi = new ProcessStartInfo("git")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                InheritedHandles = [],
+            };
             psi.Environment["GIT_TERMINAL_PROMPT"] = "0"; // CB-1262: ls-remote never waits on a credential prompt
             psi.ArgumentList.Add("-C");
             psi.ArgumentList.Add(dir);
             foreach (var a in args) psi.ArgumentList.Add(a);
-            using var p = Process.Start(psi);
-            if (p is null) return null;
-            var output = p.StandardOutput.ReadToEnd();
-            p.StandardError.ReadToEnd();
-            if (!p.WaitForExit(10_000))
-            {
-                p.Kill(true);
-                return null;
-            }
-
-            return p.ExitCode == 0 ? output.Trim() : null;
+            var result = Process.RunAndCaptureText(psi, TimeSpan.FromSeconds(10));
+            return !result.ExitStatus.Canceled && result.ExitStatus.ExitCode == 0 ? result.StandardOutput.Trim() : null;
         }
 #pragma warning disable CA1031 // git missing or not runnable: the workspace counts as unknown
         catch (Exception)

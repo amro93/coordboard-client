@@ -1,0 +1,293 @@
+using Coordboard.Client.Agents;
+using Coordboard.Client.Setup;
+using Shouldly;
+using Xunit;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// The terminal setup wizard (Setup/SetupWizard.cs): every write is a question with a default answer; scripted input
+/// drives sign-in, CLI detection/install, agent setup (through AgentSetupService), launchers, doctor and the summary;
+/// flags plus --yes run it without reading.
+/// </summary>
+public sealed class SetupWizardTests
+{
+    [Fact]
+    public async Task Interactive_setup_asks_every_question_with_a_default_and_runs_each_step_in_order()
+    {
+        var backend = new FakeBackend { SignedIn = false };
+        var console = new ScriptedConsole(
+            "8099\n" + // port
+            "\n" +     // server (default)
+            "\n" +     // project (default)
+            "\n" +     // sign in (default Y)
+            "y\n" +    // install Codex CLI
+            "n\n" +    // install OpenCode
+            "\n" +     // agent app (default claude-code)
+            "\n" +     // folder (default)
+            "setup-agent\n" +
+            "\n" +     // set up the agent (default Y)
+            "\n");     // launchers (default Y)
+
+        var exit = await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions());
+
+        exit.ShouldBe(0, console.Output.ToString());
+        backend.Calls.ShouldBe([
+            "port:8099",
+            "configure:https://board.test:BIM",
+            "signin",
+            "install:codex",
+            "agent:claude-code:" + backend.DefaultFolder + ":setup-agent",
+            "aliases:False",
+            "doctor",
+        ]);
+        var text = console.Output.ToString();
+        text.ShouldContain("Local port (1024-65535) [7788]: ");
+        text.ShouldContain("Board server URL [https://board.test]: ");
+        text.ShouldContain("Project key [BIM]: ");
+        text.ShouldContain("Sign in in the browser now [Y/n]: ");
+        text.ShouldContain("Install Codex CLI now [y/N]: ");
+        text.ShouldContain("Set up this agent now [Y/n]: ");
+        text.ShouldContain("Agent setup-agent (claude-code) in " + backend.DefaultFolder);
+        text.ShouldContain("Connection test: ok");
+        text.ShouldContain("Doctor: healthy.");
+        text.ShouldContain("Summary:");
+        text.ShouldContain("Local page: http://127.0.0.1:8099/?t=secret");
+        text.ShouldContain("Port:    8099");
+    }
+
+    [Fact]
+    public async Task Yes_mode_takes_the_flags_as_defaults_without_reading_input()
+    {
+        var backend = new FakeBackend { SignedIn = true, Server = "https://board.test", Project = "BIM" };
+        var console = new ScriptedConsole(new ThrowingReader());
+
+        var exit = await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(
+            Port: 8123, Server: "https://board.test", Project: "BIM", App: "kilo", Folder: backend.DefaultFolder,
+            Handle: "kilo-setup", Yes: true));
+
+        exit.ShouldBe(0, console.Output.ToString());
+        backend.Calls.ShouldBe([
+            "port:8123",
+            "configure:https://board.test:BIM",
+            "agent:kilo-code:" + backend.DefaultFolder + ":kilo-setup",
+            "aliases:False",
+            "doctor",
+        ]);
+        var text = console.Output.ToString();
+        text.ShouldContain("Local port (1024-65535): 8123");
+        text.ShouldContain("Sign in in the browser now: no");
+        text.ShouldContain("Install Codex CLI now: no");
+        text.ShouldContain("Agent kilo-setup (kilo-code)");
+        text.ShouldContain("Local page: http://127.0.0.1:8123/?t=secret");
+    }
+
+    [Fact]
+    public async Task Invalid_answers_are_explained_and_asked_again()
+    {
+        var backend = new FakeBackend { Server = null, Project = null, SignedIn = false };
+        var all = AllClis(available: true);
+        backend.Clis = all;
+        var console = new ScriptedConsole(
+            "80\n" + "8080\n" +                     // port invalid then valid
+            "ftp://board\n" + "https://board.test\n" + // server invalid then valid
+            "x\n" + "bim\n" +                       // project too short then valid
+            "n\n" +                                 // no sign-in
+            "nope\n" + "claude-code\n" +            // app invalid then valid
+            "\n" +                                  // folder default
+            "\n" +                                  // handle
+            "n\n" +                                 // no agent setup
+            "n\n");                                 // no launchers
+
+        var exit = await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions());
+
+        exit.ShouldBe(0, console.Output.ToString());
+        var text = console.Output.ToString();
+        text.ShouldContain("Port must be a number from 1024 to 65535.");
+        text.ShouldContain("Enter the board's http(s) address");
+        text.ShouldContain("2-10 letters");
+        text.ShouldContain("Choose one of:");
+        backend.Calls.ShouldBe(["port:8080", "configure:https://board.test:BIM", "doctor"]);
+    }
+
+    [Fact]
+    public async Task Skipped_answers_leave_sign_in_installs_agents_and_launchers_untouched()
+    {
+        var backend = new FakeBackend { SignedIn = true, Clis = AllClis(available: true) };
+        var console = new ScriptedConsole(
+            "\n" + // port default
+            "\n" + "\n" + // server, project defaults
+            "\n" + // sign-in default: no because already signed in and unchanged
+            "\n" + // app default
+            "\n" + // folder default
+            "\n" + // handle empty
+            "n\n" + // no agent setup
+            "n\n"); // no launchers
+
+        var exit = await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions());
+
+        exit.ShouldBe(0, console.Output.ToString());
+        backend.Calls.ShouldBe(["configure:https://board.test:BIM", "doctor"]);
+        console.Output.ToString().ShouldContain("Sign in in the browser now [y/N]: ");
+    }
+
+    [Fact]
+    public async Task A_failed_agent_setup_or_launcher_conflict_is_reported_and_the_summary_still_prints()
+    {
+        var backend = new FakeBackend { SignedIn = true, Clis = AllClis(available: true), AgentFails = true, AliasFails = true };
+        var console = new ScriptedConsole(
+            "\n" + "\n" + "\n" + // port, server, project defaults
+            "n\n" + // signed in, sign in default no
+            "\n" + "\n" + "\n" + // app, folder, handle
+            "\n" + // set up agent (default Y -> throws)
+            "\n"); // launchers (default Y -> conflict)
+
+        var exit = await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions());
+
+        exit.ShouldBe(1);
+        var text = console.Output.ToString();
+        text.ShouldContain("Agent setup failed: the agent is homed on another device");
+        text.ShouldContain("Launchers not written: cb exists and is not this client's launcher");
+        text.ShouldContain("Local page: ");
+        text.ShouldContain("Summary:");
+        backend.Calls.ShouldContain("doctor");
+    }
+
+    private static List<SetupCli> AllClis(bool available) =>
+    [
+        new("claude-code", "Claude Code", available, available ? "2.1.332" : null, available ? "/bin/claude" : null, null),
+        new("kilo-code", "Kilo Code", available, available ? "7.8.40" : null, available ? "/bin/kilo" : null, null),
+        new("antigravity", "Antigravity", available, available ? "1.5.22" : null, available ? "/bin/agy" : null, null),
+        new("codex", "Codex CLI", available, available ? "0.179.0" : null, available ? "/bin/codex" : null, "codex login"),
+        new("opencode", "OpenCode", available, available ? "2.6.4" : null, available ? "/bin/opencode" : null, "opencode auth login"),
+        new("goose", "Goose", available, available ? "1.64.0" : null, available ? "/bin/goose" : null, "goose configure"),
+    ];
+
+    private sealed class ScriptedConsole : ISetupConsole
+    {
+        public ScriptedConsole(string input) => Reader = new StringReader(input);
+
+        public ScriptedConsole(TextReader reader) => Reader = reader;
+
+        public StringWriter Output { get; } = new();
+
+        public TextReader Reader { get; }
+
+        public TextWriter Writer => Output;
+
+        public override string ToString() => Output.ToString();
+    }
+
+    private sealed class ThrowingReader : TextReader
+    {
+        public override string? ReadLine() => throw new InvalidOperationException("the wizard must not read in --yes mode");
+
+        public override int Read() => throw new InvalidOperationException("the wizard must not read in --yes mode");
+    }
+
+    private sealed class FakeBackend : ISetupBackend
+    {
+        public List<string> Calls { get; } = [];
+
+        public List<SetupCli> Clis { get; set; } =
+        [
+            new("claude-code", "Claude Code", true, "2.1.332", "/bin/claude", null),
+            new("kilo-code", "Kilo Code", true, "7.8.40", "/bin/kilo", null),
+            new("antigravity", "Antigravity", true, "1.5.22", "/bin/agy", null),
+            new("codex", "Codex CLI", false, null, null, "codex login"),
+            new("opencode", "OpenCode", false, null, null, "opencode auth login"),
+            new("goose", "Goose", true, "1.64.0", "/bin/goose", "goose configure"),
+        ];
+
+        public bool SignedIn { get; set; }
+
+        public bool AgentFails { get; set; }
+
+        public bool AliasFails { get; set; }
+
+        public string ConfigPath => "/home/me/.config/coordboard/client.json";
+
+        public int Port { get; private set; } = 7788;
+
+        public string? Server { get; set; } = "https://board.test";
+
+        public string? Project { get; set; } = "BIM";
+
+        public string DefaultFolder => Path.Combine(Path.GetTempPath(), "cb-setup-folder");
+
+        public string LocalPageUrl => $"http://127.0.0.1:{Port}/?t=secret";
+
+        public Task<bool> IsSignedInAsync(CancellationToken ct = default) => Task.FromResult(SignedIn);
+
+        public Task<IReadOnlyList<SetupCli>> DetectClisAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<SetupCli>>(Clis);
+
+        public Task<IReadOnlyList<DetectedApp>> DetectAppsAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<DetectedApp>>([
+                new("claude-code", "Claude Code", ".mcp.json", "claude", "/bin/claude"),
+                new("kilo-code", "Kilo Code", "kilo.json", "kilo", "/bin/kilo"),
+                new("antigravity", "Antigravity", "~/.gemini/antigravity/mcp_config.json", "agy", "/bin/agy"),
+                new("codex", "Codex CLI", ".codex/config.toml", "codex", null),
+                new("opencode", "OpenCode", "opencode.json", "opencode", null),
+                new("goose", "Goose", "~/.config/goose/config.yaml", "goose", "/bin/goose"),
+            ]);
+
+        public Task SavePortAsync(int port, CancellationToken ct = default)
+        {
+            Calls.Add($"port:{port}");
+            Port = port;
+            return Task.CompletedTask;
+        }
+
+        public Task ConfigureAsync(string server, string project, CancellationToken ct = default)
+        {
+            Calls.Add($"configure:{server}:{project}");
+            Server = server;
+            Project = project;
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> SignInAsync(CancellationToken ct = default)
+        {
+            Calls.Add("signin");
+            SignedIn = true;
+            return Task.FromResult(true);
+        }
+
+        public Task<CliInstallResult> InstallCliAsync(string cli, CancellationToken ct = default)
+        {
+            Calls.Add("install:" + cli);
+            Clis = [.. Clis.Select(c => c.Cli == cli ? c with { Available = true, Version = "1.0.0", Path = "/bin/" + cli } : c)];
+            return Task.FromResult(new CliInstallResult(cli, CliInstallService.Installed, $"{cli} installed at /bin/{cli}", "/bin/" + cli, "1.0.0", "sign in"));
+        }
+
+        public Task<AgentSetupResult> SetupAgentAsync(AgentSetupRequest request, CancellationToken ct = default)
+        {
+            Calls.Add($"agent:{request.App}:{request.Folder}:{request.Handle}");
+            if (AgentFails)
+            {
+                throw new InvalidOperationException("the agent is homed on another device");
+            }
+
+            var handle = request.Handle ?? "claude-builder-1";
+            return Task.FromResult(new AgentSetupResult(handle, request.App, request.Folder, false, false, Path.Combine(request.Folder, ".mcp.json"),
+                new ConnectionTest(true, "pong")));
+        }
+
+        public Task<IReadOnlyList<string>> WriteAliasesAsync(bool force, CancellationToken ct = default)
+        {
+            Calls.Add($"aliases:{force}");
+            if (AliasFails)
+            {
+                throw new InvalidOperationException("cb exists and is not this client's launcher (use --force to replace it)");
+            }
+
+            return Task.FromResult<IReadOnlyList<string>>(["wrote /bin/coordboard", "wrote /bin/cb", "/bin is on PATH"]);
+        }
+
+        public Task<SetupDoctorResult> RunDoctorAsync(CancellationToken ct = default)
+        {
+            Calls.Add("doctor");
+            return Task.FromResult(new SetupDoctorResult(true, []));
+        }
+    }
+}

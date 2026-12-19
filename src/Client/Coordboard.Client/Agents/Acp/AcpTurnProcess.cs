@@ -25,7 +25,57 @@ public sealed class AcpTurnProcess : IAgentProcess
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(prompt);
         _session = session;
+        _session.TurnEvent += OnTurnEvent;
         _ = RunAsync(prompt, timeout, onFailure);
+    }
+
+    /// <summary>
+    /// Writes the normalized ACP event as one neutral line: <c>{"acp":{"text":"..."}}</c>, <c>{"acp":{"usage":{...}}}</c>,
+    /// <c>{"acp":{"tool":{...}}}</c> or <c>{"acp":{"error":"..."}}</c>. The run's adapter fills <c>RunUsage</c> from it
+    /// before its app parser sees the line, so an ACP run reports usage and tools like a headless run.
+    /// </summary>
+    private void OnTurnEvent(AcpSessionEvent ev)
+    {
+        var acp = new System.Text.Json.Nodes.JsonObject();
+        switch (ev)
+        {
+            case AcpTextEvent t:
+                acp["text"] = t.Text;
+                break;
+            case AcpUsageEvent u:
+                var usage = new System.Text.Json.Nodes.JsonObject();
+                if (u.ContextTokens is { } ct) usage["contextTokens"] = ct;
+                if (u.ContextLimit is { } cl) usage["contextLimit"] = cl;
+                if (u.InputTokens is { } it) usage["inputTokens"] = it;
+                if (u.OutputTokens is { } ot) usage["outputTokens"] = ot;
+                if (u.CostUsd is { } cost) usage["costUsd"] = cost;
+                if (usage.Count > 0) acp["usage"] = usage;
+                break;
+            case AcpToolCallEvent tool:
+                var obj = new System.Text.Json.Nodes.JsonObject();
+                if (tool.Id is { Length: > 0 } id) obj["id"] = id;
+                if (tool.Name is { Length: > 0 } name) obj["name"] = name;
+                if (tool.Title is { Length: > 0 } title) obj["title"] = title;
+                if (tool.Kind is { Length: > 0 } kind) obj["kind"] = kind;
+                if (tool.Status is { Length: > 0 } status) obj["status"] = status;
+                if (tool.Command is { Length: > 0 } command) obj["command"] = command;
+                if (tool.Files.Count > 0) obj["files"] = new System.Text.Json.Nodes.JsonArray([.. tool.Files.Select(f => (System.Text.Json.Nodes.JsonNode)f)]);
+                if (tool.Output is { Length: > 0 } output) obj["output"] = output;
+                if (tool.IsError) obj["isError"] = true;
+                if (tool.Error is { Length: > 0 } error) obj["error"] = error;
+                acp["tool"] = obj;
+                break;
+            case AcpErrorEvent e:
+                acp["error"] = e.Message;
+                break;
+            default:
+                return;
+        }
+
+        if (acp.Count > 0)
+        {
+            _output.Writer.TryWrite(new System.Text.Json.Nodes.JsonObject { ["acp"] = acp }.ToJsonString());
+        }
     }
 
     public ChannelReader<string> Output => _output.Reader;
@@ -49,6 +99,9 @@ public sealed class AcpTurnProcess : IAgentProcess
             }
             else
             {
+                // The neutral error line lets the adapter's limit detection read the failure detail like a headless error.
+                var detail = $"{result.Failure}: {result.Detail}";
+                _output.Writer.TryWrite(new System.Text.Json.Nodes.JsonObject { ["acp"] = new System.Text.Json.Nodes.JsonObject { ["error"] = detail } }.ToJsonString());
                 _output.Writer.TryWrite($"acp: turn failed ({result.Failure}): {result.Detail}{Agent(result)}");
                 if (Volatile.Read(ref _stopped) == 0) onFailure?.Invoke(result);
             }
@@ -61,6 +114,7 @@ public sealed class AcpTurnProcess : IAgentProcess
         }
         finally
         {
+            _session.TurnEvent -= OnTurnEvent;
             _output.Writer.TryComplete();
             await _session.DisposeAsync().ConfigureAwait(false); // ends the agent's process
             _cancel.Dispose();
