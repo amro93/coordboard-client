@@ -234,7 +234,7 @@ public sealed class ConsoleSessionManager(
             return new ConsoleOutcome("refused", reason);
         }
 
-        var open = NewOpen(handle, sessionId);
+        var open = Adopt(handle, sessionId) ?? NewOpen(handle, sessionId);
         open.Session = session;
         open.AttachedOnly = true;
         lock (open.Gate)

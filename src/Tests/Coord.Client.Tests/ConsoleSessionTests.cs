@@ -854,6 +854,29 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB2080_reattaching_the_same_console_session_keeps_its_running_turn()
+    {
+        var (h, manager, acp, kilo) = MakeAttach();
+        using var host = h;
+        kilo.Session = new FakeSession(true, kilo.Conversation) { Resumed = true };
+        var sessionId = Guid.NewGuid();
+        (await manager.AttachAsync(Handle, sessionId)).Status.ShouldBe("done");
+        (await manager.PromptAsync(Handle, sessionId, "long work", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.started"));
+
+        var again = await manager.AttachAsync(Handle, sessionId);
+
+        again.Status.ShouldBe("done");
+        again.Detail.ShouldBe("the console session is already open");
+        kilo.Handles.ShouldBe([Handle], "the same live console session is not attached twice");
+        kilo.Session.Disposed.ShouldBeFalse("reattaching does not close the running session");
+        manager.IsTurnRunning(Handle).ShouldBeTrue();
+        Uploaded(h.Api).Count(e => e.Kind == "session.attached").ShouldBe(1);
+        (await manager.CancelAsync(Handle)).Status.ShouldBe("done");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task CB2080_a_prompt_on_the_attached_console_reaches_the_live_session_and_is_not_queued_behind_the_window()
     {
         var (h, manager, acp, kilo) = MakeAttach();
