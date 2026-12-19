@@ -12,6 +12,9 @@ namespace Coordboard.Client.Hosting;
 /// <summary>CB-725: one board command as the push carries it.</summary>
 public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? Agent, bool Force)
 {
+    /// <summary>The whole push payload (cloned): commands such as the console's carry more than kind, agent and force.</summary>
+    public JsonElement Data { get; init; }
+
     /// <summary>The command in a <c>control</c> push (<c>{kind:"command", id, deviceId, command, agent, force}</c>), or null.</summary>
     public static BoardCommand? From(PushEvent e)
     {
@@ -23,7 +26,7 @@ public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? A
         if (!d.TryGetProperty("command", out var c) || c.ValueKind != JsonValueKind.String) return null;
         var agent = d.TryGetProperty("agent", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null;
         var force = d.TryGetProperty("force", out var f) && f.ValueKind == JsonValueKind.True;
-        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force);
+        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force) { Data = d.Clone() };
     }
 }
 
@@ -179,7 +182,40 @@ public sealed class BoardCommandRunner(
                     return new("refused", "this client serves several projects: restart it from its first project's Connected client page");
                 return new("done", "the client is restarting; it is back in a few seconds with the same agents");
             default:
+                // What the board sent, for the client's own log only (long strings cut), so a new command can be added.
+                log.Write(LogKinds.Info, c.Agent, $"board command {c.Kind} payload: {BoardCommandPayload.Shape(c.Data)}");
                 return new("refused", $"this client does not know the command {c.Kind}: update it");
+        }
+    }
+}
+
+internal static class BoardCommandPayload
+{
+    /// <summary>The payload as JSON with every string value cut to 200 characters.</summary>
+    public static string Shape(JsonElement e)
+    {
+        if (e.ValueKind == JsonValueKind.Undefined) return "(none)";
+        var node = System.Text.Json.Nodes.JsonNode.Parse(e.GetRawText());
+        Cut(node);
+        return node?.ToJsonString() ?? "null";
+
+        static void Cut(System.Text.Json.Nodes.JsonNode? n)
+        {
+            switch (n)
+            {
+                case System.Text.Json.Nodes.JsonObject o:
+                    foreach (var key in o.Select(p => p.Key).ToList())
+                    {
+                        if (o[key] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var str) && str.Length > 200)
+                            o[key] = str[..200] + "…";
+                        else Cut(o[key]);
+                    }
+
+                    break;
+                case System.Text.Json.Nodes.JsonArray a:
+                    foreach (var item in a) Cut(item);
+                    break;
+            }
         }
     }
 }
