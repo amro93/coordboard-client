@@ -3232,6 +3232,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             await RestoreDisplacedAsync(run.Handle, entry.Displaced).ConfigureAwait(false);
         }
 
+        // CB-1943: a console prompt queued behind this attached session starts now that it ended (when a push wake is not
+        // already taking the agent); that wake ends its turn through FinishRunAsync, which calls OnWakeEnded too.
+        if (!pending) Console?.OnWakeEnded(run.Handle);
         if (pending)
         {
             _ = WakeAsync(run.Handle, "push during attached run");

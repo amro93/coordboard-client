@@ -222,12 +222,16 @@ public static class ClientApp
         s.TryAddSingleton<IAcpTransportFactory, StdioAcpTransportFactory>();
         s.TryAddSingleton<IAcpSessionClient, AcpSessionClient>();
         s.AddSingleton<AgentHost>();
+        // CB-2080: attaching the console to the agent's live Kilo session (kilo serve), no second agent process.
+        s.TryAddSingleton<IKiloServeAttach>(sp => new KiloServeAttach(sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<ICredentialStore>(),
+            sp.GetRequiredService<ActivityLog>()));
         // CB-1713: the agent console session manager, attached to the host so wakes share its open ACP session.
         s.AddSingleton(sp =>
         {
             var manager = new ConsoleSessionManager(sp.GetRequiredService<IAcpSessionClient>(), sp.GetRequiredService<AgentHost>(),
                 config, sp.GetRequiredService<LocalTokenRegistry>(), sp.GetRequiredService<IAgentTokenSource>(), sp.GetRequiredService<IServerApi>(),
-                sp.GetRequiredService<IDeviceTokenSource>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>());
+                sp.GetRequiredService<IDeviceTokenSource>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>(),
+                kilo: sp.GetService<IKiloServeAttach>());
             sp.GetRequiredService<AgentHost>().AttachConsole(manager);
             return manager;
         });

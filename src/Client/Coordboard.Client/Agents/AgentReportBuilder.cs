@@ -183,7 +183,10 @@ public sealed partial class AgentReportBuilder
 
         var since = Since(a.Handle, status, reason, now);
 
-        var mode = attached is not null
+        // CB-1943: a live ACP console session (e.g. a terminal session attached next to it) keeps the agent client-run:
+        // the console stays live and queues prompts behind the attached session instead of turning read-only.
+        var consoleOpen = _host.Console?.IsOpen(a.Handle) == true;
+        var mode = attached is not null && !consoleOpen
             ? attached.ViaMcp ? AgentModes.McpAttached : AgentModes.RunAttached
             : _host.IsAttachedOnly(a.Handle)
                 ? lastVia is AttachVia.Mcp or AttachVia.Http || (lastVia is null && McpSettingsFile(appKey, workDir) is not null) ? AgentModes.McpAttached : AgentModes.RunAttached

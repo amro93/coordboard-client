@@ -173,7 +173,10 @@ public sealed class BoardCommandRunner(
             {
                 case "console.open":
                     if (c.ConsoleSessionId is not { } openId) return new("refused", "console.open needs the console session id");
-                    var opened = await console.OpenAsync(h!, openId, ct).ConfigureAwait(false);
+                    // CB-2080: choice "attach" reopens the agent's existing hand-started session; no choice (or "new") opens a new one.
+                    var opened = string.Equals(c.Choice, "attach", StringComparison.OrdinalIgnoreCase)
+                        ? await console.AttachAsync(h!, openId, ct).ConfigureAwait(false)
+                        : await console.OpenAsync(h!, openId, ct).ConfigureAwait(false);
                     return new(opened.Status, opened.Detail);
                 case "console.prompt":
                     var queued = await console.PromptAsync(h!, c.ConsoleSessionId, c.Text ?? "", c.RequestedBy, ct).ConfigureAwait(false);
@@ -181,6 +184,9 @@ public sealed class BoardCommandRunner(
                 case "console.cancel":
                     var cancelled = await console.CancelAsync(h!, ct).ConfigureAwait(false);
                     return new(cancelled.Status, cancelled.Detail);
+                case "console.dequeue":
+                    var dequeued = await console.DequeueAsync(h!, ct).ConfigureAwait(false);
+                    return new(dequeued.Status, dequeued.Detail);
                 case "console.close":
                     var closed = await console.CloseAsync(h!, "closed from the board", ct).ConfigureAwait(false);
                     return new(closed.Status, closed.Detail);
