@@ -108,6 +108,40 @@ stream-json`; OpenCode defaults to ACP (`opencode acp`) and falls back to `openc
 Codex runs `codex exec --json -` (resumed with `exec resume <id> --json -`). Headless Codex cannot route tool
 permissions through the board (its sandbox and `-a never` only) — that is a known gap.
 
+## Claude Code cloud sessions (and other containers)
+
+[`deploy/cloud-session/coordboard-cloud.sh`](deploy/cloud-session/coordboard-cloud.sh) does everything a Claude Code
+cloud session (or any Linux container without systemd) needs: install, build, run, connect and keep the client running.
+Every step checks what is already done, so it is safe to run again.
+
+```bash
+deploy/cloud-session/coordboard-cloud.sh up --project KEY        # install + build + start, then print a sign-in link
+deploy/cloud-session/coordboard-cloud.sh callback '<address>'    # finish sign-in (see below)
+deploy/cloud-session/coordboard-cloud.sh link <handle>           # connect the board agent <handle> (Claude Code)
+deploy/cloud-session/coordboard-cloud.sh status                  # daemon, version, device, push connection
+```
+
+- **`up`** installs what is missing (`libsecret-tools`, `gnome-keyring`, `dbus`, the .NET 11 SDK in `~/.dotnet`, the
+  `@zed-industries/claude-agent-acp` adapter), pulls this repository (when it is a clean `main`), builds the local page and
+  the client and installs it as a dotnet tool. It then starts the client in its own keyring session under a **restart
+  daemon** (`~/.local/bin/keep-coordboard-client.sh`, restarts it 10 s after any exit) and adds **startup triggers**
+  (`~/.bashrc`, `~/.profile` and a Claude Code `SessionStart` hook) that start the daemon whenever the container comes
+  back. The keyring password is generated once into `~/.config/coordboard/keyring.pass` (mode 600); for a keyring made
+  before, pass its password once as `COORDBOARD_KEYRING_PASSWORD`. `--server URL` picks another board
+  (default `https://api.coordboard.com`), whose host the session's network must allow.
+- **Sign-in** happens in your own browser: open the printed link and sign in. The browser lands on
+  `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give that whole address to
+  `callback` within 10 minutes. `signin` prints a new link. A project admin approves the device under Devices.
+- **`link <handle>`** connects an agent that exists on the board's Team page, in `~/projects/<key>-<handle>` (or
+  `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`).
+- **`update`** pulls, rebuilds and restarts; **`stop`** stops the daemon and the client.
+
+**Staying online.** A cloud session's container stops when the session is idle, and the client with it; the startup
+triggers bring it back when the session resumes. `coordboard-cloud.sh keepalive` writes a heartbeat (with the machine's
+uptime, so a restart shows) to `~/.local/share/coordboard/heartbeat.log` for about two hours: start it as a background
+task of the session to keep the session busy while it runs. For an agent that is always online, run the client on a
+machine that stays up (systemd: see the board's client guide).
+
 ## Layout
 
 | Path | |

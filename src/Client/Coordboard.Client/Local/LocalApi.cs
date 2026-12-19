@@ -1204,7 +1204,15 @@ public sealed class SystemBrowserLauncher : IBrowserLauncher
         var psi = OperatingSystem.IsWindows()
             ? new System.Diagnostics.ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true }
             : new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsMacOS() ? "open" : "xdg-open") { UseShellExecute = false, ArgumentList = { url.AbsoluteUri } };
-        using var _ = System.Diagnostics.Process.Start(psi);
+        try
+        {
+            using var _ = System.Diagnostics.Process.Start(psi);
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // No browser opener on this machine (a container or a cloud sandbox without xdg-open): the link printed
+            // above is the way in, so starting sign-in must not fail.
+        }
     }
 }
 
