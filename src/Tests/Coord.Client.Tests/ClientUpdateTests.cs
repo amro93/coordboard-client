@@ -276,6 +276,45 @@ public sealed class ClientUpdateTests : IDisposable
     }
 
     [Fact]
+    public async Task ClientUpdate_apply_rollback_restores_the_pre_update_client_json()
+    {
+        // CB-2086: the new build migrated client.json (added an agent, new fields) and then did not answer;
+        // the rolled-back old build must get its own config back, byte for byte, or homing breaks.
+        var config = Path.Combine(Path.GetDirectoryName(_pointer)!, "client.json");
+        File.WriteAllText(config, "{\"agents\":{\"muse-builder\":{}}}");
+        var a = ApplyArgs();
+        var clock = new FakeTimeProvider();
+        var processes = new FakeUpdateProcesses
+        {
+            OnStart = exe =>
+            {
+                if (exe == ClientBuilds.ExeIn(a.NewDir)) File.WriteAllText(config, "{\"agents\":{\"muse-builder\":{},\"muse\":{}},\"agentWorkRoots\":[]}");
+            },
+        };
+        var outcome = await new UpdateApplier(processes, new FakeProbe(), clock, (d, _) => { clock.Advance(d); return Task.CompletedTask; }).ApplyAsync(a);
+
+        outcome.Outcome.ShouldBe(ClientUpdateOutcomes.RolledBack);
+        File.ReadAllText(config).ShouldBe("{\"agents\":{\"muse-builder\":{}}}", "rollback restores the pre-update config");
+        File.Exists(config + ".pre-update").ShouldBeFalse("the snapshot is removed after it was restored");
+        processes.WaitedFor.ShouldBe([4242, 100], "the new build is waited for after the kill, before the old build restarts into its port/device");
+    }
+
+    [Fact]
+    public async Task ClientUpdate_apply_success_keeps_the_new_builds_client_json()
+    {
+        var config = Path.Combine(Path.GetDirectoryName(_pointer)!, "client.json");
+        File.WriteAllText(config, "{\"v\":1}");
+        var a = ApplyArgs();
+        var clock = new FakeTimeProvider();
+        var processes = new FakeUpdateProcesses { OnStart = _ => File.WriteAllText(config, "{\"v\":2}") };
+        var outcome = await new UpdateApplier(processes, new FakeProbe("10.0.0+bbbbbbb"), clock, (d, _) => { clock.Advance(d); return Task.CompletedTask; }).ApplyAsync(a);
+
+        outcome.Outcome.ShouldBe(ClientUpdateOutcomes.Updated);
+        File.ReadAllText(config).ShouldBe("{\"v\":2}");
+        File.Exists(config + ".pre-update").ShouldBeFalse("a successful update does not leave the snapshot behind");
+    }
+
+    [Fact]
     public async Task ClientUpdate_apply_changes_nothing_when_the_old_client_does_not_stop()
     {
         var a = ApplyArgs();
@@ -285,6 +324,24 @@ public sealed class ClientUpdateTests : IDisposable
         outcome.Outcome.ShouldBe(ClientUpdateOutcomes.RolledBack);
         processes.Started.ShouldBeEmpty();
         ClientBuilds.Read(_pointer)!.Active.ShouldBe(a.OldDir);
+    }
+
+    [Fact]
+    public void ClientUpdate_dotnet_root_is_the_folder_holding_shared()
+    {
+        var dotnet = Path.GetFullPath(Path.Combine(_root, "dotnet"));
+        var runtime = Path.Combine(dotnet, "shared", "Microsoft.NETCore.App", "11.0.1");
+        Directory.CreateDirectory(runtime);
+
+        SystemUpdateProcesses.DotnetRootFor(runtime + Path.DirectorySeparatorChar).ShouldBe(dotnet);
+        SystemUpdateProcesses.DotnetRootFor(Path.Combine(_root, "self-contained-build")).ShouldBeNull();
+    }
+
+    [Fact]
+    public void ClientUpdate_local_probe_never_uses_an_inherited_proxy()
+    {
+        using var handler = LocalClientProbe.LoopbackHandler();
+        handler.UseProxy.ShouldBeFalse();
     }
 
     // ---- reported once ----
@@ -380,14 +437,21 @@ public sealed class ClientUpdateTests : IDisposable
         private int _next = 100;
         public bool OldStops { get; init; } = true;
         public bool NewExits { get; init; }
+        public Action<string>? OnStart { get; init; }
+        public List<int> WaitedFor { get; } = [];
         public List<(string Exe, IReadOnlyList<string> Args, string WorkDir)> Started { get; } = [];
         public List<int> Killed { get; } = [];
 
-        public Task<bool> WaitForExitAsync(int pid, TimeSpan timeout, CancellationToken ct) => Task.FromResult(OldStops);
+        public Task<bool> WaitForExitAsync(int pid, TimeSpan timeout, CancellationToken ct)
+        {
+            WaitedFor.Add(pid);
+            return Task.FromResult(OldStops);
+        }
 
         public int StartVisible(string exe, IReadOnlyList<string> args, string workDir)
         {
             Started.Add((exe, args, workDir));
+            OnStart?.Invoke(exe);
             return _next++;
         }
 
