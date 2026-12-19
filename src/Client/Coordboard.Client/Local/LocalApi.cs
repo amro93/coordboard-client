@@ -942,11 +942,7 @@ public static class LocalApi
                     {
                         var bearer = await deviceTokens.GetAsync(ct);
                         var info = await server.GetAgentHomeAsync(bearer, project, req.Handle, ct);
-                        detail = !info.Exists
-                            ? $"Agent '{req.Handle}' does not exist on project {project}."
-                            : info.HomeDeviceName is not null
-                                ? $"Agent '{req.Handle}' is homed on '{info.HomeDeviceName}' ({info.HomeDeviceId}), not this device."
-                                : $"Agent '{req.Handle}' has no home device yet (move its home to this device first).";
+                        detail = AttachRefusal.Detail(req.Handle, project, info, config.Current.DeviceId);
                     }
                     catch
                     {
