@@ -208,6 +208,68 @@ public sealed class AttachTakeoverTests
     }
 
     [Fact]
+    public async Task Three_lost_runs_in_five_minutes_back_off_attach_and_wake_until_the_window_clears()
+    {
+        using var h = new HostHarness();
+        h.AddAgent(Agent);
+        h.Host.IsOwnerAlive = (_, _) => false;
+        for (var i = 0; i < 3; i++)
+        {
+            await h.Host.AttachAsync(Agent, 100 + i, via: AttachVia.Mcp);
+        }
+
+        var refused = await Should.ThrowAsync<InvalidOperationException>(() => h.Host.AttachAsync(Agent, 300, via: AttachVia.Mcp));
+        refused.Message.ShouldContain("backing off");
+        refused.Message.ShouldContain("3 lost/taken-over runs");
+        h.Host.Runs(Agent).Count(r => r.ExitCode == AgentHost.LostExitCode).ShouldBe(3);
+        h.Log.Snapshot().ShouldContain(l => l.Message.Contains("run storm", StringComparison.Ordinal));
+
+        var wake = await h.Host.WakeAsync(Agent, "push");
+        wake.Outcome.ShouldBe(WakeOutcome.BackingOff);
+        h.Api.ClaimCalls.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Attach_is_allowed_again_after_the_lost_run_window_passes()
+    {
+        using var h = new HostHarness();
+        h.AddAgent(Agent);
+        h.Host.IsOwnerAlive = (_, _) => false;
+        for (var i = 0; i < 3; i++)
+        {
+            await h.Host.AttachAsync(Agent, 100 + i, via: AttachVia.Mcp);
+        }
+
+        await Should.ThrowAsync<InvalidOperationException>(() => h.Host.AttachAsync(Agent, 300, via: AttachVia.Mcp));
+        h.Clock.Advance(AgentHost.LostRunWindow + TimeSpan.FromSeconds(1));
+        h.Host.IsOwnerAlive = (_, _) => true;
+
+        var (_, _, runId) = await h.Host.AttachAsync(Agent, 400, via: AttachVia.Mcp);
+        h.Host.Runs(Agent).Single(r => r.RunId == runId).ExitCode.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Attach_is_refused_while_a_headless_run_is_starting()
+    {
+        using var h = new HostHarness();
+        h.AddAgent(Agent);
+        var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = _ => claim.Task;
+        var waking = h.Host.WakeAsync(Agent, "push");
+        await HostHarness.Eventually(() => h.Api.ClaimCalls.Count == 1);
+
+        var refused = await Should.ThrowAsync<InvalidOperationException>(() => h.Host.AttachAsync(Agent, 200, via: AttachVia.Mcp));
+        refused.Message.ShouldContain("is starting a run");
+
+        claim.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 1));
+        var wake = await waking;
+        wake.Outcome.ShouldBe(WakeOutcome.Started);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Last.ExitWith(0);
+        await wake.Run!;
+    }
+
+    [Fact]
     public async Task Takeover_does_not_fire_a_wake_between_the_two_sessions()
     {
         using var h = new HostHarness();

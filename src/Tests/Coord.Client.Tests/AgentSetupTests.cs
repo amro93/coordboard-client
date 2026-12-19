@@ -85,9 +85,15 @@ public sealed class AgentSetupTests : IAsyncLifetime
         await _app.DisposeAsync();
         try
         {
+            // CB-1825: a test that runs real git leaves read-only object files (Windows), which Directory.Delete refuses.
+            foreach (var file in Directory.EnumerateFiles(_temp, "*", SearchOption.AllDirectories))
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
+
             Directory.Delete(_temp, recursive: true);
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // best effort
         }
@@ -194,9 +200,21 @@ public sealed class AgentSetupTests : IAsyncLifetime
         _api.TakenHandles.Add("claude-builder-1");
         var folder = Path.Combine(_temp, "tidy-tenants");
         var send = _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "claude-code", folder }));
-        var git = await WaitForProcessAsync();
-        (git.Spec.FileName, string.Join(' ', git.Spec.Args), git.Spec.WorkDir).ShouldBe(("git", "init", folder));
-        git.ExitWith(0);
+        var gitInit = await WaitForProcessAsync(0);
+        (gitInit.Spec.FileName, string.Join(' ', gitInit.Spec.Args), gitInit.Spec.WorkDir).ShouldBe(("git", "init", folder));
+        gitInit.ExitWith(0);
+        var gitName = await WaitForProcessAsync(1);
+        string.Join(' ', gitName.Spec.Args).ShouldBe("config user.name");
+        gitName.Emit("Ada Lovelace");
+        gitName.ExitWith(0);
+        var gitEmail = await WaitForProcessAsync(2);
+        string.Join(' ', gitEmail.Spec.Args).ShouldBe("config user.email");
+        gitEmail.Emit("ada@example.test");
+        gitEmail.ExitWith(0);
+        var gitCommit = await WaitForProcessAsync(3);
+        (gitCommit.Spec.FileName, string.Join(' ', gitCommit.Spec.Args), gitCommit.Spec.WorkDir).ShouldBe(("git", "commit --allow-empty -m coordboard: workspace created", folder));
+        gitCommit.ExitWith(0);
+        _runner.Started.Count.ShouldBe(4); // local identity was already set, so git config user.name/email setters were not run
         var r = await send;
         r.StatusCode.ShouldBe(HttpStatusCode.OK, await r.Content.ReadAsStringAsync());
         var j = await r.Content.ReadFromJsonAsync<JsonElement>();
@@ -284,18 +302,54 @@ public sealed class AgentSetupTests : IAsyncLifetime
         JsonSerializer.Serialize(call.Args).ShouldNotContain("\"app\"");
     }
 
-    private async Task<FakeProcess> WaitForProcessAsync()
+    [Fact]
+    public async Task New_folder_setup_creates_initial_empty_commit_and_reports_repo_true()
+    {
+        var folder = Path.Combine(_temp, "real-git-init");
+        var store = new InMemoryCredentialStore();
+        using (var key = DeviceKeys.Generate())
+        {
+            await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);
+        }
+
+        await store.SetStringAsync(CredentialKeys.RefreshToken(new Uri("https://board.test")), "refresh-0");
+        var cfg = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
+        await using var app = ClientApp.Build([], new ClientOverrides
+        {
+            Config = cfg,
+            CredentialStore = store,
+            ServerApi = _api,
+            ServerHandler = _mcp,
+            Clock = new FakeTimeProvider(HostHarness.Start),
+            ProcessRunner = new Coordboard.Client.Agents.SystemProcessRunner(),
+            Admin = _admin,
+            AppLocator = new FakeLocator("claude"),
+            RunWorker = false,
+            ConfigureWebHost = w => w.UseTestServer(),
+        });
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+
+        var r = await client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "claude-code", folder }));
+        r.StatusCode.ShouldBe(HttpStatusCode.OK, await r.Content.ReadAsStringAsync());
+
+        var facts = new Coordboard.Client.Agents.GitWorkspaceProbe().Probe(folder);
+        facts.Repo.ShouldBeTrue();
+        facts.Head.ShouldNotBeNullOrWhiteSpace();
+    }
+
+    private async Task<FakeProcess> WaitForProcessAsync(int index = 0)
     {
         for (var i = 0; i < 200; i++)
         {
-            if (_runner.Started.Count > 0)
+            if (_runner.Started.Count > index)
             {
-                return _runner.Started[0];
+                return _runner.Started[index];
             }
 
             await Task.Delay(25);
         }
 
-        throw new TimeoutException("git init was not started");
+        throw new TimeoutException($"git process #{index} was not started");
     }
 }

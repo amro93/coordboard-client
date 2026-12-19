@@ -54,6 +54,16 @@ public sealed class PushListenerTests
     }
 
     [Fact]
+    public async Task An_agent_nudge_wakes_the_agent_for_that_participant()
+    {
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
+        await push.DispatchAsync(new PushEvent("agent.nudge", Json.Parse($$"""{"event":"agent.nudge","participantId":"{{pid}}","agent":"claude-web-1","type":"message","messageId":"{{Guid.NewGuid()}}"}""")), default);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+    }
+
+    [Fact]
     public async Task After_a_reconnect_the_client_wakes_its_agents_once_to_catch_up()
     {
         using var h = new HostHarness();
@@ -152,6 +162,70 @@ public sealed class PushListenerTests
         live.Writer.TryWrite(message); // a duplicate delivery of the same sequence
         await Task.Delay(150);
         h.Runner.Started.Count.ShouldBe(1);
+
+        await cts.CancelAsync();
+        await loop;
+    }
+
+    [Fact]
+    public async Task CB1880_an_event_the_client_cannot_handle_is_skipped_so_push_stays_live()
+    {
+        // v0.2.50: a board command with a null console session id threw in the client, the cursor stayed on it, and the
+        // board replayed it on every reconnect and long-poll: no later event reached the device until its state was cleared.
+        using var h = new HostHarness();
+        h.AddAgent();
+        var state = AgentStateStore.InMemory();
+        var live = Channel.CreateUnbounded<PushEvent>();
+        h.Api.PushFactory = _ => live;
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log, state: state);
+        push.DeviceRevoked += () => throw new InvalidOperationException("cannot handle this one");
+        using var cts = new CancellationTokenSource();
+        var loop = push.RunAsync(cts.Token);
+
+        await HostHarness.Eventually(() => h.Api.PushConnects == 1);
+        live.Writer.TryWrite(new PushEvent("ready", Json.Parse("""{"head":4}""")));
+        live.Writer.TryWrite(new PushEvent("control", Json.Parse("""{"kind":"revoke-device"}"""), 5));
+        live.Writer.TryWrite(new PushEvent("card", Json.Parse("""{"key":"BIM-1"}"""), 6));
+
+        await HostHarness.Eventually(() => state.LastSeq("BIM") == 6);
+        h.Api.PushConnects.ShouldBe(1); // no reconnect: the stream stayed live past the bad event
+        h.Log.Snapshot(e => e.Kind == LogKinds.Error && e.Message.Contains("push event 5 (control, revoke-device) could not be handled and is skipped: cannot handle this one", StringComparison.Ordinal))
+            .ShouldHaveSingleItem();
+
+        await cts.CancelAsync();
+        await loop;
+    }
+
+    [Theory]
+    [InlineData("""{"participantId":null,"kind":null}""")]
+    [InlineData("""{"participantId":42,"kind":7}""")]
+    [InlineData("""{"participantId":"not-a-guid"}""")]
+    public void CB1880_a_null_or_odd_participant_id_reads_as_none_and_never_throws(string data)
+    {
+        var e = new PushEvent("message", Json.Parse(data), 9);
+        e.ParticipantId.ShouldBeNull();
+        e.Kind.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CB1880_a_null_head_or_digest_end_does_not_stop_the_stream()
+    {
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        var state = AgentStateStore.InMemory();
+        var live = Channel.CreateUnbounded<PushEvent>();
+        h.Api.PushFactory = _ => live;
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log, state: state);
+        using var cts = new CancellationTokenSource();
+        var loop = push.RunAsync(cts.Token);
+
+        await HostHarness.Eventually(() => h.Api.PushConnects == 1);
+        live.Writer.TryWrite(new PushEvent("ready", Json.Parse("""{"head":null}""")));
+        live.Writer.TryWrite(new PushEvent("digest", Json.Parse("""{"to":null,"missed":1,"kept":1}""")));
+        live.Writer.TryWrite(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}"}"""), 3));
+
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1 && state.LastSeq("BIM") == 3);
+        h.Api.PushConnects.ShouldBe(1);
 
         await cts.CancelAsync();
         await loop;

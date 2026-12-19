@@ -275,6 +275,26 @@ public sealed class LocalApiTests : IAsyncLifetime
     private static ClientConfig StatusConfig => new() { Server = "https://board.test", Project = "BIM" };
 
     [Fact]
+    public async Task Acp_check_runs_discovery_now_through_the_running_client_and_reports_it_to_the_board()
+    {
+        // CB-1202: the fake app has no ACP command, so the agent is MCP-only, with the reason, on the board too.
+        using var cli = CliClient();
+        var output = new StringWriter();
+        var error = new StringWriter();
+
+        (await AcpCheckCommand.RunAsync(cli, null, output, error)).ShouldBe(0, error.ToString());
+
+        output.ToString().Trim().ShouldBe("claude-web-1: MCP-only (no ACP command known for fake)");
+        var (handle, report) = _api.Acps.ShouldHaveSingleItem();
+        handle.ShouldBe("claude-web-1");
+        report.Supported.ShouldBeFalse();
+        report.Reason.ShouldBe("no ACP command known for fake");
+
+        (await AcpCheckCommand.RunAsync(cli, "nobody", output, error)).ShouldBe(1);
+        error.ToString().ShouldContain("nobody: not homed on this device");
+    }
+
+    [Fact]
     public async Task Status_with_the_cli_secret_shows_every_homed_agent_through_the_running_client()
     {
         await _app.Services.GetRequiredService<AgentHost>().AttachAsync("claude-web-1", via: AttachVia.Run, command: "fake-agent");

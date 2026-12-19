@@ -19,10 +19,10 @@ public sealed class CliDetectionTests : IDisposable
     public async Task An_npm_prefix_outside_appdata_is_found()
     {
         var prefix = Path.Combine(_root, "Program Files", "nodejs");
-        // npm puts global binaries directly in the prefix on Windows and in its bin/ folder elsewhere.
+        var command = OperatingSystem.IsWindows() ? "kilo.cmd" : "kilo";
+        // npm puts global commands in the prefix on Windows and in <prefix>/bin on Linux and macOS (CB-1624).
         var bin = OperatingSystem.IsWindows() ? prefix : Path.Combine(prefix, "bin");
         Directory.CreateDirectory(bin);
-        var command = OperatingSystem.IsWindows() ? "kilo.cmd" : "kilo";
         var path = Path.Combine(bin, command);
         File.WriteAllText(path, "#!/bin/sh\n");
 

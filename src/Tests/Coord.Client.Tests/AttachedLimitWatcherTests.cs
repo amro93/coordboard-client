@@ -114,10 +114,9 @@ public sealed class AttachedLimitWatcherTests : IDisposable
         Directory.CreateDirectory(folder);
         var transcript = Path.Combine(folder, "old-session.jsonl");
         File.WriteAllText(transcript, ClaudeLimit + "\n"); // history: an earlier limit, long handled
-        // Age the transcript past the watcher's CreationSlack (2 s): Linux cannot set a file's creation time, so waiting
-        // works on every OS where the watcher runs (the test takes ~2.2 s).
-        await Task.Delay(TimeSpan.FromSeconds(2.2));
-        var watcher = new AttachedLimitWatcher(h.Host, h.Config, h.Clock, h.Log, home: home, appData: Path.Combine(_root, "appdata"));
+        var old = DateTime.UtcNow.AddMinutes(-10); // CB-1624: given to the watcher; File.SetCreationTimeUtc does nothing on Linux
+        var watcher = new AttachedLimitWatcher(h.Host, h.Config, h.Clock, h.Log, home: home, appData: Path.Combine(_root, "appdata"),
+            createdUtc: f => f == transcript ? old : File.GetCreationTimeUtc(f));
 
         // Not attached: never read (the existing transcript is skipped once the agent attaches).
         (await watcher.TickAsync(default)).ShouldBeEmpty();
@@ -180,8 +179,9 @@ public sealed class AttachedLimitWatcherTests : IDisposable
         Directory.CreateDirectory(logs);
         var log = Path.Combine(logs, "language_server.log");
         File.WriteAllText(log, AntigravityInfo + "\n");
-        File.SetCreationTimeUtc(log, DateTime.UtcNow.AddMinutes(-10));
-        var watcher = new AttachedLimitWatcher(h.Host, h.Config, h.Clock, h.Log, home: Path.Combine(_root, "home3"), appData: appData);
+        var old = DateTime.UtcNow.AddMinutes(-10); // CB-1624: given to the watcher; File.SetCreationTimeUtc does nothing on Linux
+        var watcher = new AttachedLimitWatcher(h.Host, h.Config, h.Clock, h.Log, home: Path.Combine(_root, "home3"), appData: appData,
+            createdUtc: f => f == log ? old : File.GetCreationTimeUtc(f));
         (await watcher.TickAsync(default)).ShouldBeEmpty();
 
         File.AppendAllText(log, AntigravityLimit + "\n"); // per minute: the app retries it, the agent keeps its card

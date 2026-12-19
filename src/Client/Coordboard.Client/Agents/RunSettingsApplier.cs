@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Agents;
 
@@ -13,14 +14,19 @@ namespace Coordboard.Client.Agents;
 /// <item>the folder and the app go into the agent's client.json entry (a folder that does not exist here is refused and
 /// logged; the agent keeps its old one);</item>
 /// <item>a Kilo agent's model goes into its folder's kilo.json (the model a new conversation starts on) and, for a live
-/// Kilo session, onto its next prompt (<see cref="KiloSessionPusher.RequestModel"/>), so the next turn runs it;</item>
+/// Kilo session, onto its next prompt (<see cref="KiloSessionPusher.RequestModel"/>), so the next turn runs it; the
+/// folder's kilo.json also gets the board MCP server when it has none (CB-1583), so a Kilo session started there has the
+/// board tools;</item>
 /// <item>a client-started run takes the board's model from the agent list on its next start (its adapter's model
 /// arguments); the run recipe is kept on the agent for the fallback launcher (CB-721).</item>
 /// </list>
 /// A change to the folder or app reaches a running session at its next start: nothing is restarted here.
 /// </summary>
-public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log)
+public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log, string? clientExe = null, string? configPath = null)
 {
+    private readonly string _clientExe = clientExe ?? Environment.ProcessPath ?? "coordboard-client";
+    private readonly string? _configPath = configPath ?? config.FilePath;
+
     /// <summary>True when the board has a run-settings version this device has not applied yet.</summary>
     public static bool Pending(AgentInfo info, int appliedHere) =>
         info.SettingsVersion > Math.Max(info.AppliedSettingsVersion, appliedHere);
@@ -62,33 +68,34 @@ public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log)
         local = config.Current.Agents.GetValueOrDefault(handle);
         var isKilo = local?.KiloSessionPort is not null
             || DefaultAdapters.NormalizeApp(local?.App ?? info.App ?? "") == "kilo-code";
-        if (isKilo && SplitModel(info.Model) is { } model)
+        var model = SplitModel(info.Model);
+        if (isKilo)
         {
             if (local?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir))
             {
+                var kiloJson = Path.Combine(dir, "kilo.json");
                 try
                 {
-                    if (WriteKiloModel(Path.Combine(dir, "kilo.json"), info.Model!))
+                    if (model is not null && WriteKiloModel(kiloJson, info.Model!))
                     {
                         changed.Add($"kilo.json model {info.Model}");
                     }
 
-                    // CB-1583: never leave a Kilo workDir with only `model` in kilo.json (missing mcp.coordboard).
-                    var clientExe = Environment.ProcessPath is { Length: > 0 } ep ? ep : "coordboard-client";
-                    if (Setup.AgentLink.EnsureKiloMcp(dir, handle, clientExe))
+                    // CB-1583: the board server and its tool permission must be there even when only the model was set.
+                    if (AgentLink.EnsureKiloBoardServer(kiloJson, _clientExe, handle, _configPath))
                     {
-                        changed.Add("kilo.json mcp.coordboard");
+                        changed.Add("kilo.json board server coordboard");
                     }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
                 {
-                    log.Write(LogKinds.Error, handle, $"could not write the model into kilo.json: {e.Message}");
+                    log.Write(LogKinds.Error, handle, $"could not update kilo.json: {e.Message}");
                 }
             }
 
-            if (local?.KiloSessionPort is not null && pusher is not null)
+            if (model is not null && local?.KiloSessionPort is not null && pusher is not null)
             {
-                pusher.RequestModel(handle, model.Provider, model.Model);
+                pusher.RequestModel(handle, model.Value.Provider, model.Value.Model);
                 changed.Add($"next prompt runs {info.Model}");
             }
         }

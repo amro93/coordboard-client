@@ -310,6 +310,7 @@ public sealed class AgentLocalConfig
     /// CB-1204: the agent's ACP command line (<c>agy acp</c>, <c>claude-agent-acp</c>, <c>kilo acp</c>). While set, a wake run
     /// sends its prompt to the agent over ACP (stdio, ACP v1) instead of starting the headless CLI; when the agent can't be
     /// started or opened over ACP, the board is told and the same wake runs the headless CLI (the MCP path). Unset: no ACP.
+    /// CB-1202: ACP discovery checks this command (else the app's own, AcpRegistry); <c>none</c> makes the agent MCP-only.
     /// </summary>
     public string? Acp { get; set; }
 

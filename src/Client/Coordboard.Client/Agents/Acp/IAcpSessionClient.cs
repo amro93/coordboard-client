@@ -33,17 +33,37 @@ public interface IAcpSession : IAsyncDisposable
     /// <summary>The agent's name and version from initialize.</summary>
     string? Agent { get; }
 
+    /// <summary>CB-1202: the ids of the auth methods the agent offered at initialize (empty when none).</summary>
+    IReadOnlyList<string> AuthMethods => [];
+
     /// <summary>
     /// Sends a prompt and waits for the turn's stop reason (or a failure). CB-1204: <paramref name="timeout"/> replaces
     /// <see cref="AcpOptions.PromptTimeout"/> for a whole agent turn (a wake run's time box).
     /// </summary>
     Task<AcpDelivery> PromptAsync(string text, CancellationToken ct = default, TimeSpan? timeout = null);
 
+    /// <summary>CB-1713: streamed session/update events (message chunks, tool calls, plans, config options).</summary>
+    event Action<AcpSessionUpdateEvent>? UpdateReceived
+    {
+        add { }
+        remove { }
+    }
+
     /// <summary>CB-1204: true when the board's MCP servers were passed to session/new (the agent reports HTTP MCP).</summary>
     bool McpPassed => false;
 
     /// <summary>True when the session was resumed with <c>session/load</c> instead of opened new.</summary>
     bool Resumed => false;
+
+    /// <summary>
+    /// Completes when the session can take no more prompts: the agent exited or closed its output, sent a frame that is not
+    /// JSON-RPC, or the session was disposed. Its result says which. A long-lived holder (the console) watches it to drop
+    /// a dead session and open a new one instead of failing every later prompt.
+    /// </summary>
+    Task<string> Ended => AcpSessionEnd.Never;
+
+    /// <summary>False once <see cref="Ended"/> has completed.</summary>
+    bool IsAlive => !Ended.IsCompleted;
 
     /// <summary>Asks the agent to stop the current turn (session/cancel); the running prompt then ends with "cancelled".</summary>
     Task CancelAsync(CancellationToken ct = default);
@@ -52,7 +72,47 @@ public interface IAcpSession : IAsyncDisposable
     /// Raised for each normalized turn event while a prompt runs (agent text, usage, tool call, error). Subscribe before
     /// <see cref="PromptAsync"/>; handlers run on the transport's read thread and must not block it.
     /// </summary>
-    event Action<AcpSessionEvent>? TurnEvent;
+    event Action<AcpSessionEvent>? TurnEvent
+    {
+        add { }
+        remove { }
+    }
+
+    /// <summary>
+    /// CB-1717: the models the agent offers for this session over ACP (a config option of category "model", else the
+    /// session's <c>models</c> block), as the agent last reported them; null when it offers no model choice.
+    /// </summary>
+    AcpModels? Models => null;
+
+    /// <summary>
+    /// CB-1717: switches the session's model (session/set_config_option, else session/set_model). The result carries the
+    /// model the agent reports afterwards, or the agent's reason when it refused.
+    /// </summary>
+    Task<AcpModelSwitch> SetModelAsync(string modelId, CancellationToken ct = default) =>
+        Task.FromResult(AcpModelSwitch.Refused("this agent offers no model choice over ACP"));
+}
+
+/// <summary>CB-1717: one model the agent offers.</summary>
+public sealed record AcpModelChoice(string Id, string Name);
+
+/// <summary>
+/// CB-1717: the agent's model choice for a session. <see cref="Via"/> is "config" (a config option, <see cref="ConfigId"/>)
+/// or "set_model" (the session's models block).
+/// </summary>
+public sealed record AcpModels(string? Current, IReadOnlyList<AcpModelChoice> Available, string Via, string? ConfigId = null);
+
+/// <summary>CB-1717: the outcome of a model switch: the model the agent now reports, or why it refused.</summary>
+public sealed record AcpModelSwitch(bool Ok, string? Current, string? Error)
+{
+    public static AcpModelSwitch Switched(string? current) => new(true, current, null);
+
+    public static AcpModelSwitch Refused(string error) => new(false, null, error);
+}
+
+/// <summary>The <see cref="IAcpSession.Ended"/> of a session that never reports its end (test fakes).</summary>
+public static class AcpSessionEnd
+{
+    public static Task<string> Never { get; } = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously).Task;
 }
 
 /// <summary>CB-1207: an opened session, or why it could not be opened.</summary>

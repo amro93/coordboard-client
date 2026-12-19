@@ -7,6 +7,7 @@ using Coordboard.Client.Config;
 using Coordboard.Client.Doctor;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Security;
+using Coordboard.Client.Server;
 using Microsoft.Extensions.Time.Testing;
 using Shouldly;
 using Xunit;
@@ -51,9 +52,11 @@ public sealed class KiloSessionManagerTests
     {
         public SystemSnapshot Snapshot { get; set; } = SystemSnapshot.Empty;
         public List<int> KilledPids { get; } = [];
+        public List<int> SingleKilledPids { get; } = [];
 
         public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) => Task.FromResult(Snapshot);
         public void KillTree(int pid) => KilledPids.Add(pid);
+        public void Kill(int pid) => SingleKilledPids.Add(pid);
         public int StartVisible(string fileName, IReadOnlyList<string> args, string workDir) => 9001;
         public int StartDetached(string fileName, IReadOnlyList<string> args, string workDir) => 9001;
     }
@@ -64,11 +67,20 @@ public sealed class KiloSessionManagerTests
             Task.FromResult(handler(request));
     }
 
+    private sealed class NoWorkspaceProbe : IWorkspaceProbe
+    {
+        public WorkspaceFacts Probe(string dir) => new(false, null, null);
+        public bool HasCommit(string dir, string hash) => false;
+        public (string Branch, string Ref, string Head)? Trunk(string dir) => null;
+        public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
+    }
+
     private static (HostHarness Harness, KiloSessionManager Manager, InMemoryCredentialStore Creds, FakeLauncher Launcher, FakeProcesses Procs) Create(
         FakeKiloHttp http,
-        Action<ClientConfig>? configure = null)
+        Action<ClientConfig>? configure = null,
+        string? workDir = null)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "cb-kilo-mgr-" + Guid.NewGuid().ToString("N"));
+        var dir = workDir ?? Path.Combine(Path.GetTempPath(), "cb-kilo-mgr-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var h = new HostHarness(c =>
         {
@@ -117,6 +129,39 @@ public sealed class KiloSessionManagerTests
     }
 
     [Fact]
+    public async Task Start_adds_the_board_server_to_kilo_json_when_it_is_missing_and_keeps_other_settings()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "cb-kilo-mgr-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, "kilo.json"), """
+            { "theme": "dark", "permission": { "bash": { "git push*": "deny" } } }
+            """);
+        var http = new FakeKiloHttp(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/session/status") return JsonResp(new Dictionary<string, object>());
+            if (path == "/session") return JsonResp(new[] { new { id = "ses_123", time = new { updated = 1000L } } });
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        var (h, mgr, _, launcher, _) = Create(http, workDir: dir);
+        using var _ = h;
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: false);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Started);
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "kilo.json")));
+        var root = doc.RootElement;
+        root.GetProperty("theme").GetString().ShouldBe("dark");
+        root.GetProperty("permission").GetProperty("bash").GetProperty("git push*").GetString().ShouldBe("deny");
+        root.GetProperty("permission").GetProperty("coordboard_*").GetString().ShouldBe("allow");
+        var server = root.GetProperty("mcp").GetProperty("coordboard");
+        server.GetProperty("type").GetString().ShouldBe("local");
+        server.GetProperty("enabled").GetBoolean().ShouldBeTrue();
+        server.GetProperty("command").EnumerateArray().Select(e => e.GetString())
+            .ShouldBe([launcher.ClientExe, "mcp", "kilo-1"]);
+    }
+
+    [Fact]
     public async Task Restart_kills_whole_process_set_serve_attach_and_mcp_before_starting_again()
     {
         var staleMs = HostHarness.Start.AddMinutes(-10).ToUnixTimeMilliseconds();
@@ -149,50 +194,158 @@ public sealed class KiloSessionManagerTests
     }
 
     [Fact]
-    public async Task Start_never_takes_the_port_another_agent_is_registered_on_even_while_that_server_is_down()
+    public async Task Restart_never_kills_the_CLI_process_that_asked_for_it()
     {
-        var http = new FakeKiloHttp(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        var staleMs = HostHarness.Start.AddMinutes(-10).ToUnixTimeMilliseconds();
+        var http = new FakeKiloHttp(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/session/status") return JsonResp(new Dictionary<string, object>());
+            if (path == "/session") return JsonResp(new[] { new { id = "ses_123", time = new { updated = staleMs } } });
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        var (h, mgr, creds, launcher, procs) = Create(http, c => c.Agents["kilo-1"].KiloSessionPort = 47801);
+        using var _ = h;
+        await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "old_pw");
+        procs.Snapshot = new SystemSnapshot(
+        [
+            new ProcessInfo(101, 0, "kilo", "kilo serve --port 47801", null),
+            new ProcessInfo(105, 0, "coordboard-client", "coordboard-client kilo-session kilo-1 --start --new --port 47801", null),
+            new ProcessInfo(106, 0, "coordboard-client", "coordboard-client kilo-session kilo-1 --restart --port 47801", null),
+        ], new Dictionary<int, IReadOnlyList<int>>());
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: true, callerPid: 105);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Restarted);
+        procs.KilledPids.ShouldContain(101); // the old serve is still cleaned up
+        procs.KilledPids.ShouldNotContain(105); // the CLI waiting for this answer survives
+        procs.KilledPids.ShouldNotContain(106); // another CLI asking the service to start/restart is not a session process
+        launcher.ServesStarted.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Restart_started_from_inside_the_tracked_tree_does_not_kill_the_calling_CLI()
+    {
+        var staleMs = HostHarness.Start.AddMinutes(-10).ToUnixTimeMilliseconds();
+        var http = new FakeKiloHttp(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/session/status") return JsonResp(new Dictionary<string, object>());
+            if (path == "/session") return JsonResp(new[] { new { id = "ses_123", time = new { updated = staleMs } } });
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        var (h, mgr, _, launcher, procs) = Create(http);
+        using var _ = h;
+        var started = await mgr.StartOrRestartAsync("kilo-1", restart: false);
+        started.Outcome.ShouldBe(KiloSessionOutcomes.Started);
+        const int trackedPid = 5000; // FakeLauncher's first serve pid
+        procs.Snapshot = new SystemSnapshot(
+        [
+            new ProcessInfo(trackedPid, 0, "kilo", "kilo serve --port 47800", null),
+            new ProcessInfo(200, trackedPid, "bash", "bash -lc 'coordboard-client kilo-session kilo-1 --restart'", null),
+            new ProcessInfo(105, 200, "coordboard-client", "coordboard-client kilo-session kilo-1 --restart --port 47800", null),
+            new ProcessInfo(103, trackedPid, "coordboard-client", "coordboard-client mcp kilo-1", null),
+            new ProcessInfo(104, 0, "coordboard-client", "coordboard-client mcp kilo-2", null),
+        ], new Dictionary<int, IReadOnlyList<int>>());
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: true, callerPid: 105);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Restarted);
+        procs.KilledPids.ShouldNotContain(105);
+        procs.SingleKilledPids.ShouldNotContain(105);
+        procs.SingleKilledPids.ShouldContain(trackedPid);
+        procs.SingleKilledPids.ShouldContain(200);
+        procs.SingleKilledPids.ShouldContain(103);
+        procs.KilledPids.ShouldNotContain(104);
+        launcher.ServesStarted.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task Restart_does_not_reuse_a_port_registered_to_another_agent()
+    {
+        var http = new FakeKiloHttp(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/session/status") return JsonResp(new Dictionary<string, object>());
+            if (path == "/session") return JsonResp(new[] { new { id = "ses_123", time = new { updated = 1000L } } });
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
         var (h, mgr, _, launcher, _) = Create(http, c =>
-            c.Agents["kilo-2"] = new AgentLocalConfig { App = "kilo", WorkDir = @"C:\agents\kilo-2", KiloSessionPort = 47800 });
+        {
+            c.Agents["kilo-2"] = new AgentLocalConfig { App = "kilo", WorkDir = c.Agents["kilo-1"].WorkDir, KiloSessionPort = KiloSessionCommand.DefaultPort };
+        });
         using var _ = h;
 
         var res = await mgr.StartOrRestartAsync("kilo-1", restart: false);
 
         res.Outcome.ShouldBe(KiloSessionOutcomes.Started);
-        res.Port.ShouldBe(47801);
-        launcher.ServesStarted.Single().Port.ShouldBe(47801);
-        h.Config.Current.Agents["kilo-2"].KiloSessionPort.ShouldBe(47800);
+        res.Port.ShouldBe(KiloSessionCommand.DefaultPort + 1);
+        launcher.ServesStarted.ShouldHaveSingleItem().Port.ShouldBe(KiloSessionCommand.DefaultPort + 1);
     }
 
     [Fact]
-    public async Task Restart_spares_the_agent_that_shares_the_port_and_moves_this_one_to_a_port_of_its_own()
+    public async Task Restart_does_not_kill_another_agents_server_when_the_stored_port_was_shared()
     {
-        // Two agents registered on one port: the server on it is the other agent's, which refuses this agent's password.
-        var refused = new FakeKiloHttp(_ => new HttpResponseMessage(HttpStatusCode.Unauthorized));
-        var (h, mgr, creds, launcher, procs) = Create(refused, c =>
+        var staleMs = HostHarness.Start.AddMinutes(-10).ToUnixTimeMilliseconds();
+        var http = new FakeKiloHttp(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/session/status") return JsonResp(new Dictionary<string, object>());
+            if (path == "/session") return JsonResp(new[] { new { id = "ses_123", time = new { updated = staleMs } } });
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        var (h, mgr, creds, launcher, procs) = Create(http, c =>
         {
             c.Agents["kilo-1"].KiloSessionPort = 47801;
-            c.Agents["kilo-2"] = new AgentLocalConfig { App = "kilo", WorkDir = @"C:\agents\kilo-2", KiloSessionPort = 47801 };
+            c.Agents["kilo-2"] = new AgentLocalConfig { App = "kilo", WorkDir = c.Agents["kilo-1"].WorkDir, KiloSessionPort = 47801 };
         });
         using var _ = h;
         await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "old_pw");
         procs.Snapshot = new SystemSnapshot(
         [
             new ProcessInfo(201, 0, "kilo", "kilo serve --port 47801", null),
-            new ProcessInfo(202, 0, "coordboard-client", "coordboard-client kilo-session kilo-2 --attach 47801 --session ses_2", null),
-            new ProcessInfo(203, 0, "kilo", @"kilo attach http://127.0.0.1:47801 --dir C:\agents\kilo-2 --session ses_2", null),
-            new ProcessInfo(204, 0, "coordboard-client", "coordboard-client mcp kilo-2", null),
-            new ProcessInfo(205, 0, "coordboard-client", "coordboard-client mcp kilo-1", null),
         ], new Dictionary<int, IReadOnlyList<int>>());
 
         var res = await mgr.StartOrRestartAsync("kilo-1", restart: true);
 
         res.Outcome.ShouldBe(KiloSessionOutcomes.Restarted);
-        res.Port.ShouldNotBe(47801);
-        launcher.ServesStarted.Single().Port.ShouldNotBe(47801);
-        procs.KilledPids.ToList().ShouldBe(new[] { 205 }.ToList());
-        h.Config.Current.Agents["kilo-1"].KiloSessionPort.ShouldBe(res.Port);
-        h.Config.Current.Agents["kilo-2"].KiloSessionPort.ShouldBe(47801);
+        procs.KilledPids.ShouldBeEmpty();
+        launcher.ServesStarted.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Start_refuses_while_a_direct_CLI_start_is_still_in_flight()
+    {
+        var http = new FakeKiloHttp(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        var (h, mgr, _, launcher, _) = Create(http);
+        using var _ = h;
+
+        mgr.TryReserveDirectSession("kilo-1", 47801).ShouldBeTrue();
+        mgr.TryReserveDirectSession("kilo-1", 47802).ShouldBeFalse();
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: false);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Refused);
+        res.Detail.ShouldContain("already starting");
+        launcher.ServesStarted.ShouldBeEmpty();
+
+        mgr.ReleaseDirectSession("kilo-1");
+        (await mgr.StartOrRestartAsync("kilo-1", restart: false)).Outcome.ShouldBe(KiloSessionOutcomes.Started);
+    }
+
+    [Fact]
+    public async Task HasLiveSession_checks_the_registered_port_with_the_stored_password()
+    {
+        var http = new FakeKiloHttp(req =>
+        {
+            req.RequestUri!.AbsolutePath.ShouldBe("/session/status");
+            req.Headers.Authorization.ShouldNotBeNull().ToString().ShouldStartWith("Basic ");
+            return JsonResp(new Dictionary<string, object>());
+        });
+        var (h, mgr, creds, _, _) = Create(http, c => c.Agents["kilo-1"].KiloSessionPort = 47801);
+        using var _ = h;
+        await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "live_pw");
+
+        (await mgr.HasLiveSessionAsync("kilo-1")).ShouldBeTrue();
     }
 
     [Fact]
@@ -216,6 +369,80 @@ public sealed class KiloSessionManagerTests
         res.Detail.ShouldContain("turn is currently running");
         procs.KilledPids.ShouldBeEmpty();
         launcher.ServesStarted.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB1587_restart_refuses_a_mid_turn_session_and_names_force()
+    {
+        var http = new FakeKiloHttp(req => req.RequestUri!.AbsolutePath == "/session/status"
+            ? JsonResp(new Dictionary<string, object> { ["ses_123"] = new { type = "busy" } })
+            : req.RequestUri.AbsolutePath == "/permission" ? JsonResp(Array.Empty<object>())
+            : new HttpResponseMessage(HttpStatusCode.NotFound));
+        var (h, mgr, creds, launcher, procs) = Create(http, c => c.Agents["kilo-1"].KiloSessionPort = 47801);
+        using var _ = h;
+        await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "old_pw");
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: true);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Refused);
+        res.Detail.ShouldBe("cannot restart kilo-1: a turn is currently running in its Kilo session (add --force to restart anyway: the running turn is lost)");
+        procs.KilledPids.ShouldBeEmpty();
+        launcher.ServesStarted.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB1587_restart_replaces_a_session_whose_turn_waits_on_a_permission_prompt()
+    {
+        // The turn never ends by itself (no Kilo window shows the prompt), so the running-turn and recent-activity guards
+        // do not protect it: --restart without --force replaces the session.
+        var recentMs = HostHarness.Start.AddSeconds(-30).ToUnixTimeMilliseconds();
+        var http = new FakeKiloHttp(req => req.RequestUri!.AbsolutePath switch
+        {
+            "/session/status" => JsonResp(new Dictionary<string, object> { ["ses_123"] = new { type = "busy" } }),
+            "/permission" => JsonResp(new[]
+            {
+                new { id = "per_1", sessionID = "ses_123", permission = "bash", patterns = new[] { "git push" },
+                    metadata = new { }, always = Array.Empty<string>() },
+            }),
+            "/session" => JsonResp(new[] { new { id = "ses_123", time = new { updated = recentMs } } }),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+        });
+        var (h, mgr, creds, launcher, procs) = Create(http, c => c.Agents["kilo-1"].KiloSessionPort = 47801);
+        using var _ = h;
+        await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "old_pw");
+        procs.Snapshot = new SystemSnapshot([new ProcessInfo(101, 0, "kilo", "kilo serve --port 47801", null)],
+            new Dictionary<int, IReadOnlyList<int>>());
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: true);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Restarted);
+        procs.KilledPids.ShouldContain(101);
+        launcher.ServesStarted.Count.ShouldBe(1);
+        h.Log.Snapshot(e => e.Message.Contains("waits on a permission prompt (bash: git push)", StringComparison.Ordinal)).ShouldNotBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB1587_restart_with_force_replaces_a_mid_turn_session_with_recent_activity()
+    {
+        var recentMs = HostHarness.Start.AddSeconds(-30).ToUnixTimeMilliseconds();
+        // Busy, with no permission prompt, and the conversation moved 30 s ago: both guards would refuse without --force.
+        var http = new FakeKiloHttp(req => req.RequestUri!.AbsolutePath switch
+        {
+            "/session/status" => JsonResp(new Dictionary<string, object> { ["ses_123"] = new { type = "busy" } }),
+            "/session" => JsonResp(new[] { new { id = "ses_123", time = new { updated = recentMs } } }),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+        });
+        var (h, mgr, creds, launcher, procs) = Create(http, c => c.Agents["kilo-1"].KiloSessionPort = 47801);
+        using var _ = h;
+        await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "old_pw");
+        procs.Snapshot = new SystemSnapshot([new ProcessInfo(101, 0, "kilo", "kilo serve --port 47801", null)],
+            new Dictionary<int, IReadOnlyList<int>>());
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: true, force: true);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Restarted);
+        procs.KilledPids.ShouldContain(101);
+        launcher.ServesStarted.Count.ShouldBe(1);
     }
 
     [Fact]
@@ -789,6 +1016,65 @@ public sealed class KiloSessionManagerTests
         agent.FallbackFailedAt.ShouldBeNull();
         agent.FallbackFailureDetail.ShouldBeNull();
         launcher.ServesExe.ShouldHaveSingleItem().ShouldBe(recipeExe);
+    }
+
+    [Fact]
+    public async Task Restart_clears_the_stale_push_failure_and_reports_listening_immediately()
+    {
+        var down = true;
+        var http = new FakeKiloHttp(req =>
+        {
+            if (down) throw new HttpRequestException("Connection refused");
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/session/status") return JsonResp(new Dictionary<string, object>());
+            if (path == "/session")
+            {
+                return req.Method == HttpMethod.Post
+                    ? JsonResp(new { id = "ses_123" })
+                    : JsonResp(new[] { new { id = "ses_123", time = new { updated = 1000L } } });
+            }
+            if (path == "/event") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("", Encoding.UTF8, "text/event-stream") };
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        var dir = Path.Combine(Path.GetTempPath(), "cb-kilo-status-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        using var h = new HostHarness(c => c.Agents["kilo-1"] = new AgentLocalConfig { App = "kilo", WorkDir = dir, KiloSessionPort = 47800 });
+        h.AddAgent("kilo-1", app: "kilo");
+        h.Api.ClaimFactory = _ => new ClaimResponse([], null, null, null, false);
+        var creds = new InMemoryCredentialStore();
+        await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "old_pw");
+        var pusher = new KiloSessionPusher(creds, h.Log, h.Clock, http);
+        h.Host.SessionPusher = pusher;
+        var launcher = new FakeLauncher();
+        var procs = new FakeProcesses();
+        var listening = false;
+        var portProbe = new KiloPortProbe(h.Clock, _ => listening);
+        portProbe.Stopped("kilo-1", 47800).ShouldBeFalse();
+        h.Clock.Advance(KiloPortProbe.Confirm);
+        portProbe.Stopped("kilo-1", 47800).ShouldBeTrue();
+        var mgr = new KiloSessionManager(h.Config, h.Host, creds, procs, pusher, h.Clock, h.Log, launcher, http, @"C:\client\coordboard-client.exe", portProbe);
+        var reports = new AgentReportBuilder(h.Host, h.Config, new NoWorkspaceProbe(), h.Clock, kiloBusy: pusher.IsBusy, kiloPorts: portProbe);
+        var target = new KiloSessionTarget("kilo-1", 47800, dir, CredentialKeys.KiloSessionPassword("BIM", "kilo-1"));
+        try
+        {
+            await pusher.NotifyAsync(target, _ => Task.FromResult<WakePeek?>(new WakePeek("fp-1", false, false, [], 0)));
+            pusher.LastError("kilo-1").ShouldNotBeNull().ShouldContain("can't be reached");
+            reports.Build(h.Host.Find("kilo-1")!).Status.ShouldBe(AgentModes.KiloPushFailed);
+
+            down = false;
+            listening = true;
+            var res = await mgr.StartOrRestartAsync("kilo-1", restart: true);
+
+            res.Outcome.ShouldBe(KiloSessionOutcomes.Restarted);
+            pusher.LastError("kilo-1").ShouldBeNull();
+            var report = reports.Build(h.Host.Find("kilo-1")!);
+            report.Status.ShouldBe("listening");
+            report.StatusReason.ShouldBeNull();
+        }
+        finally
+        {
+            pusher.StopWatches();
+        }
     }
 
     [Fact]

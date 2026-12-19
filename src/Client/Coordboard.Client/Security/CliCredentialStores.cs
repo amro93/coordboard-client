@@ -38,8 +38,19 @@ public sealed class SystemCommandRunner : ICommandRunner
         }
 
         p.StandardInput.Close();
-        var status = await p.WaitForExitStatusAsync(ct);
-        return new CommandResult(status.ExitCode, await outTask, await errTask);
+        try
+        {
+            var status = await p.WaitForExitStatusAsync(ct);
+            return new CommandResult(status.ExitCode, await outTask, await errTask);
+        }
+        catch (OperationCanceledException)
+        {
+            // CB-1255: a helper waiting on a locked keyring's unlock prompt must not outlive the caller that gave up on it.
+            try { p.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { /* already exited */ }
+
+            throw;
+        }
     }
 }
 
@@ -49,6 +60,8 @@ public sealed class MacKeychainCredentialStore(ICommandRunner runner) : ICredent
     private const string Service = "coordboard";
 
     public string Name => "macOS Keychain";
+
+    public string Requirements => "the security tool and an unlocked login keychain";
 
     public async Task<byte[]?> GetAsync(string key, CancellationToken ct = default)
     {
@@ -88,14 +101,24 @@ public sealed class MacKeychainCredentialStore(ICommandRunner runner) : ICredent
     }
 }
 
-/// <summary>Linux Secret Service through <c>secret-tool</c> (libsecret): attributes service=coordboard, account=key.</summary>
+/// <summary>
+/// Linux Secret Service through <c>secret-tool</c> (libsecret): attributes service=coordboard, account=key. CB-1624: on a
+/// machine without secret-tool (a headless server) a read finds nothing and a write says what to install, instead of the
+/// process start failing with a bare "No such file or directory".
+/// </summary>
 public sealed class SecretToolCredentialStore(ICommandRunner runner) : ICredentialStore
 {
+    public const string NotInstalled = "secret-tool is not installed: install libsecret-tools (Debian/Ubuntu) or libsecret (Fedora) to keep client secrets in the Secret Service";
+
     public string Name => "Secret Service (secret-tool)";
+
+    public string Requirements =>
+        "secret-tool (libsecret-tools on Debian and Ubuntu) and a running, unlocked Secret Service keyring such as GNOME Keyring "
+        + "or KDE Wallet in your session";
 
     public async Task<byte[]?> GetAsync(string key, CancellationToken ct = default)
     {
-        var r = await runner.RunAsync("secret-tool", ["lookup", "service", "coordboard", "account", key], null, ct);
+        var r = await RunAsync(["lookup", "service", "coordboard", "account", key], null, ct).ConfigureAwait(false);
         if (r.ExitCode != 0 || string.IsNullOrWhiteSpace(r.StdOut))
         {
             return null;
@@ -106,11 +129,8 @@ public sealed class SecretToolCredentialStore(ICommandRunner runner) : ICredenti
 
     public async Task SetAsync(string key, byte[] secret, CancellationToken ct = default)
     {
-        var r = await runner.RunAsync(
-            "secret-tool",
-            ["store", $"--label=coordboard {key}", "service", "coordboard", "account", key],
-            Convert.ToBase64String(secret),
-            ct);
+        var r = await RunAsync(["store", $"--label=coordboard {key}", "service", "coordboard", "account", key], Convert.ToBase64String(secret), ct)
+            .ConfigureAwait(false);
         if (r.ExitCode != 0)
         {
             throw new InvalidOperationException($"secret-tool store failed: {r.StdErr.Trim()}");
@@ -119,9 +139,21 @@ public sealed class SecretToolCredentialStore(ICommandRunner runner) : ICredenti
 
     public async Task<bool> DeleteAsync(string key, CancellationToken ct = default)
     {
-        var existed = await GetAsync(key, ct) is not null;
-        var r = await runner.RunAsync("secret-tool", ["clear", "service", "coordboard", "account", key], null, ct);
+        var existed = await GetAsync(key, ct).ConfigureAwait(false) is not null;
+        var r = await RunAsync(["clear", "service", "coordboard", "account", key], null, ct).ConfigureAwait(false);
         return existed && r.ExitCode == 0;
+    }
+
+    private async Task<CommandResult> RunAsync(IReadOnlyList<string> args, string? stdin, CancellationToken ct)
+    {
+        try
+        {
+            return await runner.RunAsync("secret-tool", args, stdin, ct).ConfigureAwait(false);
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return new CommandResult(127, "", NotInstalled); // 127: the shell's "command not found"
+        }
     }
 }
 

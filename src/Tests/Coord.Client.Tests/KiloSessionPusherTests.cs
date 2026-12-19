@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
-using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -25,7 +24,6 @@ public sealed class KiloSessionPusherTests
         private readonly List<string> _sessions = ["ses_1", "ses_0"];
 
         public volatile string Status = "idle";
-        public string StatusId = "ses_1"; // the conversation the status answer names
         public bool Down;
         public string Password = "pw-1";
         public string? Event;
@@ -42,7 +40,17 @@ public sealed class KiloSessionPusherTests
         public string? AssistantProvider; // CB-705: the last assistant message's model
         public string? AssistantModel;
         public string? ProvidersJson; // CB-727: GET /config/providers (null: not found)
+        public string? PermissionsJson; // CB-1587: GET /permission (null: not found, an older Kilo)
         public string NewSessionId { get; set; } = "ses_new";
+        public HttpStatusCode CreateStatus = HttpStatusCode.OK; // CB-1584: POST /session refused when not OK
+
+        public void ClearSessions()
+        {
+            lock (_gate)
+            {
+                _sessions.Clear();
+            }
+        }
         public int Created { get; private set; }
         public ConcurrentQueue<string> Prompts { get; } = new();
         public ConcurrentQueue<string> PromptSessions { get; } = new();
@@ -71,6 +79,11 @@ public sealed class KiloSessionPusherTests
             Paths.Enqueue(request.RequestUri.PathAndQuery);
             if (path == "/session" && request.Method == HttpMethod.Post)
             {
+                if (CreateStatus != HttpStatusCode.OK)
+                {
+                    return new HttpResponseMessage(CreateStatus);
+                }
+
                 lock (_gate)
                 {
                     Created++;
@@ -112,9 +125,14 @@ public sealed class KiloSessionPusherTests
                 return ProvidersJson is null ? new HttpResponseMessage(HttpStatusCode.NotFound) : Json(ProvidersJson);
             }
 
+            if (path == "/permission")
+            {
+                return PermissionsJson is null ? new HttpResponseMessage(HttpStatusCode.NotFound) : Json(PermissionsJson);
+            }
+
             if (path == "/session/status")
             {
-                return Json(Status == "idle" ? "{}" : "{\"" + StatusId + "\":{\"type\":\"" + Status + "\"}}");
+                return Json(Status == "idle" ? "{}" : "{\"ses_1\":{\"type\":\"" + Status + "\"}}");
             }
 
             if (path is "/tui/select-session" or "/tui/show-toast")
@@ -172,12 +190,12 @@ public sealed class KiloSessionPusherTests
         private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
     }
 
-    private static (KiloSessionPusher Pusher, FakeKilo Kilo, InMemoryCredentialStore Store) Make(TimeSpan[]? retryDelays = null, TimeSpan? maxBusyWait = null)
+    private static (KiloSessionPusher Pusher, FakeKilo Kilo, InMemoryCredentialStore Store) Make(TimeSpan[]? retryDelays = null)
     {
         var store = new InMemoryCredentialStore();
         store.SetStringAsync(Key, "pw-1").GetAwaiter().GetResult();
         var kilo = new FakeKilo();
-        var pusher = new KiloSessionPusher(store, new ActivityLog(TimeProvider.System), TimeProvider.System, kilo) { PollEvery = TimeSpan.FromMilliseconds(20), RetryDelays = retryDelays ?? [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)], MaxBusyWait = maxBusyWait ?? TimeSpan.FromMinutes(60) };
+        var pusher = new KiloSessionPusher(store, new ActivityLog(TimeProvider.System), TimeProvider.System, kilo) { PollEvery = TimeSpan.FromMilliseconds(20), RetryDelays = retryDelays ?? [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)] };
         return (pusher, kilo, store);
     }
 
@@ -196,6 +214,50 @@ public sealed class KiloSessionPusherTests
         kilo.Paths.ShouldContain(p => p.StartsWith("/session?", StringComparison.Ordinal) && p.Contains("directory=", StringComparison.Ordinal));
         pusher.LastError("kilo-dev").ShouldBeNull();
         pusher.LastPushedAt("kilo-dev").ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task A_session_with_no_conversation_gets_one_from_the_client_and_the_push_runs_in_it()
+    {
+        // CB-1584: kilo serve without a conversation stayed push-failed ("type in it once") even with no window to type in.
+        var (pusher, kilo, _) = Make();
+        kilo.ClearSessions();
+        kilo.NewSessionId = "ses_first";
+
+        await pusher.NotifyAsync(Target, Open("fp-1"));
+
+        kilo.Created.ShouldBe(1);
+        kilo.Paths.ShouldContain(p => p.StartsWith("/session?directory=", StringComparison.Ordinal));
+        kilo.Prompts.Count.ShouldBe(1);
+        kilo.PromptSessions.ShouldAllBe(s => s == "ses_first");
+        pusher.LastError("kilo-dev").ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task A_session_with_no_conversation_and_nothing_new_is_left_as_it_is()
+    {
+        var (pusher, kilo, _) = Make();
+        kilo.ClearSessions();
+
+        await pusher.NotifyAsync(Target, Open(null));
+
+        kilo.Created.ShouldBe(0);
+        kilo.Prompts.ShouldBeEmpty();
+        pusher.LastError("kilo-dev").ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task When_the_first_conversation_cannot_be_started_the_error_names_the_attach_command()
+    {
+        var (pusher, kilo, _) = Make();
+        kilo.ClearSessions();
+        kilo.CreateStatus = HttpStatusCode.InternalServerError;
+
+        await pusher.NotifyAsync(Target, Open("fp-1"));
+
+        kilo.Prompts.ShouldBeEmpty();
+        pusher.LastError("kilo-dev").ShouldBe(
+            "the Kilo session has no conversation and the client could not start one: open it with `coordboard-client kilo-session kilo-dev --attach` and type in it once");
     }
 
     [Fact]
@@ -244,74 +306,6 @@ public sealed class KiloSessionPusherTests
         await Task.WhenAll(first, second);
 
         kilo.Prompts.Count.ShouldBe(1);
-    }
-
-    [Fact]
-    public async Task A_turn_longer_than_the_busy_wait_still_gets_its_prompt_when_it_ends()
-    {
-        var (pusher, kilo, _) = Make(maxBusyWait: TimeSpan.FromMilliseconds(150));
-        kilo.Status = "busy";
-
-        var push = pusher.NotifyAsync(Target, Open("fp-1"));
-        await Task.Delay(400);
-        push.IsCompleted.ShouldBeFalse(); // past the busy wait, still waiting for the turn
-        pusher.LastError("kilo-dev").ShouldBeNull();
-        kilo.Prompts.ShouldBeEmpty();
-        kilo.Status = "idle";
-        await push;
-
-        kilo.Prompts.Count.ShouldBe(1);
-    }
-
-    [Fact]
-    public async Task A_turn_in_another_conversation_of_the_agent_keeps_the_prompt_waiting()
-    {
-        var (pusher, kilo, _) = Make();
-        kilo.Status = "busy";
-        kilo.StatusId = "ses_other"; // the turn runs in a conversation the server does not list first
-
-        var push = pusher.NotifyAsync(Target, Open("fp-1"));
-        await Task.Delay(150);
-        kilo.Prompts.ShouldBeEmpty();
-        kilo.Status = "idle";
-        await push;
-
-        kilo.Prompts.Count.ShouldBe(1);
-    }
-
-    [Fact]
-    public void The_prompted_conversation_is_the_most_recent_one_in_the_agents_folder()
-    {
-        using var doc = JsonDocument.Parse(
-            """
-            [
-              {"id":"ses_old","directory":"/home/me/projects/agent","time":{"created":1,"updated":95}},
-              {"id":"ses_other","directory":"/home/me/elsewhere","time":{"created":10,"updated":20}},
-              {"id":"ses_now","directory":"/home/me/agent/","time":{"created":5,"updated":40}}
-            ]
-            """);
-
-        var pick = KiloSessionPusher.PickLatest(doc.RootElement, "/home/me/agent");
-
-        pick.ShouldNotBeNull();
-        pick!.Id.ShouldBe("ses_now");
-    }
-
-    [Fact]
-    public void Without_a_conversation_in_the_agents_folder_the_most_recent_one_listed_is_prompted()
-    {
-        using var doc = JsonDocument.Parse(
-            """
-            [
-              {"id":"ses_first","directory":"/home/me/elsewhere","time":{"created":1,"updated":10}},
-              {"id":"ses_latest","directory":"/home/me/other","time":{"created":2,"updated":30}}
-            ]
-            """);
-
-        var pick = KiloSessionPusher.PickLatest(doc.RootElement, "/home/me/agent");
-
-        pick.ShouldNotBeNull();
-        pick!.Id.ShouldBe("ses_latest");
     }
 
     [Fact]
@@ -391,6 +385,64 @@ public sealed class KiloSessionPusherTests
     }
 
     [Fact]
+    public async Task CB1587_a_busy_turn_waiting_on_a_permission_prompt_is_read_for_the_report()
+    {
+        var (pusher, kilo, _) = Make();
+        kilo.Status = "busy";
+        kilo.PermissionsJson = """
+            [{"id":"per_9","sessionID":"ses_0","permission":"edit","patterns":["a.cs"],"metadata":{},"always":[]},
+             {"id":"per_1","sessionID":"ses_1","permission":"bash","patterns":["git push","git pull"],"metadata":{},"always":["git *"]}]
+            """;
+
+        await pusher.RefreshAsync([Target]);
+
+        // Only the prompt of the live conversation (ses_1) counts, not one of an older conversation.
+        var prompt = pusher.PendingPermission("kilo-dev").ShouldNotBeNull();
+        prompt.Id.ShouldBe("per_1");
+        prompt.Permission.ShouldBe("bash");
+        pusher.PendingPermissionText("kilo-dev").ShouldBe("bash: git push, git pull");
+        pusher.IsBusy("kilo-dev").ShouldBe(true);
+
+        // Answered: the list is empty and the turn runs on.
+        kilo.PermissionsJson = "[]";
+        await pusher.RefreshAsync([Target]);
+        pusher.PendingPermission("kilo-dev").ShouldBeNull();
+        pusher.IsBusy("kilo-dev").ShouldBe(true);
+
+        // Between turns nothing is asked: no prompt is reported even if the list still names one.
+        kilo.PermissionsJson = """[{"id":"per_1","sessionID":"ses_1","permission":"bash","patterns":[],"metadata":{},"always":[]}]""";
+        kilo.Status = "idle";
+        await pusher.RefreshAsync([Target]);
+        pusher.PendingPermission("kilo-dev").ShouldBeNull();
+
+        // A session that cannot be reached forgets the prompt with its state.
+        kilo.Status = "busy";
+        await pusher.RefreshAsync([Target]);
+        pusher.PendingPermissionText("kilo-dev").ShouldBe("bash");
+        kilo.Down = true;
+        await pusher.RefreshAsync([Target]);
+        pusher.PendingPermission("kilo-dev").ShouldBeNull();
+        pusher.IsBusy("kilo-dev").ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(null)] // an older Kilo with no GET /permission
+    [InlineData("{\"not\":\"a list\"}")]
+    [InlineData("not json")]
+    [InlineData("[{\"id\":\"per_1\"},{\"sessionID\":\"ses_1\",\"permission\":\"bash\"}]")]
+    public async Task CB1587_no_or_odd_permission_list_reads_as_no_prompt_and_keeps_the_busy_state(string? list)
+    {
+        var (pusher, kilo, _) = Make();
+        kilo.Status = "busy";
+        kilo.PermissionsJson = list;
+
+        await pusher.RefreshAsync([Target]);
+
+        pusher.PendingPermission("kilo-dev").ShouldBeNull();
+        pusher.IsBusy("kilo-dev").ShouldBe(true);
+    }
+
+    [Fact]
     public async Task No_stored_password_leaves_the_session_state_unknown()
     {
         var (pusher, _, store) = Make();
@@ -453,6 +505,16 @@ public sealed class KiloSessionPusherTests
                 ((int)(await http.SendAsync(wrong)).StatusCode).ShouldBeInRange(401, 403);
             }
 
+            // CB-1676: two agents cannot register the same Kilo port.
+            config.Current.Agents["kilo-2"] = new AgentLocalConfig { KiloSessionPort = 47905 };
+            using (var shared = new HttpRequestMessage(HttpMethod.Post, Path + "?port=47905"))
+            {
+                shared.Headers.Add(Coordboard.Client.Local.LocalAdmin.CliHeader, "cli-secret");
+                using var res = await http.SendAsync(shared);
+                res.StatusCode.ShouldBe(HttpStatusCode.Conflict);
+                (await res.Content.ReadAsStringAsync()).ShouldContain("already registered for kilo-2");
+            }
+
             using (var register = new HttpRequestMessage(HttpMethod.Post, Path + "?port=47900"))
             {
                 register.Headers.Add(Coordboard.Client.Local.LocalAdmin.CliHeader, "cli-secret");
@@ -461,6 +523,15 @@ public sealed class KiloSessionPusherTests
                 var password = await store.GetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-dev"));
                 password.ShouldNotBeNullOrEmpty();
                 (await res.Content.ReadAsStringAsync()).ShouldContain(password!);
+            }
+
+            // CB-1676: a second kilo-session for the same agent while the first is still starting/running is refused.
+            using (var second = new HttpRequestMessage(HttpMethod.Post, Path + "?port=47901"))
+            {
+                second.Headers.Add(Coordboard.Client.Local.LocalAdmin.CliHeader, "cli-secret");
+                using var res = await http.SendAsync(second);
+                res.StatusCode.ShouldBe(HttpStatusCode.Conflict);
+                (await res.Content.ReadAsStringAsync()).ShouldContain("already has a Kilo session");
             }
 
             config.Current.Agents["kilo-dev"].KiloSessionPort.ShouldBe(47900);
@@ -476,50 +547,6 @@ public sealed class KiloSessionPusherTests
 
             config.Current.Agents["kilo-dev"].KiloSessionPort.ShouldBeNull();
             host.IsAttachedOnly("kilo-dev").ShouldBeFalse("a client-run agent is run by the client again");
-            (await store.GetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-dev"))).ShouldBeNull();
-        }
-        finally
-        {
-            await app.DisposeAsync();
-        }
-    }
-
-    [Fact]
-    public async Task Registering_on_the_port_of_another_agents_session_is_refused()
-    {
-        var api = new FakeServerApi();
-        api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "kilo-dev", "Kilo", "kilo-code", null, ["builder"], false, false, null));
-        api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "kilo-other", "Kilo", "kilo-code", null, ["builder"], false, false, null));
-        var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
-        config.Update(c => c.Agents["kilo-other"] = new AgentLocalConfig { App = "kilo-code", WorkDir = @"D:\work\kilo-other", KiloSessionPort = 47900 });
-        var store = new InMemoryCredentialStore();
-        var app = ClientApp.Build([], new ClientOverrides
-        {
-            Config = config,
-            CredentialStore = store,
-            ServerApi = api,
-            Clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(HostHarness.Start),
-            ProcessRunner = new FakeProcessRunner(),
-            Admin = new Coordboard.Client.Local.LocalAdmin("admin-secret", "cli-secret"),
-            RunWorker = false,
-            ConfigureWebHost = w => Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.UseTestServer(w),
-        });
-        await app.StartAsync();
-        try
-        {
-            var host = app.Services.GetRequiredService<AgentHost>();
-            host.SyncAgents(api.AgentList);
-            using var http = Microsoft.AspNetCore.TestHost.HostBuilderTestServerExtensions.GetTestClient(app);
-            http.BaseAddress = new Uri("http://127.0.0.1:7788");
-
-            using var register = new HttpRequestMessage(HttpMethod.Post, "/api/local/agents/kilo-dev/kilo-session?port=47900");
-            register.Headers.Add(Coordboard.Client.Local.LocalAdmin.CliHeader, "cli-secret");
-            using var res = await http.SendAsync(register);
-
-            res.StatusCode.ShouldBe(HttpStatusCode.BadRequest, await res.Content.ReadAsStringAsync());
-            (await res.Content.ReadAsStringAsync()).ShouldContain("kilo-other");
-            config.Current.Agents.GetValueOrDefault("kilo-dev")?.KiloSessionPort.ShouldBeNull();
-            config.Current.Agents["kilo-other"].KiloSessionPort.ShouldBe(47900);
             (await store.GetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-dev"))).ShouldBeNull();
         }
         finally

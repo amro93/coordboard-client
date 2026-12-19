@@ -81,6 +81,24 @@ public sealed class MergeWorkspaceTests
     }
 
     [Fact]
+    public async Task Existing_empty_repo_logs_info_with_fix_message()
+    {
+        var api = new FakeServerApi();
+        var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-11-27T08:00:00Z", System.Globalization.CultureInfo.InvariantCulture));
+        var probe = Probe();
+        var log = new ActivityLog(clock);
+        var reporter = new WorkspaceReporter(api, new FakeDeviceTokens(), Config(), probe, clock, log);
+
+        await reporter.ReportAsync(["claude-builder-1"], default);
+
+        var entries = log.Snapshot();
+        entries.ShouldNotContain(e => e.Kind == Coordboard.Client.Hosting.LogKinds.Error);
+        var info = entries.ShouldHaveSingleItem();
+        info.Kind.ShouldBe(Coordboard.Client.Hosting.LogKinds.Info);
+        info.Message.ShouldContain("make a first commit to let this agent merge");
+    }
+
+    [Fact]
     public async Task The_preflight_refuses_an_empty_folder_and_missing_commits_and_lets_a_ready_folder_through()
     {
         var api = new FakeServerApi { MergeCommitsResult = new MergeCommits("CB-64", ["7c198ad"]) };

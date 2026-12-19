@@ -16,6 +16,9 @@ public interface IWorkspaceProbe
 {
     WorkspaceFacts Probe(string dir);
 
+    /// <summary>CB-1708: true when the folder exists (test probes say yes unless a test says otherwise).</summary>
+    bool FolderExists(string dir) => true;
+
     /// <summary>True when the commit exists in the repository at <paramref name="dir"/>.</summary>
     bool HasCommit(string dir, string hash);
 
@@ -49,6 +52,9 @@ public interface IWorkspaceProbe
 
 public sealed class GitWorkspaceProbe : IWorkspaceProbe
 {
+    /// <inheritdoc />
+    public bool FolderExists(string dir) => Directory.Exists(dir);
+
     public WorkspaceFacts Probe(string dir)
     {
         if (!Directory.Exists(dir)) return new WorkspaceFacts(false, null, null);
@@ -197,7 +203,7 @@ public sealed class WorkspaceReporter(IServerApi api, IDeviceTokenSource deviceT
                 token ??= await deviceTokens.GetAsync(ct);
                 await api.ReportWorkspaceAsync(token, cfg.Project, handle, new WorkspaceReport(facts.Repo, facts.Remote, facts.Head), ct);
                 _sent[handle] = (facts, now);
-                if (!facts.Repo) log.Write(LogKinds.Info, handle, $"workspace {local.WorkDir} has no git repository with commits: the board will not offer it merges");
+                if (!facts.Repo) log.Write(LogKinds.Info, handle, $"workspace {local.WorkDir} has no commits yet: make a first commit to let this agent merge");
             }
             catch (Exception e) when (e is ServerApiException or HttpRequestException)
             {

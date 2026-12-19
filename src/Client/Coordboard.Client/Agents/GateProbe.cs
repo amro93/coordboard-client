@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 
 namespace Coordboard.Client.Agents;
@@ -9,11 +10,22 @@ namespace Coordboard.Client.Agents;
 /// counts while the beat is under <see cref="BeatFresh"/> old, so a dead holder stops counting within minutes. The client
 /// reports a gate running in an agent's work folder, and the board takes it as that agent's activity: a long gate keeps
 /// its card's claim lease (CB-513's lapsed twice during the chaos suite and the full gate).
+/// CB-1764: the same lock now has a FIFO ticket queue (<see cref="Queue"/>, folders under <c>&lt;lock&gt;.q</c>) and a
+/// history of finished gates (<c>&lt;lock&gt;.history</c>); the client reports an agent queued for a gate as waiting with
+/// its position and estimated wait, so the board shows the gate queue and its ETAs.
 /// </summary>
 public sealed class GateProbe
 {
     /// <summary>How old the beat may be for the gate to count as running (the script beats every 60 s).</summary>
     public static readonly TimeSpan BeatFresh = TimeSpan.FromMinutes(3);
+
+    /// <summary>CB-1764: how old a queue ticket may be before it is ignored (the script drops it after the wait limit).</summary>
+    public static readonly TimeSpan TicketStale = TimeSpan.FromMinutes(60);
+
+    /// <summary>CB-1764: the ETA assumed when no gate has finished yet (the script's GATE_LOCK_ETA_DEFAULT, in seconds).</summary>
+    public const double DefaultGateSeconds = 600;
+
+    private const int HistoryKeep = 20;
 
     private readonly string _lock;
     private readonly TimeProvider _clock;
@@ -33,6 +45,13 @@ public sealed class GateProbe
         public string Text => Since is { } s ? $"{What} since {s.UtcDateTime.ToString("HH:mm", CultureInfo.InvariantCulture)} UTC" : What;
     }
 
+    /// <summary>CB-1764: one waiter in the machine's gate queue: its place (1 goes next after the running gate), what it
+    /// waits to run, its folder, how long it has waited and the estimated time until it gets the lock.</summary>
+    public sealed record GateTicket(int Position, string What, string Dir, DateTimeOffset? Since, TimeSpan Eta)
+    {
+        public string Text => $"{What} (#{Position}, eta ~{(int)Math.Ceiling(Math.Max(0, Eta.TotalSeconds) / 60)} min)";
+    }
+
     public static string DefaultLockDir() =>
         Environment.GetEnvironmentVariable("GATE_LOCK_DIR") is { Length: > 0 } d
             ? d
@@ -47,17 +66,10 @@ public sealed class GateProbe
             var info = Path.Combine(_lock, "info");
             if (!File.Exists(beat) || !File.Exists(info)) return null;
             if (_clock.GetUtcNow() - new DateTimeOffset(File.GetLastWriteTimeUtc(beat), TimeSpan.Zero) > BeatFresh) return null;
-            var fields = File.ReadAllLines(info)
-                .Select(l => l.Split('=', 2))
-                .Where(p => p.Length == 2)
-                .GroupBy(p => p[0], StringComparer.Ordinal)
-                .ToDictionary(g => g.Key, g => g.First()[1].Trim(), StringComparer.Ordinal);
-            if (!fields.TryGetValue("dir", out var dir) || dir.Length == 0) return null;
+            var fields = ReadFields(info);
+            if (fields is null || !fields.TryGetValue("dir", out var dir) || dir.Length == 0) return null;
             var what = fields.TryGetValue("what", out var w) && w.Length > 0 ? w : "gate";
-            DateTimeOffset? since = fields.TryGetValue("started_at", out var at)
-                && DateTimeOffset.TryParse(at, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var t)
-                ? t : null;
-            return new Gate(what, dir, since);
+            return new Gate(what, dir, ParseSince(fields));
         }
         catch (IOException)
         {
@@ -66,6 +78,110 @@ public sealed class GateProbe
         catch (UnauthorizedAccessException)
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// CB-1764: the live queue tickets in arrival order (ticket 1 first), with the estimated wait each one has before it
+    /// gets the lock, computed from the average of the last gates in <c>&lt;lock&gt;.history</c> (else ten minutes).
+    /// Stale tickets (dead process or older than <see cref="TicketStale"/>) are ignored. A missing queue is an empty list.
+    /// </summary>
+    public IReadOnlyList<GateTicket> Queue()
+    {
+        try
+        {
+            var queueDir = _lock + ".q";
+            if (!Directory.Exists(queueDir)) return [];
+            var now = _clock.GetUtcNow();
+            var avg = AverageGateSeconds();
+            var remaining = 0.0;
+            if (Current()?.Since is { } since)
+                remaining = Math.Max(0, avg - (now - since).TotalSeconds);
+            var tickets = new List<GateTicket>();
+            var dirs = Directory.GetDirectories(queueDir)
+                .Where(d => Path.GetFileName(d).All(char.IsAsciiDigit) && Path.GetFileName(d).Length > 0)
+                .OrderBy(d => Path.GetFileName(d), StringComparer.Ordinal);
+            foreach (var dir in dirs)
+            {
+                var fields = ReadFields(Path.Combine(dir, "info"));
+                if (fields is null || !IsLiveTicket(fields, now)) continue;
+                if (!fields.TryGetValue("dir", out var gateDir) || gateDir.Length == 0) continue;
+                var what = fields.TryGetValue("what", out var w) && w.Length > 0 ? w : "gate";
+                var position = tickets.Count + 1;
+                var eta = TimeSpan.FromSeconds(remaining + (position - 1) * avg);
+                tickets.Add(new GateTicket(position, what, gateDir, ParseSince(fields), eta));
+            }
+            return tickets;
+        }
+        catch (IOException)
+        {
+            return [];
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return [];
+        }
+    }
+
+    private Dictionary<string, string>? ReadFields(string info)
+    {
+        if (!File.Exists(info)) return null;
+        return File.ReadAllLines(info)
+            .Select(l => l.Split('=', 2))
+            .Where(p => p.Length == 2)
+            .GroupBy(p => p[0], StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First()[1].Trim(), StringComparer.Ordinal);
+    }
+
+    private static DateTimeOffset? ParseSince(Dictionary<string, string> fields) =>
+        fields.TryGetValue("started_at", out var at)
+        && DateTimeOffset.TryParse(at, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var t)
+            ? t : null;
+
+    private bool IsLiveTicket(Dictionary<string, string> fields, DateTimeOffset now)
+    {
+        if (!fields.TryGetValue("pid", out var pidText) || !int.TryParse(pidText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid) || pid <= 0)
+            return false;
+        if (fields.TryGetValue("started", out var startedText)
+            && long.TryParse(startedText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var started)
+            && now.ToUnixTimeSeconds() - started > (long)TicketStale.TotalSeconds)
+            return false;
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return !process.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private double AverageGateSeconds()
+    {
+        try
+        {
+            var history = _lock + ".history";
+            if (!File.Exists(history)) return DefaultGateSeconds;
+            var durations = File.ReadAllLines(history)
+                .Select(l => double.TryParse(l.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && v > 0 ? v : (double?)null)
+                .Where(v => v is not null)
+                .Select(v => v!.Value)
+                .TakeLast(HistoryKeep)
+                .ToList();
+            return durations.Count > 0 ? durations.Average() : DefaultGateSeconds;
+        }
+        catch (IOException)
+        {
+            return DefaultGateSeconds;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return DefaultGateSeconds;
         }
     }
 

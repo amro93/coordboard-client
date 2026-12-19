@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Security;
 using Coordboard.Client.Server;
 
@@ -125,34 +126,75 @@ public sealed class DeviceTokenSource : IDeviceTokenSource, IDisposable
     }
 }
 
-/// <summary>Agent JWTs (10 min) per (agent, session), refreshed one minute before expiry (CLIENT-API §6).</summary>
-public sealed class AgentTokenSource(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, TimeProvider clock) : IAgentTokenSource
+/// <summary>
+/// Agent JWTs (10 min) per (agent, session), refreshed one minute before expiry (CLIENT-API §6). CB-1958: the device token
+/// these calls are sent with comes from the connection (<see cref="BoardBearer.Device"/>): the API's AuthHandler adds it
+/// and owns the 401 rule (invalidate, fetch again, send once more) that used to be copied here twice.
+/// </summary>
+public sealed class AgentTokenSource(IServerApi api, ConfigStore config, TimeProvider clock) : IAgentTokenSource
 {
     private static readonly string[] Scopes = ["coord.*"];
     private readonly ConcurrentDictionary<(string Handle, Guid Session), RefreshingToken> _tokens = new();
     private readonly ConcurrentDictionary<(string Server, string Project, string Handle, string CardKey), (TaskToken Token, DateTimeOffset ExpiresAt)> _taskTokens = new();
 
-    public Task<string> GetAsync(string handle, Guid sessionId, CancellationToken ct)
+    // CB-1823: the client's own reports (ACP failure, context reset, compaction, errored runs, ACP permission requests) that
+    // have no agent session passed Guid.Empty, which the board refuses ("sessionId is required"). They use a client-side
+    // session per agent instead. The board ends it when the agent's next real session claims; then the refresh is refused
+    // ("ended or revoked") and a fresh client-side session replaces it (one retry).
+    private readonly ConcurrentDictionary<string, Guid> _clientSessions = new(StringComparer.Ordinal);
+
+    public async Task<string> GetAsync(string handle, Guid sessionId, CancellationToken ct)
     {
-        var token = _tokens.GetOrAdd((handle, sessionId), key => new RefreshingToken(clock, async c =>
+        if (sessionId != Guid.Empty)
         {
-            var device = await deviceTokens.GetAsync(c);
-            try
-            {
-                return await api.GetAgentTokenAsync(device, config.Current.Project!, key.Handle, key.Session, Scopes, c);
-            }
-            catch (ServerApiException e) when (e.IsUnauthorized)
-            {
-                deviceTokens.Invalidate();
-                device = await deviceTokens.GetAsync(c);
-                return await api.GetAgentTokenAsync(device, config.Current.Project!, key.Handle, key.Session, Scopes, c);
-            }
-        }));
-        return token.GetAsync(ct);
+            return await TokenFor(handle, sessionId).GetAsync(ct);
+        }
+
+        var client = _clientSessions.GetOrAdd(handle, _ => Guid.NewGuid());
+        try
+        {
+            return await TokenFor(handle, client).GetAsync(ct);
+        }
+        catch (ServerApiException e) when (IsEndedSession(e))
+        {
+            DropClientSession(handle, client);
+            return await TokenFor(handle, _clientSessions.GetOrAdd(handle, _ => Guid.NewGuid())).GetAsync(ct);
+        }
+    }
+
+    /// <summary>CB-1823: the board refused a token because the session was ended or revoked.</summary>
+    public static bool IsEndedSession(ServerApiException e)
+    {
+        ArgumentNullException.ThrowIfNull(e);
+        return e.Status is 400 or 409 && e.Message.Contains("ended or revoked", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private RefreshingToken TokenFor(string handle, Guid sessionId) =>
+        _tokens.GetOrAdd((handle, sessionId), key => new RefreshingToken(clock, c =>
+            api.GetAgentTokenAsync(BoardBearer.Device, config.Current.Project!, key.Handle, key.Session, Scopes, c)));
+
+    private void DropClientSession(string handle, Guid session)
+    {
+        _clientSessions.TryRemove(new KeyValuePair<string, Guid>(handle, session));
+        if (_tokens.TryRemove((handle, session), out var t))
+        {
+            t.Dispose();
+        }
     }
 
     public void Invalidate(string handle, Guid sessionId)
     {
+        if (sessionId == Guid.Empty)
+        {
+            // CB-1823: an invalidated client-side session is not reused: the next report starts a fresh one.
+            if (_clientSessions.TryGetValue(handle, out var client))
+            {
+                DropClientSession(handle, client);
+            }
+
+            return;
+        }
+
         if (_tokens.TryGetValue((handle, sessionId), out var t))
         {
             t.Invalidate();
@@ -179,19 +221,7 @@ public sealed class AgentTokenSource(IServerApi api, IDeviceTokenSource deviceTo
     {
         var cfg = config.Current;
         var project = cfg.Project!;
-        var device = await deviceTokens.GetAsync(ct);
-        TaskToken minted;
-        try
-        {
-            minted = await api.GetTaskTokenAsync(device, project, handle, cardKey, sessionId, ct);
-        }
-        catch (ServerApiException e) when (e.IsUnauthorized)
-        {
-            deviceTokens.Invalidate();
-            device = await deviceTokens.GetAsync(ct);
-            minted = await api.GetTaskTokenAsync(device, project, handle, cardKey, sessionId, ct);
-        }
-
+        var minted = await api.GetTaskTokenAsync(BoardBearer.Device, project, handle, cardKey, sessionId, ct);
         SeedTaskToken(project, handle, minted);
         return minted;
     }

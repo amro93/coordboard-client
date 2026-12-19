@@ -117,6 +117,21 @@ public sealed record ReceiptStateDto(
 /// <summary>An agent's workspace as the client found it (CB-97).</summary>
 public sealed record WorkspaceReport(bool Repo, string? Remote, string? Head);
 
+/// <summary>CB-1202: whether the agent speaks ACP v1, as a live handshake found (POST /agents/{handle}/acp).</summary>
+public sealed record AcpReport(bool Supported, int? Protocol, string? Agent, List<string> AuthMethods, string? Reason);
+
+/// <summary>CB-1713: one numbered console session event uploaded by the device.</summary>
+public sealed record ConsoleEventUpload(long Sequence, string Kind, JsonElement Data);
+
+/// <summary>CB-1713: a batch of console session events (POST /agents/{handle}/console/{sessionId}/events).</summary>
+public sealed record ConsoleUploadRequest(List<ConsoleEventUpload> Events);
+
+/// <summary>CB-1713: the board's answer to an event upload.</summary>
+public sealed record ConsoleUploadAnswer(int Accepted, int Duplicates, int Watchers);
+
+/// <summary>CB-1713: how many pages are watching the agent's console now.</summary>
+public sealed record ConsoleWatchersAnswer(int Count);
+
 /// <summary>CB-512 (sop-v2/07 §6): an active fleet-wide provider circuit breaker.</summary>
 public sealed record ProviderBreakerDto(string Provider, string Kind, string Reason, DateTimeOffset PausedUntil, DateTimeOffset TrippedAt, string? TrippedBy);
 
@@ -268,7 +283,8 @@ public sealed record MergeWorkerTurn(
 public sealed record PushEvent(string Event, JsonElement Data, long? Seq = null)
 {
     public Guid? ParticipantId =>
-        Data.ValueKind == JsonValueKind.Object && Data.TryGetProperty("participantId", out var p) && p.TryGetGuid(out var g) ? g : null;
+        Data.ValueKind == JsonValueKind.Object && Data.TryGetProperty("participantId", out var p)
+        && p.ValueKind == JsonValueKind.String && p.TryGetGuid(out var g) ? g : null; // CB-1880: a null id must not throw
 
     public string? Kind =>
         Data.ValueKind == JsonValueKind.Object && Data.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null;
@@ -285,6 +301,7 @@ public static class RunResults
     public const string Ok = "ok";
     public const string Error = "error";
     public const string Killed = "killed";
+    public const string Cancelled = "cancelled";
     /// <summary>
     /// CB-1100: another session took the agent over (not a failure, not a restart). The board reads this name, not the
     /// error text; Coord.Client.Tests (ClientServerWireTests) checks the board accepts every name here.
@@ -307,6 +324,17 @@ public sealed class ServerApiException(int status, string message) : Exception(m
     public bool IsUnauthorized => Status is 401;
 
     public bool IsForbidden => Status is 403;
+
+    /// <summary>
+    /// CB-2012: what the client says when the board refuses its sign-in for something only a person does in the browser
+    /// (the client's sign-in is a limited pass: list projects, enrol this computer, set up agents).
+    /// </summary>
+    public const string BrowserOnlyMessage =
+        "Do this in the board in your browser, signed in: the coordboard client's sign-in can't (it only lists projects, connects this computer and sets up agents).";
+
+    /// <summary>CB-2012: the board's refusal of the client's limited pass (a 403 naming the coordboard client).</summary>
+    public static bool IsBrowserOnly(int status, string? detail) =>
+        status == 403 && detail is not null && detail.Contains("the coordboard client cannot do this", StringComparison.OrdinalIgnoreCase);
 
     public bool IsConflict => Status is 409;
 }

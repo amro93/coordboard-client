@@ -1,0 +1,785 @@
+using System.Text.Json;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.Acp;
+using Coordboard.Client.Agents.AgentConsole;
+using Coordboard.Client.Config;
+using Coordboard.Client.Proxy;
+using Coordboard.Client.Server;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-1713: the client's console session. It streams normalized ACP updates in numbered batches, opens with its own
+/// local MCP token and revokes it on close, queues a prompt during a wake turn, cancels the running turn on Stop, shares
+/// its open ACP session with a wake, and closes after 30 minutes with no watcher and no prompt.
+/// </summary>
+public sealed class ConsoleSessionTests
+{
+    private const string Handle = "claude-web-1";
+
+    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp) Make(bool waitForCancel = false, AcpModels? models = null, string? refuseModel = null, ConsoleSessionMemory? memory = null)
+    {
+        var dir = Directory.CreateTempSubdirectory("cb1713-");
+        var acp = new FakeAcp { WaitForCancel = waitForCancel, Models = models, RefuseModel = refuseModel };
+        var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = dir.FullName, Acp = "fake-acp" });
+        h.AddAgent(Handle);
+        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, memory);
+        h.Host.AttachConsole(manager);
+        return (h, manager, acp);
+    }
+
+    private static List<ConsoleEventUpload> Uploaded(FakeServerApi api)
+    {
+        lock (api.ConsoleUploads)
+        {
+            return [.. api.ConsoleUploads.SelectMany(u => u.Request.Events).OrderBy(e => e.Sequence)];
+        }
+    }
+
+    private static string TokenOf(FakeAcp acp) =>
+        acp.Opens.First().Servers.First().Headers["Authorization"].Replace("Bearer ", "", StringComparison.Ordinal);
+
+    [Fact]
+    public async Task A_console_session_streams_numbered_updates_and_revokes_its_token_on_close()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+
+        var opened = await manager.OpenAsync(Handle, sessionId);
+        opened.Status.ShouldBe("done", opened.Detail);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.started"));
+        var token = TokenOf(acp);
+        h.LocalTokens.TryResolve(token, out var binding).ShouldBeTrue();
+        binding.Handle.ShouldBe(Handle);
+        binding.SessionId.ShouldBe(sessionId);
+
+        acp.Session!.Raise("assistant_message_chunk", new { messageId = "m1", text = "hello" });
+        acp.Session.Raise("tool_call", new { toolCallId = "t1", name = "Bash", title = "Run build", status = "completed", content = new[] { new { type = "content", text = "ok" } } });
+        acp.Session.Raise("plan", new { entries = new[] { new { content = "step", status = "pending", priority = "medium" } } });
+
+        // session.started, session.models (CB-1717), then the three updates.
+        await HostHarness.Eventually(() => Uploaded(h.Api).Count >= 5);
+        var events = Uploaded(h.Api);
+        events.Select(e => e.Sequence).ShouldBe([1L, 2L, 3L, 4L, 5L]);
+        events.Select(e => e.Kind).ShouldContain("assistant_message_chunk");
+        events.Select(e => e.Kind).ShouldContain("tool_call");
+        events.Select(e => e.Kind).ShouldContain("plan");
+        events.ShouldAllBe(e => e.Kind == "session.closed" || e.Data.ValueKind == JsonValueKind.Object);
+        h.Api.ConsoleUploads.ShouldAllBe(u => u.Session == sessionId && u.Handle == Handle);
+
+        var closed = await manager.CloseAsync(Handle, "test close");
+        closed.Status.ShouldBe("done");
+        Uploaded(h.Api).Select(e => e.Kind).ShouldContain("session.closed");
+        acp.Session.Disposed.ShouldBeTrue();
+        h.LocalTokens.TryResolve(token, out _).ShouldBeFalse("the console token dies with its session");
+    }
+
+    [Fact]
+    public async Task A_prompt_during_a_wake_turn_is_queued_and_runs_after_the_wake_ends()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var (wake, process) = await h.StartRunAsync(Handle);
+        var queued = await manager.PromptAsync(Handle, null, "queued prompt", "alice");
+        queued.Status.ShouldBe("done");
+        queued.Detail.ShouldBe("queued");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.queued"));
+        acp.Opens.ShouldBeEmpty("the console waits for the wake turn before opening a second process");
+
+        process.ExitWith(0);
+        (await wake.Run!).Result.ShouldBe(RunResults.Ok);
+        await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count == 1);
+        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldBe("queued prompt");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        var kinds = Uploaded(h.Api).Select(e => e.Kind).ToList();
+        kinds.IndexOf("prompt.queued").ShouldBeLessThan(kinds.IndexOf("turn.started"));
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task Stop_cancels_the_running_turn_without_closing_the_session()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true);
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        var started = await manager.PromptAsync(Handle, null, "long work", "alice");
+        started.Status.ShouldBe("done");
+        await acp.Session!.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var stopped = await manager.CancelAsync(Handle);
+        stopped.Status.ShouldBe("done");
+        acp.Session.Cancelled.ShouldBeTrue();
+        acp.Session.Disposed.ShouldBeFalse("Stop ends the turn, not the session");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task Takeover_cancels_the_wake_turn_with_the_reason_and_runs_the_queued_prompt()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true);
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session is not null);
+
+        var wake = await h.Host.WakeAsync(Handle, "test");
+        wake.Outcome.ShouldBe(WakeOutcome.Started);
+        var run = wake.Run!;
+        await acp.Session!.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var queued = await manager.PromptAsync(Handle, null, "queued after takeover", "alice");
+        queued.Status.ShouldBe("done");
+        queued.Detail.ShouldBe("queued");
+
+        var takeover = await manager.TakeoverAsync(Handle, "took interactive control from the console");
+        takeover.Status.ShouldBe("done");
+        acp.Session.Cancelled.ShouldBeTrue();
+
+        var finished = await run;
+        finished.Result.ShouldBe(RunResults.Cancelled);
+        finished.Error.ShouldBe("took interactive control from the console");
+        await HostHarness.Eventually(() => acp.Session.Prompts.Contains("queued after takeover"));
+        acp.Session.Disposed.ShouldBeFalse("the console session survives take-over");
+
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task An_open_session_stays_alive_for_a_watcher_and_closes_after_30_idle_minutes_without_one()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.started"));
+
+        h.Api.ConsoleWatchers = 1;
+        h.Clock.Advance(TimeSpan.FromMinutes(31));
+        (await manager.SweepIdleAsync()).ShouldBe(0);
+        acp.Session!.Disposed.ShouldBeFalse("a watcher keeps the console open");
+
+        h.Api.ConsoleWatchers = 0;
+        h.Clock.Advance(TimeSpan.FromMinutes(31));
+        (await manager.SweepIdleAsync()).ShouldBe(1);
+        acp.Session.Disposed.ShouldBeTrue();
+        Uploaded(h.Api).Select(e => e.Kind).ShouldContain("session.closed");
+    }
+
+    [Fact]
+    public async Task A_wake_shares_the_open_console_session_instead_of_starting_another_process()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session is not null);
+
+        var wake = await h.Host.WakeAsync(Handle, "test");
+        wake.Outcome.ShouldBe(WakeOutcome.Started);
+        var run = await wake.Run!;
+        run.Result.ShouldBe(RunResults.Ok);
+        acp.Opens.Count.ShouldBe(1, "the wake used the open console session, not a second ACP session");
+        h.Runner.Started.ShouldBeEmpty("no headless CLI fallback");
+        acp.Session!.PromptSeen.IsCompleted.ShouldBeTrue();
+        acp.Session.Prompts.ShouldNotBeEmpty();
+        acp.Session.Disposed.ShouldBeFalse("the console session survives the wake turn");
+
+        (await manager.PromptAsync(Handle, null, "from the page", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session.Prompts.Count >= 2);
+        acp.Opens.Count.ShouldBe(1);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    private static readonly AcpModels TwoModels = new("sonnet", [new AcpModelChoice("sonnet", "Sonnet"), new AcpModelChoice("opus", "Opus")], "set_model");
+
+    private static ConsoleEventUpload Last(FakeServerApi api, string kind) => Uploaded(api).Last(e => e.Kind == kind);
+
+    [Fact]
+    public async Task CB1717_the_session_reports_the_agents_models_and_a_switch_is_a_separator_with_the_reported_model()
+    {
+        var (h, manager, acp) = Make(models: TwoModels);
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.models"));
+        var offered = Last(h.Api, "session.models").Data;
+        offered.GetProperty("via").GetString().ShouldBe("set_model");
+        offered.GetProperty("current").GetString().ShouldBe("sonnet");
+        offered.GetProperty("available").EnumerateArray().Select(m => m.GetProperty("id").GetString()).ShouldBe(["sonnet", "opus"]);
+
+        var switched = await manager.SetModelAsync(Handle, sessionId, "opus", "alice");
+
+        switched.Status.ShouldBe("done", switched.Detail);
+        acp.Session!.ModelAsks.ShouldBe(["opus"]);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "model.changed"));
+        var changed = Last(h.Api, "model.changed").Data;
+        changed.GetProperty("model").GetString().ShouldBe("opus");
+        changed.GetProperty("previous").GetString().ShouldBe("sonnet");
+        changed.GetProperty("by").GetString().ShouldBe("alice");
+        await HostHarness.Eventually(() => Last(h.Api, "session.models").Data.GetProperty("current").GetString() == "opus");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1717_a_refused_switch_reports_the_agents_reason_and_no_separator()
+    {
+        var (h, manager, _) = Make(models: TwoModels, refuseModel: "opus is not available on your plan");
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+
+        var switched = await manager.SetModelAsync(Handle, sessionId, "opus", "alice");
+
+        switched.Status.ShouldBe("refused");
+        switched.Detail.ShouldContain("opus is not available on your plan");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "model.refused"));
+        var refused = Last(h.Api, "model.refused").Data;
+        refused.GetProperty("model").GetString().ShouldBe("opus");
+        refused.GetProperty("reason").GetString()!.ShouldContain("not available on your plan");
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "model.changed");
+        Last(h.Api, "session.models").Data.GetProperty("current").GetString().ShouldBe("sonnet");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1717_an_agent_without_an_ACP_model_choice_reports_none_and_a_switch_is_refused()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.models"));
+        Last(h.Api, "session.models").Data.GetProperty("via").ValueKind.ShouldBe(JsonValueKind.Null);
+
+        var switched = await manager.SetModelAsync(Handle, sessionId, "opus", "alice");
+
+        switched.Status.ShouldBe("refused");
+        switched.Detail.ShouldContain("run setting");
+        acp.Session!.ModelAsks.ShouldBeEmpty();
+        // Review round 2: the page waiting on "Switching to opus" learns the refusal from the console itself.
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "model.refused"));
+        var refused = Last(h.Api, "model.refused").Data;
+        refused.GetProperty("model").GetString().ShouldBe("opus");
+        refused.GetProperty("reason").GetString()!.ShouldContain("run setting");
+        refused.GetProperty("by").GetString().ShouldBe("alice");
+        Uploaded(h.Api).Any(e => e.Kind == "model.changed").ShouldBeFalse();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1717_a_switch_while_a_turn_runs_or_for_another_session_is_refused()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true, models: TwoModels);
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+
+        (await manager.SetModelAsync(Handle, Guid.NewGuid(), "opus", "alice")).Detail.ShouldContain("session has changed");
+        // Review round 2: an early refusal is a model.refused event with the reason, and the page gets the current models.
+        await HostHarness.Eventually(() => Uploaded(h.Api).Count(e => e.Kind == "model.refused") == 1);
+        Last(h.Api, "model.refused").Data.GetProperty("reason").GetString()!.ShouldContain("session has changed");
+        Last(h.Api, "session.models").Data.GetProperty("current").GetString().ShouldBe("sonnet");
+        await manager.PromptAsync(Handle, null, "long work", "alice");
+        await acp.Session!.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var switched = await manager.SetModelAsync(Handle, sessionId, "opus", "alice");
+
+        switched.Status.ShouldBe("refused");
+        switched.Detail.ShouldContain("turn is running");
+        acp.Session.ModelAsks.ShouldBeEmpty();
+        await HostHarness.Eventually(() => Uploaded(h.Api).Count(e => e.Kind == "model.refused") == 2);
+        Last(h.Api, "model.refused").Data.GetProperty("reason").GetString()!.ShouldContain("turn is running");
+        Uploaded(h.Api).Any(e => e.Kind == "model.changed").ShouldBeFalse();
+        await manager.CancelAsync(Handle);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    #region CB-1716: permission requests answered on the page
+
+    private static string Req(string kind, string tool, object? input = null) =>
+        JsonSerializer.Serialize(new { toolCallId = "t-" + tool, kind, title = tool, rawInput = input });
+
+    private static async Task<(Task<bool> Answer, ConsoleEventUpload Asked)> AskAsync(HostHarness h, FakeAcp acp, string kind, string tool, object? input = null)
+    {
+        var before = Uploaded(h.Api).Count(e => e.Kind == "permission.requested");
+        var answer = acp.Permissions!(new AcpPermissionRequest(tool, tool, Req(kind, tool, input)), CancellationToken.None);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Count(e => e.Kind == "permission.requested") > before);
+        return (answer, Uploaded(h.Api).Where(e => e.Kind == "permission.requested").Last());
+    }
+
+    private static string RequestId(ConsoleEventUpload e) => e.Data.GetProperty("requestId").GetString()!;
+
+    private static async Task<(HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp, Guid Session)> OpenWatchedAsync()
+    {
+        var (h, manager, acp) = Make();
+        var session = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, session)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Permissions is not null);
+        h.Api.ConsoleWatchers = 1;
+        return (h, manager, acp, session);
+    }
+
+    [Fact]
+    public async Task CB1716_a_watched_request_goes_to_the_page_and_allow_once_allows_only_that_call()
+    {
+        var (h, manager, acp, session) = await OpenWatchedAsync();
+        using var host = h;
+
+        var (answer, asked) = await AskAsync(h, acp, "edit", "Edit");
+        asked.Data.GetProperty("risk").GetString().ShouldBe("medium");
+        asked.Data.GetProperty("allowSession").GetBoolean().ShouldBeTrue();
+        asked.Data.GetProperty("expiresAt").GetDateTimeOffset().ShouldBe(h.Clock.GetUtcNow() + ConsoleSessionManager.PermissionTimeout);
+        answer.IsCompleted.ShouldBeFalse("it waits for the watcher");
+        h.Api.ToolCalls.ShouldNotContain(c => c.Tool == "approval_request", "a watched request never goes to the board approval");
+
+        var done = await manager.AnswerPermissionAsync(Handle, session, RequestId(asked), "allow_once", "alice");
+        done.Status.ShouldBe("done", done.Detail);
+        (await answer).ShouldBeTrue();
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "permission.answered"));
+        var answered = Uploaded(h.Api).Single(e => e.Kind == "permission.answered");
+        answered.Data.GetProperty("answer").GetString().ShouldBe("allow_once");
+        answered.Data.GetProperty("by").GetString().ShouldBe("alice");
+
+        // A second answer to the same request is refused, never applied twice.
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(asked), "deny", "bob")).Status.ShouldBe("refused");
+        // Allow once is for that call only: the next request of the kind asks again.
+        var (again, _) = await AskAsync(h, acp, "edit", "Edit");
+        again.IsCompleted.ShouldBeFalse();
+        await manager.CloseAsync(Handle, "test");
+        (await again).ShouldBeFalse("a request still open when the session closes is denied");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Count(e => e.Kind == "permission.answered") == 2);
+        Uploaded(h.Api).Last(e => e.Kind == "permission.answered").Data.GetProperty("closed").GetBoolean().ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task CB1716_allow_for_session_allows_that_tool_kind_until_restart_and_never_for_a_high_risk_kind()
+    {
+        var (h, manager, acp, session) = await OpenWatchedAsync();
+        using var host = h;
+
+        var (first, asked) = await AskAsync(h, acp, "edit", "Edit");
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(asked), "allow_session", "alice")).Status.ShouldBe("done");
+        (await first).ShouldBeTrue();
+
+        // The same kind and tool runs without asking for the rest of this session; another tool of the kind still asks.
+        (await acp.Permissions!(new AcpPermissionRequest("Edit", "Edit", Req("edit", "Edit")), CancellationToken.None)).ShouldBeTrue();
+        Uploaded(h.Api).Count(e => e.Kind == "permission.requested").ShouldBe(1);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "permission.auto"));
+        Uploaded(h.Api).Single(e => e.Kind == "permission.auto").Data.GetProperty("scope").GetString().ShouldBe("session");
+        var (other, otherAsked) = await AskAsync(h, acp, "edit", "Write");
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(otherAsked), "deny", "alice")).Status.ShouldBe("done");
+        (await other).ShouldBeFalse();
+
+        // A high-risk kind offers no Allow for session, and the client refuses it.
+        var (risky, riskyAsked) = await AskAsync(h, acp, "execute", "Bash");
+        riskyAsked.Data.GetProperty("risk").GetString().ShouldBe("high");
+        riskyAsked.Data.GetProperty("allowSession").GetBoolean().ShouldBeFalse();
+        var refused = await manager.AnswerPermissionAsync(Handle, session, RequestId(riskyAsked), "allow_session", "alice");
+        refused.Status.ShouldBe("refused");
+        refused.Detail.ShouldContain("high-risk");
+        risky.IsCompleted.ShouldBeFalse("the refused answer leaves the request open");
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(riskyAsked), "allow_once", "alice")).Status.ShouldBe("done");
+        (await risky).ShouldBeTrue();
+
+        // Restart (close, then a new session) forgets it: the same kind asks again.
+        await manager.CloseAsync(Handle, "restart");
+        var next = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, next)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Opens.Count == 2);
+        var (afterRestart, _) = await AskAsync(h, acp, "edit", "Edit");
+        afterRestart.IsCompleted.ShouldBeFalse("Allow for session ends with the console session");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1716_deny_rejects_and_no_answer_in_5_minutes_is_a_deny()
+    {
+        var (h, manager, acp, session) = await OpenWatchedAsync();
+        using var host = h;
+
+        var (denied, asked) = await AskAsync(h, acp, "delete", "Delete");
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(asked), "deny", "alice")).Status.ShouldBe("done");
+        (await denied).ShouldBeFalse();
+
+        var (waiting, waitAsked) = await AskAsync(h, acp, "read", "Read");
+        h.Clock.Advance(ConsoleSessionManager.PermissionTimeout + TimeSpan.FromSeconds(1));
+        (await waiting.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeFalse();
+        await HostHarness.Eventually(() => Uploaded(h.Api).Count(e => e.Kind == "permission.answered") == 2);
+        var timedOut = Uploaded(h.Api).Last(e => e.Kind == "permission.answered");
+        timedOut.Data.GetProperty("requestId").GetString().ShouldBe(RequestId(waitAsked));
+        timedOut.Data.GetProperty("answer").GetString().ShouldBe("deny");
+        timedOut.Data.GetProperty("timedOut").GetBoolean().ShouldBeTrue();
+        timedOut.Data.GetProperty("tool").GetString().ShouldBe("Read", "the board audits the deny with its tool and kind");
+        timedOut.Data.GetProperty("kind").GetString().ShouldBe("read");
+        timedOut.Data.TryGetProperty("input", out _).ShouldBeFalse();
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(waitAsked), "allow_once", "late")).Status.ShouldBe("refused");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1716_with_nobody_watching_the_request_still_goes_to_the_board_approval()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Permissions is not null);
+        h.Api.ToolAnswer = (tool, _) => tool == "approval_request" ? "{\"behavior\":\"allow\"}" : "ok";
+
+        (await acp.Permissions!(new AcpPermissionRequest("Edit", "Edit", Req("edit", "Edit")), CancellationToken.None)).ShouldBeTrue();
+        h.Api.ToolCalls.ShouldContain(c => c.Tool == "approval_request");
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "permission.requested");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1716_secrets_in_the_tool_input_are_masked_before_they_leave_the_device()
+    {
+        var (h, manager, acp, _) = await OpenWatchedAsync();
+        using var host = h;
+        var input = new
+        {
+            command = "curl -H 'Authorization: Bearer abcdef1234567890' https://x",
+            api_key = "s3cr3t-value",
+            env = "GITHUB_TOKEN=ghp_abcdefghij1234567890",
+            note = "plain=fine",
+        };
+
+        var (_, asked) = await AskAsync(h, acp, "execute", "Bash", input);
+        var shown = asked.Data.GetProperty("input").GetString()!;
+        shown.ShouldNotContain("abcdef1234567890");
+        shown.ShouldNotContain("s3cr3t-value");
+        shown.ShouldNotContain("ghp_abcdefghij1234567890");
+        shown.ShouldContain("[REDACTED]");
+        shown.ShouldContain("plain=fine");
+        ConsoleSessionManager.PermissionPreview(new string('a', 10_000))!.Length.ShouldBe(ConsoleSessionManager.PermissionPreviewMax);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    #endregion
+
+    #region Restart: a remembered console continues
+
+    /// <summary>A client restart: the first manager stops, a new one (same memory, same board) takes the next prompt.</summary>
+    private static async Task<(Guid Id, long LastSequence, ConsoleSessionMemory Memory)> RunAndStopAsync(string? memoryPath = null)
+    {
+        var memory = new ConsoleSessionMemory(memoryPath);
+        var (h, manager, acp) = Make(memory: memory);
+        using var host = h;
+        var id = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, id)).Status.ShouldBe("done");
+        (await manager.PromptAsync(Handle, id, "remember PELICAN", "po")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        await HostHarness.Eventually(() => memory.Get(Handle, h.Clock.GetUtcNow()) is { AcpSessionId: "s1" } r
+            && r.LastSequence == Uploaded(h.Api).Max(e => e.Sequence));
+        await manager.CloseAsync(Handle, "client stopped");
+        return (id, Uploaded(h.Api).Max(e => e.Sequence), memory);
+    }
+
+    [Fact]
+    public async Task After_a_restart_a_prompt_naming_the_console_continues_it_and_resumes_the_conversation()
+    {
+        var (id, lastSequence, memory) = await RunAndStopAsync();
+        var (h, manager, acp) = Make(memory: memory);
+        using var host = h;
+
+        (await manager.PromptAsync(Handle, id, "ping", "po")).Status.ShouldBe("done");
+
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        acp.Resumes.ShouldBe(["s1"]);
+        h.Api.ConsoleUploads.ShouldAllBe(u => u.Session == id);
+        var events = Uploaded(h.Api);
+        events.Min(e => e.Sequence).ShouldBeGreaterThan(lastSequence + ConsoleSessionManager.AdoptSequenceGap - 1);
+        events.Single(e => e.Kind == "session.reopening").Data.GetProperty("after").GetString().ShouldBe("the client restarted");
+        events.Single(e => e.Kind == "session.reconnected").Data.GetProperty("resumed").GetBoolean().ShouldBeTrue();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task After_a_restart_a_prompt_naming_another_console_starts_a_new_one()
+    {
+        var (id, _, memory) = await RunAndStopAsync();
+        var (h, manager, acp) = Make(memory: memory);
+        using var host = h;
+
+        (await manager.PromptAsync(Handle, Guid.NewGuid(), "ping", "po")).Status.ShouldBe("done");
+
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        acp.Resumes.ShouldBe([null]);
+        h.Api.ConsoleUploads.ShouldAllBe(u => u.Session != id);
+        Uploaded(h.Api).Min(e => e.Sequence).ShouldBe(1);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Theory]
+    [InlineData("replaced by a new session")]
+    [InlineData("closed from the board")]
+    public async Task Restart_or_a_close_from_the_board_forgets_the_console(string reason)
+    {
+        var memory = new ConsoleSessionMemory(null);
+        var (h, manager, _) = Make(memory: memory);
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => memory.Get(Handle, h.Clock.GetUtcNow()) is not null);
+
+        await manager.CloseAsync(Handle, reason);
+
+        memory.Get(Handle, h.Clock.GetUtcNow()).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task The_memory_survives_in_its_file_and_expires()
+    {
+        var file = Path.Combine(Directory.CreateTempSubdirectory("cb-console-memory-").FullName, ConsoleSessionMemory.FileName);
+        var (id, _, _) = await RunAndStopAsync(file);
+
+        var reread = new ConsoleSessionMemory(file).Get(Handle, HostHarness.Start);
+
+        reread.ShouldNotBeNull();
+        reread.ConsoleSessionId.ShouldBe(id);
+        reread.AcpSessionId.ShouldBe("s1");
+        new ConsoleSessionMemory(file).Get(Handle, HostHarness.Start + ConsoleSessionMemory.MaxAge + TimeSpan.FromMinutes(1)).ShouldBeNull();
+    }
+
+    [Fact]
+    public void An_unreadable_memory_file_is_an_empty_memory()
+    {
+        var file = Path.Combine(Directory.CreateTempSubdirectory("cb-console-memory-").FullName, ConsoleSessionMemory.FileName);
+        File.WriteAllText(file, "{ not json");
+
+        new ConsoleSessionMemory(file).Get(Handle, DateTimeOffset.UtcNow).ShouldBeNull();
+    }
+
+    #endregion
+
+    #region Recovery: a lost ACP session reopens and resumes
+
+    [Fact]
+    public async Task A_session_whose_agent_exits_is_dropped_and_the_next_prompt_resumes_the_conversation()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        var first = acp.Session!;
+        var firstToken = TokenOf(acp);
+
+        first.Die("the agent exited");
+
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.lost"));
+        first.Disposed.ShouldBeTrue();
+        h.LocalTokens.TryResolve(firstToken, out _).ShouldBeFalse();
+        Uploaded(h.Api).Single(e => e.Kind == "session.lost").Data.GetProperty("reason").GetString().ShouldBe("the agent exited");
+
+        (await manager.PromptAsync(Handle, null, "still there?", "po")).Status.ShouldBe("done");
+
+        await HostHarness.Eventually(() => acp.Session != first && acp.Session!.Prompts.Count == 1);
+        acp.Resumes.ShouldBe([null, "s1"]);
+        acp.Session!.SessionId.ShouldBe("s1");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.reopening"));
+        Uploaded(h.Api).Single(e => e.Kind == "session.reopening").Data.GetProperty("after").GetString().ShouldBe("the agent exited");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.reconnected"));
+        var reconnected = Uploaded(h.Api).Single(e => e.Kind == "session.reconnected");
+        reconnected.Data.GetProperty("resumed").GetBoolean().ShouldBeTrue();
+        reconnected.Data.GetProperty("after").GetString().ShouldBe("the agent exited");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task A_dead_session_takes_no_wake()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+
+        acp.Session!.Die("the agent exited");
+
+        manager.TryCreateWakeProcess(Handle, "wake", TimeSpan.FromMinutes(5)).ShouldBeNull();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task Reopening_the_same_console_after_a_loss_keeps_it_and_resumes()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var id = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, id)).Status.ShouldBe("done");
+        acp.Session!.Die("the agent exited");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.lost"));
+
+        var again = await manager.OpenAsync(Handle, id);
+
+        again.Detail.ShouldBe("console session reopened");
+        acp.Resumes.ShouldBe([null, "s1"]);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task A_transient_open_failure_is_tried_once_more()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        acp.FailOpens.Enqueue(AcpFailure.Timeout);
+
+        var opening = manager.OpenAsync(Handle, Guid.NewGuid());
+        await HostHarness.Eventually(() => { lock (acp.Opens) return acp.Opens.Count == 1; });
+        while (!opening.IsCompleted)
+        {
+            h.Clock.Advance(TimeSpan.FromSeconds(1));
+            await Task.Delay(20);
+        }
+
+        (await opening).Status.ShouldBe("done");
+        acp.Opens.Count.ShouldBe(2);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.retrying"));
+        var retrying = Uploaded(h.Api).Single(e => e.Kind == "session.retrying").Data;
+        retrying.GetProperty("failure").GetString().ShouldBe("Timeout");
+        retrying.GetProperty("attempt").GetInt32().ShouldBe(2);
+        retrying.GetProperty("of").GetInt32().ShouldBe(2);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task An_agent_that_is_not_installed_is_not_tried_again()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        acp.FailOpens.Enqueue(AcpFailure.NotInstalled);
+
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("failed");
+
+        acp.Opens.Count.ShouldBe(1);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.closed"));
+        var events = Uploaded(h.Api);
+        events.Single(e => e.Kind == "session.open_failed").Data.GetProperty("failure").GetString().ShouldBe("NotInstalled");
+        events.ShouldNotContain(e => e.Kind == "error", "a failed open is its own event, not a generic error");
+        events.Single(e => e.Kind == "session.closed").Data.GetProperty("code").GetString().ShouldBe("open_failed");
+    }
+
+    [Theory]
+    [InlineData("idle timeout", "idle")]
+    [InlineData("replaced by a new session", "replaced")]
+    [InlineData("client stopped", "client_stopped")]
+    [InlineData("could not open", "open_failed")]
+    [InlineData("closed from the board", "board")]
+    [InlineData("something new", "other")]
+    public void Every_close_reason_has_a_stable_code_for_the_page(string reason, string code) =>
+        ConsoleSessionManager.CloseCode(reason).ShouldBe(code);
+
+    #endregion
+
+    private sealed class FakeAcp : IAcpSessionClient
+    {
+        public AcpModels? Models { get; init; }
+
+        public string? RefuseModel { get; init; }
+
+        public List<(AcpAgentCommand Command, string Folder, IReadOnlyList<AcpMcpServer> Servers)> Opens { get; } = [];
+
+        public Func<AcpPermissionRequest, CancellationToken, Task<bool>>? Permissions { get; private set; }
+
+        public bool WaitForCancel { get; init; }
+
+        public FakeSession? Session { get; private set; }
+
+        /// <summary>Failures the next opens return, in order (then opens succeed).</summary>
+        public Queue<AcpFailure> FailOpens { get; } = new();
+
+        /// <summary>The session each open asked to resume (null: a new one).</summary>
+        public List<string?> Resumes { get; } = [];
+
+        public Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default,
+            IReadOnlyList<AcpMcpServer>? mcpServers = null, Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null,
+            string? mode = null, string? resumeSessionId = null)
+        {
+            int n;
+            lock (Opens)
+            {
+                Opens.Add((agent, folder, mcpServers ?? []));
+                Resumes.Add(resumeSessionId);
+                n = Opens.Count;
+            }
+
+            lock (FailOpens)
+            {
+                if (FailOpens.TryDequeue(out var failure)) return Task.FromResult(new AcpOpenResult(null, AcpDelivery.Failed(failure, $"open failed: {failure}")));
+            }
+
+            Permissions = permissions;
+            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Resumed = resumeSessionId is not null };
+            return Task.FromResult(new AcpOpenResult(Session, null));
+        }
+
+        public Task<AcpDelivery> DeliverAsync(AcpAgentCommand agent, string folder, string text, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class FakeSession(bool waitForCancel, string id = "s1") : IAcpSession
+    {
+        private readonly TaskCompletionSource<string> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<string> Ended => _ended.Task;
+
+        public bool Resumed { get; init; }
+
+        /// <summary>The agent process ends on its own (crash, exit) with this reason.</summary>
+        public void Die(string why) => _ended.TrySetResult(why);
+
+        private readonly TaskCompletionSource _promptSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<AcpDelivery> _cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public event Action<AcpSessionUpdateEvent>? UpdateReceived;
+
+        public List<string> Prompts { get; } = [];
+
+        public bool Cancelled { get; private set; }
+
+        public bool Disposed { get; private set; }
+
+        public string SessionId => id;
+
+        public string? Agent => "fake/1.0";
+
+        public bool McpPassed => true;
+
+        public Task PromptSeen => _promptSeen.Task;
+
+        public AcpModels? Models { get; set; }
+
+        public string? RefuseModel { get; init; }
+
+        public List<string> ModelAsks { get; } = [];
+
+        public Task<AcpModelSwitch> SetModelAsync(string modelId, CancellationToken ct = default)
+        {
+            ModelAsks.Add(modelId);
+            if (RefuseModel is not null) return Task.FromResult(AcpModelSwitch.Refused(RefuseModel));
+            Models = Models! with { Current = modelId };
+            return Task.FromResult(AcpModelSwitch.Switched(modelId));
+        }
+
+        public void Raise(string kind, object data) => UpdateReceived?.Invoke(new AcpSessionUpdateEvent(kind, data));
+
+        public async Task<AcpDelivery> PromptAsync(string text, CancellationToken ct = default, TimeSpan? timeout = null)
+        {
+            lock (Prompts) Prompts.Add(text);
+            _promptSeen.TrySetResult();
+            if (!waitForCancel) return AcpDelivery.Delivered("end_turn", "fake/1.0");
+            using var reg = ct.Register(() => _cancelled.TrySetResult(AcpDelivery.Failed(AcpFailure.Cancelled, "cancelled")));
+            return await _cancelled.Task;
+        }
+
+        public Task CancelAsync(CancellationToken ct = default)
+        {
+            Cancelled = true;
+            _cancelled.TrySetResult(AcpDelivery.Delivered("cancelled", "fake/1.0"));
+            return Task.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed = true;
+            _ended.TrySetResult("the session was closed");
+            return ValueTask.CompletedTask;
+        }
+    }
+}

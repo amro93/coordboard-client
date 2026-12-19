@@ -59,11 +59,57 @@ public sealed class TokenTests
     }
 
     [Fact]
+    public async Task CB1823_a_client_report_without_a_session_gets_a_real_session_id_stable_per_agent()
+    {
+        // QA CB-1645 (live v0.2.47): the ACP failure report asked for a token with Guid.Empty and the board refused it (400
+        // "sessionId is required"), so the failure never reached the board.
+        var api = new FakeServerApi();
+        var source = new AgentTokenSource(api, Config(), new FakeTimeProvider(HostHarness.Start));
+
+        var a = await source.GetAsync("kilo-xu-1", Guid.Empty, default);
+        (await source.GetAsync("kilo-xu-1", Guid.Empty, default)).ShouldBe(a);
+        await source.GetAsync("kilo-xu-2", Guid.Empty, default);
+
+        api.AgentTokenCalls.Count.ShouldBe(2);
+        api.AgentTokenCalls.ShouldAllBe(c => c.Session != Guid.Empty);
+        api.AgentTokenCalls[0].Session.ShouldNotBe(api.AgentTokenCalls[1].Session);
+
+        // An invalidated client-side session is not reused.
+        source.Invalidate("kilo-xu-1", Guid.Empty);
+        (await source.GetAsync("kilo-xu-1", Guid.Empty, default)).ShouldNotBe(a);
+        api.AgentTokenCalls[2].Session.ShouldNotBe(api.AgentTokenCalls[0].Session);
+        api.AgentTokenCalls[2].Session.ShouldNotBe(Guid.Empty);
+    }
+
+    [Fact]
+    public async Task CB1823_a_client_side_session_the_board_ended_is_replaced_by_a_fresh_one()
+    {
+        // Review round 1: the agent's next real session ends the client-side one on the board; its refresh is then refused
+        // ("this session was ended or revoked") and every later report would fail until the client restarts.
+        var clock = new FakeTimeProvider(HostHarness.Start);
+        var api = new FakeServerApi();
+        var source = new AgentTokenSource(api, Config(), clock);
+
+        await source.GetAsync("kilo-xu-1", Guid.Empty, default);
+        var ended = api.AgentTokenCalls[0].Session;
+        api.AgentTokenSessionFailure = s => s == ended ? new ServerApiException(400, "this session was ended or revoked: start a fresh session") : null;
+
+        clock.Advance(TimeSpan.FromMinutes(10)); // the token needs a refresh: the board refuses the ended session
+        (await source.GetAsync("kilo-xu-1", Guid.Empty, default)).ShouldStartWith("agent-jwt");
+
+        var fresh = api.AgentTokenCalls[^1].Session;
+        fresh.ShouldNotBe(ended);
+        fresh.ShouldNotBe(Guid.Empty);
+        (await source.GetAsync("kilo-xu-1", Guid.Empty, default)).ShouldStartWith("agent-jwt");
+        api.AgentTokenCalls[^1].Session.ShouldBe(fresh);
+    }
+
+    [Fact]
     public async Task Agent_tokens_are_per_session_refreshed_before_expiry_and_dropped_on_revoke()
     {
         var clock = new FakeTimeProvider(HostHarness.Start);
         var api = new FakeServerApi();
-        var source = new AgentTokenSource(api, new FakeDeviceTokens(), Config(), clock);
+        var source = new AgentTokenSource(api, Config(), clock);
         var s1 = Guid.NewGuid();
         var s2 = Guid.NewGuid();
 
@@ -83,16 +129,16 @@ public sealed class TokenTests
     }
 
     [Fact]
-    public async Task Agent_token_retries_once_with_a_new_device_token_after_401()
+    public async Task Agent_token_asks_the_connection_for_the_device_token()
     {
+        // CB-1958: the 401 retry moved to the API's AuthHandler (ConnectionTests); the source only names the token it needs.
         var api = new FakeServerApi();
-        var device = new FakeDeviceTokens();
-        var failures = 1;
-        api.AgentTokenFailure = _ => failures-- > 0 ? new ServerApiException(401, "expired") : null;
-        var source = new AgentTokenSource(api, device, Config(), new FakeTimeProvider(HostHarness.Start));
+        string? bearer = null;
+        api.AgentTokenFailure = t => { bearer = t; return null; };
+        var source = new AgentTokenSource(api, Config(), new FakeTimeProvider(HostHarness.Start));
 
         (await source.GetAsync("claude-web-1", Guid.NewGuid(), default)).ShouldStartWith("agent-jwt");
-        device.Invalidations.ShouldBe(1);
+        bearer.ShouldBe(Coordboard.Client.Connection.BoardBearer.Device);
     }
 
     [Fact]
@@ -151,7 +197,7 @@ public sealed class TokenTests
         url.GetLeftPart(UriPartial.Path).ShouldBe("https://board.test/connect/authorize");
         q["client_id"].ShouldBe("coordboard-client");
         q["redirect_uri"].ShouldBe("http://127.0.0.1:7788/callback");
-        q["scope"].ShouldBe("openid profile offline_access coord.client");
+        q["scope"].ShouldBe("openid profile offline_access coord.client"); // CB-2012
         q["code_challenge_method"].ShouldBe("S256");
         q["response_type"].ShouldBe("code");
 
@@ -201,17 +247,16 @@ public sealed class TokenTests
     }
 
     [Fact]
-    public async Task Task_token_is_re_minted_for_turn_and_retries_once_after_401()
+    public async Task Task_token_is_re_minted_for_turn_with_the_connection_device_token()
     {
         var api = new FakeServerApi();
-        var device = new FakeDeviceTokens();
-        var failures = 1;
-        api.TaskTokenFailure = _ => failures-- > 0 ? new ServerApiException(401, "expired") : null;
-        var source = new AgentTokenSource(api, device, Config(), new FakeTimeProvider(HostHarness.Start));
+        string? bearer = null;
+        api.TaskTokenFailure = t => { bearer = t; return null; };
+        var source = new AgentTokenSource(api, Config(), new FakeTimeProvider(HostHarness.Start));
         var session = Guid.NewGuid();
 
         var first = await source.MintForTurnAsync("claude-web-1", session, "CB-491", default);
-        device.Invalidations.ShouldBe(1);
+        bearer.ShouldBe(Coordboard.Client.Connection.BoardBearer.Device);
         source.CurrentTaskToken("BIM", "claude-web-1", "CB-491").ShouldBe(first);
 
         var second = await source.MintForTurnAsync("claude-web-1", session, "CB-491", default);

@@ -75,6 +75,45 @@ public sealed class BoardCommandRunnerTests
     }
 
     [Fact]
+    public void A_command_with_a_null_optional_console_session_id_parses()
+    {
+        var id = Guid.NewGuid();
+        var push = new PushEvent("control", JsonSerializer.SerializeToElement(new
+        {
+            kind = "command", id, deviceId = Device, command = "console.close", agent = "kilo-dev", force = false,
+            consoleSessionId = (Guid?)null, text = (string?)null, choice = (string?)null, requestedBy = (string?)null, expiresAt = DateTimeOffset.UtcNow,
+        }));
+
+        var command = BoardCommand.From(push);
+
+        command.ShouldNotBeNull();
+        command!.Id.ShouldBe(id);
+        command.DeviceId.ShouldBe(Device);
+        command.Kind.ShouldBe("console.close");
+        command.Agent.ShouldBe("kilo-dev");
+        command.ConsoleSessionId.ShouldBeNull();
+        command.Text.ShouldBeNull();
+        command.Choice.ShouldBeNull();
+        command.RequestedBy.ShouldBeNull();
+    }
+
+    [Fact]
+    public void Malformed_required_guids_are_ignored_instead_of_throwing()
+    {
+        var nullId = new PushEvent("control", JsonSerializer.SerializeToElement(new
+        {
+            kind = "command", id = (Guid?)null, deviceId = Device, command = "agent.fresh", agent = "kilo-dev",
+        }));
+        var nullDevice = new PushEvent("control", JsonSerializer.SerializeToElement(new
+        {
+            kind = "command", id = Guid.NewGuid(), deviceId = (Guid?)null, command = "agent.fresh", agent = "kilo-dev",
+        }));
+
+        BoardCommand.From(nullId).ShouldBeNull();
+        BoardCommand.From(nullDevice).ShouldBeNull();
+    }
+
+    [Fact]
     public async Task Another_devices_command_and_a_replay_are_ignored()
     {
         var (runner, api, actions) = Make();

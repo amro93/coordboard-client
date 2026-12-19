@@ -1,0 +1,1264 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading.Channels;
+using Coordboard.Client.Agents.Acp;
+using Coordboard.Client.Auth;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Proxy;
+using Coordboard.Client.Server;
+
+namespace Coordboard.Client.Agents.AgentConsole;
+
+/// <summary>CB-1713: what the console session manager asks of the agent _host (busy state, wake hand-off, MCP URL).</summary>
+public interface IConsoleHost
+{
+    string McpUrl { get; }
+
+    bool IsWakeRunning(string handle);
+
+    bool HasPendingWake(string handle);
+
+    void NotifyConsoleTurnEnded(string handle);
+
+    string? AppOf(string handle);
+
+    void AttachConsole(ConsoleSessionManager console);
+}
+
+/// <summary>CB-1713: the result of a console command (done, refused or failed, with a plain reason).</summary>
+public sealed record ConsoleOutcome(string Status, string Detail);
+
+/// <summary>
+/// CB-1713: one ACP console session per agent, shared with that agent's wake turns. It opens with a local MCP token bound
+/// to the console session id, streams normalized ACP updates in numbered batches to the board, queues prompts while a wake
+/// turn runs, cancels the running turn on Stop, and closes after 30 minutes with no watcher and no prompt.
+/// </summary>
+public sealed class ConsoleSessionManager(
+    IAcpSessionClient acp,
+    IConsoleHost host,
+    ConfigStore config,
+    LocalTokenRegistry localTokens,
+    IAgentTokenSource agentTokens,
+    IServerApi api,
+    IDeviceTokenSource deviceTokens,
+    ActivityLog log,
+    TimeProvider clock,
+    ConsoleSessionMemory? memory = null) : IHostedService, IAsyncDisposable
+{
+    /// <summary>
+    /// A console adopted after a restart numbers its events this far past the last one it remembers sending: a batch (at most
+    /// 100 events) sent just before the restart but not yet remembered must not be numbered again, or the board would drop the
+    /// new events as duplicates. The page refetches over the gap.
+    /// </summary>
+    internal const long AdoptSequenceGap = 100;
+
+    /// <summary>Why an adopted console's session is reopened; the page shows it on the reopen line.</summary>
+    internal const string RestartedReason = "the client restarted";
+
+    public static readonly TimeSpan IdleClose = TimeSpan.FromMinutes(30);
+
+    /// <summary>CB-1716: a permission request nobody answers on the page in this long is denied.</summary>
+    public static readonly TimeSpan PermissionTimeout = TimeSpan.FromMinutes(5);
+
+    /// <summary>CB-1716: the longest tool input shown with a permission request (after secrets are masked).</summary>
+    public const int PermissionPreviewMax = 4096;
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private static readonly JsonSerializerOptions PreviewJson = new()
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping, // shown as text on the page, never as HTML
+    };
+    private readonly IConsoleHost _host = host;
+    private readonly ConfigStore _config = config;
+    private readonly IDeviceTokenSource _deviceTokens = deviceTokens;
+    private readonly IServerApi _api = api;
+    private readonly ActivityLog _log = log;
+    private readonly TimeProvider _clock = clock;
+    private readonly ConsoleSessionMemory _memory = memory ?? ConsoleSessionMemory.For(config);
+
+    private sealed record QueuedPrompt(string Text, string? By);
+
+    /// <summary>CB-1716: a permission request waiting for the watcher's answer: its session-scope key and risk.</summary>
+    private sealed record PendingPermission(string Key, string Risk, string Tool, string? Kind, TaskCompletionSource<string> Answer);
+
+    private sealed class OpenConsole(string handle, Guid sessionId, ConsoleSessionManager owner, long startSequence)
+    {
+        public object Gate { get; } = new();
+        public string Handle { get; } = handle;
+        public Guid SessionId { get; } = sessionId;
+        public ConsoleEventUploader Uploader { get; } = new(owner, handle, sessionId, startSequence);
+
+        /// <summary>Set (under <see cref="Gate"/>) when this console is forgotten: its later uploads are not remembered again.</summary>
+        public bool Forgotten { get; set; }
+        public IAcpSession? Session { get; set; }
+
+        /// <summary>The agent's ACP session id, kept after the session is lost so the reopened one resumes it (session/load).</summary>
+        public string? LastAcpSessionId { get; set; }
+
+        /// <summary>Why the last session was lost (null: none was); the reopen reports it.</summary>
+        public string? LostReason { get; set; }
+        public string? LocalToken { get; set; }
+        public Action<AcpSessionUpdateEvent>? OnUpdate { get; set; }
+        public Queue<QueuedPrompt> Queue { get; } = new();
+        public bool TurnRunning { get; set; }
+        public bool TurnIsWake { get; set; }
+        public string? TurnCancelReason { get; set; }
+        public bool Pumping { get; set; }
+        public bool Closed { get; set; }
+        public CancellationTokenSource? TurnCts { get; set; }
+        public DateTimeOffset LastActivityAt { get; set; }
+
+        /// <summary>CB-1717: the last <c>session.models</c> sent, so an unchanged choice is not sent again.</summary>
+        public string? ModelsKey { get; set; }
+
+        /// <summary>
+        /// CB-1716: tool kinds (kind plus tool name) allowed for the rest of this console session. It lives on this object,
+        /// so Restart, console.close and the idle close (which replace or drop it) forget it.
+        /// </summary>
+        public HashSet<string> AllowedForSession { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>CB-1716: permission requests waiting for an answer on the page, by request id.</summary>
+        public Dictionary<Guid, PendingPermission> Pending { get; } = [];
+    }
+
+    private readonly Dictionary<string, OpenConsole> _open = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _gate = new();
+    private readonly CancellationTokenSource _loopCts = new();
+    private Task? _loop;
+
+    public bool IsTurnRunning(string handle)
+    {
+        lock (_gate)
+        {
+            if (!_open.TryGetValue(handle, out var open)) return false;
+            lock (open.Gate)
+            {
+                return open.TurnRunning || open.Pumping || open.Queue.Count > 0;
+            }
+        }
+    }
+
+    public async Task<ConsoleOutcome> OpenAsync(string handle, Guid sessionId, CancellationToken ct = default)
+    {
+        if (sessionId == Guid.Empty) return new ConsoleOutcome("refused", "the console session id is required");
+        var existing = Find(handle);
+        if (existing is not null)
+        {
+            lock (existing.Gate)
+            {
+                if (!existing.Closed && existing.SessionId == sessionId && existing.Session is not null)
+                    return new ConsoleOutcome("done", "the console session is already open");
+            }
+
+            bool reconnect;
+            lock (existing.Gate) reconnect = !existing.Closed && existing.SessionId == sessionId && existing.Session is null;
+            if (reconnect)
+            {
+                // The same console whose ACP session was lost: reopen it (resuming the agent's conversation), keep the transcript.
+                return await EnsureSessionAsync(handle, existing, ct).ConfigureAwait(false)
+                    ? new ConsoleOutcome("done", "console session reopened")
+                    : new ConsoleOutcome("failed", "the ACP session could not be reopened; see the console error");
+            }
+
+            await CloseAsync(handle, "replaced by a new session", ct).ConfigureAwait(false);
+        }
+
+        var check = ResolveCommand(handle, out var command, out var why);
+        if (!check) return new ConsoleOutcome("refused", why ?? "this agent has no ACP command");
+
+        var open = Adopt(handle, sessionId) ?? NewOpen(handle, sessionId);
+        if (!await EnsureSessionAsync(handle, open, ct).ConfigureAwait(false))
+        {
+            await RemoveAndCloseAsync(handle, open, "could not open", ct).ConfigureAwait(false);
+            return new ConsoleOutcome("failed", "the ACP session could not be opened; see the console error");
+        }
+
+        return new ConsoleOutcome("done", "console session opened");
+    }
+
+    public async Task<ConsoleOutcome> PromptAsync(string handle, Guid? requestedSessionId, string text, string? by, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return new ConsoleOutcome("refused", "the prompt is empty");
+        if (!ResolveCommand(handle, out _, out var why)) return new ConsoleOutcome("refused", why ?? "this agent has no ACP command");
+
+        OpenConsole open;
+        bool busy;
+        lock (_gate)
+        {
+            if (!_open.TryGetValue(handle, out var existing))
+            {
+                // After a restart, the board's prompt names the console the client had: continue it (same transcript, the
+                // agent's conversation resumed) rather than starting both again. Any other id starts a new console.
+                existing = Adopt(handle, requestedSessionId) ?? NewOpen(handle, Guid.NewGuid());
+            }
+
+            open = existing;
+            lock (open.Gate)
+            {
+                if (open.Closed) return new ConsoleOutcome("refused", "the console session is closing");
+                busy = open.TurnRunning || open.Pumping || open.Queue.Count > 0 || _host.IsWakeRunning(handle);
+                open.Queue.Enqueue(new QueuedPrompt(text, by));
+                open.LastActivityAt = _clock.GetUtcNow();
+                if (busy)
+                {
+                    open.Uploader.Enqueue("prompt.queued", new { text, by });
+                }
+                else
+                {
+                    StartPumpLocked(handle, open);
+                }
+            }
+        }
+
+        if (busy)
+        {
+            _log.Write(LogKinds.Info, handle, "console prompt queued until the current turn ends");
+            return new ConsoleOutcome("done", "queued");
+        }
+
+        return new ConsoleOutcome("done", "started");
+    }
+
+    public async Task<ConsoleOutcome> CancelAsync(string handle, CancellationToken ct = default)
+    {
+        var open = Find(handle);
+        if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
+        CancellationTokenSource? turn;
+        lock (open.Gate)
+        {
+            if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
+            open.Queue.Clear();
+            turn = open.TurnCts;
+        }
+
+        if (turn is not null)
+        {
+            await CancelTurnAsync(turn).ConfigureAwait(false);
+            if (open.Session is { } session)
+            {
+                try
+                {
+                    await session.CancelAsync(ct).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    _log.Write(LogKinds.Info, handle, $"console cancel failed: {e.Message}");
+                }
+            }
+
+            return new ConsoleOutcome("done", "the running turn was stopped");
+        }
+
+        return new ConsoleOutcome("done", "no turn was running");
+    }
+
+    /// <summary>
+    /// CB-1716: the watcher's answer to a permission request (console.permission): <c>allow_once</c>, <c>allow_session</c>
+    /// (that tool kind runs without asking for the rest of this console session; never offered for a high-risk kind) or
+    /// <c>deny</c>. A request answered, timed out or closed already is refused, so an answer is never applied twice.
+    /// </summary>
+    public Task<ConsoleOutcome> AnswerPermissionAsync(string handle, Guid? sessionId, string requestId, string choice, string? by,
+        CancellationToken ct = default)
+    {
+        _ = ct;
+        if (choice is not ("allow_once" or "allow_session" or "deny"))
+            return Task.FromResult(new ConsoleOutcome("refused", "the answer must be allow_once, allow_session or deny"));
+        if (!Guid.TryParse(requestId, out var id)) return Task.FromResult(new ConsoleOutcome("refused", "the permission request id is missing"));
+        var open = Find(handle);
+        if (open is null) return Task.FromResult(new ConsoleOutcome("refused", "there is no open console session"));
+        PendingPermission? pending;
+        lock (open.Gate)
+        {
+            if (open.Closed || (sessionId is { } sid && sid != open.SessionId))
+                return Task.FromResult(new ConsoleOutcome("refused", "that console session is closed"));
+            if (!open.Pending.TryGetValue(id, out pending))
+                return Task.FromResult(new ConsoleOutcome("refused", $"no open permission request {id}: it was answered or timed out"));
+            if (choice == "allow_session" && pending.Risk == "high")
+                return Task.FromResult(new ConsoleOutcome("refused", "Allow for session is not offered for a high-risk tool: allow it once or deny it"));
+            open.Pending.Remove(id);
+            if (choice == "allow_session") open.AllowedForSession.Add(pending.Key);
+            open.LastActivityAt = _clock.GetUtcNow();
+        }
+
+        open.Uploader.Enqueue("permission.answered", new { requestId = id, answer = choice, by, timedOut = false });
+        pending.Answer.TrySetResult(choice);
+        _log.Write(LogKinds.Info, handle, $"console permission {choice} by {by ?? "the board"}");
+        return Task.FromResult(new ConsoleOutcome("done", choice switch
+        {
+            "allow_once" => "allowed once",
+            "allow_session" => "allowed for this console session",
+            _ => "denied",
+        }));
+    }
+
+    /// <summary>CB-1714: Stop &amp; take over: cancels the running wake turn and keeps the queued prompt to run next.</summary>
+    public async Task<ConsoleOutcome> TakeoverAsync(string handle, string? reason = null, CancellationToken ct = default)
+    {
+        var open = Find(handle);
+        if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
+        CancellationTokenSource? turn;
+        lock (open.Gate)
+        {
+            if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
+            if (!open.TurnRunning || !open.TurnIsWake || open.TurnCts is null)
+                return new ConsoleOutcome("refused", "no wake turn is running in this console");
+            open.TurnCancelReason = string.IsNullOrWhiteSpace(reason) ? "took interactive control from the console" : reason.Trim();
+            turn = open.TurnCts;
+        }
+
+        await CancelTurnAsync(turn).ConfigureAwait(false);
+        if (open.Session is { } session)
+        {
+            try
+            {
+                await session.CancelAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                _log.Write(LogKinds.Info, handle, $"console take-over cancel failed: {e.Message}");
+            }
+        }
+
+        return new ConsoleOutcome("done", "the wake turn was cancelled for take-over");
+    }
+
+    public async Task<ConsoleOutcome> CloseAsync(string handle, string reason, CancellationToken ct = default)
+    {
+        OpenConsole? open;
+        lock (_gate)
+        {
+            _open.Remove(handle, out open);
+        }
+
+        if (open is null) return new ConsoleOutcome("done", "no open console session");
+        await CloseOpenAsync(open, reason, ct).ConfigureAwait(false);
+        return new ConsoleOutcome("done", "console session closed");
+    }
+
+    /// <summary>CB-1713: shares an open console session with a wake turn; null when no console session is open.</summary>
+    public IAgentProcess? TryCreateWakeProcess(string handle, string prompt, TimeSpan timeout)
+    {
+        var open = Find(handle);
+        if (open is null) return null;
+        lock (open.Gate)
+        {
+            // A dead session (the agent exited) never takes a wake: the wake runs on its own path and the watcher drops it.
+            if (open.Closed || open.Session is not { IsAlive: true } || open.TurnRunning || open.Pumping || open.Queue.Count > 0) return null;
+            open.TurnRunning = true;
+            open.LastActivityAt = _clock.GetUtcNow();
+        }
+
+        return new ConsoleAgentProcess(this, handle, open, prompt, timeout);
+    }
+
+    /// <summary>CB-1713: the agent _host finished a wake run; start a queued console prompt if one waited on it.</summary>
+    public void OnWakeEnded(string handle)
+    {
+        var open = Find(handle);
+        if (open is null) return;
+        lock (open.Gate)
+        {
+            if (open.Closed || open.Queue.Count == 0 || open.Pumping) return;
+            if (_host.IsWakeRunning(handle)) return;
+            StartPumpLocked(handle, open);
+        }
+    }
+
+    /// <summary>CB-1713: closes every open session idle for 30 minutes with no watcher and no prompt.</summary>
+    public async Task<int> SweepIdleAsync(CancellationToken ct = default)
+    {
+        List<(string Handle, OpenConsole Open)> snapshots;
+        lock (_gate) snapshots = [.. _open.Select(kv => (kv.Key, kv.Value))];
+        var now = _clock.GetUtcNow();
+        var closed = 0;
+        foreach (var (handle, open) in snapshots)
+        {
+            lock (open.Gate)
+            {
+                if (open.Closed || open.TurnRunning || open.Pumping || open.Queue.Count > 0) continue;
+                if (now - open.LastActivityAt < IdleClose) continue;
+            }
+
+            try
+            {
+                var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+                var watching = await _api.GetConsoleWatchersAsync(token, _config.Current.Project ?? "", handle, ct).ConfigureAwait(false);
+                if (watching.Count > 0)
+                {
+                    lock (open.Gate) open.LastActivityAt = now;
+                    continue;
+                }
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                continue;
+            }
+
+            lock (open.Gate)
+            {
+                if (open.Closed || open.TurnRunning || open.Pumping || open.Queue.Count > 0) continue;
+                if (_clock.GetUtcNow() - open.LastActivityAt < IdleClose) continue;
+            }
+
+            await CloseAsync(handle, "idle timeout", ct).ConfigureAwait(false);
+            closed++;
+        }
+
+        return closed;
+    }
+
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        _loop = Task.Run(LoopAsync, CancellationToken.None);
+        return Task.CompletedTask;
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await _loopCts.CancelAsync().ConfigureAwait(false);
+        if (_loop is not null)
+        {
+            try { await _loop.ConfigureAwait(false); } catch (OperationCanceledException) { }
+        }
+
+        List<string> handles;
+        lock (_gate) handles = [.. _open.Keys];
+        foreach (var h in handles) await CloseAsync(h, "client stopped", CancellationToken.None).ConfigureAwait(false);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _loopCts.CancelAsync().ConfigureAwait(false);
+        _loopCts.Dispose();
+    }
+
+    private async Task LoopAsync()
+    {
+        while (!_loopCts.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), _clock, _loopCts.Token).ConfigureAwait(false);
+                await SweepIdleAsync(_loopCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private OpenConsole NewOpen(string handle, Guid sessionId, long startSequence = 0)
+    {
+        var open = new OpenConsole(handle, sessionId, this, startSequence) { LastActivityAt = _clock.GetUtcNow() };
+        open.Uploader.Sent = sequence => Remember(open, sequence);
+        lock (_gate) _open[handle] = open;
+        return open;
+    }
+
+    /// <summary>
+    /// Opens the console this client remembers for <paramref name="handle"/> when the board names it (<paramref name="sessionId"/>):
+    /// the same console id, its event numbering carried on, and the agent's ACP session resumed on the first prompt. Null when
+    /// the board names another console or none is remembered.
+    /// </summary>
+    private OpenConsole? Adopt(string handle, Guid? sessionId)
+    {
+        if (sessionId is not { } id || id == Guid.Empty) return null;
+        if (_memory.Get(handle, _clock.GetUtcNow()) is not { } remembered || remembered.ConsoleSessionId != id) return null;
+        var open = NewOpen(handle, id, remembered.LastSequence + AdoptSequenceGap);
+        lock (open.Gate)
+        {
+            open.LastAcpSessionId = remembered.AcpSessionId;
+            open.LostReason = RestartedReason;
+        }
+
+        _log.Write(LogKinds.Info, handle, "console session continued after the client restarted");
+        return open;
+    }
+
+    /// <summary>Remembers <paramref name="open"/> after its events up to <paramref name="sequence"/> reached the board.</summary>
+    private void Remember(OpenConsole open, long sequence)
+    {
+        lock (open.Gate)
+        {
+            if (open.Forgotten) return;
+            _memory.Save(open.Handle, new RememberedConsole(open.SessionId, sequence, open.LastAcpSessionId, _clock.GetUtcNow()));
+        }
+    }
+
+    /// <summary>Restart (replaced) and a close from the board end the console for good: a later restart must not continue it.</summary>
+    private void Forget(OpenConsole open)
+    {
+        lock (open.Gate) open.Forgotten = true;
+        _memory.Forget(open.Handle, open.SessionId);
+    }
+
+    private static bool EndsForGood(string reason) => reason is "replaced by a new session" or "closed from the board";
+
+    private OpenConsole? Find(string handle)
+    {
+        lock (_gate)
+        {
+            return _open.GetValueOrDefault(handle);
+        }
+    }
+
+    private bool ResolveCommand(string handle, out AcpAgentCommand? command, out string? why)
+    {
+        var cfg = _config.Current;
+        var local = cfg.Agents.GetValueOrDefault(handle);
+        var app = _host.AppOf(handle) ?? local?.App;
+        (command, why) = AcpRegistry.For(app, local?.Acp, local?.AcpEnv);
+        return command is not null;
+    }
+
+    private void StartPumpLocked(string handle, OpenConsole open)
+    {
+        if (open.Pumping) return;
+        open.Pumping = true;
+        _ = Task.Run(() => PumpAsync(handle, open));
+    }
+
+    private async Task PumpAsync(string handle, OpenConsole open)
+    {
+        while (true)
+        {
+            QueuedPrompt prompt;
+            lock (open.Gate)
+            {
+                if (open.Closed || open.Queue.Count == 0 || _host.IsWakeRunning(handle))
+                {
+                    open.Pumping = false;
+                    if (open.Queue.Count > 0 && !open.Closed && !_host.IsWakeRunning(handle)) StartPumpLocked(handle, open);
+                    break;
+                }
+
+                prompt = open.Queue.Dequeue();
+                open.TurnRunning = true;
+                open.LastActivityAt = _clock.GetUtcNow();
+            }
+
+            try
+            {
+                if (open.Session is { IsAlive: false } dead)
+                {
+                    await DropSessionAsync(handle, open, dead, await dead.Ended.ConfigureAwait(false)).ConfigureAwait(false);
+                }
+
+                if (open.Session is null && !await EnsureSessionAsync(handle, open, CancellationToken.None).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                await RunTurnAsync(open, prompt.Text, prompt.By, TimeSpan.FromMinutes(_config.Current.MaxRunMinutes), isWake: false, CancellationToken.None).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // a console turn failure is reported as an event, never crashes the client
+            catch (Exception e)
+#pragma warning restore CA1031
+            {
+                open.Uploader.Enqueue("error", new { message = e.Message });
+            }
+            finally
+            {
+                lock (open.Gate)
+                {
+                    open.TurnRunning = false;
+                    open.TurnCts = null;
+                    open.LastActivityAt = _clock.GetUtcNow();
+                }
+            }
+        }
+
+        if (_host.HasPendingWake(handle)) _host.NotifyConsoleTurnEnded(handle);
+    }
+
+    private async Task<bool> EnsureSessionAsync(string handle, OpenConsole open, CancellationToken ct)
+    {
+        if (open.Session is not null) return true;
+        if (!ResolveCommand(handle, out var command, out var why)) return false;
+        var cfg = _config.Current;
+        var local = cfg.Agents.GetValueOrDefault(handle);
+        var folder = local?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir) ? dir : Path.GetTempPath();
+        var token = localTokens.Issue(new AgentBinding(cfg.Project ?? "", handle, open.SessionId, Guid.NewGuid()));
+        var mcp = new AcpMcpServer("coordboard", _host.McpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
+        string? resume;
+        string? lostReason;
+        lock (open.Gate)
+        {
+            resume = open.LastAcpSessionId;
+            lostReason = open.LostReason;
+        }
+
+        if (lostReason is not null) open.Uploader.Enqueue("session.reopening", new { after = lostReason });
+        AcpOpenResult opened = default!;
+        for (var attempt = 1; attempt <= OpenAttempts; attempt++)
+        {
+            opened = await acp.OpenAsync(command!, folder, ct, [mcp],
+                (request, tokenCt) => DecidePermissionAsync(handle, open, request, tokenCt), mode: null, resumeSessionId: resume).ConfigureAwait(false);
+            if (opened.Ok || attempt == OpenAttempts || !IsTransient(opened.Failure?.Failure)) break;
+            // A slow cold start (npx, a first run) or an agent that died during the handshake: one more try after a pause.
+            _log.Write(LogKinds.Info, handle, $"console session not opened ({opened.Failure?.Failure}); trying again");
+            open.Uploader.Enqueue("session.retrying", new
+            {
+                failure = opened.Failure?.Failure?.ToString(),
+                detail = Short(opened.Failure?.Detail),
+                attempt = attempt + 1,
+                of = OpenAttempts,
+                inSeconds = (int)OpenRetryDelay.TotalSeconds,
+            });
+            await Task.Delay(OpenRetryDelay, _clock, ct).ConfigureAwait(false);
+        }
+
+        if (opened.Session is not { } session)
+        {
+            localTokens.Revoke(token);
+            var detail = opened.Failure?.Detail ?? why ?? "the ACP session could not be opened";
+            // Its own kind, so the page shows a failed open (and what sending a prompt does next), not a generic error.
+            open.Uploader.Enqueue("session.open_failed", new { failure = opened.Failure?.Failure?.ToString(), message = Short(detail), after = lostReason });
+            return false;
+        }
+
+        open.Session = session;
+        open.LocalToken = token;
+        open.OnUpdate = ev =>
+        {
+            open.Uploader.Enqueue(ev.Kind, ev.Data);
+            // CB-1717: the agent changed its model config option: the page follows what the agent reports.
+            if (ev.Kind == "config_options") ReportModels(open, session);
+        };
+        session.UpdateReceived += open.OnUpdate;
+        lock (open.Gate)
+        {
+            open.LastAcpSessionId = session.SessionId;
+            open.LostReason = null;
+        }
+
+        open.Uploader.Enqueue("session.started", new { agent = session.Agent, acp = command!.Executable, mcpPassed = session.McpPassed, resumed = session.Resumed });
+        if (lostReason is not null)
+        {
+            open.Uploader.Enqueue("session.reconnected", new { resumed = session.Resumed, after = lostReason });
+        }
+
+        ReportModels(open, session, always: true);
+        _log.Write(LogKinds.Info, handle, lostReason is null
+            ? $"console session opened ({session.Agent ?? command.Executable})"
+            : $"console session reopened ({session.Agent ?? command.Executable}; {(session.Resumed ? "conversation resumed" : "new conversation")}) after: {lostReason}");
+        _ = WatchSessionAsync(handle, open, session);
+        return true;
+    }
+
+    /// <summary>A stable code for a close reason, so the page can word it in the reader's language.</summary>
+    internal static string CloseCode(string reason) => reason switch
+    {
+        "idle timeout" => "idle",
+        "replaced by a new session" => "replaced",
+        "client stopped" => "client_stopped",
+        "could not open" => "open_failed",
+        "closed from the board" => "board",
+        _ => "other",
+    };
+
+    /// <summary>Opening a console session is tried this many times when the failure may pass (see <see cref="IsTransient"/>).</summary>
+    internal const int OpenAttempts = 2;
+
+    internal static readonly TimeSpan OpenRetryDelay = TimeSpan.FromSeconds(2);
+
+    /// <summary>A failure worth one more try: no answer in time, the agent exited or garbled a frame, or it did not start.</summary>
+    internal static bool IsTransient(AcpFailure? failure) =>
+        failure is AcpFailure.Timeout or AcpFailure.Eof or AcpFailure.Malformed or AcpFailure.StartFailed;
+
+    /// <summary>
+    /// Waits for the open session to end on its own (the agent exited or broke the protocol) and then drops it, so the next
+    /// prompt or wake opens a new one instead of failing against a dead process.
+    /// </summary>
+    private async Task WatchSessionAsync(string handle, OpenConsole open, IAcpSession session)
+    {
+        string why;
+        try
+        {
+            why = await session.Ended.ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // the watcher never takes the client down
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            why = e.Message;
+        }
+
+        await DropSessionAsync(handle, open, session, why).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Forgets a dead ACP session but keeps the console (its transcript, queue and the agent's session id to resume):
+    /// <c>session.lost</c> tells the page, waiting permission requests are denied, and its local MCP token is revoked.
+    /// A no-op when the session was already replaced or the console closed (a close disposes the session itself).
+    /// </summary>
+    private async Task DropSessionAsync(string handle, OpenConsole open, IAcpSession session, string why)
+    {
+        string? token;
+        Action<AcpSessionUpdateEvent>? onUpdate;
+        List<(Guid Id, PendingPermission P)> pending;
+        lock (open.Gate)
+        {
+            if (open.Closed || !ReferenceEquals(open.Session, session)) return;
+            open.Session = null;
+            open.LostReason = why;
+            token = open.LocalToken;
+            open.LocalToken = null;
+            onUpdate = open.OnUpdate;
+            open.OnUpdate = null;
+            pending = [.. open.Pending.Select(kv => (kv.Key, kv.Value))];
+            open.Pending.Clear();
+        }
+
+        foreach (var (id, p) in pending)
+        {
+            open.Uploader.Enqueue("permission.answered", new { requestId = id, answer = "deny", by = (string?)null, timedOut = false, closed = true, tool = p.Tool, kind = p.Kind });
+            p.Answer.TrySetResult("deny");
+        }
+
+        if (onUpdate is not null) session.UpdateReceived -= onUpdate;
+        if (token is not null) localTokens.Revoke(token);
+        open.Uploader.Enqueue("session.lost", new { reason = why, reopens = true });
+        _log.Write(LogKinds.Error, handle, $"console session lost ({why}); the next prompt or Restart opens a new one");
+        try
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Info, handle, $"console session dispose failed: {e.Message}");
+        }
+    }
+
+    /// <summary>
+    /// CB-1717: tells the page which models the agent offers and which one it runs (<c>session.models</c>); <c>via</c> is
+    /// null when the agent offers no model choice over ACP (the page then offers the run setting with a restart).
+    /// </summary>
+    private static void ReportModels(OpenConsole open, IAcpSession session, bool always = false)
+    {
+        var models = session.Models;
+        lock (open.Gate)
+        {
+            var key = models is null ? "" : $"{models.Via}|{models.Current}|{string.Join(',', models.Available.Select(m => m.Id))}";
+            if (!always && key == open.ModelsKey) return;
+            open.ModelsKey = key;
+        }
+
+        open.Uploader.Enqueue("session.models", new
+        {
+            current = models?.Current,
+            via = models?.Via,
+            available = models?.Available.Select(m => new { id = m.Id, name = m.Name }).ToList() ?? [],
+        });
+    }
+
+    /// <summary>
+    /// CB-1717: <c>console.model</c>: switches the open session's model over ACP. Refused while a turn runs, when the
+    /// agent offers no model choice, or for a model it does not list. On success the transcript gets <c>model.changed</c>
+    /// (a separator line) and the page the model the agent now reports; on the agent's refusal <c>model.refused</c> with its
+    /// reason, and the shown model stays.
+    /// </summary>
+    public async Task<ConsoleOutcome> SetModelAsync(string handle, Guid? requestedSessionId, string model, string? by, CancellationToken ct = default)
+    {
+        var wanted = model?.Trim() ?? "";
+        if (wanted.Length == 0) return new ConsoleOutcome("refused", "no model was chosen");
+        var open = Find(handle);
+        if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
+        IAcpSession? session;
+        string? previous;
+        string? early = null;
+        lock (open.Gate)
+        {
+            session = open.Session;
+            previous = session?.Models?.Current;
+            if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
+            if (requestedSessionId is { } asked && asked != open.SessionId)
+                early = "the console session has changed; reload the page";
+            else if (open.TurnRunning || open.Pumping || open.Queue.Count > 0 || _host.IsWakeRunning(handle))
+                early = "a turn is running; switch the model when it ends";
+            else
+                open.LastActivityAt = _clock.GetUtcNow();
+        }
+
+        // CB-1717 review round 2: every refusal while a console is open reaches the page as model.refused (and the model the
+        // agent reports), so a page waiting on "Switching to X" always gets an answer, not only when the agent itself refuses.
+        if (early is null && session is null) early = "the ACP session is not open";
+        if (early is null && session!.Models is null) early = "this agent offers no model choice over ACP; use the run setting";
+        if (early is not null) return Refuse(open, session, wanted, early, by);
+
+        var result = await session!.SetModelAsync(wanted, ct).ConfigureAwait(false);
+        if (!result.Ok) return Refuse(open, session, wanted, Short(result.Error) ?? "the agent refused the model switch", by);
+
+        open.Uploader.Enqueue("model.changed", new { model = result.Current, previous, by });
+        ReportModels(open, session, always: true);
+        _log.Write(LogKinds.Info, handle, $"console model switched to {result.Current}");
+        return new ConsoleOutcome("done", $"model switched to {result.Current}");
+    }
+
+    private static ConsoleOutcome Refuse(OpenConsole open, IAcpSession? session, string model, string reason, string? by)
+    {
+        open.Uploader.Enqueue("model.refused", new { model, reason, by });
+        if (session is not null) ReportModels(open, session, always: true);
+        return new ConsoleOutcome("refused", reason);
+    }
+
+    private async Task<AcpDelivery> RunTurnAsync(OpenConsole open, string prompt, string? by, TimeSpan timeout, bool isWake, CancellationToken ct)
+    {
+        var session = open.Session ?? throw new InvalidOperationException("no open ACP session");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (open.Gate)
+        {
+            open.TurnCts = linked;
+            open.TurnIsWake = isWake;
+            open.TurnCancelReason = null;
+        }
+
+        open.Uploader.Enqueue("turn.started", new { source = isWake ? "wake" : "console", by });
+        open.Uploader.Enqueue("user_prompt", new { text = prompt, by = by ?? (isWake ? "wake" : "you") });
+        AcpDelivery delivery;
+        try
+        {
+            delivery = await session.PromptAsync(prompt, linked.Token, timeout).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            string? reason;
+            lock (open.Gate) reason = open.TurnCancelReason;
+            delivery = AcpDelivery.Failed(AcpFailure.Cancelled, reason ?? "cancelled");
+        }
+        catch (Exception e)
+        {
+            delivery = AcpDelivery.Failed(AcpFailure.Refused, e.Message);
+        }
+
+        string? takeoverReason;
+        lock (open.Gate) takeoverReason = open.TurnCancelReason;
+        if (delivery.Failure == AcpFailure.Cancelled && takeoverReason is not null)
+            delivery = AcpDelivery.Failed(AcpFailure.Cancelled, takeoverReason);
+
+        open.Uploader.Enqueue("turn.ended", new
+        {
+            ok = delivery.Ok,
+            stopReason = delivery.StopReason,
+            error = delivery.Ok ? null : delivery.Failure?.ToString(),
+            detail = delivery.Ok ? null : Short(delivery.Detail),
+        });
+        _log.Write(delivery.Ok ? LogKinds.Info : LogKinds.Error, null, $"console turn ended: {(delivery.Ok ? delivery.StopReason ?? "done" : delivery.Failure?.ToString() ?? "error")}");
+        lock (open.Gate)
+        {
+            open.TurnIsWake = false;
+            open.TurnCancelReason = null;
+            // CB-1717: the turn's token source is disposed when this method returns: never leave it for Stop or Close to cancel.
+            if (ReferenceEquals(open.TurnCts, linked)) open.TurnCts = null;
+        }
+
+        return delivery;
+    }
+
+    /// <summary>
+    /// CB-1716: who answers an agent's permission request. A tool kind allowed for this session runs at once; while someone
+    /// watches the console the request goes to the page (permission.requested) and waits up to <see cref="PermissionTimeout"/>
+    /// (then it is denied); with nobody watching it goes to the board approval (slice 1, unchanged).
+    /// </summary>
+    private async Task<bool> DecidePermissionAsync(string handle, OpenConsole open, AcpPermissionRequest request, CancellationToken ct)
+    {
+        var (kind, toolCallId) = ToolCallFacts(request.InputJson);
+        var tool = request.ToolName ?? request.Title ?? "tool";
+        var risk = PermissionRisk(kind);
+        var key = $"{kind ?? "other"}|{tool}";
+        bool auto;
+        lock (open.Gate) auto = open.AllowedForSession.Contains(key);
+        if (auto)
+        {
+            open.Uploader.Enqueue("permission.auto", new { tool, kind, title = request.Title, toolCallId, scope = "session" });
+            return true;
+        }
+
+        int watching;
+        try
+        {
+            var deviceToken = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            watching = (await _api.GetConsoleWatchersAsync(deviceToken, _config.Current.Project ?? "", handle, ct).ConfigureAwait(false)).Count;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            watching = 0;
+        }
+
+        if (watching == 0) return await AskBoardPermissionAsync(handle, open.SessionId, request, ct).ConfigureAwait(false);
+
+        var id = Guid.NewGuid();
+        var pending = new PendingPermission(key, risk, tool, kind, new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously));
+        lock (open.Gate)
+        {
+            if (open.Closed) return false;
+            open.Pending[id] = pending;
+        }
+
+        open.Uploader.Enqueue("permission.requested", new
+        {
+            requestId = id,
+            tool,
+            kind,
+            title = request.Title,
+            toolCallId,
+            input = PermissionPreview(request.InputJson),
+            risk,
+            allowSession = risk != "high",
+            expiresAt = _clock.GetUtcNow() + PermissionTimeout,
+        });
+        try
+        {
+            return await pending.Answer.Task.WaitAsync(PermissionTimeout, _clock, ct).ConfigureAwait(false) != "deny";
+        }
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException)
+        {
+            // Claimed here unless an answer or the close got there first (then that answer stands).
+            bool mine;
+            lock (open.Gate) mine = open.Pending.Remove(id);
+            if (!mine) return pending.Answer.Task.IsCompletedSuccessfully && pending.Answer.Task.Result != "deny";
+            if (e is TimeoutException)
+            {
+                // The board audits this deny from the event (tool and kind, never the input).
+                open.Uploader.Enqueue("permission.answered", new { requestId = id, answer = "deny", by = (string?)null, timedOut = true, tool, kind });
+                _log.Write(LogKinds.Info, handle, "console permission denied: no answer in 5 min");
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>CB-1716: the risk of an ACP tool kind: read, search, think and fetch are low; edit and move medium; the rest high.</summary>
+    public static string PermissionRisk(string? kind) => kind?.ToLowerInvariant() switch
+    {
+        "read" or "search" or "think" or "fetch" => "low",
+        "edit" or "move" => "medium",
+        _ => "high",
+    };
+
+    /// <summary>CB-1716: the tool input shown on the page: secrets masked on this device, at most 4 KB.</summary>
+    public static string? PermissionPreview(string? inputJson)
+    {
+        if (string.IsNullOrEmpty(inputJson)) return null;
+        // Indented, one value a line: a masked value then ends at its own line, never the rest of a compact JSON.
+        string text;
+        try
+        {
+            text = JsonNode.Parse(inputJson)?.ToJsonString(PreviewJson) ?? inputJson;
+        }
+        catch (JsonException)
+        {
+            text = inputJson;
+        }
+
+        var masked = ReportRedactor.RedactKeepLines(text);
+        return masked.Length <= PermissionPreviewMax ? masked : masked[..(PermissionPreviewMax - 1)] + "…";
+    }
+
+    private static (string? Kind, string? ToolCallId) ToolCallFacts(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return (null, null);
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return (null, null);
+            string? kind = null, id = null;
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                if (p.Value.ValueKind != JsonValueKind.String) continue;
+                if (p.Name.Equals("kind", StringComparison.OrdinalIgnoreCase)) kind = p.Value.GetString();
+                else if (p.Name.Equals("toolCallId", StringComparison.OrdinalIgnoreCase)) id = p.Value.GetString();
+            }
+
+            return (kind, id);
+        }
+        catch (JsonException)
+        {
+            return (null, null);
+        }
+    }
+
+    private async Task<bool> AskBoardPermissionAsync(string handle, Guid sessionId, AcpPermissionRequest request, CancellationToken ct)
+    {
+        JsonNode? input = null;
+        if (request.InputJson is { } json)
+        {
+            try { input = JsonNode.Parse(json); }
+            catch (JsonException) { input = JsonValue.Create(json); }
+        }
+
+        try
+        {
+            var token = await agentTokens.GetAsync(handle, sessionId, ct).ConfigureAwait(false);
+            var answer = await _api.CallToolAsync(token, _config.Current.Project ?? "", "approval_request",
+                new { tool_name = request.ToolName ?? request.Title ?? "tool", input, kind = "tool" }, ct).ConfigureAwait(false);
+            return AllowedBy(answer);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"console permission request failed: {e.Message}");
+            return false;
+        }
+    }
+
+    private static bool AllowedBy(string? answer)
+    {
+        if (string.IsNullOrWhiteSpace(answer)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(answer);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("behavior", out var b) && b.ValueKind == JsonValueKind.String
+                && b.GetString() == "allow";
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static string? Short(string? detail) => detail is null ? null : detail.Length <= 300 ? detail : detail[..300];
+
+    private async Task RemoveAndCloseAsync(string handle, OpenConsole open, string reason, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (_open.TryGetValue(handle, out var current) && ReferenceEquals(current, open)) _open.Remove(handle);
+        }
+
+        await CloseOpenAsync(open, reason, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// CB-1717: cancels a turn read under the gate. The turn may end (and dispose its token source) between that read and
+    /// this call; a disposed source means the turn is already over, which is what the caller wanted.
+    /// </summary>
+    private static async Task CancelTurnAsync(CancellationTokenSource turn)
+    {
+        try { await turn.CancelAsync().ConfigureAwait(false); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private async Task CloseOpenAsync(OpenConsole open, string reason, CancellationToken ct)
+    {
+        CancellationTokenSource? turn;
+        IAcpSession? session;
+        List<(Guid Id, PendingPermission P)> pending;
+        lock (open.Gate)
+        {
+            if (open.Closed) return;
+            open.Closed = true;
+            open.Queue.Clear();
+            turn = open.TurnCts;
+            session = open.Session;
+            pending = [.. open.Pending.Select(kv => (kv.Key, kv.Value))];
+            open.Pending.Clear();
+        }
+
+        // CB-1716: a request still waiting when the session closes is denied, and the page says so.
+        foreach (var (id, p) in pending)
+        {
+            open.Uploader.Enqueue("permission.answered", new { requestId = id, answer = "deny", by = (string?)null, timedOut = false, closed = true, tool = p.Tool, kind = p.Kind });
+            p.Answer.TrySetResult("deny");
+        }
+
+        if (turn is not null)
+        {
+            await CancelTurnAsync(turn).ConfigureAwait(false);
+            if (session is not null)
+            {
+                try { await session.CancelAsync(ct).ConfigureAwait(false); }
+                catch (Exception e) when (e is not OperationCanceledException) { _log.Write(LogKinds.Info, null, $"console close cancel failed: {e.Message}"); }
+            }
+        }
+
+        if (session is not null && open.OnUpdate is not null) session.UpdateReceived -= open.OnUpdate;
+        // A stopped client, an idle close or a failed open keep what is remembered: the board may name this console again.
+        if (EndsForGood(reason)) Forget(open);
+        open.Uploader.Enqueue("session.closed", new { reason, code = CloseCode(reason) });
+        await open.Uploader.CloseAsync(ct).ConfigureAwait(false);
+        if (session is not null)
+        {
+            try { await session.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception e) when (e is not OperationCanceledException) { _log.Write(LogKinds.Info, null, $"console session dispose failed: {e.Message}"); }
+        }
+
+        if (open.LocalToken is { } token) localTokens.Revoke(token);
+        if (open.LocalToken is not null) agentTokens.Invalidate(open.Handle, open.SessionId);
+    }
+
+    private sealed class ConsoleAgentProcess : IAgentProcess
+    {
+        private readonly Channel<string> _output = Channel.CreateUnbounded<string>();
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task<int> _exit;
+        private readonly OpenConsole _open;
+        private AcpDelivery? _delivery;
+
+        public ConsoleAgentProcess(ConsoleSessionManager owner, string handle, OpenConsole open, string prompt, TimeSpan timeout)
+        {
+            _open = open;
+            _exit = Task.Run(async () =>
+            {
+                try
+                {
+                    _delivery = await owner.RunTurnAsync(open, prompt, "wake", timeout, isWake: true, _cts.Token).ConfigureAwait(false);
+                    return 0;
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    open.Uploader.Enqueue("error", new { message = e.Message });
+                    return 1;
+                }
+                catch (OperationCanceledException)
+                {
+                    return 0;
+                }
+                finally
+                {
+                    lock (open.Gate)
+                    {
+                        open.TurnRunning = false;
+                        open.TurnCts = null;
+                        open.LastActivityAt = owner._clock.GetUtcNow();
+                    }
+
+                    _output.Writer.TryComplete();
+                    if (owner._host.HasPendingWake(handle)) owner._host.NotifyConsoleTurnEnded(handle);
+                }
+            });
+        }
+
+        public ChannelReader<string> Output => _output.Reader;
+
+        public Task<int> Exit => _exit;
+
+        public string? ResultOverride =>
+            _delivery?.Failure == AcpFailure.Cancelled ? RunResults.Cancelled : null;
+
+        public string? ErrorOverride =>
+            _delivery?.Failure == AcpFailure.Cancelled ? _delivery.Detail ?? "cancelled" : null;
+
+        public void Kill()
+        {
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+            if (_open.Session is { } s) _ = s.CancelAsync(CancellationToken.None);
+        }
+
+        public Task<StopHow> StopAsync(StopTimings timings)
+        {
+            Kill();
+            return Task.FromResult(StopHow.Killed);
+        }
+
+        public void Dispose()
+        {
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+            _cts.Dispose();
+        }
+    }
+
+    private sealed class ConsoleEventUploader
+    {
+        /// <summary>Tries per event batch: about 30 s of backoff in all.</summary>
+        private const int UploadAttempts = 8;
+
+        private readonly ConsoleSessionManager _owner;
+        private readonly string _handle;
+        private readonly Guid _sessionId;
+        private readonly Channel<ConsoleEventUpload> _queue = Channel.CreateUnbounded<ConsoleEventUpload>(new UnboundedChannelOptions { SingleReader = true });
+        private readonly object _seqGate = new();
+        private long _sequence;
+        private readonly Task _pump;
+
+        /// <summary>Called with the highest sequence of each batch the board accepted.</summary>
+        public Action<long>? Sent { get; set; }
+
+        public ConsoleEventUploader(ConsoleSessionManager owner, string handle, Guid sessionId, long startSequence)
+        {
+            _owner = owner;
+            _handle = handle;
+            _sessionId = sessionId;
+            _sequence = startSequence;
+            _pump = Task.Run(PumpAsync);
+        }
+
+        public void Enqueue(string kind, object? data)
+        {
+            var json = data is JsonElement el ? el : JsonSerializer.SerializeToElement(data ?? new { }, Json);
+            lock (_seqGate)
+            {
+                _sequence++;
+                _queue.Writer.TryWrite(new ConsoleEventUpload(_sequence, kind, json));
+            }
+        }
+
+        public async Task CloseAsync(CancellationToken ct)
+        {
+            _queue.Writer.TryComplete();
+            try
+            {
+                await _pump.WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is TimeoutException or OperationCanceledException)
+            {
+                // Best effort: the session is closing anyway.
+            }
+        }
+
+        private async Task PumpAsync()
+        {
+            try
+            {
+                while (await _queue.Reader.WaitToReadAsync().ConfigureAwait(false))
+                {
+                    if (!_queue.Reader.TryRead(out var first)) continue;
+                    var batch = new List<ConsoleEventUpload> { first };
+                    await Task.Delay(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false);
+                    while (batch.Count < 100 && _queue.Reader.TryRead(out var next)) batch.Add(next);
+                    await SendAsync(batch).ConfigureAwait(false);
+                }
+
+                var tail = new List<ConsoleEventUpload>();
+                while (_queue.Reader.TryRead(out var last)) tail.Add(last);
+                if (tail.Count > 0) await SendAsync(tail).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                _owner._log.Write(LogKinds.Error, null, $"console event upload stopped: {e.Message}");
+            }
+        }
+
+        private async Task SendAsync(List<ConsoleEventUpload> batch)
+        {
+            var cfg = _owner._config.Current;
+            if (cfg.Project is null) return;
+            for (var attempt = 0; attempt < UploadAttempts; attempt++)
+            {
+                try
+                {
+                    var token = await _owner._deviceTokens.GetAsync(CancellationToken.None).ConfigureAwait(false);
+                    await _owner._api.UploadConsoleEventsAsync(token, cfg.Project, _handle, _sessionId,
+                        new ConsoleUploadRequest(batch), CancellationToken.None).ConfigureAwait(false);
+                    Sent?.Invoke(batch.Max(b => b.Sequence));
+                    return;
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    if (attempt == UploadAttempts - 1)
+                    {
+                        _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
+                        return;
+                    }
+
+                    // Back off up to 15 s: a short network or API outage (a redeploy) delays the transcript, it does not drop it.
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(250 * (1 << attempt), 15_000))).ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+}

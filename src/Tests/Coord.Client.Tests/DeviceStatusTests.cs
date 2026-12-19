@@ -101,6 +101,30 @@ public sealed class DeviceStatusTests
     }
 
     [Fact]
+    public async Task Stale_enrolment_with_missing_device_key_recovers_to_NotEnrolled_clears_DeviceId_and_enrols_without_error()
+    {
+        var oldDeviceId = Guid.NewGuid();
+        using var h = await StatusHarness.CreateAsync(signedIn: true, saveDeviceKey: false, deviceId: oldDeviceId, deviceName: "ZEPHYRUS-G16");
+
+        (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.NotEnrolled);
+        h.Device.LastError.ShouldBeNull();
+        h.Config.Current.DeviceId.ShouldBeNull();
+        h.Config.Current.Fingerprint.ShouldBeNull();
+        var entries = h.Log.Snapshot();
+        entries.ShouldNotContain(e => e.Kind == LogKinds.Error);
+        var info = entries.ShouldHaveSingleItem();
+        info.Message.ShouldContain("not enrolled: sign in to enrol this device");
+        info.Message.ShouldContain("ZEPHYRUS-G16");
+        info.Message.ShouldContain(oldDeviceId.ToString());
+
+        var enrolled = await h.Device.EnrollAsync(default);
+        enrolled.DeviceId.ShouldNotBe(Guid.Empty);
+        h.Config.Current.DeviceId.ShouldBe(enrolled.DeviceId);
+        h.Device.LastError.ShouldBeNull();
+        h.Log.Snapshot().ShouldNotContain(e => e.Kind == LogKinds.Error);
+    }
+
+    [Fact]
     public async Task A_refused_status_check_keeps_the_running_push_and_never_stops_another_enrolments_push()
     {
         using var approved = WorkerHarness.Create(new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
@@ -279,17 +303,28 @@ public sealed class DeviceStatusTests
         public DeviceService Device { get; }
         public DateTimeOffset Start => HostHarness.Start;
 
-        public static async Task<StatusHarness> CreateAsync(bool signedIn = true)
+        public static async Task<StatusHarness> CreateAsync(bool signedIn = true, bool saveDeviceKey = true, Guid? deviceId = null, string? deviceName = null)
         {
-            var h = new StatusHarness(new ClientConfig { Server = Server.ToString(), Project = "BIM", DeviceId = Guid.NewGuid() });
-            await h.PrepareAsync(signedIn);
+            var h = new StatusHarness(new ClientConfig
+            {
+                Server = Server.ToString(),
+                Project = "BIM",
+                DeviceId = deviceId ?? Guid.NewGuid(),
+                DeviceName = deviceName,
+                Fingerprint = "old-fp",
+            });
+            await h.PrepareAsync(signedIn, saveDeviceKey);
             return h;
         }
 
-        private async Task PrepareAsync(bool signedIn)
+        private async Task PrepareAsync(bool signedIn, bool saveDeviceKey)
         {
-            using var key = DeviceKeys.Generate();
-            await _keys.SaveAsync(CredentialKeys.DeviceKey(Config.Current.ServerUri!, Config.Current.Project!), key);
+            if (saveDeviceKey)
+            {
+                using var key = DeviceKeys.Generate();
+                await _keys.SaveAsync(CredentialKeys.DeviceKey(Config.Current.ServerUri!, Config.Current.Project!), key);
+            }
+
             if (signedIn)
             {
                 await _store.SetStringAsync(CredentialKeys.RefreshToken(Config.Current.ServerUri!), "refresh");

@@ -27,6 +27,12 @@ public sealed record AcpMcpServer(string Name, string Url, IReadOnlyDictionary<s
 /// </summary>
 public sealed record AcpPermissionRequest(string? ToolName, string? Title, string? InputJson);
 
+/// <summary>
+/// CB-1713: one normalized ACP session/update for the console stream. <paramref name="Kind"/> is assistant_message_chunk,
+/// thought_chunk, tool_call, plan or config_options; <paramref name="Data"/> is the JSON-shaped payload stored and shown.
+/// </summary>
+public sealed record AcpSessionUpdateEvent(string Kind, object Data);
+
 /// <summary>CB-1207: why an ACP step failed. Every one means "use the MCP path instead" (CB-1203).</summary>
 public enum AcpFailure
 {
@@ -117,6 +123,18 @@ public sealed class AcpOptions
     public TimeSpan SessionTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
     public TimeSpan PromptTimeout { get; set; } = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// session/load: the agent replays the conversation before it answers, so a long one needs more than
+    /// <see cref="SessionTimeout"/>. A load that runs out falls back to session/new, never fails the open.
+    /// </summary>
+    public TimeSpan LoadTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Lines on the agent's stdout that are not JSON-RPC (a banner, a warning) are skipped and counted; past this many
+    /// the session fails as malformed. A line that starts like JSON and does not parse fails it at once.
+    /// </summary>
+    public int NoiseLinesTolerated { get; set; } = 50;
 
     /// <summary>How many of an agent's stderr lines per session reach the log; the rest are counted.</summary>
     public int StderrLinesLogged { get; set; } = 20;

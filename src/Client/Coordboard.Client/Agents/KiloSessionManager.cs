@@ -9,6 +9,7 @@ using Coordboard.Client.Config;
 using Coordboard.Client.Doctor;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Security;
+using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Agents;
 
@@ -117,7 +118,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
             psi.Environment["PATH"] = clientBinDir + Path.PathSeparator + existingPath;
         }
 
-        var proc = Process.Start(psi)!;
+        var proc = Process.Start(psi) ?? throw new InvalidOperationException($"could not start {kiloExe} serve");
         proc.OutputDataReceived += (_, _) => { };
         proc.ErrorDataReceived += (_, _) => { };
         proc.BeginOutputReadLine();
@@ -251,34 +252,107 @@ public sealed class KiloSessionManager(
     ActivityLog log,
     IKiloProcessLauncher? launcher = null,
     HttpMessageHandler? handler = null,
-    string? clientExeOverride = null)
+    string? clientExeOverride = null,
+    KiloPortProbe? portProbe = null)
 {
     public static readonly TimeSpan RecentActivityWindow = TimeSpan.FromMinutes(2);
+
+    public static readonly TimeSpan DirectStartHold = TimeSpan.FromMinutes(2);
 
     private readonly IKiloProcessLauncher _launcher = launcher ?? new RealKiloProcessLauncher();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _servePids = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _waitingSince = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _starting = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _directGate = new();
+    private readonly Dictionary<string, (int Port, DateTimeOffset Until)> _directStarts = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>CB-1676: true while the service is starting/restarting this agent's Kilo session.</summary>
+    public bool IsStarting(string handle) => _starting.ContainsKey(handle);
+
+    /// <summary>CB-1676: reserves a direct CLI start for this agent so a second CLI or service start cannot race it.</summary>
+    public bool TryReserveDirectSession(string handle, int port)
+    {
+        var now = clock.GetUtcNow();
+        lock (_directGate)
+        {
+            if (_directStarts.TryGetValue(handle, out var existing) && existing.Until > now)
+            {
+                return false;
+            }
+
+            _directStarts[handle] = (port, now + DirectStartHold);
+            return true;
+        }
+    }
+
+    /// <summary>CB-1676: the direct CLI session ended (or was replaced), so its start is no longer in flight.</summary>
+    public void ReleaseDirectSession(string handle)
+    {
+        lock (_directGate)
+        {
+            _directStarts.Remove(handle);
+        }
+    }
+
+    /// <summary>CB-1676: whether a direct CLI start for this agent is still inside its hold window.</summary>
+    public bool IsDirectStartActive(string handle, out int port)
+    {
+        var now = clock.GetUtcNow();
+        lock (_directGate)
+        {
+            if (_directStarts.TryGetValue(handle, out var existing) && existing.Until > now)
+            {
+                port = existing.Port;
+                return true;
+            }
+
+            if (_directStarts.ContainsKey(handle))
+            {
+                _directStarts.Remove(handle);
+            }
+
+            port = 0;
+            return false;
+        }
+    }
+
+    /// <summary>CB-1676: true when the agent's registered Kilo session answers on its port with its stored password.</summary>
+    public async Task<bool> HasLiveSessionAsync(string handle, CancellationToken ct = default)
+    {
+        if (config.Current.Project is not { } project
+            || !config.Current.Agents.TryGetValue(handle, out var local)
+            || local.KiloSessionPort is not { } port)
+        {
+            return false;
+        }
+
+        var password = await credentials.GetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false);
+        return !string.IsNullOrEmpty(password) && await IsServeReachableAsync(port, password, ct).ConfigureAwait(false);
+    }
 
     public async Task<KiloSessionActionResult> StartOrRestartAsync(
         string handle,
         bool restart = false,
         bool fresh = false,
-        bool force = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int? callerPid = null,
+        bool force = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
         var gate = _gates.GetOrAdd(handle, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct).ConfigureAwait(false);
+        _starting[handle] = true;
         try
         {
-            var result = await CoreAsync(handle, restart, fresh, force, ct).ConfigureAwait(false);
+            var result = await CoreAsync(handle, restart, fresh, ct, callerPid, force).ConfigureAwait(false);
             log.Write(result.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted ? LogKinds.Info : LogKinds.Error,
                 handle, $"kilo-session: {result.Outcome}: {result.Detail}");
             return result;
         }
         finally
         {
+            _starting.TryRemove(handle, out _);
             gate.Release();
         }
     }
@@ -293,6 +367,7 @@ public sealed class KiloSessionManager(
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
         var gate = _gates.GetOrAdd(handle, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct).ConfigureAwait(false);
+        _starting[handle] = true;
         try
         {
             var local = config.Current.Agents.GetValueOrDefault(handle);
@@ -323,13 +398,14 @@ public sealed class KiloSessionManager(
                     $"opened a window on {handle}'s running Kilo session" + (conversation is null ? "" : $" (conversation {conversation})"), port, conversation);
             }
 
-            var started = await CoreAsync(handle, restart: false, fresh: false, force: false, ct).ConfigureAwait(false);
+            var started = await CoreAsync(handle, restart: false, fresh: false, ct).ConfigureAwait(false);
             log.Write(started.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted ? LogKinds.Info : LogKinds.Error,
                 handle, $"kilo-session: {started.Outcome}: {started.Detail}");
             return started;
         }
         finally
         {
+            _starting.TryRemove(handle, out _);
             gate.Release();
         }
     }
@@ -375,12 +451,13 @@ public sealed class KiloSessionManager(
             if (now - firstSeen >= threshold)
             {
                 _waitingSince.TryRemove(agent.Handle, out _);
-                await StartOrRestartAsync(agent.Handle, restart: false, fresh: false, force: false, ct: ct).ConfigureAwait(false);
+                await StartOrRestartAsync(agent.Handle, restart: false, fresh: false, ct).ConfigureAwait(false);
             }
         }
     }
 
-    private async Task<KiloSessionActionResult> CoreAsync(string handle, bool restart, bool fresh, bool force, CancellationToken ct)
+    private async Task<KiloSessionActionResult> CoreAsync(string handle, bool restart, bool fresh, CancellationToken ct, int? callerPid = null,
+        bool force = false)
     {
         if (host.Find(handle) is not { } agent)
         {
@@ -502,24 +579,38 @@ public sealed class KiloSessionManager(
             {
                 // CB-721 slice 3: the agent runs — any fallback failure is over.
                 ClearFallbackFailure(agent);
+                await RefreshAfterStartAsync(handle, livePort, ct).ConfigureAwait(false);
                 return new(handle, KiloSessionOutcomes.AlreadyRunning,
                     $"{handle}'s Kilo session is already running on port {livePort.ToString(CultureInfo.InvariantCulture)}", livePort);
             }
         }
 
-        // CB-720 rule 4: never restart a session that is mid-turn or whose conversation moved in the last 2 minutes,
-        // unless --force is passed or the session is stuck waiting for an interactive permission prompt (CB-1587).
-        var waitingPermission = pusher.PendingPermission(handle) is not null;
-        if (!force && !waitingPermission && local.KiloSessionPort is { } existingPort)
+        // CB-1676: a direct CLI start that registered its port but has not answered yet is still starting; do not race it.
+        if (!restart && IsDirectStartActive(handle, out var directPort))
         {
-            if (pusher.IsBusy(handle) == true)
-            {
-                return new(handle, KiloSessionOutcomes.Refused, $"cannot restart {handle}: a turn is currently running in its Kilo session");
-            }
+            return new(handle, KiloSessionOutcomes.Refused,
+                $"{handle}'s Kilo session is already starting on port {directPort.ToString(CultureInfo.InvariantCulture)}; use --restart to replace it");
+        }
 
-            if (pusher.LastPushedAt(handle) is { } pushedAt && clock.GetUtcNow() - pushedAt < RecentActivityWindow)
+        // CB-720 rule 4: never restart a session that is mid-turn or whose conversation moved in the last 2 minutes.
+        // CB-1587: except a turn that waits on a permission prompt nobody answers (it never ends by itself), or --force.
+        if (force && local.KiloSessionPort is not null)
+        {
+            log.Write(LogKinds.Info, handle, "kilo-session: --force: restarting without the running-turn and recent-activity checks");
+        }
+        else if (local.KiloSessionPort is { } existingPort)
+        {
+            if (pusher.PendingPermission(handle) is { } stuck)
             {
-                return new(handle, KiloSessionOutcomes.Refused, $"cannot restart {handle}: its conversation moved less than 2 minutes ago");
+                log.Write(LogKinds.Info, handle, $"kilo-session: the running turn waits on a permission prompt ({stuck.Text}); restarting drops it");
+            }
+            else if (pusher.IsBusy(handle) == true)
+            {
+                return new(handle, KiloSessionOutcomes.Refused, $"cannot restart {handle}: a turn is currently running in its Kilo session{ForceHint}");
+            }
+            else if (pusher.LastPushedAt(handle) is { } pushedAt && clock.GetUtcNow() - pushedAt < RecentActivityWindow)
+            {
+                return new(handle, KiloSessionOutcomes.Refused, $"cannot restart {handle}: its conversation moved less than 2 minutes ago{ForceHint}");
             }
 
             var existingPw = await credentials.GetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false);
@@ -541,19 +632,32 @@ public sealed class KiloSessionManager(
                 $"cannot open a Kilo window: {consoleErr}. Nothing was stopped. Run by hand: {ManualStartCommand(handle)}");
         }
 
-        // A port another agent is registered on may be that agent's live server (two agents never share one: each has
-        // its own password), so nothing is killed on it and it is not chosen again: this agent gets a port of its own.
-        if (local.KiloSessionPort is { } registered && PortRegisteredToAnother(handle, registered))
+        // CB-1583: a kilo.json written only for the model (or never linked) must still start the board server, or the
+        // session wakes with zero board tools. Done before stopping an old session, so a failed write leaves it running.
+        var clientExe = ResolveClientExe();
+        if (Directory.Exists(workDir))
         {
-            log.Write(LogKinds.Error, handle,
-                $"kilo-session: port {registered.ToString(CultureInfo.InvariantCulture)} is also registered to another agent; starting this one on a port of its own");
+            try
+            {
+                var kiloJson = Path.Combine(workDir, "kilo.json");
+                if (AgentLink.EnsureKiloBoardServer(kiloJson, clientExe ?? Environment.ProcessPath ?? "coordboard-client", handle, config.FilePath))
+                {
+                    log.Write(LogKinds.Info, handle, $"kilo-session: added the board server to {kiloJson}");
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            {
+                return new(handle, KiloSessionOutcomes.Failed, $"could not add the board server to kilo.json: {e.Message}");
+            }
         }
 
         // CB-720 rule 3: kill the whole set (serve, attach, mcp) before starting again, so we never hit 409 or leave an orphan attach.
-        await KillProcessSetAsync(handle, local.KiloSessionPort, workDir, ct).ConfigureAwait(false);
+        // CB-1676: never kill the CLI process that asked for this start/restart, and never reuse a port registered to another agent.
+        await KillProcessSetAsync(handle, local.KiloSessionPort, workDir, callerPid, ct).ConfigureAwait(false);
+        ReleaseDirectSession(handle);
         await credentials.DeleteAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false);
 
-        var port = PickFreePort(handle, local.KiloSessionPort);
+        var port = PickFreePort(local.KiloSessionPort, handle);
         if (port is null)
         {
             return new(handle, KiloSessionOutcomes.Failed, "no free port found in range 47800-47899");
@@ -562,24 +666,7 @@ public sealed class KiloSessionManager(
         var password = "kilo_" + Base64Url.Encode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
         await credentials.SetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), password, ct).ConfigureAwait(false);
 
-        var clientExe = ResolveClientExe();
-        var clientBinDir = clientExe is null ? null : Path.GetDirectoryName(clientExe);
-
-        // CB-1583: ensure kilo.json has mcp.coordboard and coordboard_* allow before starting kilo serve.
-        if (Directory.Exists(workDir))
-        {
-            try
-            {
-                if (Setup.AgentLink.EnsureKiloMcp(workDir, handle, clientExe ?? "coordboard-client"))
-                {
-                    log.Write(LogKinds.Info, handle, $"kilo-session: added missing mcp.coordboard to {Path.Combine(workDir, "kilo.json")}");
-                }
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
-            {
-                log.Write(LogKinds.Error, handle, $"kilo-session: could not ensure mcp.coordboard in kilo.json: {e.Message}");
-            }
-        }
+        var clientBinDir = clientExe is null ? null : Doctor.PortablePath.DirectoryName(clientExe);
 
         int servePid;
         try
@@ -637,9 +724,7 @@ public sealed class KiloSessionManager(
                 $"kilo serve started, but could not open TUI tab: {e.Message}. Run by hand: {ManualStartCommand(handle)}", port, conversation);
         }
 
-        host.SubscribeKiloSessions();
-        pusher.ClearError(handle); // CB-1589: clear stale push-failed from before/during the restart
-        await pusher.RefreshAsync(host.KiloSessionTargets().Where(t => string.Equals(t.Handle, handle, StringComparison.OrdinalIgnoreCase)), ct).ConfigureAwait(false);
+        await RefreshAfterStartAsync(handle, port.Value, ct).ConfigureAwait(false);
         _ = host.WakeAsync(handle, restart ? "kilo-session restart" : "kilo-session start", ct);
 
         var outcome = restart || local.KiloSessionPort is not null ? KiloSessionOutcomes.Restarted : KiloSessionOutcomes.Started;
@@ -672,6 +757,23 @@ public sealed class KiloSessionManager(
         // CB-721 slice 3: the agent runs — any fallback failure is over.
         ClearFallbackFailure(agent);
         return new(handle, outcome, detail, port, conversation);
+    }
+
+    /// <summary>CB-1589: a successful start/restart clears the stale push failure and probes the new session at once.</summary>
+    private async Task RefreshAfterStartAsync(string handle, int? port, CancellationToken ct)
+    {
+        pusher.ClearError(handle);
+        if (portProbe is not null)
+        {
+            portProbe.Reset(handle);
+            if (port is { } listeningPort)
+            {
+                _ = portProbe.Stopped(handle, listeningPort);
+            }
+        }
+
+        await pusher.RefreshAsync(host.KiloSessionTargets().Where(t => string.Equals(t.Handle, handle, StringComparison.OrdinalIgnoreCase)), ct).ConfigureAwait(false);
+        host.SubscribeKiloSessions();
     }
 
     /// <summary>CB-721 slice 3: records that the fallback gave up on this agent (for the one doctor incident).</summary>
@@ -802,7 +904,14 @@ public sealed class KiloSessionManager(
                 using var statusDoc = JsonDocument.Parse(await statusRes.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                 if (IsAnyBusy(statusDoc.RootElement))
                 {
-                    return new(handle, KiloSessionOutcomes.Refused, $"cannot restart {handle}: a turn is currently running in its Kilo session");
+                    // CB-1587: a turn stuck on a permission prompt nobody answers may be replaced; any other running turn not.
+                    if (await KiloSessionPusher.PendingPermissionAsync(http, null, ct).ConfigureAwait(false) is { } stuck)
+                    {
+                        log.Write(LogKinds.Info, handle, $"kilo-session: the running turn waits on a permission prompt ({stuck.Text}); restarting drops it");
+                        return null;
+                    }
+
+                    return new(handle, KiloSessionOutcomes.Refused, $"cannot restart {handle}: a turn is currently running in its Kilo session{ForceHint}");
                 }
             }
 
@@ -812,7 +921,7 @@ public sealed class KiloSessionManager(
                 using var listDoc = JsonDocument.Parse(await listRes.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                 if (LatestUpdatedAt(listDoc.RootElement) is { } updatedAt && clock.GetUtcNow() - updatedAt < RecentActivityWindow)
                 {
-                    return new(handle, KiloSessionOutcomes.Refused, $"cannot restart {handle}: its conversation moved less than 2 minutes ago");
+                    return new(handle, KiloSessionOutcomes.Refused, $"cannot restart {handle}: its conversation moved less than 2 minutes ago{ForceHint}");
                 }
             }
         }
@@ -824,26 +933,59 @@ public sealed class KiloSessionManager(
         return null;
     }
 
-    private async Task KillProcessSetAsync(string handle, int? oldPort, string workDir, CancellationToken ct)
+    private async Task KillProcessSetAsync(string handle, int? oldPort, string workDir, int? callerPid, CancellationToken ct)
     {
-        // A port another agent is registered on may be that agent's live server: nothing is killed on it. This agent's
-        // own processes are still found by its handle (mcp) and its folder (attach) below.
-        if (oldPort is { } registered && PortRegisteredToAnother(handle, registered))
+        var selfPid = Environment.ProcessId;
+        var snap = await processes.SnapshotAsync(ct).ConfigureAwait(false);
+        // CB-1875: keep the process that asked for the start/restart, its descendants, and this service process; when the
+        // caller runs inside the Kilo session's own process tree, killing that tree with KillTree(trackedPid) would kill
+        // the CLI waiting for the answer too.
+        var keep = new HashSet<int> { selfPid };
+        if (callerPid is { } caller && caller != selfPid)
         {
-            oldPort = null;
+            keep.Add(caller);
+            foreach (var p in snap.DescendantsOf(caller)) keep.Add(p.Pid);
+        }
+        var killed = new HashSet<int>();
+        void KillRoot(int root)
+        {
+            var nodes = new List<int> { root };
+            nodes.AddRange(snap.DescendantsOf(root).Select(p => p.Pid));
+            nodes = nodes.Where(pid => !killed.Contains(pid)).ToList();
+            if (nodes.Count == 0) return;
+            if (!nodes.Any(keep.Contains))
+            {
+                processes.KillTree(root);
+                foreach (var pid in nodes) killed.Add(pid);
+                return;
+            }
+
+            foreach (var pid in nodes.Where(pid => !keep.Contains(pid)))
+            {
+                processes.Kill(pid);
+                killed.Add(pid);
+            }
         }
 
         if (_servePids.TryRemove(handle, out var trackedPid))
         {
-            processes.KillTree(trackedPid);
+            KillRoot(trackedPid);
         }
 
-        var snap = await processes.SnapshotAsync(ct).ConfigureAwait(false);
+        // CB-1676: if the stored port now belongs to another agent, do not treat that agent's server or session as ours.
+        if (oldPort is { } port0
+            && config.Current.Agents.Any(kv => !string.Equals(kv.Key, handle, StringComparison.OrdinalIgnoreCase) && kv.Value.KiloSessionPort == port0))
+        {
+            oldPort = null;
+        }
+
         var pidsToKill = new HashSet<int>();
         foreach (var p in snap.Processes)
         {
             var cmd = p.CommandLine;
             if (string.IsNullOrWhiteSpace(cmd)) continue;
+            if (keep.Contains(p.Pid)) continue;
+            if (IsKiloSessionStartCommand(cmd)) continue; // the CLI asking the service to start/restart is not a session process
 
             if (oldPort is { } port && HasPortToken(cmd, port)
                 && (cmd.Contains("kilo", StringComparison.OrdinalIgnoreCase) || cmd.Contains("--attach", StringComparison.OrdinalIgnoreCase)))
@@ -866,8 +1008,20 @@ public sealed class KiloSessionManager(
 
         foreach (var pid in pidsToKill)
         {
-            processes.KillTree(pid);
+            KillRoot(pid);
         }
+    }
+
+    private static bool IsKiloSessionStartCommand(string cmd)
+    {
+        if (!cmd.Contains("kilo-session", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var tokens = cmd.Split([' ', '"', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        return tokens.Any(t => string.Equals(t, "--start", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(t, "--restart", StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool HasMcpToken(string cmd, string handle)
@@ -931,20 +1085,21 @@ public sealed class KiloSessionManager(
         return false;
     }
 
-    /// <summary>
-    /// The agent's own port when it is free, else the first free one; never a port another agent's session is
-    /// registered on, whether or not that agent's server is running (it may come back at any moment).
-    /// </summary>
-    private int? PickFreePort(string handle, int? preferred)
+    private int? PickFreePort(int? preferred, string handle)
     {
-        if (preferred is >= 1024 and <= 65535 && PortIsAvailable(handle, preferred.Value))
+        // CB-1676: never share a port with another agent's registered Kilo session, even when that server is down now.
+        var reserved = config.Current.Agents
+            .Where(kv => !string.Equals(kv.Key, handle, StringComparison.OrdinalIgnoreCase) && kv.Value.KiloSessionPort is not null)
+            .Select(kv => kv.Value.KiloSessionPort!.Value)
+            .ToHashSet();
+        if (preferred is >= 1024 and <= 65535 && !reserved.Contains(preferred.Value) && !_launcher.IsPortInUse(preferred.Value))
         {
             return preferred.Value;
         }
 
         for (var port = KiloSessionCommand.DefaultPort; port < KiloSessionCommand.DefaultPort + 100; port++)
         {
-            if (PortIsAvailable(handle, port))
+            if (!reserved.Contains(port) && !_launcher.IsPortInUse(port))
             {
                 return port;
             }
@@ -952,14 +1107,6 @@ public sealed class KiloSessionManager(
 
         return null;
     }
-
-    private bool PortIsAvailable(string handle, int port) =>
-        !PortRegisteredToAnother(handle, port) && !_launcher.IsPortInUse(port);
-
-    /// <summary>Whether another agent's Kilo session is registered on this port (agents never share a server).</summary>
-    private bool PortRegisteredToAnother(string handle, int port) =>
-        config.Current.Agents.Any(a =>
-            !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.KiloSessionPort == port);
 
     private string? ResolveClientExe()
     {
@@ -1016,6 +1163,9 @@ public sealed class KiloSessionManager(
             return null;
         }
     }
+
+    /// <summary>CB-1587: how a refused restart names the way past its guard.</summary>
+    internal const string ForceHint = " (add --force to restart anyway: the running turn is lost)";
 
     private static bool IsAnyBusy(JsonElement root)
     {

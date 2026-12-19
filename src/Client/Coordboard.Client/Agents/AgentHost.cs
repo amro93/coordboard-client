@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -14,7 +15,7 @@ namespace Coordboard.Client.Agents;
 /// exponential back-off after fast failures; fresh session per card or past the context limit, with a
 /// hand-over note; maximum run time; loop stop; pause/resume/revoke; usage-limit reports.
 /// </summary>
-public sealed class AgentHost : IDisposable
+public sealed class AgentHost : IDisposable, IConsoleHost
 {
     public const int StuckAfterRepeats = 3;
     public static readonly TimeSpan FastFailure = TimeSpan.FromSeconds(60);
@@ -130,6 +131,11 @@ public sealed class AgentHost : IDisposable
     /// session in use) while that session is calling; once it has been quiet this long, a new session takes over again.
     /// </summary>
     public static readonly TimeSpan McpLiveWindow = TimeSpan.FromSeconds(60);
+
+    /// <summary>CB-1676: three lost or taken-over runs inside this window stop a new session/run from starting (restart storm).</summary>
+    public static readonly TimeSpan LostRunWindow = TimeSpan.FromMinutes(5);
+
+    public const int LostRunStormThreshold = 3;
 
     private readonly ConcurrentDictionary<Guid, AttachedEntry> _attached = new();
 
@@ -533,10 +539,26 @@ public sealed class AgentHost : IDisposable
                 return new WakeResult(WakeOutcome.WaitingForSession);
             }
 
-            if (a.Running || a.Waking)
+            if (a.Running || a.Waking || Console?.IsTurnRunning(handle) == true)
             {
-                a.PendingWake = true; // handled when the run ends
+                a.PendingWake = true; // handled when the run or console turn ends
                 return new WakeResult(WakeOutcome.Queued);
+            }
+
+            // CB-1676: a burst of lost / taken-over sessions is a restart storm: back off instead of starting another run.
+            if (LostRunStorm(a, now) is { } storm)
+            {
+                var was = a.BackoffUntil;
+                var stormUntil = was is { } prior && prior > storm.Until ? prior : storm.Until;
+                a.BackoffUntil = stormUntil;
+                if (was is null || was <= now)
+                {
+                    _log.Write(LogKinds.Backoff, handle,
+                        $"run storm: {storm.Count} lost/taken-over runs in 5 min; backing off until {stormUntil:HH:mm:ss} UTC");
+                }
+
+                ScheduleWake(a, stormUntil, "lost-run back-off over");
+                return new WakeResult(WakeOutcome.BackingOff);
             }
 
             if (a.BackoffUntil is { } until && until > now)
@@ -1173,6 +1195,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
             await timeoutCts.CancelAsync();
             run.ExitCode = await process.Exit;
+            if (process.ResultOverride is { } resultOverride) run.Result = resultOverride;
+            if (process.ErrorOverride is { } errorOverride) run.Error ??= errorOverride;
             try
             {
                 await reader;
@@ -1536,10 +1560,38 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
+        Console?.OnWakeEnded(a.Handle);
         if (pending && !_stopping)
         {
             _ = WakeAsync(a.Handle, "push during run");
         }
+    }
+
+    /// <summary>CB-1713: the console session manager attached to this host.</summary>
+    public ConsoleSessionManager? Console { get; private set; }
+
+    public void AttachConsole(ConsoleSessionManager console) => Console = console;
+
+    public string? AppOf(string handle) => _agents.TryGetValue(handle, out var a) ? a.App : null;
+
+    public bool IsWakeRunning(string handle) => _agents.TryGetValue(handle, out var a) && (a.Running || a.Waking);
+
+    public bool HasPendingWake(string handle) => _agents.TryGetValue(handle, out var a) && a.PendingWake;
+
+    public void NotifyConsoleTurnEnded(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a)) return;
+        var pending = false;
+        lock (a.Gate)
+        {
+            if (a.PendingWake)
+            {
+                pending = true;
+                a.PendingWake = false;
+            }
+        }
+
+        if (pending && !_stopping) _ = WakeAsync(handle, "console turn ended");
     }
 
     // ───────────────────────── controls ─────────────────────────
@@ -2126,10 +2178,19 @@ var readOnly = a.Card?.PlanRequired ?? false;
     private async Task<IAgentProcess?> StartAcpTurnAsync(AgentState a, string? workDir, string prompt, string token, string mcpUrl, Config.ClientConfig cfg,
         string? resumeSessionId = null)
     {
+        if (Console is { } console && string.Equals(mcpUrl, McpUrl, StringComparison.Ordinal)
+            && console.TryCreateWakeProcess(a.Handle, prompt, TimeSpan.FromMinutes(cfg.MaxRunMinutes)) is { } shared)
+        {
+            _log.Write(LogKinds.Wake, a.Handle, "wake over the open console session");
+            return shared;
+        }
+
         cfg.Agents.TryGetValue(a.Handle, out var local);
         var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App;
         var commandLine = local?.Acp ?? DefaultAdapters.DefaultAcp(app);
-        if (AcpClient is not { } acp || global::Coordboard.Client.Agents.Acp.AcpAgentCommand.Parse(commandLine, local?.AcpEnv) is not { } command)
+        if (AcpClient is not { } acp
+            || string.Equals(commandLine?.Trim(), global::Coordboard.Client.Agents.Acp.AcpRegistry.None, StringComparison.OrdinalIgnoreCase) // CB-1202: MCP-only
+            || global::Coordboard.Client.Agents.Acp.AcpAgentCommand.Parse(commandLine, local?.AcpEnv) is not { } command)
         {
             return null;
         }
@@ -2188,7 +2249,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
-        var token = await _agentTokens.GetAsync(handle, Guid.Empty, ct).ConfigureAwait(false);
+        var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
         var answer = await _api.CallToolAsync(token, _config.Current.Project!, "approval_request",
             new { tool_name = request.ToolName ?? request.Title ?? "tool", input, kind = "tool" }, ct).ConfigureAwait(false);
         var allowed = AllowedBy(answer);
@@ -2213,12 +2274,33 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
+    /// <summary>
+    /// CB-1823: a token for the client's own reports about an agent (no run of its own): the agent's current session when it
+    /// has one, else a client-side session; a session the board has ended since falls back to the client-side one.
+    /// </summary>
+    private async Task<string> ReportTokenAsync(string handle, CancellationToken ct)
+    {
+        if (_agents.TryGetValue(handle, out var a) && a.SessionId is { } session)
+        {
+            try
+            {
+                return await _agentTokens.GetAsync(handle, session, ct).ConfigureAwait(false);
+            }
+            catch (ServerApiException e) when (AgentTokenSource.IsEndedSession(e))
+            {
+                _agentTokens.Invalidate(handle, session);
+            }
+        }
+
+        return await _agentTokens.GetAsync(handle, Guid.Empty, ct).ConfigureAwait(false);
+    }
+
     /// <summary>CB-1204: tells the board, as the agent (board_status), how an ACP wake went wrong.</summary>
     private async Task ReportAcpAsync(string handle, string text)
     {
         try
         {
-            var token = await _agentTokens.GetAsync(handle, Guid.Empty, CancellationToken.None).ConfigureAwait(false);
+            var token = await ReportTokenAsync(handle, CancellationToken.None).ConfigureAwait(false);
             await _api.CallToolAsync(token, _config.Current.Project!, "board_status", new { text }, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OperationCanceledException)
@@ -2232,7 +2314,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     {
         try
         {
-            var token = await _agentTokens.GetAsync(handle, Guid.Empty, ct).ConfigureAwait(false);
+            var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
             var text = reason.Length <= 200 ? reason : reason[..200];
             await _api.CallToolAsync(token, _config.Current.Project!, "board_status",
                 new { text = $"context reset{(card is null ? "" : $" on {card}")}: {text}; a fresh conversation was started" }, ct).ConfigureAwait(false);
@@ -2248,7 +2330,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     {
         try
         {
-            var token = await _agentTokens.GetAsync(handle, Guid.Empty, ct).ConfigureAwait(false);
+            var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
             var line = text.Length <= 200 ? text : text[..200];
             await _api.CallToolAsync(token, _config.Current.Project!, "board_status",
                 new { text = $"conversation compacted{(card is null ? "" : $" on {card}")}: {line}" }, ct).ConfigureAwait(false);
@@ -2276,7 +2358,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     private async Task SendErroredStatusAsync(string handle, string card, string text)
     {
-        var token = await _agentTokens.GetAsync(handle, Guid.Empty, CancellationToken.None).ConfigureAwait(false);
+        var token = await ReportTokenAsync(handle, CancellationToken.None).ConfigureAwait(false);
         await _api.CallToolAsync(token, _config.Current.Project!, "board_status", new { text = $"errored on {card}: {text}" }, CancellationToken.None).ConfigureAwait(false);
     }
 
@@ -2430,6 +2512,21 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         // A wrapper that was killed never ends its run: release such runs before refusing a second one.
         await ReleaseLostRunsAsync().ConfigureAwait(false);
+
+        lock (a.Gate)
+        {
+            if (a.Waking && !a.Running)
+            {
+                throw new InvalidOperationException($"Agent '{handle}' is starting a run: wait for it to start before attaching a session.");
+            }
+
+            var sameOwnerReattach = !takeover && ownerPid is { } pid && a.Running && a.RunId is { } liveId
+                && _attached.TryGetValue(liveId, out var live) && live.OwnerPid == pid;
+            if (!sameOwnerReattach)
+            {
+                RefuseRunStorm(a, handle, _clock.GetUtcNow());
+            }
+        }
 
         // CB-331: take over the attached run of an earlier session (at most twice, in case another attach races us).
         (string Token, Guid SessionId, Guid RunId, DateTimeOffset StartedAt)? resumed = null;
@@ -2739,6 +2836,16 @@ var readOnly = a.Card?.PlanRequired ?? false;
             await ReleaseLostRunsAsync().ConfigureAwait(false);
         }
 
+        lock (a.Gate)
+        {
+            if (a.Waking && !a.Running)
+            {
+                throw new InvalidOperationException($"Agent '{handle}' is starting a run: wait for it to start before opening an MCP session.");
+            }
+
+            RefuseRunStorm(a, handle, _clock.GetUtcNow());
+        }
+
         for (var attempt = 0; attempt < 2; attempt++)
         {
             Guid? previous = null;
@@ -2944,6 +3051,42 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         return released;
+    }
+
+    /// <summary>CB-1676: recent lost/taken-over runs for this agent; caller holds <paramref name="a"/>'s gate.</summary>
+    private (int Count, DateTimeOffset Until)? LostRunStorm(AgentState a, DateTimeOffset now)
+    {
+        var since = now - LostRunWindow;
+        var recent = a.Runs
+            .Where(r => r.EndedAt is { } ended && ended >= since && r.ExitCode is LostExitCode or TakenOverExitCode)
+            .ToList();
+        if (recent.Count < LostRunStormThreshold)
+        {
+            return null;
+        }
+
+        return (recent.Count, recent.Max(r => r.EndedAt!.Value) + LostRunWindow);
+    }
+
+    /// <summary>CB-1676: refuses a new session in a restart storm, sets the back-off and says why.</summary>
+    private void RefuseRunStorm(AgentState a, string handle, DateTimeOffset now)
+    {
+        if (LostRunStorm(a, now) is not { } storm)
+        {
+            return;
+        }
+
+        var was = a.BackoffUntil;
+        var until = was is { } prior && prior > storm.Until ? prior : storm.Until;
+        a.BackoffUntil = until;
+        if (was is null || was <= now)
+        {
+            _log.Write(LogKinds.Backoff, handle,
+                $"run storm: {storm.Count} lost/taken-over runs in 5 min; no new session until {until:HH:mm:ss} UTC");
+        }
+
+        throw new InvalidOperationException(
+            $"Agent '{handle}' is backing off after {storm.Count} lost/taken-over runs in the last 5 minutes: no new session until {until:HH:mm:ss} UTC. Check the client log and the app's session first.");
     }
 
     /// <summary>

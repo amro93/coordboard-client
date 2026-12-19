@@ -16,6 +16,7 @@ internal static class BoardWire
     public const string Ok = "ok";
     public const string Error = "error";
     public const string Killed = "killed";
+    public const string Cancelled = "cancelled";
     public const string Loop = "loop";
     public const string Timeout = "timeout";
     public const string Stalled = "stalled";
@@ -25,7 +26,7 @@ internal static class BoardWire
     public const string TakenOver = "taken_over";
     public const string LegacyTakeoverPrefix = "stopped by takeover";
 
-    public static readonly string[] All = [Ok, Error, Killed, Loop, Timeout, Stalled, Interrupted, Stuck, Limit, TakenOver];
+    public static readonly string[] All = [Ok, Error, Killed, Cancelled, Loop, Timeout, Stalled, Interrupted, Stuck, Limit, TakenOver];
 
     public static bool IsTakenOver(string? result, string? error) =>
         result == TakenOver

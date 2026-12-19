@@ -31,6 +31,21 @@ public static partial class ReportRedactor
         return s.Length > MaxLength ? s[..(MaxLength - 1)] + "…" : s;
     }
 
+    /// <summary>
+    /// CB-1716: masks secrets in a tool's input before it leaves the device (a console permission request's preview):
+    /// the same patterns as <see cref="Redact"/>, plus JSON properties whose name says token, key, secret, password or
+    /// credential; lines are kept and nothing is cut (the caller clips).
+    /// </summary>
+    public static string RedactKeepLines(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var s = JsonSecret().Replace(text, m => m.Groups[1].Value + "\"" + Mask + "\"");
+        s = SecretFlagSpace().Replace(s, m => m.Groups[1].Value + m.Groups[2].Value + Mask);
+        s = Bearer().Replace(s, m => m.Groups[1].Value + Mask);
+        s = SecretAssignment().Replace(s, m => m.Groups[1].Value + Mask);
+        return KnownKey().Replace(s, Mask);
+    }
+
     /// <summary>A command and its arguments as one line (arguments with spaces quoted), secrets masked.</summary>
     public static string? CommandLine(string fileName, IEnumerable<string> args) => Redact(JoinCommandLine(fileName, args));
 
@@ -62,6 +77,10 @@ public static partial class ReportRedactor
     // --token=VALUE, API_KEY=VALUE, password:VALUE
     [GeneratedRegex(@"((?:^|[\s""'])-{0,2}[\w.-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w.-]*\s*[=:]\s*)(?!Bearer\s|Basic\s|\[REDACTED\])(""[^""]*""|'[^']*'|\S+)", RegexOptions.IgnoreCase)]
     private static partial Regex SecretAssignment();
+
+    // CB-1716: "api_key": "VALUE", "password":"VALUE" (a JSON property whose name says what its value is)
+    [GeneratedRegex(@"(""[\w.-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w.-]*""\s*:\s*)""(?:[^""\\]|\\.)*""", RegexOptions.IgnoreCase)]
+    private static partial Regex JsonSecret();
 
     [GeneratedRegex(@"(\b(?:Bearer|Basic|token)\s+)[\w.~+/=-]{8,}", RegexOptions.IgnoreCase)]
     private static partial Regex Bearer();

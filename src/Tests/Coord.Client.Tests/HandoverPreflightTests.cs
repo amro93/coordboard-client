@@ -231,10 +231,15 @@ public sealed class HandoverPreflightTests
             Git(work, "add", "c.txt");
             Git(work, "commit", "-q", "-m", "CB-1: third, not pushed");
             var third = Git(work, "rev-parse", "HEAD");
+            // CB-1762 (CB-1749): the budget is counted in this machine's own git calls, timed here, not in seconds: a loaded
+            // machine slows the probe and the yardstick alike. A call per branch would be about 300 x 2 = 600 calls.
+            var yardstick = Stopwatch.StartNew();
+            for (var i = 0; i < 3; i++) Git(work, "rev-parse", "--verify", "HEAD");
+            var oneCall = yardstick.Elapsed / 3;
             var clock = Stopwatch.StartNew();
             probe.IsOnRemote(work, third).ShouldBe(false);
             probe.IsOnRemote(work, first).ShouldBe(true);
-            clock.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(5)); // a call per branch: about 300 x 2 x 30-50 ms on Windows
+            clock.Elapsed.ShouldBeLessThan(oneCall * 60 + TimeSpan.FromSeconds(1));
             Git(work, "remote", "remove", "origin");
             probe.IsOnRemote(work, second).ShouldBeNull();              // no origin: can't tell
             probe.RemoteBranchTip(work, "agent/claude-bell-cb1").ShouldBeNull(); // no origin: can't tell

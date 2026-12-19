@@ -99,10 +99,27 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>CB-583: when set, the board audit read fails (offline).</summary>
     public Exception? BoardAuditFailure { get; set; }
 
-    public Task RecordClientActionAsync(string deviceToken, string project, Guid deviceId, ClientActionReport action, CancellationToken ct)
+    /// <summary>CB-1959: every console-action call with the device token it carried (failed calls included).</summary>
+    public List<(string Token, string Project, Guid Device, ClientActionReport Action)> ClientActionCalls { get; } = [];
+
+    /// <summary>CB-1959: the nth console-action call (1-based) fails with this exception, or waits on the task; null goes through.</summary>
+    public Func<int, Exception?>? ClientActionFailure { get; set; }
+
+    /// <summary>CB-1959: when set, each console-action call waits for this before it answers (a slow board).</summary>
+    public Func<int, Task>? ClientActionGate { get; set; }
+
+    public async Task RecordClientActionAsync(string deviceToken, string project, Guid deviceId, ClientActionReport action, CancellationToken ct)
     {
+        int n;
+        lock (ClientActionCalls)
+        {
+            ClientActionCalls.Add((deviceToken, project, deviceId, action));
+            n = ClientActionCalls.Count;
+        }
+
+        if (ClientActionGate is { } gate) await gate(n).WaitAsync(ct);
+        if (ClientActionFailure?.Invoke(n) is { } e) throw e;
         lock (ClientActions) ClientActions.Add((project, deviceId, action));
-        return Task.CompletedTask;
     }
 
     public Task<IReadOnlyList<ClientActionDto>> GetClientActionsAsync(string deviceToken, string project, Guid deviceId,
@@ -126,6 +143,9 @@ public sealed class FakeServerApi : IServerApi
 
     public List<string> DeviceAssertions { get; } = [];
 
+    /// <summary>CB-1959: the device tokens this fake board issues start with this (two boards issue different tokens).</summary>
+    public string DeviceTokenPrefix { get; set; } = "device";
+
     public List<(Uri Endpoint, IReadOnlyDictionary<string, string> Form)> TokenRequests { get; } = [];
 
     public Func<IReadOnlyDictionary<string, string>, OidcTokenResponse>? TokenResponder { get; set; }
@@ -147,6 +167,8 @@ public sealed class FakeServerApi : IServerApi
 
     public List<(string Tool, object Args)> ToolCalls { get; } = [];
 
+    public List<(string Bearer, string Tool, object Args)> ToolCallsWithAuth { get; } = [];
+
     public AgentHomeInfo? AgentHome { get; set; }
 
     public Task<AgentHomeInfo> GetAgentHomeAsync(string bearer, string project, string handle, CancellationToken ct) =>
@@ -157,6 +179,7 @@ public sealed class FakeServerApi : IServerApi
         lock (ToolCalls)
         {
             ToolCalls.Add((tool, args));
+            ToolCallsWithAuth.Add((bearer, tool, args));
         }
 
         return Task.FromResult(ToolAnswer?.Invoke(tool, args) ?? $"{tool}: ok");
@@ -248,7 +271,7 @@ public sealed class FakeServerApi : IServerApi
             DeviceAssertions.Add(assertion);
         }
 
-        return Task.FromResult(new IssuedToken($"device-{DeviceAssertions.Count}", 900));
+        return Task.FromResult(new IssuedToken($"{DeviceTokenPrefix}-{DeviceAssertions.Count}", 900));
     }
 
     public Task<string> RotateKeyAsync(string deviceToken, Guid deviceId, string newPublicKey, string proof, CancellationToken ct) =>
@@ -339,11 +362,19 @@ public sealed class FakeServerApi : IServerApi
 
     public Func<string, ServerApiException?>? TaskTokenFailure { get; set; }
 
+    /// <summary>CB-1823: refuses an agent token for a given session (e.g. one the board has ended).</summary>
+    public Func<Guid, ServerApiException?>? AgentTokenSessionFailure { get; set; }
+
     public Task<IssuedToken> GetAgentTokenAsync(string deviceToken, string project, string handle, Guid sessionId, IReadOnlyList<string> scopes, CancellationToken ct)
     {
         if (AgentTokenFailure?.Invoke(deviceToken) is { } ex)
         {
             throw ex;
+        }
+
+        if (AgentTokenSessionFailure?.Invoke(sessionId) is { } ended)
+        {
+            throw ended;
         }
 
         int n;
@@ -610,6 +641,49 @@ public sealed class FakeServerApi : IServerApi
 
     public List<(string Handle, WorkspaceReport Report)> Workspaces { get; } = [];
 
+    /// <summary>CB-1202: the ACP discovery reports.</summary>
+    public List<(string Handle, AcpReport Report)> Acps { get; } = [];
+
+    /// <summary>CB-1875: the nth (1-based) ACP report fails with this exception; null when it goes through.</summary>
+    public Func<string, int, Exception?>? AcpReportFailure { get; set; }
+
+    private int _acpReportCalls;
+
+    public Task ReportAcpAsync(string deviceToken, string project, string handle, AcpReport report, CancellationToken ct)
+    {
+        var n = Interlocked.Increment(ref _acpReportCalls);
+        if (AcpReportFailure?.Invoke(handle, n) is { } failure)
+        {
+            return Task.FromException(failure);
+        }
+
+        lock (Acps)
+        {
+            Acps.Add((handle, report));
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>CB-1713: console event uploads, as the board received them.</summary>
+    public List<(string Project, string Handle, Guid Session, ConsoleUploadRequest Request)> ConsoleUploads { get; } = [];
+
+    public int ConsoleWatchers { get; set; }
+
+    public Task<ConsoleUploadAnswer> UploadConsoleEventsAsync(string deviceToken, string project, string handle, Guid sessionId,
+        ConsoleUploadRequest request, CancellationToken ct)
+    {
+        lock (ConsoleUploads)
+        {
+            ConsoleUploads.Add((project, handle, sessionId, request));
+        }
+
+        return Task.FromResult(new ConsoleUploadAnswer(request.Events.Count, 0, ConsoleWatchers));
+    }
+
+    public Task<ConsoleWatchersAnswer> GetConsoleWatchersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
+        Task.FromResult(new ConsoleWatchersAnswer(ConsoleWatchers));
+
     /// <summary>What GET merge-commits answers (CB-97).</summary>
     public MergeCommits MergeCommitsResult { get; set; } = new(null, []);
 
@@ -763,11 +837,17 @@ public sealed class FakeAgentTokens : IAgentTokenSource
 {
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Project, string Handle, string CardKey), TaskToken> _taskTokens = new();
 
+    public System.Collections.Concurrent.ConcurrentQueue<(string Handle, Guid SessionId)> TokenCalls { get; } = new();
+
     public List<string> Revoked { get; } = [];
 
     public int Invalidations;
 
-    public Task<string> GetAsync(string handle, Guid sessionId, CancellationToken ct) => Task.FromResult($"agent-jwt-{handle}-{Invalidations}");
+    public Task<string> GetAsync(string handle, Guid sessionId, CancellationToken ct)
+    {
+        TokenCalls.Enqueue((handle, sessionId));
+        return Task.FromResult($"agent-jwt-{handle}-{Invalidations}");
+    }
 
     public void Invalidate(string handle, Guid sessionId) => Interlocked.Increment(ref Invalidations);
 

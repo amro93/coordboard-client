@@ -308,9 +308,8 @@ public sealed class BoardHelpersTests
     {
         var clock = new FakeTimeProvider(HostHarness.Start);
         var api = new FakeServerApi();
-        var device = new FakeDeviceTokens();
         var cfg = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
-        var source = new AgentTokenSource(api, device, cfg, clock);
+        var source = new AgentTokenSource(api, cfg, clock);
 
         // Seed a 10-min token from /claim, then advance past expiry before the turn starts.
         var session = Guid.NewGuid();

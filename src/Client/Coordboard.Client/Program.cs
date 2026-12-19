@@ -24,6 +24,11 @@ if (Coordboard.Client.Update.ClientBuilds.TrampolineTarget(
     return Coordboard.Client.Update.ClientBuilds.Run(activeExe, args);
 }
 
+if (VersionCommand.IsVersionRequest(args))
+{
+    return VersionCommand.Execute(Console.Out);
+}
+
 Coordboard.Client.Update.ClientUpdateContext.StartDirectory = Environment.CurrentDirectory;
 if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wait" or "status" && !File.Exists(configPath))
 {
@@ -49,6 +54,9 @@ switch (command)
     case "alerts":
         // CB-681: R1-R10 from the running client, with runbook links; exit 1 when one is firing.
         return await AlertsCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
+    case "acp-check":
+        // CB-1202: check now which agents speak ACP v1 and tell the board (the running client does the work).
+        return await AcpCheckCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "skills":
         return Coordboard.Client.Setup.LinkCommand.InstallSkills(rest);
     case "aliases":
@@ -89,6 +97,7 @@ switch (command)
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard (cb, coordboard-client)     run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
+            coordboard-client --version            print the client's version and exit (same as -v)
             coordboard-client aliases [--dir DIR] [--force]
                                                    write the coordboard and cb launchers next to the client exe (or in
                                                    DIR), never replacing a different file unless --force; says whether
@@ -147,6 +156,8 @@ switch (command)
             coordboard-client merge-key status [--project KEY]
             coordboard-client board-ack --outcome done|blocked --summary "..."
                                                    acknowledge the supervised turn (for CLIs without MCP)
+            coordboard-client acp-check [<handle>] check now whether each agent here (or one) speaks ACP v1 and record it
+                                                   on the board (MCP-only when not, with the reason)
             coordboard-client doctor [--json]      check this device: agents, launchers, bridges, sessions, connection
             coordboard-client doctor --fix         also fix what the client owns (its runs, loop counters, re-sync),
                                                    each verified; everything else is only reported
@@ -266,16 +277,37 @@ else if (command is not ("serve" or "setup"))
     return 2;
 }
 
-// The page secret and per-port CLI secret are loaded once, asynchronously, and passed through ClientOverrides.Admin.
+// CB-1255: the client keeps its keys in the OS credential store: check the store it will use first, and say what is
+// missing (the helper CLI, an unlocked keyring) instead of failing with an error trace on the first key write.
 var startupCredentials = CredentialStoreFactory.CreateForCurrentOs();
+if (await CredentialStoreHealth.CheckAsync(startupCredentials) is { } storeProblem)
+{
+    Console.Error.WriteLine(storeProblem);
+    return 2;
+}
+
+// The page secret and per-port CLI secret are loaded once, asynchronously, and passed through ClientOverrides.Admin.
 var startupAdmin = await LocalAdmin.LoadOrCreateAsync(startupCredentials, store.Current.Port);
 
-// One client per port: a second start prints the running client's page link (the page secret is stable) and exits.
-if (!Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port))
+// CB-1255: one client per config. The instance lock (held until this process ends) stops two starts at once; the port
+// check still catches another program on the port. A second start prints the running client's page link (the page secret
+// is stable) and exits.
+using var instanceLock = Coordboard.Client.Hosting.ClientInstanceLock.TryAcquire(configPath, Coordboard.Client.Hosting.ClientInstanceLock.DefaultWait);
+if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port))
 {
-    if (!await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.Current.Port))
+    // A client that holds the lock may still be starting: give it time to answer on its port.
+    var answers = await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.Current.Port);
+    for (var i = 0; !answers && instanceLock is null && i < 15; i++)
     {
-        Console.Error.WriteLine($"Port {store.Current.Port} on 127.0.0.1 is used by another program. Stop it, or set \"port\" in {configPath}.");
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        answers = await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.Current.Port);
+    }
+
+    if (!answers)
+    {
+        Console.Error.WriteLine(instanceLock is null
+            ? $"Another coordboard-client runs with {configPath} (it holds {Coordboard.Client.Hosting.ClientInstanceLock.PathFor(configPath)}) but does not answer on port {store.Current.Port}. Stop it, then start again."
+            : $"Port {store.Current.Port} on 127.0.0.1 is used by another program. Stop it, or set \"port\" in {configPath}.");
         return 2;
     }
 

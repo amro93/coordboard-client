@@ -251,6 +251,50 @@ public sealed class DoctorTests
         Run(DoctorChecks.AppWithoutBoardTools, Context(KiloWithoutTools, files: files)).ShouldBeEmpty();
     }
 
+    // CB-1583: a Kilo agent's kilo.json held only $schema and model (RunSettingsApplier wrote the model, the folder was
+    // not linked), so the session woke with zero board tools.
+    [Fact]
+    public void A_homed_kilo_agent_whose_kilo_json_has_no_board_server_is_flagged()
+    {
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [Path.Combine(KiloDir, "kilo.json")] = """{"$schema":"https://app.kilo.ai/config.json","model":"alibaba-2/glm-5.3"}""",
+        };
+        var c = Context([], files: files, configure: cfg => cfg.Agents["kilo-dev"].App = "kilo");
+
+        var f = Run(DoctorChecks.KiloBoardTools, c).ShouldHaveSingleItem();
+
+        f.Id.ShouldBe("kilo-board-tools:kilo-dev");
+        f.Check.ShouldBe("kilo-board-tools");
+        f.Agent.ShouldBe("kilo-dev");
+        f.Severity.ShouldBe(Severities.High);
+        f.Evidence.ShouldContain("mcp.coordboard");
+        f.Fix.ShouldContain("coordboard-client link kilo-dev --app kilo");
+        f.Card.ShouldBe("CB-1583");
+    }
+
+    [Fact]
+    public void A_homed_kilo_agent_without_a_kilo_json_is_flagged_and_one_with_the_server_is_healthy()
+    {
+        var c = Context([], files: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), configure: cfg => cfg.Agents["kilo-dev"].App = "kilo");
+        Run(DoctorChecks.KiloBoardTools, c).ShouldHaveSingleItem().Evidence.ShouldContain("missing");
+
+        var healthy = Context([], configure: cfg => cfg.Agents["kilo-dev"].App = "kilo");
+        Run(DoctorChecks.KiloBoardTools, healthy).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void A_non_kilo_or_not_homed_agent_is_not_judged_for_kilo_json()
+    {
+        var claude = Context([], files: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            configure: cfg => cfg.Agents["kilo-dev"].App = "claude-code");
+        Run(DoctorChecks.KiloBoardTools, claude).ShouldBeEmpty();
+
+        var notHomed = Context([], homed: ["claude-main"], files: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            configure: cfg => cfg.Agents["kilo-dev"].App = "kilo");
+        Run(DoctorChecks.KiloBoardTools, notHomed).ShouldBeEmpty();
+    }
+
     [Fact]
     public void Two_launchers_of_one_agent_are_reported_with_their_builds()
     {

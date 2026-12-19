@@ -278,6 +278,11 @@ public static class EnrolRecovery
         {
             text.Append("\nProjects this sign-in can access: ")
                 .Append(string.Join(", ", diagnosis.Accessible.Select(p => p.Key)));
+            text.Append("\nConnect again with one of them:");
+            foreach (var project in diagnosis.Accessible)
+            {
+                text.Append("\n  ").Append(ConnectCommand(cfg, ProjectKey.Normalize(project.Key)));
+            }
         }
 
         return text.ToString();

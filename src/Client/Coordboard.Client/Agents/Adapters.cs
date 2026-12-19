@@ -373,7 +373,7 @@ public static partial class OutputParsers
                             if (toolName is "Write" or "Edit" or "MultiEdit" or "NotebookEdit"
                                 && (Str(inp, "file_path") ?? Str(inp, "path")) is { Length: > 0 } filePath)
                             {
-                                usage.FilesWritten.Add(CrossPath.FileName(filePath));
+                                usage.FilesWritten.Add(Doctor.PortablePath.FileName(filePath)); // CB-1624: a Windows path in the transcript on any OS
                             }
                             else if (toolName == "Bash" && Str(inp, "command") is { Length: > 0 } cmd)
                             {
@@ -587,7 +587,7 @@ public static partial class OutputParsers
             {
                 if (Str(change, "path") is { Length: > 0 } path)
                 {
-                    usage.FilesWritten.Add(CrossPath.FileName(path));
+                    usage.FilesWritten.Add(Doctor.PortablePath.FileName(path));
                 }
             }
         }
@@ -648,7 +648,7 @@ public static partial class OutputParsers
                         if ((Str(inp, "filePath") ?? Str(inp, "file_path") ?? Str(inp, "path")) is { Length: > 0 } filePath
                             && toolName is "write" or "edit" or "apply_patch")
                         {
-                            usage.FilesWritten.Add(CrossPath.FileName(filePath));
+                            usage.FilesWritten.Add(Doctor.PortablePath.FileName(filePath)); // CB-1624: a Windows path in the transcript on any OS
                         }
                         if (Str(inp, "command") is { Length: > 0 } cmd && toolName is "bash" or "background_process")
                         {
@@ -776,7 +776,7 @@ public static partial class OutputParsers
                 {
                     if (f.ValueKind == JsonValueKind.String && f.GetString() is { Length: > 0 } path)
                     {
-                        usage.FilesWritten.Add(CrossPath.FileName(path));
+                        usage.FilesWritten.Add(Doctor.PortablePath.FileName(path));
                     }
                 }
             }
@@ -863,7 +863,7 @@ public static partial class OutputParsers
                         if ((Str(inp, "path") ?? Str(inp, "filePath") ?? Str(inp, "file_path")) is { Length: > 0 } filePath
                             && toolName is "write" or "edit" or "apply_patch")
                         {
-                            usage.FilesWritten.Add(CrossPath.FileName(filePath));
+                            usage.FilesWritten.Add(Doctor.PortablePath.FileName(filePath));
                         }
 
                         if (Str(inp, "command") is { Length: > 0 } cmd && toolName is "shell" or "bash" or "background_process")
@@ -969,7 +969,7 @@ public static partial class OutputParsers
                     // 1.5.22 advertises write_to_file/replace_file_content but reports the step as write_file (cli-versions.md).
                     if (target is { Length: > 0 } && tool is "write_file" or "write_to_file" or "replace_file_content" or "multi_replace_file_content" or "edit_file")
                     {
-                        usage.FilesWritten.Add(CrossPath.FileName(target));
+                        usage.FilesWritten.Add(Doctor.PortablePath.FileName(target));
                     }
                     else if (target is { Length: > 0 } && tool is "run_command" or "run_terminal_command")
                     {
@@ -1268,7 +1268,7 @@ public static partial class OutputParsers
         if ((Str(args, "path") ?? Str(args, "file_path") ?? Str(args, "filePath")) is { Length: > 0 } path
             && (name.Contains("write", StringComparison.OrdinalIgnoreCase) || name.Contains("edit", StringComparison.OrdinalIgnoreCase)))
         {
-            usage.FilesWritten.Add(CrossPath.FileName(path));
+            usage.FilesWritten.Add(Doctor.PortablePath.FileName(path));
         }
 
         if (Str(args, "command") is { Length: > 0 } command

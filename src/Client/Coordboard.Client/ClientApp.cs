@@ -1,5 +1,7 @@
 using System.Net;
 using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.Acp;
+using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -8,6 +10,7 @@ using Coordboard.Client.Proxy;
 using Coordboard.Client.Security;
 using Coordboard.Client.Server;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Coordboard.Client;
 
@@ -102,8 +105,9 @@ public static class ClientApp
         s.AddSingleton<Hosting.SupervisorMetrics>();
         var credentials = o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs();
         s.AddSingleton(credentials);
-        // The page secret and per-port CLI secret survive restarts, so the printed link and live wrappers keep working.
-        // Program loads them asynchronously and passes them in ClientOverrides.Admin (the fallback is for tests).
+        // The page secret survives restarts, so the printed link keeps working; the per-port CLI secret is new each boot (PO, CB-1958 Q3).
+        // Program loads them once, asynchronously, and passes them in ClientOverrides.Admin; the fallback (tests) never
+        // blocks on the credential store.
         s.AddSingleton(o.Admin ?? new LocalAdmin());
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
         s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
@@ -117,7 +121,10 @@ public static class ClientApp
         }
         else
         {
-            s.AddSingleton<IServerApi, HttpServerApi>();
+            // CB-1958: the API's auth pipeline asks the project's token provider (resolved on first use: the token sources
+            // call this API themselves).
+            s.AddSingleton<IServerApi>(sp => new HttpServerApi(sp.GetRequiredService<HttpClient>(), config,
+                tokens: new Connection.DeferredTokenProvider(sp.GetRequiredService<Connection.ITokenProvider>)));
         }
 
         // CB-342: the machine's run slots and provider pauses, and the local database (keyed by project), are shared by
@@ -152,12 +159,14 @@ public static class ClientApp
         s.AddSingleton<Agents.Acp.AcpOptions>();
         s.AddSingleton<Agents.Acp.IAcpTransportFactory, Agents.Acp.StdioAcpTransportFactory>();
         s.AddSingleton<Agents.Acp.IAcpSessionClient, Agents.Acp.AcpSessionClient>();
+        s.AddSingleton<Agents.Acp.AcpDiscovery>(); // CB-1202: which agents speak ACP v1, told to the board
         s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
             find: o.CliFind, installs: o.CliInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null));
         AddProjectServices(s, config);
         s.AddSingleton<Enrolments>();
         // CB-583: reports console actions to the board without blocking the console (offline drops them; the local log keeps them).
+        // CB-1959: each to its own project's board and device token (the first here, the others through Enrolments).
         s.AddSingleton<ClientActionQueue>();
         s.AddHostedService(sp => sp.GetRequiredService<ClientActionQueue>());
         // CB-728: the updater (console Update button, `coordboard-client update`), over the first enrolment's connection.
@@ -202,11 +211,27 @@ public static class ClientApp
         s.AddSingleton<DeviceTokenSource>();
         s.AddSingleton<IDeviceTokenSource>(sp => sp.GetRequiredService<DeviceTokenSource>());
         s.AddSingleton<IAgentTokenSource, AgentTokenSource>();
+        s.AddSingleton<Connection.ITokenProvider>(sp => new Connection.TokenProvider(sp.GetRequiredService<IDeviceTokenSource>(),
+            sp.GetRequiredService<IAgentTokenSource>(), sp.GetRequiredService<SignInService>())); // CB-1958
         s.AddSingleton<LocalTokenRegistry>();
         s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();
         s.AddSingleton<IAdapterFactory, AdapterFactory>();
+        // CB-1713: a second enrolment's container is built from these services too, so the console manager can open ACP there.
+        s.TryAddSingleton<AcpOptions>();
+        s.TryAddSingleton<IAcpTransportFactory, StdioAcpTransportFactory>();
+        s.TryAddSingleton<IAcpSessionClient, AcpSessionClient>();
         s.AddSingleton<AgentHost>();
+        // CB-1713: the agent console session manager, attached to the host so wakes share its open ACP session.
+        s.AddSingleton(sp =>
+        {
+            var manager = new ConsoleSessionManager(sp.GetRequiredService<IAcpSessionClient>(), sp.GetRequiredService<AgentHost>(),
+                config, sp.GetRequiredService<LocalTokenRegistry>(), sp.GetRequiredService<IAgentTokenSource>(), sp.GetRequiredService<IServerApi>(),
+                sp.GetRequiredService<IDeviceTokenSource>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>());
+            sp.GetRequiredService<AgentHost>().AttachConsole(manager);
+            return manager;
+        });
+        s.AddHostedService(sp => sp.GetRequiredService<ConsoleSessionManager>());
         // CB-655/CB-656: the machine's path setting and installer, per project (each enrolment has its own board and agents).
         s.AddSingleton<CliPathService>();
         s.AddSingleton<IInstallApproval, BoardInstallApproval>();
@@ -225,12 +250,15 @@ public static class ClientApp
         s.AddSingleton(sp => new MergeBoardApi(sp.GetRequiredService<IServerApi>(), sp.GetRequiredService<IDeviceTokenSource>(),
             config, sp.GetRequiredService<ICredentialStore>()));
         s.AddSingleton<MergeLoop>();
+        s.AddSingleton(sp => new KiloPortProbe(sp.GetRequiredService<TimeProvider>())); // CB-1739/CB-1589: shared so a successful start can reset the port health probe
         // CB-357: how each agent runs here (the board's Connected client page and the local page).
         s.AddSingleton(sp => new AgentReportBuilder(sp.GetRequiredService<AgentHost>(), config, sp.GetRequiredService<IWorkspaceProbe>(), sp.GetRequiredService<TimeProvider>(),
             clis: sp.GetRequiredService<AgentCliRegistry>(), kiloBusy: sp.GetRequiredService<KiloSessionPusher>().IsBusy,
             kiloModel: sp.GetRequiredService<KiloSessionPusher>().CurrentModel,
-            gates: new GateProbe(null, sp.GetRequiredService<TimeProvider>()),
-            apps: sp.GetRequiredService<IAgentAppCatalog>())); // CB-1310: a running gate is its agent's activity
+            kiloPermission: sp.GetRequiredService<KiloSessionPusher>().PendingPermissionText, // CB-1587: a turn stuck on a prompt
+            gates: new GateProbe(null, sp.GetRequiredService<TimeProvider>()), // CB-1310: a running gate is its agent's activity
+            kiloPorts: sp.GetRequiredService<KiloPortProbe>(), // CB-1739: a dead Kilo port is a stopped session
+            apps: sp.GetRequiredService<IAgentAppCatalog>()));
         s.AddSingleton<ClientReporter>();
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
@@ -385,6 +413,9 @@ public static class ClientApp
                               || (HttpMethods.IsGet(ctx.Request.Method) && path.Equals("/api/local/alerts", StringComparison.OrdinalIgnoreCase))
                               // CB-728: coordboard-client update asks the running client to update itself from the board's build.
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Equals("/api/local/update", StringComparison.OrdinalIgnoreCase))
+                              // CB-1202: coordboard-client acp-check runs ACP discovery now (a handshake, no prompt; it reports only
+                              // whether each agent speaks ACP).
+                              || (HttpMethods.IsPost(ctx.Request.Method) && path.Equals("/api/local/acp-check", StringComparison.OrdinalIgnoreCase))
                               // CB-656: coordboard-client cli install asks the running client, which still takes the PO's approval first.
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } ip
                                   && ip.StartsWith("/api/local/clis/", StringComparison.OrdinalIgnoreCase)
@@ -425,43 +456,13 @@ public static class ClientApp
         LocalApi.Map(app);
         ProjectsApi.Map(app); // CB-342
 
-        // CB-1585: browsers isolate cookies between localhost and 127.0.0.1; since SignInLink sets the cookie on
-        // 127.0.0.1, redirect unauthenticated browser page loads on localhost to 127.0.0.1 so users aren't stuck on
-        // the "Open the client link" gate.
-        app.Use(async (ctx, next) =>
-        {
-            if (HttpMethods.IsGet(ctx.Request.Method)
-                && string.Equals(ctx.Request.Host.Host, "localhost", StringComparison.OrdinalIgnoreCase)
-                && !ctx.Request.Path.StartsWithSegments("/api")
-                && !ctx.Request.Path.StartsWithSegments("/mcp")
-                && !admin.IsAdmin(ctx.Request))
-            {
-                var target = $"http://127.0.0.1:{config.Current.Port}{ctx.Request.PathBase}{ctx.Request.Path}{ctx.Request.QueryString}";
-                ctx.Response.Redirect(target, permanent: false);
-                return;
-            }
-
-            await next();
-        });
-
         app.UseDefaultFiles();
-        app.UseStaticFiles(new StaticFileOptions
-        {
-            OnPrepareResponse = ctx =>
-            {
-                // CB-1585: never cache index.html so client updates load the new hashed bundle immediately.
-                if (ctx.File.Name.Equals("index.html", StringComparison.OrdinalIgnoreCase))
-                {
-                    ctx.Context.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
-                }
-            },
-        });
+        app.UseStaticFiles();
         app.MapFallback(async ctx =>
         {
             var index = Path.Combine(app.Environment.WebRootPath ?? "", "index.html");
             if (File.Exists(index))
             {
-                ctx.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
                 ctx.Response.ContentType = "text/html; charset=utf-8";
                 await ctx.Response.SendFileAsync(index);
                 return;
