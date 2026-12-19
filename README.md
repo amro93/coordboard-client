@@ -83,6 +83,9 @@ coordboard link <handle> --app claude                     # connect an agent app
 coordboard serve --port 8080                              # another local port (also --port on connect and setup)
 ```
 
+See [docs/connecting.md](docs/connecting.md) for the whole path: sign-in from a remote or headless machine, linking
+agents, ACP, the local logs and troubleshooting.
+
 A project admin approves the computer and adds its agents on the board. `coordboard-client connect --add` adds a
 second project; name its agents `KEY/handle`. The wizard takes `--port`, `--server`, `--project`, `--app`, `--folder`,
 `--handle` and `--yes` (non-interactive).

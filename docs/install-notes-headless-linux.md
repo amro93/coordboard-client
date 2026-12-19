@@ -1,5 +1,7 @@
 # Install notes: building and running on headless Linux
 
+The how-to is [connecting.md](connecting.md); these are the notes from the first run that produced it.
+
 A first-time build of `coordboard-client` from source, done by Claude Code in a cloud container
 (Ubuntu 24.04, x64, root user, no desktop, restricted outbound network), following the README's **Build** section.
 Date: 2026-12-19, commit `3556ebb`.
@@ -13,8 +15,8 @@ Date: 2026-12-19, commit `3556ebb`.
 | `dotnet tool install -g coordboard-client --add-source artifacts` | OK, `coordboard-client 10.0.0` |
 | `dotnet test src/Tests/Coord.Client.Tests` | 1090 passed, 25 failed, 15 skipped (see below) |
 | Run `coordboard-client` | OK after the keyring workaround: local page `http://127.0.0.1:7788` returns 200 |
-| `connect --project CB` | Works after the sign-in scope fix (branch `claude/signin-scope-coord-client`): device enrolled and approved |
-| `link` | Not tried yet: no agents set up |
+| `connect --project CB` | Works after the sign-in scope fix (#5): device enrolled and approved |
+| `link claude-cloud-1 --app claude` | Works; with `acp: claude-agent-acp` a board message wakes the agent over ACP |
 
 ## Snags, in the order hit
 
@@ -45,8 +47,8 @@ Date: 2026-12-19, commit `3556ebb`.
 6. **Browser sign-in failed: `invalid_request` / ID2051, "not allowed to use the specified scope".** The client asks for
    `openid profile offline_access coord.*`. For `client_id=coordboard-client`, the board's authorize endpoint returns 400 for
    `coord.*`, `coord.read` and `coord.client coord.read`, and accepts only `coord.client` (or no coord scope at all).
-   Fix: `SignInService.Scopes` now asks for `coord.client`. `AgentTokenSource` still asks for `coord.*` when it creates
-   agent tokens; that may need the same change.
+   Fix (#5): `SignInService.Scopes` now asks for `coord.client`. Agent tokens (`AgentTokenSource`, `coord.*`) are still
+   accepted: a linked agent lists all 146 board tools.
 7. **Sign-in on a machine with no browser of its own.** The redirect goes to `http://127.0.0.1:7788/callback`, so a sign-in
    done in another machine's browser lands on that machine, not this one. Workaround: copy the callback URL from the
    browser and send it to the client (`curl '<url>'`). The client forgets a pending sign-in after 10 minutes.
