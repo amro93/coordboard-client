@@ -266,6 +266,57 @@ public sealed class ClientReportTests : IDisposable
     }
 
     [Fact]
+    public async Task CB2087_an_acp_bridge_agent_on_the_clients_http_mcp_reports_client_run_not_mcp_attached()
+    {
+        // Muse's board tools travel over the client's HTTP MCP, so a live MCP session is always attached; with an
+        // ACP bridge command configured the console can still spawn/stream it, so the mode must not read hand-attached.
+        using var h = Harness(("muse-builder", Folder, false));
+        Add(h, "muse-builder", "muse");
+        h.Config.Current.Agents["muse-builder"].App = "muse";
+        h.Config.Current.Agents["muse-builder"].Acp = "python3 /home/hatch/workspace/muse-acp-bridge/muse_acp_bridge.py";
+
+        await h.Host.EnsureMcpSessionAsync("muse-builder", "mcp-1", isInitialize: true);
+        var r = Reports(h).Build(h.Host.Find("muse-builder")!);
+
+        r.Mode.ShouldBe(AgentModes.ClientRun);
+    }
+
+    [Theory]
+    [InlineData(AttachVia.Mcp)]
+    [InlineData(AttachVia.Run)]
+    public async Task CB2087_an_acp_configured_agent_attached_by_hand_still_reports_hand_attached(string via)
+    {
+        // #27118: an Acp command in client.json must not turn a hand-started session into client-run — the console
+        // would claim control of a session the client did not spawn. Only the client's own HTTP bridge session
+        // (Via http, no wrapper) counts; a stdio mcp shim or run wrapper keeps its Via when HTTP calls join it.
+        using var h = Harness(("muse-builder", Folder, false));
+        Add(h, "muse-builder", "muse");
+        h.Config.Current.Agents["muse-builder"].App = "muse";
+        h.Config.Current.Agents["muse-builder"].Acp = "python3 /home/hatch/workspace/muse-acp-bridge/muse_acp_bridge.py";
+        h.Host.IsOwnerAlive = (_, _) => true;
+
+        await h.Host.AttachAsync("muse-builder", 4242, via: via, command: "coordboard-client mcp muse-builder");
+        var r = Reports(h).Build(h.Host.Find("muse-builder")!);
+
+        r.Mode.ShouldBe(via == AttachVia.Mcp ? AgentModes.McpAttached : AgentModes.RunAttached);
+    }
+
+    [Fact]
+    public async Task CB2087_an_attached_only_acp_agent_on_the_http_mcp_still_reports_mcp_attached()
+    {
+        // Attached-only means a person drives the session and the client never starts it, even over the HTTP MCP.
+        using var h = Harness(("muse-builder", Folder, true));
+        Add(h, "muse-builder", "muse");
+        h.Config.Current.Agents["muse-builder"].App = "muse";
+        h.Config.Current.Agents["muse-builder"].Acp = "python3 /home/hatch/workspace/muse-acp-bridge/muse_acp_bridge.py";
+
+        await h.Host.EnsureMcpSessionAsync("muse-builder", "mcp-1", isInitialize: true);
+        var r = Reports(h).Build(h.Host.Find("muse-builder")!);
+
+        r.Mode.ShouldBe(AgentModes.McpAttached);
+    }
+
+    [Fact]
     public async Task No_token_or_secret_reaches_the_report()
     {
         using var h = Harness((Ba, @"D:\w\claude-ba", true), (Builder, Folder, false));
