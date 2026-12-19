@@ -12,6 +12,7 @@ public sealed class VersionCommandTests
     {
         VersionCommand.IsVersionRequest(["--version"]).ShouldBeTrue();
         VersionCommand.IsVersionRequest(["-v"]).ShouldBeTrue();
+        VersionCommand.IsVersionRequest(["version"]).ShouldBeTrue(); // CB-2083
         VersionCommand.IsVersionRequest([]).ShouldBeFalse();
         VersionCommand.IsVersionRequest(["serve"]).ShouldBeFalse();
         VersionCommand.IsVersionRequest(["--config", "client.json"]).ShouldBeFalse();

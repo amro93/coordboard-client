@@ -106,7 +106,8 @@ switch (command)
     case "help" or "--help" or "-h":
         Console.WriteLine("""
             coordboard (cb, coordboard-client)     run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
-            coordboard-client --version            print the client's version and exit (same as -v)
+            coordboard-client --version            print the client's version and exit (same as -v and version);
+                                                   an unknown option prints an error and starts nothing
             coordboard-client aliases [--dir DIR] [--force]
                                                    write the coordboard and cb launchers next to the client exe (or in
                                                    DIR), never replacing a different file unless --force; says whether
@@ -187,6 +188,14 @@ switch (command)
             Options: --config <path to client.json> (default: per-user app data folder)
             """);
         return 0;
+}
+
+// CB-2083: an unknown option (`coordboard-client --bogus`) is refused before anything starts or is saved; it used to
+// start a client on the default client.json.
+if (command is "serve" && ServeOptions.FirstUnknown(rest) is { } unknownOption)
+{
+    Console.Error.WriteLine($"Unknown option '{unknownOption}'. Try coordboard-client help.");
+    return 2;
 }
 
 var store = new ConfigStore(configPath);

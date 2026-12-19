@@ -9,7 +9,7 @@ namespace Coordboard.Client;
 internal static class VersionCommand
 {
     public static bool IsVersionRequest(string[] args) =>
-        args is [var arg] && arg is "--version" or "-v";
+        args is [var arg] && arg is "--version" or "-v" or "version";
 
     public static string Text() =>
         AgentReportBuilder.ClientVersion ?? typeof(VersionCommand).Assembly.GetName().Version?.ToString() ?? "unknown";
