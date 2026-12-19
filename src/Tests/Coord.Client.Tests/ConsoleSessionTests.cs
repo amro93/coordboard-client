@@ -806,14 +806,15 @@ public sealed class ConsoleSessionTests
         }
     }
 
-    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp, FakeKiloAttach Kilo) MakeAttach(string? refused = null)
+    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp, FakeKiloAttach Kilo) MakeAttach(
+        string? refused = null, ConsoleSessionMemory? memory = null)
     {
         var dir = Directory.CreateTempSubdirectory("cb2080-");
         var acp = new FakeAcp();
         var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = dir.FullName, Acp = "fake-acp" });
         h.AddAgent(Handle, app: "kilo-code");
         var kilo = new FakeKiloAttach { Refused = refused };
-        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, kilo: kilo);
+        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, memory, kilo);
         h.Host.AttachConsole(manager);
         return (h, manager, acp, kilo);
     }
@@ -873,6 +874,28 @@ public sealed class ConsoleSessionTests
         manager.IsTurnRunning(Handle).ShouldBeTrue();
         Uploaded(h.Api).Count(e => e.Kind == "session.attached").ShouldBe(1);
         (await manager.CancelAsync(Handle)).Status.ShouldBe("done");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB2080_attaching_after_the_device_forgot_the_console_continues_after_the_board_sequence()
+    {
+        var memory = new ConsoleSessionMemory(null);
+        var (h, manager, acp, _) = MakeAttach(memory: memory);
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        memory.Get(Handle, h.Clock.GetUtcNow()).ShouldBeNull();
+
+        var attached = await manager.AttachAsync(Handle, sessionId, boardSequence: 4);
+
+        attached.Status.ShouldBe("done", attached.Detail);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.attached"));
+        Uploaded(h.Api).Min(e => e.Sequence).ShouldBe(4 + ConsoleSessionManager.AdoptSequenceGap + 1,
+            "without a remembered console the device starts past the board's stored tail");
+        (await manager.PromptAsync(Handle, sessionId, "continue", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "user_prompt"));
+        Uploaded(h.Api).Last(e => e.Kind == "user_prompt").Sequence.ShouldBeGreaterThan(4 + ConsoleSessionManager.AdoptSequenceGap);
+        acp.Opens.ShouldBeEmpty();
         await manager.CloseAsync(Handle, "test");
     }
 

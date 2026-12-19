@@ -202,14 +202,21 @@ public sealed class ConsoleSessionManager(
         return new ConsoleOutcome("done", "console session opened");
     }
 
+    /// <summary>CB-2080: attaches the console to the agent's live hand-started session (see the overload with boardSequence).</summary>
+    public Task<ConsoleOutcome> AttachAsync(string handle, Guid sessionId, CancellationToken ct = default) =>
+        AttachAsync(handle, sessionId, null, ct);
+
     /// <summary>
     /// CB-2080: attaches the console to the agent's live hand-started Kilo session. Only a real attach is done: the
     /// conversation the person's Kilo window shows under <c>kilo serve</c>, prompted through that same server, so no
     /// second agent process starts and one writer (the console's turn queue and the window) keeps the conversation.
     /// Everywhere else (an app with no live Kilo session, or a Kilo window started without kilo serve) the attach is
     /// refused with the plain reason, uploaded as <c>attach.refused</c>; the page then offers a new console session.
+    /// <paramref name="boardSequence"/> is the last sequence the board stored for <paramref name="sessionId"/> when it
+    /// reuses that console: a device with no remembered console (expired after 24 h, or reinstalled) numbers its events
+    /// past it instead of starting at 1 and having the board drop them as duplicates.
     /// </summary>
-    public async Task<ConsoleOutcome> AttachAsync(string handle, Guid sessionId, CancellationToken ct = default)
+    public async Task<ConsoleOutcome> AttachAsync(string handle, Guid sessionId, long? boardSequence, CancellationToken ct = default)
     {
         if (sessionId == Guid.Empty) return new ConsoleOutcome("refused", "the console session id is required");
         var existing = Find(handle);
@@ -229,12 +236,12 @@ public sealed class ConsoleSessionManager(
         if (attached.Session is not { } session)
         {
             var reason = attached.Refused ?? "no live session could be attached";
-            await RefuseAttachAsync(handle, sessionId, app, reason, ct).ConfigureAwait(false);
+            await RefuseAttachAsync(handle, sessionId, app, reason, ContinueAfter(boardSequence), ct).ConfigureAwait(false);
             _log.Write(LogKinds.Info, handle, $"console attach refused: {reason}");
             return new ConsoleOutcome("refused", reason);
         }
 
-        var open = Adopt(handle, sessionId) ?? NewOpen(handle, sessionId);
+        var open = Adopt(handle, sessionId, boardSequence) ?? NewOpen(handle, sessionId, ContinueAfter(boardSequence));
         open.Session = session;
         open.AttachedOnly = true;
         lock (open.Gate)
@@ -269,9 +276,9 @@ public sealed class ConsoleSessionManager(
     /// CB-2080: tells the page an attach was refused (its plain reason) and leaves nothing open or remembered behind: no
     /// console session exists to continue, so the next prompt or the page's new-session action starts fresh.
     /// </summary>
-    private async Task RefuseAttachAsync(string handle, Guid sessionId, string? app, string reason, CancellationToken ct)
+    private async Task RefuseAttachAsync(string handle, Guid sessionId, string? app, string reason, long startSequence, CancellationToken ct)
     {
-        var open = NewOpen(handle, sessionId);
+        var open = NewOpen(handle, sessionId, startSequence);
         lock (open.Gate)
         {
             open.Forgotten = true;
@@ -635,11 +642,12 @@ public sealed class ConsoleSessionManager(
     /// the same console id, its event numbering carried on, and the agent's ACP session resumed on the first prompt. Null when
     /// the board names another console or none is remembered.
     /// </summary>
-    private OpenConsole? Adopt(string handle, Guid? sessionId)
+    private OpenConsole? Adopt(string handle, Guid? sessionId, long? boardSequence = null)
     {
         if (sessionId is not { } id || id == Guid.Empty) return null;
         if (_memory.Get(handle, _clock.GetUtcNow()) is not { } remembered || remembered.ConsoleSessionId != id) return null;
-        var open = NewOpen(handle, id, remembered.LastSequence + AdoptSequenceGap);
+        var lastSequence = boardSequence is { } stored && stored > remembered.LastSequence ? stored : remembered.LastSequence;
+        var open = NewOpen(handle, id, ContinueAfter(lastSequence));
         lock (open.Gate)
         {
             open.LastAcpSessionId = remembered.AcpSessionId;
@@ -649,6 +657,14 @@ public sealed class ConsoleSessionManager(
         _log.Write(LogKinds.Info, handle, "console session continued after the client restarted");
         return open;
     }
+
+    /// <summary>
+    /// CB-2080: the start sequence for a console continued after <paramref name="lastSequence"/> (the board's stored tail
+    /// or the remembered tail): a full batch past it, so an in-flight batch that was not remembered is never numbered
+    /// again. Null is a fresh console and starts at 0.
+    /// </summary>
+    private static long ContinueAfter(long? lastSequence) =>
+        lastSequence is { } last && last >= 0 ? last + AdoptSequenceGap : 0;
 
     /// <summary>Remembers <paramref name="open"/> after its events up to <paramref name="sequence"/> reached the board.</summary>
     private void Remember(OpenConsole open, long sequence)

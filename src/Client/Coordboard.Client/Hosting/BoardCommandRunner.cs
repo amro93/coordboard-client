@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Agents.AgentConsole;
@@ -175,7 +176,7 @@ public sealed class BoardCommandRunner(
                     if (c.ConsoleSessionId is not { } openId) return new("refused", "console.open needs the console session id");
                     // CB-2080: choice "attach" reopens the agent's existing hand-started session; no choice (or "new") opens a new one.
                     var opened = string.Equals(c.Choice, "attach", StringComparison.OrdinalIgnoreCase)
-                        ? await console.AttachAsync(h!, openId, ct).ConfigureAwait(false)
+                        ? await console.AttachAsync(h!, openId, ConsoleAfterSequence(c.Text), ct).ConfigureAwait(false)
                         : await console.OpenAsync(h!, openId, ct).ConfigureAwait(false);
                     return new(opened.Status, opened.Detail);
                 case "console.prompt":
@@ -235,6 +236,10 @@ public sealed class BoardCommandRunner(
                 return new("refused", $"this client does not know the command {c.Kind}: update it");
         }
     }
+
+    /// <summary>CB-2080: the board's last stored console sequence carried in console.open's text, or null when absent.</summary>
+    private static long? ConsoleAfterSequence(string? text) =>
+        long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var sequence) && sequence >= 0 ? sequence : null;
 }
 
 /// <summary>CB-725: the real actions: the same calls the client's console makes.</summary>
