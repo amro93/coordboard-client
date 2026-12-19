@@ -40,6 +40,8 @@ public sealed class KiloServeAttachTests
 
         public AttachedRunView? AttachedFor(string handle) => null;
 
+        public bool IsAttachedOnly(string handle) => false;
+
         public KiloSessionTarget? KiloSession(string handle) => Target;
     }
 

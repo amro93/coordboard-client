@@ -186,17 +186,10 @@ public sealed partial class AgentReportBuilder
         // CB-1943: a live ACP console session (e.g. a terminal session attached next to it) keeps the agent client-run:
         // the console stays live and queues prompts behind the attached session instead of turning read-only.
         var consoleOpen = _host.Console?.IsOpen(a.Handle) == true;
-        // CB-2087: an agent with an ACP command (e.g. Muse's bridge) can be spawned/streamed by the console even
-        // while its board tools travel over the client's HTTP MCP (a permanently attached MCP session). Reporting
-        // mcp-attached made the console read-only hand-attached despite the ACP badge. Narrowed per #27118: only
-        // when that HTTP bridge is the agent's sole session (Via http, no wrapper) and it is not attached-only —
-        // an ACP-configured agent a person attached by hand (run wrapper or stdio mcp shim, which keep their Via
-        // when HTTP calls join the same run) still reports hand-attached, so the console never claims control of
-        // a session the client did not spawn. The board derives attached from this mode alone (AttachedIdle), so
-        // no server/frontend ACP override is needed.
-        var acpBridge = !string.IsNullOrWhiteSpace(local?.Acp) && !string.Equals(local.Acp.Trim(), "none", StringComparison.OrdinalIgnoreCase)
-            && attached is { Via: AttachVia.Http, WrapperPid: null }
-            && !_host.IsAttachedOnly(a.Handle);
+        // CB-2087: an ACP bridge agent's own HTTP MCP session is not hand-attached (see AcpBridge, shared with the
+        // console queue). Reporting mcp-attached made the console read-only despite the ACP badge. The board derives
+        // attached from this mode alone (AttachedIdle), so no server/frontend ACP override is needed.
+        var acpBridge = AcpBridge.IsOwnHttpMcpSession(local?.Acp, attached, _host.IsAttachedOnly(a.Handle));
         var mode = attached is not null && !consoleOpen && !acpBridge
             ? attached.ViaMcp ? AgentModes.McpAttached : AgentModes.RunAttached
             : _host.IsAttachedOnly(a.Handle)

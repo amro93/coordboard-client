@@ -137,6 +137,23 @@ public static class AttachVia
 /// <summary>CB-357: a hand-started run attached right now (no token: its hash stays in the host).</summary>
 public sealed record AttachedRunView(Guid RunId, string? Via, int? WrapperPid, string? WrapperCommand, DateTimeOffset AttachedAt, bool ViaMcp, string? RestartReason = null);
 
+/// <summary>
+/// CB-2087: the one predicate for an ACP bridge agent (e.g. Muse) whose board tools travel over the client's own
+/// HTTP MCP: that permanently attached MCP session is the bridge's channel, not a hand-attached terminal. Shared by
+/// the report (mode stays client-run) and the console queue (prompts never queue behind it as "attached") — the
+/// 2026-12-19 live fail was the two disagreeing. Narrowed per #27118: only when an ACP command is configured, the
+/// HTTP session is the agent's sole session (Via http, no wrapper) and the agent is not attached-only — an
+/// ACP-configured agent a person attached by hand (run wrapper or stdio mcp shim, which keep their Via when HTTP
+/// calls join the same run) still counts as hand-attached everywhere.
+/// </summary>
+public static class AcpBridge
+{
+    public static bool IsOwnHttpMcpSession(string? acp, AttachedRunView? attached, bool isAttachedOnly) =>
+        !string.IsNullOrWhiteSpace(acp) && !string.Equals(acp.Trim(), "none", StringComparison.OrdinalIgnoreCase)
+        && attached is { Via: AttachVia.Http, WrapperPid: null }
+        && !isAttachedOnly;
+}
+
 /// <summary>CB-417: what a live session is: how the app reaches the client.</summary>
 public static class SessionKinds
 {
