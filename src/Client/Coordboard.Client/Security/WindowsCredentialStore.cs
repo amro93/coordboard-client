@@ -55,6 +55,8 @@ public sealed class WindowsCredentialStore : ICredentialStore
 
     public string Name => "Windows Credential Manager (DPAPI)";
 
+    public string Requirements => "Windows Credential Manager for your user account";
+
     public async Task<byte[]?> GetAsync(string key, CancellationToken ct = default)
     {
         var first = _read(Target(key, 0));

@@ -8,7 +8,7 @@ namespace Coordboard.Client.Doctor;
 public sealed record ClientProcess(ProcessInfo Process, string Exe, string Mode, string? Handle, string? ConfigPath, string? Child)
 {
     /// <summary>The install folder (one per build, e.g. coordboard-cb-client-2c83c00).</summary>
-    public string Install => CrossPath.FileName(CrossPath.DirectoryName(Exe) ?? Exe);
+    public string Install => PortablePath.FileName(PortablePath.DirectoryName(Exe) ?? Exe);
 
     public static ClientProcess? From(ProcessInfo p)
     {
@@ -102,10 +102,11 @@ public static class DoctorChecks
         new Check("fallback-failed", FallbackFailed),
         new Check("mixed-installs", MixedInstalls),
         new Check("adapter-missing", AdapterMissing),
+        new Check("work-folder", WorkFolders),
+        new Check("kilo-board-tools", KiloBoardTools),
         new Check("app-sessions", AppSessions),
         new Check("packaged-appdata", PackagedAppData),
         new Check("stray-antigravity-entry", StrayAntigravityEntry),
-        new Check("shared-kilo-session-port", SharedKiloSessionPort),
     ];
 
     private sealed class Check(string name, Func<DoctorContext, IEnumerable<DoctorFinding>> run) : IDoctorCheck
@@ -144,16 +145,9 @@ public static class DoctorChecks
 
     private static string Full(string path)
     {
-        // Doctor fixtures and logs may name Windows paths while the tests (or a WSL analysis) run on Linux: keep their
-        // Windows form instead of letting the Linux Path.GetFullPath turn them into a relative POSIX path.
-        if (!OperatingSystem.IsWindows() && CrossPath.IsWindowsAbsolute(path))
-        {
-            return path.Replace('/', '\\');
-        }
-
         try
         {
-            return Path.GetFullPath(Environment.ExpandEnvironmentVariables(path));
+            return PortablePath.FullPath(Environment.ExpandEnvironmentVariables(path));
         }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -310,50 +304,6 @@ public static class DoctorChecks
                 + "(either the app's own MCP setting, or `run`, not both).",
                 FixKinds.Manual, "CB-331");
         }
-    }
-
-    /// <summary>
-    /// Two agents are registered on one Kilo session port. Agents never share a Kilo server (each has its own
-    /// password), so the pushes of the one without a server on it reach the other's and are refused.
-    /// </summary>
-    public static IEnumerable<DoctorFinding> SharedKiloSessionPort(DoctorContext c)
-    {
-        var shared = c.Config.Agents
-            .Where(a => a.Value.KiloSessionPort is { })
-            .GroupBy(a => a.Value.KiloSessionPort!.Value)
-            .Where(g => g.Count() > 1);
-        foreach (var g in shared)
-        {
-            var names = g.Select(a => a.Key).ToList();
-            var down = names.Where(h => !HasSessionProcess(c, h)).ToList();
-            var port = g.Key.ToString(CultureInfo.InvariantCulture);
-            yield return new($"shared-kilo-session-port:{port}", "shared-kilo-session-port", down.FirstOrDefault() ?? names[0], Severities.High,
-                $"{string.Join(" and ", names)} are registered on one Kilo session port ({port})",
-                $"kiloSessionPort = {port} for {string.Join(", ", names)} in client.json",
-                "An agent whose Kilo server is not the one on this port gets every push refused. Restart the agent whose session is not running "
-                + string.Join(" ", down.Select(h => $"(`coordboard-client kilo-session {h} --restart`)"))
-                + ": it starts on a port of its own and leaves the other agent's session alone.",
-                FixKinds.Manual, "CB-720");
-        }
-    }
-
-    private static bool HasSessionProcess(DoctorContext c, string handle)
-    {
-        var wanted = handle.ToLowerInvariant();
-        return c.System.Processes.Any(p =>
-        {
-            if (p.CommandLine is null) return false;
-            var t = CommandLine.Split(p.CommandLine);
-            for (var i = 0; i < t.Count - 1; i++)
-            {
-                if ((t[i] is "mcp" or "kilo-session") && string.Equals(t[i + 1], wanted, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        });
     }
 
     /// <summary>
@@ -592,8 +542,8 @@ public static class DoctorChecks
                 "Install one build and restart the wrappers and app MCP settings on it.", FixKinds.Confirm, "CB-338");
         }
 
-        var configs = clients.Select(p => p.ConfigPath).OfType<string>().Select(Full).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var mine = c.ConfigPath is null ? null : Full(c.ConfigPath);
+        var configs = clients.Select(p => p.ConfigPath).OfType<string>().Select(PortablePath.FullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var mine = c.ConfigPath is null ? null : PortablePath.FullPath(c.ConfigPath);
         var sameDevice = configs.Where(p => !string.Equals(p, mine, StringComparison.OrdinalIgnoreCase) && DeviceOf(c, p) == c.Config.DeviceId).ToList();
         if (sameDevice.Count > 0 && c.Config.DeviceId is { } id)
         {
@@ -619,6 +569,83 @@ public static class DoctorChecks
         catch (JsonException)
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// CB-1676: an agent's configured workDir must be a git worktree (or repository) of its own, not a plain folder another
+    /// agent or the trunk shares. Checked from the filesystem, without spawning git.
+    /// </summary>
+    public static IEnumerable<DoctorFinding> WorkFolders(DoctorContext c)
+    {
+        foreach (var (handle, local) in c.Config.Agents.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(local.WorkDir))
+            {
+                continue;
+            }
+
+            var dir = local.WorkDir;
+            string? reason = null;
+            if (!Directory.Exists(dir))
+            {
+                reason = "the folder does not exist";
+            }
+            else if (!Directory.Exists(Path.Combine(dir, ".git")) && !File.Exists(Path.Combine(dir, ".git")))
+            {
+                reason = "it is not a git repository or worktree (no .git file or folder)";
+            }
+
+            if (reason is null)
+            {
+                continue;
+            }
+
+            yield return new($"work-folder:{handle}", "work-folder", handle, Severities.High,
+                $"{handle}'s work folder is not a git worktree",
+                $"{dir}: {reason}",
+                $"Give {handle} its own git worktree: run coordboard-client link {handle} --app <app> --folder <worktree>, or set it up on this computer's local page.",
+                FixKinds.Manual, "CB-1676");
+        }
+    }
+
+    /// <summary>
+    /// CB-1583: a homed Kilo agent's folder needs the board MCP server in <c>kilo.json</c>: when the client wrote only
+    /// the model (or the folder was never linked) the Kilo session starts with zero board tools.
+    /// </summary>
+    public static IEnumerable<DoctorFinding> KiloBoardTools(DoctorContext c)
+    {
+        var homed = new HashSet<string>(c.HomedAgents, StringComparer.OrdinalIgnoreCase);
+        foreach (var (handle, local) in c.Config.Agents.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!homed.Contains(handle) || string.IsNullOrWhiteSpace(local.WorkDir))
+            {
+                continue;
+            }
+
+            var app = local.App is { Length: > 0 } configured && configured != Config.AgentLocalConfig.AttachedSessionApp
+                ? configured
+                : c.Agents.FirstOrDefault(a => string.Equals(a.Handle, handle, StringComparison.OrdinalIgnoreCase))?.App;
+            var isKilo = local.KiloSessionPort is not null || Config.DefaultAdapters.NormalizeApp(app ?? "") == "kilo-code";
+            if (!isKilo)
+            {
+                continue;
+            }
+
+            var path = Path.Combine(local.WorkDir, "kilo.json");
+            var text = c.ReadFile(path);
+            if (Setup.AgentLink.KiloJsonHasServer(text))
+            {
+                continue;
+            }
+
+            yield return new($"kilo-board-tools:{handle}", "kilo-board-tools", handle, Severities.High,
+                $"{handle}'s kilo.json has no coordboard MCP server",
+                text is null
+                    ? $"{path} is missing: starting Kilo there gives no board tools"
+                    : $"{path} has no mcp.coordboard server: a Kilo session started there has no board tools",
+                $"Run coordboard-client link {handle} --app kilo --folder {local.WorkDir} to write the server, or restart the Kilo session (the client adds it before starting).",
+                FixKinds.Manual, "CB-1583");
         }
     }
 

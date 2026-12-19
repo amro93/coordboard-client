@@ -12,6 +12,9 @@ public interface ICredentialStore
     /// <summary>Human-readable name of the backing store (shown in the local UI).</summary>
     string Name { get; }
 
+    /// <summary>CB-1255: what this store needs on this computer, named when <see cref="CredentialStoreHealth"/> finds it unusable.</summary>
+    string Requirements => "the OS credential store";
+
     Task<byte[]?> GetAsync(string key, CancellationToken ct = default);
 
     Task SetAsync(string key, byte[] secret, CancellationToken ct = default);
@@ -86,7 +89,12 @@ public sealed class InMemoryCredentialStore : ICredentialStore
 
 public static class CredentialStoreFactory
 {
-    public static ICredentialStore CreateForCurrentOs()
+    private static readonly Lazy<ICredentialStore> Current = new(CreateNew);
+
+    /// <summary>CB-1255: the store of this OS, one instance per process, shared by the client and every command.</summary>
+    public static ICredentialStore CreateForCurrentOs() => Current.Value;
+
+    private static ICredentialStore CreateNew()
     {
         if (OperatingSystem.IsWindows())
         {
@@ -105,4 +113,46 @@ public static class CredentialStoreFactory
 
         throw new PlatformNotSupportedException("No OS credential store is supported on this platform.");
     }
+}
+
+/// <summary>
+/// CB-1255: checked before the client starts, on the store it will use: saves, reads back and deletes a test secret. A
+/// missing helper CLI, a locked or unreachable keyring, or one that does not answer becomes one message that says what to
+/// do, instead of an unhandled exception on the first key write.
+/// </summary>
+public static class CredentialStoreHealth
+{
+    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>Null when the store works; else what is wrong and what the store needs.</summary>
+    public static async Task<string?> CheckAsync(ICredentialStore store, TimeSpan? timeout = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        var limit = timeout ?? DefaultTimeout;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(limit);
+        // Per process: two clients starting together must not read each other's test secret.
+        var key = $"coordboard/health-check/{Environment.ProcessId}";
+        var probe = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+        try
+        {
+            await store.SetAsync(key, probe, cts.Token).ConfigureAwait(false);
+            var back = await store.GetAsync(key, cts.Token).ConfigureAwait(false);
+            await store.DeleteAsync(key, cts.Token).ConfigureAwait(false);
+            return back is not null && back.AsSpan().SequenceEqual(probe)
+                ? null
+                : Unusable(store, "a test secret was saved but could not be read back (is the keyring locked?)");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return Unusable(store, $"it did not answer within {(int)limit.TotalSeconds} s (is the keyring locked, or waiting for an unlock prompt?)");
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return Unusable(store, e.Message);
+        }
+    }
+
+    private static string Unusable(ICredentialStore store, string detail) =>
+        $"The {store.Name} could not be used: {detail.TrimEnd('.')}. coordboard-client needs {store.Requirements}.";
 }

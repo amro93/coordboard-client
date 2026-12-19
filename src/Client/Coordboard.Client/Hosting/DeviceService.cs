@@ -87,6 +87,19 @@ public sealed class DeviceService(
             return Known(await signIn.IsSignedInAsync(ct) ? DeviceStatuses.NotEnrolled : DeviceStatuses.SignedOut);
         }
 
+        using (var key = await keys.LoadAsync(CredentialKeys.DeviceKey(cfg.ServerUri!, cfg.Project!), ct))
+        {
+            if (key is null)
+            {
+                var oldDevice = string.IsNullOrWhiteSpace(cfg.DeviceName)
+                    ? deviceId.ToString()
+                    : $"{cfg.DeviceName} ({deviceId})";
+                await ForgetAsync(ct);
+                log.Write(LogKinds.Info, null, $"not enrolled: sign in to enrol this device (stale device {oldDevice} has no key in the credential store; an admin can remove it on the board)");
+                return Known(DeviceStatuses.NotEnrolled);
+            }
+        }
+
         try
         {
             return Read(await StatusOfAsync(cfg.Project!, deviceId, ct));

@@ -88,10 +88,12 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             _options = options;
             _logger = logger;
             _permissions = permissions;
-            _guard = new FrameGuard(transport);
+            _guard = new FrameGuard(transport, options.NoiseLinesTolerated, logger, command.Executable);
+            _ended = WatchEndAsync();
             _client = new AcpClient(_guard, null, null, null);
             _client.PermissionRequestReceived += OnPermissionRequest;
             _client.SessionUpdateReceived += OnSessionUpdate;
+            _client.SessionUpdateReceived += OnTurnUpdate;
             _client.ErrorOccurred += OnClientError;
             _guard.MessageReceived += OnRawFrame;
         }
@@ -121,7 +123,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         /// Translates the session's <c>session/update</c> notifications into normalized turn events: agent text, usage
         /// (standard <c>usage_update</c>) and tool-call states. Other updates (plans, mode, commands) are ignored.
         /// </summary>
-        private void OnSessionUpdate(object? sender, SessionUpdateEventArgs e)
+        private void OnTurnUpdate(object? sender, SessionUpdateEventArgs e)
         {
             switch (e.Update)
             {
@@ -247,7 +249,89 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             return null;
         }
 
+        public event Action<AcpSessionUpdateEvent>? UpdateReceived;
+
+        private readonly TaskCompletionSource _disposedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Task<string> _ended;
+
+        public Task<string> Ended => _ended;
+
+        public bool IsAlive => !_ended.IsCompleted;
+
+        private async Task<string> WatchEndAsync()
+        {
+            var first = await Task.WhenAny(_transport.Exited, _guard.Malformed, _disposedSignal.Task).ConfigureAwait(false);
+            // Disposing kills the agent too, so its exit is ours: a session we closed reads as closed, not as a lost agent.
+            if (first == _guard.Malformed) return "the agent sent a frame that is not JSON-RPC";
+            return first == _disposedSignal.Task || Volatile.Read(ref _disposed) == 1 ? "the session was closed" : "the agent exited";
+        }
+
         private void OnPermissionRequest(object? sender, PermissionRequestEventArgs e) => _ = AnswerPermissionAsync(e);
+
+        /// <summary>CB-1713: normalizes SalmonEgg's v1 updates into the console's small event shape (never logs prompt or output).</summary>
+        private void OnSessionUpdate(object? sender, SessionUpdateEventArgs e)
+        {
+            // CB-1717: a model config option that changes (the agent's own switch, or ours) refreshes the model choice.
+            if (e.Update is ConfigOptionUpdate changed && ModelsFromConfig(e.View is { HasConfigOptions: true } ? e.View.ConfigOptions : changed.ConfigOptions) is { } fromConfig)
+            {
+                Models = fromConfig;
+            }
+
+            if (UpdateReceived is not { } sink) return;
+            AcpSessionUpdateEvent? mapped = e.Update switch
+            {
+                AgentMessageUpdate m when TextOf(m.Content) is { } text => new("assistant_message_chunk", new { messageId = m.MessageId, text }),
+                AgentThoughtUpdate t when TextOf(t.Content) is { } text => new("thought_chunk", new { messageId = t.MessageId, text }),
+                ToolCallUpdate u => new("tool_call", ToolData(e.View?.ToolCall, u.ToolCallId, u.Name, u.Title, u.Kind?.Value, u.Status?.Value, u.Content, u.Locations, u.RawInput, u.RawOutput)),
+                ToolCallStatusUpdate t => new("tool_call", ToolData(t, t.ToolCallId, t.Name, t.Title, t.Kind?.Value, t.Status?.Value, t.Content, t.Locations, t.RawInput, t.RawOutput)),
+                PlanUpdate p => new("plan", new
+                {
+                    entries = (e.View is { HasPlanEntries: true } ? e.View.PlanEntries.ToList() : p.Entries ?? [])
+                        .Select(x => new { content = x.Content, status = x.Status.Value, priority = x.Priority.Value }).ToList(),
+                }),
+                ConfigOptionUpdate c => new("config_options", new
+                {
+                    options = MapOptions(e.View is { HasConfigOptions: true } ? e.View.ConfigOptions : c.ConfigOptions ?? []),
+                }),
+                _ => null,
+            };
+            if (mapped is not null) sink(mapped);
+        }
+
+        private static string? TextOf(ContentBlock? block) => block is TextContentBlock t ? t.Text : null;
+
+        private static List<object> MapOptions(IEnumerable<ConfigOption> options) =>
+            [.. options.Select(o => (object)new
+            {
+                id = o.Id, name = o.Name, description = o.Description, category = o.Category, type = o.Type,
+                currentValue = o.CurrentValue,
+                options = o.Options?.Select(v => new { value = v.Value, name = v.Name, description = v.Description }).ToList() ?? [],
+            })];
+
+        private static object ToolData(ToolCallStatusUpdate? complete, string? id, string? name, string? title, string? kind, string? status,
+            List<SalmonEgg.Acp.Tool.ToolCallContent>? content, List<SalmonEgg.Acp.Tool.ToolCallLocation>? locations,
+            JsonElement? rawInput, JsonElement? rawOutput) =>
+            new
+            {
+                toolCallId = complete?.ToolCallId ?? id,
+                name = complete?.Name ?? name,
+                title = complete?.Title ?? title,
+                kind = complete?.Kind?.Value ?? kind,
+                status = complete?.Status?.Value ?? status,
+                content = (complete?.Content ?? content)?.Select(MapContent).ToList() ?? [],
+                locations = (complete?.Locations ?? locations)?.Select(l => new { path = l.Path, line = l.Line }).ToList() ?? [],
+                rawInput = complete?.RawInput ?? rawInput,
+                rawOutput = complete?.RawOutput ?? rawOutput,
+            };
+
+        private static object MapContent(SalmonEgg.Acp.Tool.ToolCallContent content) => content switch
+        {
+            SalmonEgg.Acp.Tool.ContentToolCallContent c when c.Content is TextContentBlock t => new { type = "content", text = t.Text },
+            SalmonEgg.Acp.Tool.ContentToolCallContent c => new { type = "content", contentType = c.Content?.Type },
+            SalmonEgg.Acp.Tool.DiffToolCallContent d => new { type = "diff", path = d.Path, oldText = d.OldText, newText = d.NewText },
+            SalmonEgg.Acp.Tool.TerminalToolCallContent t => new { type = "terminal", terminalId = t.TerminalId },
+            _ => new { type = content.GetType().Name },
+        };
 
         /// <summary>
         /// CB-1204: answers <c>session/request_permission</c> through the handler (allow once, else reject once); without a
@@ -311,6 +395,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         public string? Agent { get; private set; }
 
         public bool McpPassed { get; private set; }
+        public IReadOnlyList<string> AuthMethods { get; private set; } = [];
 
         public bool Resumed { get; private set; }
 
@@ -338,6 +423,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
 
             if (failed is not null) return failed;
             Agent = init!.AgentInfo is { } info ? $"{info.Name}/{info.Version}" : null;
+            AuthMethods = init.AuthMethods is { } methods ? [.. methods.Select(m => m.Id).Where(id => !string.IsNullOrWhiteSpace(id))] : [];
             if (init.ProtocolVersion != 1)
             {
                 return AcpDelivery.Failed(AcpFailure.ProtocolVersion, $"the agent speaks ACP protocol {init.ProtocolVersion}, not 1", Agent);
@@ -358,7 +444,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             {
                 var (_, loadFailed) = await StepAsync(
                     t => _client.LoadSessionAsync(new SessionLoadParams { SessionId = resumeSessionId, Cwd = folder, McpServers = servers }, t),
-                    _options.SessionTimeout, AcpFailure.Handshake, "session/load", ct).ConfigureAwait(false);
+                    _options.LoadTimeout, AcpFailure.Handshake, "session/load", ct).ConfigureAwait(false);
                 if (loadFailed is null)
                 {
                     SessionId = resumeSessionId;
@@ -378,7 +464,13 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                     _options.SessionTimeout, AcpFailure.Handshake, "session/new", ct).ConfigureAwait(false);
                 if (sessionFailed is not null) return sessionFailed;
                 SessionId = session!.SessionId;
+                Models = ModelsFromConfig(session.ConfigOptions) ?? ModelsFromBlock(_guard.SessionModels);
             }
+            else
+            {
+                Models = ModelsFromBlock(_guard.SessionModels);
+            }
+
             if (!string.IsNullOrWhiteSpace(mode))
             {
                 var (_, modeFailed) = await StepAsync(
@@ -390,9 +482,84 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             return null;
         }
 
+        public AcpModels? Models { get; private set; }
+
+        /// <summary>
+        /// CB-1717: a config option of category "model" (ACP's session config options) as the session's model choice; null
+        /// when the agent sends none.
+        /// </summary>
+        internal static AcpModels? ModelsFromConfig(IEnumerable<ConfigOption>? options)
+        {
+            var model = options?.FirstOrDefault(o => string.Equals(o.Category?.ToString(), "model", StringComparison.OrdinalIgnoreCase));
+            if (model is null || string.IsNullOrWhiteSpace(model.Id)) return null;
+            var available = model.Options?
+                .Where(v => !string.IsNullOrWhiteSpace(v.Value?.ToString()))
+                .Select(v => new AcpModelChoice(v.Value!.ToString()!, string.IsNullOrWhiteSpace(v.Name) ? v.Value!.ToString()! : v.Name!))
+                .ToList() ?? [];
+            return new AcpModels(model.CurrentValue?.ToString(), available, "config", model.Id);
+        }
+
+        /// <summary>
+        /// CB-1717: the session/new answer's <c>models</c> block (<c>currentModelId</c>, <c>availableModels[{modelId, name}]</c>),
+        /// switched with session/set_model; null when the agent sent none.
+        /// </summary>
+        internal static AcpModels? ModelsFromBlock(JsonElement? block)
+        {
+            if (block is not { ValueKind: JsonValueKind.Object } m) return null;
+            var current = m.TryGetProperty("currentModelId", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+            var available = new List<AcpModelChoice>();
+            if (m.TryGetProperty("availableModels", out var list) && list.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var x in list.EnumerateArray())
+                {
+                    if (x.ValueKind != JsonValueKind.Object || !x.TryGetProperty("modelId", out var id) || id.ValueKind != JsonValueKind.String) continue;
+                    var modelId = id.GetString();
+                    if (string.IsNullOrWhiteSpace(modelId)) continue;
+                    var name = x.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()) ? n.GetString()! : modelId;
+                    available.Add(new AcpModelChoice(modelId, name));
+                }
+            }
+
+            return available.Count == 0 && current is null ? null : new AcpModels(current, available, "set_model");
+        }
+
+        public async Task<AcpModelSwitch> SetModelAsync(string modelId, CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed == 1, this);
+            if (Models is not { } models) return AcpModelSwitch.Refused("this agent offers no model choice over ACP");
+            if (string.IsNullOrWhiteSpace(modelId) || !models.Available.Any(m => string.Equals(m.Id, modelId, StringComparison.Ordinal)))
+                return AcpModelSwitch.Refused("the agent does not offer that model");
+
+            if (models.Via == "config")
+            {
+                var (res, failed) = await StepAsync(
+                    t => _client.SetSessionConfigOptionAsync(new SessionSetConfigOptionParams { SessionId = SessionId, ConfigId = models.ConfigId!, Value = modelId }, t),
+                    _options.SessionTimeout, AcpFailure.Refused, "session/set_config_option", ct).ConfigureAwait(false);
+                if (failed is not null) return AcpModelSwitch.Refused(failed.Detail ?? "the agent refused the model switch");
+                // The model shown is the one the agent reports back, never the one asked for.
+                Models = ModelsFromConfig(res!.ConfigOptions) ?? models;
+                return AcpModelSwitch.Switched(Models.Current);
+            }
+
+            var (_, refused) = await StepAsync(
+                t => _guard.RequestAsync("session/set_model", new { sessionId = SessionId, modelId }, t),
+                _options.SessionTimeout, AcpFailure.Refused, "session/set_model", ct).ConfigureAwait(false);
+            if (refused is not null) return AcpModelSwitch.Refused(refused.Detail ?? "the agent refused the model switch");
+            // set_model answers with an empty result: success means the agent now runs that model.
+            Models = models with { Current = modelId };
+            return AcpModelSwitch.Switched(modelId);
+        }
+
         public async Task<AcpDelivery> PromptAsync(string text, CancellationToken ct = default, TimeSpan? timeout = null)
         {
             ObjectDisposedException.ThrowIf(_disposed == 1, this);
+            if (_ended.IsCompleted)
+            {
+                // The agent is gone (or broke the protocol): say so, instead of a send failure naming no cause.
+                var why = await _ended.ConfigureAwait(false);
+                return AcpDelivery.Failed(_guard.Malformed.IsCompleted ? AcpFailure.Malformed : AcpFailure.Eof, $"session/prompt: {why}", Agent);
+            }
+
             var (res, failed) = await StepAsync(
                 t => _client.SendPromptAsync(new SessionPromptParams
                 {
@@ -404,6 +571,13 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             {
                 // The failure kind only: never the prompt text or what the agent said.
                 _logger.LogInformation("ACP agent {Agent} prompt failed: {Failure}", _command.Executable, failed.Failure);
+                if (failed.Failure is AcpFailure.Timeout or AcpFailure.Cancelled && IsAlive)
+                {
+                    // The agent may still be working on a turn nobody waits for: stop it, so the next prompt on this
+                    // session does not run into it (session/cancel is a notification; it never blocks the caller long).
+                    await CancelAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+
                 return failed;
             }
 
@@ -426,8 +600,10 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         public async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+            _disposedSignal.TrySetResult();
             _client.PermissionRequestReceived -= OnPermissionRequest;
             _client.SessionUpdateReceived -= OnSessionUpdate;
+            _client.SessionUpdateReceived -= OnTurnUpdate;
             _client.ErrorOccurred -= OnClientError;
             _guard.MessageReceived -= OnRawFrame;
             await _lifetime.CancelAsync().ConfigureAwait(false);
@@ -506,14 +682,30 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
     {
         private readonly IAcpTransport _inner;
         private readonly TaskCompletionSource _malformed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly int _noiseTolerated;
+        private readonly ILogger _logger;
+        private readonly string _agent;
+        private int _noise;
 
-        public FrameGuard(IAcpTransport inner)
+        public FrameGuard(IAcpTransport inner, int noiseTolerated, ILogger logger, string agent)
         {
             _inner = inner;
+            _noiseTolerated = noiseTolerated;
+            _logger = logger;
+            _agent = agent;
             _inner.MessageReceived += (_, e) =>
             {
-                if (Inspect(e.Message)) MessageReceived?.Invoke(this, e);
-                else _malformed.TrySetResult();
+                switch (Inspect(e.Message))
+                {
+                    case Frame.Pass: MessageReceived?.Invoke(this, e); break;
+                    case Frame.Own: break;
+                    case Frame.Noise:
+                        var n = Interlocked.Increment(ref _noise);
+                        if (n == 1) _logger.LogInformation("ACP agent {Agent} wrote a line that is not JSON-RPC to stdout; skipped", _agent);
+                        if (n > _noiseTolerated) _malformed.TrySetResult();
+                        break;
+                    default: _malformed.TrySetResult(); break;
+                }
             };
             _inner.ErrorOccurred += (_, e) => ErrorOccurred?.Invoke(this, e);
         }
@@ -526,6 +718,40 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
 
         /// <summary>The protocol version the agent's initialize answer offered, once seen.</summary>
         public int? OfferedProtocol { get; private set; }
+
+        /// <summary>CB-1717: the <c>models</c> block of the session/new answer (the library does not read it), once seen.</summary>
+        public JsonElement? SessionModels { get; private set; }
+
+        private enum Frame
+        {
+            Pass,
+            Own,
+            Noise,
+            Malformed,
+        }
+
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _own = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// CB-1717: sends a JSON-RPC request the library has no method for (session/set_model) under an id of its own; the
+        /// answer completes the task and never reaches the library. An error answer fails it with the agent's message.
+        /// </summary>
+        public async Task<object> RequestAsync(string method, object parameters, CancellationToken ct)
+        {
+            var id = "cb-" + Guid.NewGuid().ToString("N");
+            var answer = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _own[id] = answer;
+            try
+            {
+                var frame = JsonSerializer.Serialize(new { jsonrpc = "2.0", id, method, @params = parameters });
+                if (!await _inner.SendMessageAsync(frame, ct).ConfigureAwait(false)) throw new IOException($"{method} was not sent");
+                return await answer.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _own.TryRemove(id, out _);
+            }
+        }
 
         public bool IsConnected => _inner.IsConnected;
 
@@ -543,25 +769,55 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         public Task<bool> SendMessageAsync(string message, AcpTransportSendOptions options, CancellationToken ct = default) =>
             _inner.SendMessageAsync(message, options, ct);
 
-        private bool Inspect(string? raw)
+        private Frame Inspect(string? raw)
         {
-            if (string.IsNullOrWhiteSpace(raw)) return false;
+            if (string.IsNullOrWhiteSpace(raw)) return Frame.Malformed;
+            // A frame is a JSON object: a line that does not even start like one is the agent's (or its runtime's) stray
+            // output, such as a warning or banner, not a broken frame. It is skipped (and counted), not fatal.
+            if (raw.TrimStart()[0] != '{') return Frame.Noise;
             try
             {
                 using var doc = JsonDocument.Parse(raw);
-                if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
-                if (OfferedProtocol is null
-                    && doc.RootElement.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object
-                    && result.TryGetProperty("protocolVersion", out var v) && v.TryGetInt32(out var version))
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return Frame.Malformed;
+                if (root.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() is { } key
+                    && key.StartsWith("cb-", StringComparison.Ordinal) && !root.TryGetProperty("method", out _))
                 {
-                    OfferedProtocol = version;
+                    if (_own.TryGetValue(key, out var answer))
+                    {
+                        if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+                        {
+                            var message = error.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
+                            answer.TrySetException(new InvalidOperationException(string.IsNullOrWhiteSpace(message) ? "the agent refused the request" : message));
+                        }
+                        else
+                        {
+                            answer.TrySetResult(root.TryGetProperty("result", out var ok) ? ok.Clone() : default);
+                        }
+                    }
+
+                    return Frame.Own;
                 }
 
-                return true;
+                if (root.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object)
+                {
+                    if (OfferedProtocol is null && result.TryGetProperty("protocolVersion", out var v) && v.TryGetInt32(out var version))
+                    {
+                        OfferedProtocol = version;
+                    }
+
+                    if (SessionModels is null && result.TryGetProperty("sessionId", out _) && result.TryGetProperty("models", out var models)
+                        && models.ValueKind == JsonValueKind.Object)
+                    {
+                        SessionModels = models.Clone();
+                    }
+                }
+
+                return Frame.Pass;
             }
             catch (JsonException)
             {
-                return false;
+                return Frame.Malformed;
             }
         }
     }

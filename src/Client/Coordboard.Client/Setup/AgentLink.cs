@@ -82,25 +82,28 @@ public static class AgentLink
     }
 
     /// <summary>
-    /// CB-1583: idempotently ensures <c>mcp.coordboard</c> and <c>permission["coordboard_*"] = "allow"</c> exist in
-    /// <paramref name="folder"/>/kilo.json without clobbering existing fields (such as <c>model</c> or user permissions).
-    /// Returns true when the file was created or updated.
+    /// CB-1583: ensures a <c>kilo.json</c> has the board MCP server and its tool permission, keeping every other setting
+    /// (and an existing <c>coordboard</c> server). Returns true when the file was created or changed; the next Kilo session
+    /// started there has the board tools. Throws when the existing file is not a JSON object.
     /// </summary>
-    public static bool EnsureKiloMcp(string folder, string handle, string exe, string? configPath = null, bool autoAllowAll = false)
+    public static bool EnsureKiloBoardServer(string path, string exe, string handle, string? configPath)
     {
-        var path = Path.Combine(folder, "kilo.json");
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentNullException.ThrowIfNull(exe);
+        ArgumentNullException.ThrowIfNull(handle);
         var existing = File.Exists(path) ? File.ReadAllText(path) : null;
-        var root = Parse(existing, "kilo.json");
+        var root = string.IsNullOrWhiteSpace(existing)
+            ? []
+            : JsonNode.Parse(existing, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject
+              ?? throw new InvalidOperationException("kilo.json is not a JSON object");
         var changed = false;
-
         if (root["mcp"] is not JsonObject mcp)
         {
             mcp = [];
             root["mcp"] = mcp;
-            changed = true;
         }
 
-        if (mcp[ServerName] is not JsonObject)
+        if (mcp[ServerName] is null)
         {
             var (command, args) = StdioCommand(exe, handle, configPath);
             mcp[ServerName] = new JsonObject { ["type"] = "local", ["command"] = Array([command, .. args]), ["enabled"] = true };
@@ -111,7 +114,6 @@ public static class AgentLink
         {
             permission = [];
             root["permission"] = permission;
-            changed = true;
         }
 
         if (permission[ServerName + "_*"] is null)
@@ -120,22 +122,33 @@ public static class AgentLink
             changed = true;
         }
 
-        if (autoAllowAll && permission["*"] is null)
-        {
-            permission["*"] = "allow";
-            changed = true;
-        }
-
         if (!changed)
         {
             return false;
         }
 
-        Directory.CreateDirectory(folder);
         File.WriteAllText(path, root.ToJsonString(Pretty) + "\n", new UTF8Encoding(false));
-        ExcludeFromGit(folder, "/kilo.json");
-        ExcludeFromGit(folder, "/kilo.json*");
         return true;
+    }
+
+    /// <summary>CB-1583: true when <paramref name="existing"/> is a kilo.json that names the board MCP server.</summary>
+    public static bool KiloJsonHasServer(string? existing)
+    {
+        if (string.IsNullOrWhiteSpace(existing))
+        {
+            return false;
+        }
+
+        try
+        {
+            return JsonNode.Parse(existing, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) is JsonObject root
+                && root["mcp"] is JsonObject mcp
+                && mcp[ServerName] is not null;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     /// <summary>

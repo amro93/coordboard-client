@@ -80,6 +80,18 @@ public interface IServerApi
     /// <summary>POST /agents/{handle}/workspace: the agent's workspace (CB-97, SOP 17 "Who can merge").</summary>
     Task ReportWorkspaceAsync(string deviceToken, string project, string handle, WorkspaceReport report, CancellationToken ct);
 
+    /// <summary>CB-1202: POST /agents/{handle}/acp: whether the agent speaks ACP v1 (an older board ignores it: no-op here).</summary>
+    Task ReportAcpAsync(string deviceToken, string project, string handle, AcpReport report, CancellationToken ct) => Task.CompletedTask;
+
+    /// <summary>CB-1713: POST /agents/{handle}/console/{sessionId}/events: uploads a numbered batch of console events.</summary>
+    Task<ConsoleUploadAnswer> UploadConsoleEventsAsync(string deviceToken, string project, string handle, Guid sessionId,
+        ConsoleUploadRequest request, CancellationToken ct) =>
+        Task.FromResult(new ConsoleUploadAnswer(0, 0, 0));
+
+    /// <summary>CB-1713: GET /agents/{handle}/console/watchers: how many pages currently watch this console.</summary>
+    Task<ConsoleWatchersAnswer> GetConsoleWatchersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
+        Task.FromResult(new ConsoleWatchersAnswer(0));
+
     /// <summary>GET /agents/{handle}/merge-commits: the commits a merge of the card (default: the merge turn's card) needs.</summary>
     Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct);
 
@@ -169,6 +181,7 @@ public interface IServerApi
         Task.FromResult(new ProviderBreakerDto(provider, kind, reason, pausedUntil, DateTimeOffset.UtcNow, handle));
 
     /// <summary>CB-512: GET /agents/{handle}/providers: lists active provider breakers for this tenant.</summary>
+    [Obsolete("CB-1958: no caller; remove after the connection service lands (slice 7).")]
     Task<IReadOnlyList<ProviderBreakerDto>> GetProviderBreakersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<ProviderBreakerDto>>([]);
 

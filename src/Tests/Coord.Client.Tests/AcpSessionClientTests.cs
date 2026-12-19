@@ -168,6 +168,25 @@ public sealed class AcpSessionClientTests
     }
 
     [Fact]
+    public async Task CB1713_session_updates_stream_as_console_events()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.UpdatesOnPrompt);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session!;
+        var events = new List<AcpSessionUpdateEvent>();
+        session.UpdateReceived += ev => { lock (events) events.Add(ev); };
+
+        var result = await session.PromptAsync("work");
+
+        result.Ok.ShouldBeTrue(result.Detail);
+        events.Select(e => e.Kind).ShouldBe(["assistant_message_chunk", "assistant_message_chunk", "tool_call", "plan"]);
+        JsonSerializer.Serialize(events[0].Data).ShouldContain("Hel");
+        JsonSerializer.Serialize(events[1].Data).ShouldContain("lo");
+        JsonSerializer.Serialize(events[2].Data).ShouldContain("Run build");
+        JsonSerializer.Serialize(events[3].Data).ShouldContain("step");
+    }
+
+    [Fact]
     public async Task A_requested_mode_is_sent_after_session_new()
     {
         var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
@@ -217,6 +236,98 @@ public sealed class AcpSessionClientTests
             .Environment!["CLAUDE_CODE_EXECUTABLE"].ShouldBe("c:/x/claude.exe");
         AcpAgentCommand.Parse("  ").ShouldBeNull();
         AcpAgentCommand.Parse(null).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CB1717_the_session_models_block_is_read_and_set_model_switches_it()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.ModelsBlock);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        session.Models.ShouldNotBeNull();
+        session.Models!.Via.ShouldBe("set_model");
+        session.Models.Current.ShouldBe("sonnet");
+        session.Models.Available.Select(m => m.Id).ShouldBe(["sonnet", "opus"]);
+        session.Models.Available[1].Name.ShouldBe("Opus");
+
+        var switched = await session.SetModelAsync("opus");
+
+        switched.Ok.ShouldBeTrue(switched.Error);
+        switched.Current.ShouldBe("opus");
+        session.Models.Current.ShouldBe("opus");
+        agent.Methods.ShouldContain("session/set_model");
+        using var sent = JsonDocument.Parse(agent.ModelSwitch!);
+        sent.RootElement.GetProperty("sessionId").GetString().ShouldBe("s1");
+        sent.RootElement.GetProperty("modelId").GetString().ShouldBe("opus");
+    }
+
+    [Fact]
+    public async Task CB1717_a_refused_set_model_returns_the_agents_reason_and_keeps_the_reported_model()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.ModelsBlockRefuses);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        var switched = await session.SetModelAsync("opus");
+
+        switched.Ok.ShouldBeFalse();
+        switched.Error.ShouldNotBeNull().ShouldContain("opus is not available on your plan");
+        session.Models!.Current.ShouldBe("sonnet");
+        // The session still works after the refused request (its answer never reached the ACP library as a stray frame).
+        (await session.PromptAsync("hi")).Ok.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task CB1717_a_model_config_option_is_switched_with_set_config_option_and_shows_what_the_agent_reports()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.ConfigModel);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        session.Models.ShouldNotBeNull();
+        session.Models!.Via.ShouldBe("config");
+        session.Models.ConfigId.ShouldBe("model");
+        session.Models.Current.ShouldBe("sonnet");
+
+        var switched = await session.SetModelAsync("opus");
+
+        switched.Ok.ShouldBeTrue(switched.Error);
+        switched.Current.ShouldBe("opus");
+        agent.Methods.ShouldContain("session/set_config_option");
+        agent.Methods.ShouldNotContain("session/set_model");
+        using var sent = JsonDocument.Parse(agent.ModelSwitch!);
+        sent.RootElement.GetProperty("configId").GetString().ShouldBe("model");
+        sent.RootElement.GetProperty("value").GetString().ShouldBe("opus");
+    }
+
+    [Fact]
+    public async Task CB1717_an_agent_without_a_model_choice_has_no_models_and_refuses_a_switch()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        session.Models.ShouldBeNull();
+        var switched = await session.SetModelAsync("opus");
+
+        switched.Ok.ShouldBeFalse();
+        switched.Error.ShouldNotBeNull().ShouldContain("no model choice");
+        agent.Methods.ShouldNotContain("session/set_model");
+    }
+
+    [Fact]
+    public async Task CB1717_a_model_the_agent_does_not_list_is_refused_without_asking_it()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.ModelsBlock);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        var switched = await session.SetModelAsync("gpt-9");
+
+        switched.Ok.ShouldBeFalse();
+        agent.Methods.ShouldNotContain("session/set_model");
+        session.Models!.Current.ShouldBe("sonnet");
     }
 
     [Fact]
@@ -331,10 +442,76 @@ public sealed class AcpSessionClientTests
             Lines.Enqueue(formatter(state, exception) + " " + exception?.Message);
     }
 
+    [Fact]
+    public async Task A_stray_non_json_line_on_stdout_is_skipped_and_the_turn_still_ends()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.NoiseOnPrompt);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session!;
+
+        var result = await session.PromptAsync("work");
+
+        result.Ok.ShouldBeTrue(result.Detail);
+        session.IsAlive.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task Too_much_stdout_noise_fails_the_session_as_malformed()
+    {
+        var options = Fast();
+        options.NoiseLinesTolerated = 0;
+        options.PromptTimeout = TimeSpan.FromSeconds(60);
+        var (client, _) = Make(FakeAgentTransport.Mode.NoiseOnPrompt, options);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session!;
+
+        await session.PromptAsync("work");
+
+        (await session.Ended.WaitAsync(TimeSpan.FromSeconds(5))).ShouldContain("not JSON-RPC");
+        session.IsAlive.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task A_prompt_that_times_out_cancels_the_agent_turn()
+    {
+        var options = Fast();
+        options.PromptTimeout = TimeSpan.FromMilliseconds(300);
+        var (client, agent) = Make(FakeAgentTransport.Mode.SilentOnPrompt, options);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session!;
+
+        var result = await session.PromptAsync("work");
+
+        result.Failure.ShouldBe(AcpFailure.Timeout);
+        await HostHarness.Eventually(() => agent.Methods.Contains("session/cancel"));
+    }
+
+    [Fact]
+    public async Task Ended_reports_an_agent_that_exits_and_a_closed_session()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.ExitsOnPrompt);
+        var opened = await client.OpenAsync(Agent, "/work");
+        var session = opened.Session!;
+        session.IsAlive.ShouldBeTrue();
+
+        (await session.PromptAsync("work")).Failure.ShouldBe(AcpFailure.Eof);
+
+        (await session.Ended.WaitAsync(TimeSpan.FromSeconds(5))).ShouldBe("the agent exited");
+        var again = await session.PromptAsync("still there?");
+        again.Failure.ShouldBe(AcpFailure.Eof);
+        again.Detail.ShouldBe("session/prompt: the agent exited");
+        await session.DisposeAsync();
+
+        var (client2, _) = Make(FakeAgentTransport.Mode.Normal);
+        var second = (await client2.OpenAsync(Agent, "/work")).Session!;
+        await second.DisposeAsync();
+        (await second.Ended.WaitAsync(TimeSpan.FromSeconds(5))).ShouldBe("the session was closed");
+    }
+
     /// <summary>An in-memory ACP v1 agent: answers JSON-RPC requests the way the mode says.</summary>
     private sealed class FakeAgentTransport(FakeAgentTransport.Mode mode) : IAcpProcessTransport
     {
-        public enum Mode { Normal, WaitsForCancel, Protocol2, InitError, MalformedOnPrompt, SilentOnPrompt, ExitsOnPrompt, HttpMcp, PermissionOnPrompt, RefuseMode }
+        public enum Mode { Normal, WaitsForCancel, Protocol2, InitError, MalformedOnPrompt, SilentOnPrompt, ExitsOnPrompt, HttpMcp, PermissionOnPrompt, UpdatesOnPrompt, ModelsBlock, ModelsBlockRefuses, ConfigModel, RefuseMode, NoiseOnPrompt }
 
         private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _promptSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -369,6 +546,9 @@ public sealed class AcpSessionClientTests
         public string? PermissionAnswer { get; private set; }
 
         public bool Disposed { get; private set; }
+
+        /// <summary>CB-1717: the params of the last session/set_model or session/set_config_option (raw JSON).</summary>
+        public string? ModelSwitch { get; private set; }
 
         public Task PromptSeen => _promptSeen.Task;
 
@@ -416,7 +596,24 @@ public sealed class AcpSessionClientTests
                 case "session/new":
                     SessionCwd = root.GetProperty("params").GetProperty("cwd").GetString();
                     SessionMcpServers = root.GetProperty("params").TryGetProperty("mcpServers", out var servers) ? servers.GetRawText() : null;
-                    Reply(id, """{"sessionId":"s1"}""");
+                    Reply(id, mode switch
+                    {
+                        Mode.ModelsBlock or Mode.ModelsBlockRefuses =>
+                            """{"sessionId":"s1","models":{"currentModelId":"sonnet","availableModels":[{"modelId":"sonnet","name":"Sonnet"},{"modelId":"opus","name":"Opus"}]}}""",
+                        Mode.ConfigModel => """{"sessionId":"s1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"},{"value":"opus","name":"Opus"}]}]}""",
+                        _ => """{"sessionId":"s1"}""",
+                    });
+                    break;
+                case "session/set_model":
+                    ModelSwitch = root.GetProperty("params").GetRawText();
+                    if (mode == Mode.ModelsBlockRefuses) Reply(id, error: """{"code":-32602,"message":"opus is not available on your plan"}""");
+                    else Reply(id, "{}");
+                    break;
+                case "session/set_config_option":
+                    ModelSwitch = root.GetProperty("params").GetRawText();
+                    var asked = root.GetProperty("params").GetProperty("value").GetString();
+                    Reply(id, "{\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"" + asked
+                        + "\",\"options\":[{\"value\":\"sonnet\",\"name\":\"Sonnet\"},{\"value\":\"opus\",\"name\":\"Opus\"}]}]}");
                     break;
                 case "session/prompt":
                     _promptSeen.TrySetResult();
@@ -424,10 +621,22 @@ public sealed class AcpSessionClientTests
                     {
                         case Mode.WaitsForCancel or Mode.SilentOnPrompt: _pendingPromptId = id; break;
                         case Mode.MalformedOnPrompt: Raw("{not valid json"); break;
+                        case Mode.NoiseOnPrompt:
+                            // A runtime warning on stdout before the answer (Node's, an npm notice): noise, not a broken frame.
+                            MessageReceived?.Invoke(this, new AcpTransportMessageReceivedEventArgs("(node:4242) Warning: something is deprecated"));
+                            Reply(id, """{"stopReason":"end_turn"}""");
+                            break;
                         case Mode.ExitsOnPrompt: _ = Task.Run(() => _exited.TrySetResult(), CancellationToken.None); break;
                         case Mode.PermissionOnPrompt:
                             _pendingPromptId = id;
                             Raw("""{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"Edit README.md","kind":"edit"},"options":[{"optionId":"a1","name":"Allow","kind":"allow_once"},{"optionId":"r1","name":"Reject","kind":"reject_once"}]}}""");
+                            break;
+                        case Mode.UpdatesOnPrompt:
+                            Notify("""{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hel"}}""");
+                            Notify("""{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"lo"}}""");
+                            Notify("""{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Run build","kind":"execute","status":"in_progress"}""");
+                            Notify("""{"sessionUpdate":"plan","entries":[{"content":"step","status":"pending","priority":"medium"}]}""");
+                            Reply(id, """{"stopReason":"end_turn"}""");
                             break;
                         default: Reply(id, """{"stopReason":"end_turn"}"""); break;
                     }
@@ -462,5 +671,9 @@ public sealed class AcpSessionClientTests
 
         private void Raw(string line) =>
             _ = Task.Run(() => MessageReceived?.Invoke(this, new AcpTransportMessageReceivedEventArgs(line)), CancellationToken.None);
+
+        private void Notify(string update) =>
+            MessageReceived?.Invoke(this, new AcpTransportMessageReceivedEventArgs(
+                $"{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"s1\",\"update\":{update}}}}}"));
     }
 }

@@ -43,6 +43,12 @@ public interface IAppProcesses
     /// <summary>Ends a process and everything it started; throws when it can't.</summary>
     void KillTree(int pid);
 
+    /// <summary>
+    /// Ends one process only, not the processes it started (CB-1875: a restart run from inside a session's own tree
+    /// stops the session processes one by one so the CLI waiting for the answer survives).
+    /// </summary>
+    void Kill(int pid) => KillTree(pid);
+
     /// <summary>Starts the app in its own visible console in <paramref name="workDir"/>; answers its process id.</summary>
     int StartVisible(string fileName, IReadOnlyList<string> args, string workDir);
 
@@ -99,6 +105,33 @@ public sealed class AppProcesses : IAppProcesses
             {
                 // the process could not be confirmed gone; the OS will reap it
             }
+        }
+    }
+
+    public void Kill(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            if (p.HasExited)
+            {
+                return;
+            }
+
+            p.Kill(entireProcessTree: false);
+            p.WaitForExit(TimeSpan.FromSeconds(10));
+        }
+        catch (ArgumentException)
+        {
+            // already gone
+        }
+        catch (InvalidOperationException)
+        {
+            // already gone
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // already gone or cannot be signalled
         }
     }
 
@@ -424,7 +457,7 @@ public sealed class AppRestarter(
     public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe, out IReadOnlyList<ProcessInfo> unidentified)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        var appName = CrossPath.FileNameWithoutExtension(exe);
+        var appName = PortablePath.FileNameWithoutExtension(exe);
         var found = new Dictionary<int, ProcessInfo>();
         var unknown = new Dictionary<int, ProcessInfo>();
         var clients = snapshot.Processes.Select(p => (Process: p, Client: ClientProcess.From(p)))
@@ -440,7 +473,7 @@ public sealed class AppRestarter(
             }
             else if (chain.FirstOrDefault(p => !IsShell(p) && ClientProcess.From(p) is null) is { } nearest)
             {
-                (ScriptRuntimes.Contains(CrossPath.FileNameWithoutExtension(nearest.Name)) ? found : unknown)[nearest.Pid] = nearest;
+                (ScriptRuntimes.Contains(PortablePath.FileNameWithoutExtension(nearest.Name)) ? found : unknown)[nearest.Pid] = nearest;
             }
         }
 
@@ -468,9 +501,9 @@ public sealed class AppRestarter(
     }
 
     private static bool NameIs(ProcessInfo p, string appName) =>
-        string.Equals(CrossPath.FileNameWithoutExtension(p.Name), appName, StringComparison.OrdinalIgnoreCase);
+        string.Equals(PortablePath.FileNameWithoutExtension(p.Name), appName, StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsShell(ProcessInfo p) => Shells.Contains(CrossPath.FileNameWithoutExtension(p.Name));
+    private static bool IsShell(ProcessInfo p) => Shells.Contains(PortablePath.FileNameWithoutExtension(p.Name));
 
     private static string Pids(IReadOnlyList<ProcessInfo> apps) =>
         apps.Count == 0 ? "none" : string.Join(", ", apps.Select(p => $"{p.Name} {p.Pid}"));

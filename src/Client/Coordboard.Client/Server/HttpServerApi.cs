@@ -5,16 +5,26 @@ using System.Text;
 using System.Net.Sockets;
 using System.Text.Json;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 
 namespace Coordboard.Client.Server;
 
-/// <summary>HTTP implementation of <see cref="IServerApi"/> against the configured server.</summary>
-public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan? retryBase = null, TimeSpan? pushHeadersTimeout = null) : IServerApi
+/// <summary>
+/// HTTP implementation of <see cref="IServerApi"/> against the configured server. CB-1958: with a token provider, a call
+/// given <see cref="BoardBearer.Device"/> is sent through <see cref="AuthHandler"/>, which adds the device token and owns
+/// the 401 rule; a call given a real token sets it by hand as before (migrated slice by slice).
+/// </summary>
+public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan? retryBase = null, TimeSpan? pushHeadersTimeout = null,
+    ITokenProvider? tokens = null) : IServerApi
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     // CB-514 (sop-v2/07 §4): 5 retries with jittered exponential back-off from 500 ms; never on 409 or 422.
     private const int MaxRetries = 5;
     private readonly TimeSpan _retryBase = retryBase ?? TimeSpan.FromMilliseconds(500);
+
+    // CB-1958: the auth pipeline for calls that ask for their token (BoardBearer); null = none of this API's calls may.
+    private readonly HttpMessageInvoker? _authed = tokens is null ? null
+        : new HttpMessageInvoker(new AuthHandler(tokens) { InnerHandler = new HttpClientSender(http) }, disposeHandler: true);
 
     public async Task<OidcDiscovery> DiscoverAsync(CancellationToken ct)
     {
@@ -163,6 +173,16 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task ReportWorkspaceAsync(string deviceToken, string project, string handle, WorkspaceReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/workspace", deviceToken, report, ct);
 
+    public Task ReportAcpAsync(string deviceToken, string project, string handle, AcpReport report, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/acp", deviceToken, report, ct);
+
+    public Task<ConsoleUploadAnswer> UploadConsoleEventsAsync(string deviceToken, string project, string handle, Guid sessionId,
+        ConsoleUploadRequest request, CancellationToken ct) =>
+        PostAsync<ConsoleUploadAnswer>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/console/{sessionId}/events", deviceToken, request, ct);
+
+    public Task<ConsoleWatchersAnswer> GetConsoleWatchersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
+        GetAsync<ConsoleWatchersAnswer>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/console/watchers", deviceToken, ct);
+
     public Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct) =>
         GetAsync<MergeCommits>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/merge-commits{(string.IsNullOrWhiteSpace(card) ? "" : "?card=" + Esc(card))}", deviceToken, ct);
 
@@ -270,6 +290,7 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         PostAsync<ProviderBreakerDto>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/providers/trip",
             deviceToken, new { provider, kind, pausedUntil, reason }, ct);
 
+    [Obsolete("CB-1958: no caller; remove after the connection service lands (slice 7).")]
     public async Task<IReadOnlyList<ProviderBreakerDto>> GetProviderBreakersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
         await GetAsync<List<ProviderBreakerDto>>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/providers", deviceToken, ct);
 
@@ -373,7 +394,18 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     {
         var server = config.Current.ServerUri ?? throw new InvalidOperationException("No server is configured.");
         var req = new HttpRequestMessage(method, new Uri(server, path));
-        if (bearer is not null)
+        if (BoardBearer.TryParse(bearer, out var auth))
+        {
+            if (_authed is null)
+            {
+                req.Dispose();
+                throw new InvalidOperationException("CB-1958: this board API has no token provider, so a deferred bearer cannot be sent.");
+            }
+
+            // CB-1958: AuthHandler adds the token (and retries once after a 401); the placeholder is never sent.
+            req.Options.Set(AuthHandler.AuthKey, auth);
+        }
+        else if (bearer is not null)
         {
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
         }
@@ -418,7 +450,7 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
             HttpResponseMessage resp;
             try
             {
-                resp = await http.SendAsync(request, option, timeout?.Token ?? ct);
+                resp = await SendOnceAsync(request, option, timeout?.Token ?? ct);
             }
             catch (Exception ex) when (attempt < MaxRetries && option == HttpCompletionOption.ResponseContentRead && IsRetryableException(req.Method, ex, ct))
             {
@@ -444,6 +476,17 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
             if (attempt > 0) request.Dispose();
             await BackoffAsync(attempt, ct);
         }
+    }
+
+    private Task<HttpResponseMessage> SendOnceAsync(HttpRequestMessage request, HttpCompletionOption option, CancellationToken ct)
+    {
+        if (_authed is not null && request.Options.TryGetValue(AuthHandler.AuthKey, out _))
+        {
+            request.Options.Set(HttpClientSender.CompletionKey, option);
+            return _authed.SendAsync(request, ct);
+        }
+
+        return http.SendAsync(request, option, ct);
     }
 
     private static bool IsRetryableStatus(HttpMethod method, HttpResponseMessage resp)
@@ -475,18 +518,8 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         await Task.Delay(TimeSpan.FromMilliseconds(jittered), ct);
     }
 
-    private static async Task<HttpRequestMessage> CloneAsync(HttpRequestMessage req, CancellationToken ct)
-    {
-        var clone = new HttpRequestMessage(req.Method, req.RequestUri) { Version = req.Version };
-        foreach (var header in req.Headers) clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
-        if (req.Content is not null)
-        {
-            var bytes = await req.Content.ReadAsByteArrayAsync(ct);
-            clone.Content = new ByteArrayContent(bytes);
-            foreach (var header in req.Content.Headers) clone.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
-        }
-        return clone;
-    }
+    // CB-1958: the shared copy also keeps the request options, so a retried call keeps its BoardAuth.
+    private static Task<HttpRequestMessage> CloneAsync(HttpRequestMessage req, CancellationToken ct) => RequestCopy.CloneAsync(req, ct);
 
     private static async Task<HttpResponseMessage> FailAsync(HttpRequestMessage req, HttpResponseMessage resp, CancellationToken ct)
     {
@@ -508,6 +541,8 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
 
         var status = (int)resp.StatusCode;
         resp.Dispose();
+        if (ServerApiException.IsBrowserOnly(status, detail))
+            throw new ServerApiException(status, ServerApiException.BrowserOnlyMessage);
         throw new ServerApiException(status, $"{req.Method} {req.RequestUri?.AbsolutePath} → {status}: {Truncate(detail, 300)}");
     }
 

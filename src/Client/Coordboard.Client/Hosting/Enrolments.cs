@@ -131,7 +131,7 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         Share<IOutputParserRegistry>(s);
         Share<IAgentAppCatalog>(s);
         Share<AgentStateStore>(s);
-        Share<ClientActionQueue>(s); // CB-583: one board-reporting queue for every project this client serves
+        Share<ClientActionQueue>(s); // CB-583: one board-reporting queue for every project; CB-1959: each action goes to its own project's board
         Share<IWorkspaceProbe>(s);
         Share<Setup.IAppLocator>(s);
         Share<Doctor.ISystemProbe>(s);
@@ -139,7 +139,8 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         Share<Agents.IGitCommands>(s); // CB-1304: the attach's wrong-folder check
         Share<IHostApplicationLifetime>(s);
         Share<ClientOverrides>(s);
-        s.AddSingleton<IServerApi>(sp => overrides.EnrolmentServerApi?.Invoke(e.Key) ?? new HttpServerApi(sp.GetRequiredService<HttpClient>(), view));
+        s.AddSingleton<IServerApi>(sp => overrides.EnrolmentServerApi?.Invoke(e.Key) ?? new HttpServerApi(sp.GetRequiredService<HttpClient>(), view,
+            tokens: new Connection.DeferredTokenProvider(sp.GetRequiredService<Connection.ITokenProvider>))); // CB-1958
         ClientApp.AddProjectServices(s, view);
         var services = s.BuildServiceProvider();
         return new Enrolment(e.Key, e.Project!, view, services, services.GetRequiredService<ClientWorker>(),

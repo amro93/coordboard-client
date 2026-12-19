@@ -15,6 +15,7 @@ namespace Coordboard.Client.Auth;
 public sealed class SignInService : IDisposable
 {
     public const string ClientId = "coordboard-client";
+    // CB-2012: the client's limited pass (list projects, enrol a device, set up agents); the board grants nothing broader.
     public const string Scopes = "openid profile offline_access coord.client";
 
     private static readonly TimeSpan PendingLifetime = TimeSpan.FromMinutes(10);

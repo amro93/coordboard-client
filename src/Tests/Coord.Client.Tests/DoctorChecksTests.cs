@@ -69,37 +69,35 @@ public sealed class DoctorChecksTests
     }
 
     [Fact]
-    public void SharedKiloSessionPort_names_the_agents_on_one_port_and_the_one_to_restart()
+    public void WorkFolders_flags_plain_and_missing_folders_but_accepts_git_repositories_and_worktrees()
     {
-        var config = new ClientConfig();
-        config.Agents["kilo-1"] = new AgentLocalConfig { KiloSessionPort = 47801 };
-        config.Agents["kilo-2"] = new AgentLocalConfig { KiloSessionPort = 47801 };
-        config.Agents["kilo-3"] = new AgentLocalConfig { KiloSessionPort = 47803 };
-        var processes = new SystemSnapshot(
-        [
-            new ProcessInfo(10, 0, "coordboard-client", "coordboard-client kilo-session kilo-2 --attach 47801 --session ses_2", null),
-        ], new Dictionary<int, IReadOnlyList<int>>());
-        var context = new DoctorContext(Now, config, null, [], [], [], "ok", "ok", processes, _ => null, _ => null);
+        var root = Directory.CreateTempSubdirectory("cb-work-folders-");
+        try
+        {
+            var plain = Directory.CreateDirectory(Path.Combine(root.FullName, "plain")).FullName;
+            var repo = Directory.CreateDirectory(Path.Combine(root.FullName, "repo")).FullName;
+            Directory.CreateDirectory(Path.Combine(repo, ".git"));
+            var worktree = Directory.CreateDirectory(Path.Combine(root.FullName, "worktree")).FullName;
+            File.WriteAllText(Path.Combine(worktree, ".git"), "gitdir: ../repo/.git/worktrees/worktree");
+            var missing = Path.Combine(root.FullName, "missing");
+            var cfg = new ClientConfig();
+            cfg.Agents["plain"] = new AgentLocalConfig { WorkDir = plain };
+            cfg.Agents["repo"] = new AgentLocalConfig { WorkDir = repo };
+            cfg.Agents["worktree"] = new AgentLocalConfig { WorkDir = worktree };
+            cfg.Agents["missing"] = new AgentLocalConfig { WorkDir = missing };
+            var context = new DoctorContext(Now, cfg, null, [], [], [], "ok", "ok", SystemSnapshot.Empty, _ => null, _ => null);
 
-        var findings = DoctorChecks.SharedKiloSessionPort(context).ToList();
+            var findings = DoctorChecks.WorkFolders(context).ToList();
 
-        var finding = findings.ShouldHaveSingleItem();
-        finding.Id.ShouldBe("shared-kilo-session-port:47801");
-        finding.Agent.ShouldBe("kilo-1");
-        finding.Title.ShouldBe("kilo-1 and kilo-2 are registered on one Kilo session port (47801)");
-        finding.Evidence.ShouldContain("kiloSessionPort = 47801 for kilo-1, kilo-2");
-        finding.Fix.ShouldContain("coordboard-client kilo-session kilo-1 --restart");
-        finding.Fix.ShouldNotContain("kilo-session kilo-2");
-    }
-
-    [Fact]
-    public void SharedKiloSessionPort_is_empty_while_every_agent_has_its_own_port()
-    {
-        var config = new ClientConfig();
-        config.Agents["kilo-1"] = new AgentLocalConfig { KiloSessionPort = 47800 };
-        config.Agents["kilo-2"] = new AgentLocalConfig { KiloSessionPort = 47801 };
-
-        DoctorChecks.SharedKiloSessionPort(new DoctorContext(Now, config, null, [], [], [], "ok", "ok", SystemSnapshot.Empty, _ => null, _ => null))
-            .ShouldBeEmpty();
+            findings.Select(f => f.Agent).ShouldBe(["missing", "plain"]);
+            findings.Single(f => f.Agent == "plain").Evidence.ShouldContain(plain);
+            findings.Single(f => f.Agent == "plain").Title.ShouldContain("not a git worktree");
+            findings.Single(f => f.Agent == "missing").Evidence.ShouldContain("does not exist");
+            findings.ShouldAllBe(f => f.Check == "work-folder" && f.FixKind == FixKinds.Manual);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
     }
 }

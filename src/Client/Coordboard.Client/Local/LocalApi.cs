@@ -534,13 +534,22 @@ public static class LocalApi
         api.MapPost("/agents/{handle}/wait", async (string handle, int? seconds, bool? fresh, AgentWaiter waiter, CancellationToken ct) =>
             Results.Json(await waiter.WaitAsync(handle, seconds, fresh ?? false, ct), Json));
 
+        // CB-1202: run ACP discovery now for one agent (or every agent homed here) and report it to the board (acp-check).
+        api.MapPost("/acp-check", async (string? handle, AgentHost host, Agents.Acp.AcpDiscovery discovery, CancellationToken ct) =>
+        {
+            var agents = host.Agents.Where(a => handle is null || a.Handle == handle).Select(a => (a.Handle, a.App)).ToList();
+            if (handle is not null && agents.Count == 0) return Results.NotFound();
+            var done = await discovery.ReportAsync(agents, force: true, ct);
+            return Results.Json(done.Select(d => new { handle = d.Handle, result = d.Result.ToString(), supported = d.Result.Supported }), Json);
+        });
+
         // CB-826: read whether the agent has a live waiter, without starting one (a new wait would replace the real one).
         api.MapGet("/agents/{handle}/wait", (string handle, AgentWaiter waiter) => Results.Json(waiter.State(handle), Json));
 
         // CB-545: register (or end) the agent's live Kilo session: the port goes in client.json, a new server password in the
         // credential store; the password is returned once, to the CLI that starts kilo serve and kilo attach with it. Ending it
         // clears the port only, so an agent the client ran before is run by it again (AttachedOnly is never touched).
-        api.MapPost("/agents/{handle}/kilo-session", async (string handle, int port, AgentHost host, ConfigStore config, ICredentialStore store, CancellationToken ct) =>
+        api.MapPost("/agents/{handle}/kilo-session", async (string handle, int port, AgentHost host, ConfigStore config, ICredentialStore store, KiloSessionManager manager, CancellationToken ct) =>
         {
             if (port is < 1024 or > 65535)
             {
@@ -552,12 +561,22 @@ public static class LocalApi
                 return Results.NotFound(new { error = $"{handle} is not homed on this device" });
             }
 
-            // Agents never share a server (each has its own password): a port another agent's session is registered on is refused.
-            var owner = config.Current.Agents.FirstOrDefault(a =>
-                !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.KiloSessionPort == port).Key;
-            if (owner is not null)
+            // CB-1676: two agents sharing a port, or a second Kilo session for one agent, make their pushes and takeovers fight.
+            var other = config.Current.Agents.FirstOrDefault(kv =>
+                !string.Equals(kv.Key, handle, StringComparison.OrdinalIgnoreCase) && kv.Value.KiloSessionPort == port);
+            if (!string.IsNullOrEmpty(other.Key))
             {
-                return Results.BadRequest(new { error = $"port {port.ToString(System.Globalization.CultureInfo.InvariantCulture)} is registered to {owner}'s Kilo session" });
+                return Results.Conflict(new { error = $"port {port} is already registered for {other.Key} on this computer: choose another --port" });
+            }
+
+            if (manager.IsStarting(handle) || manager.IsDirectStartActive(handle, out _) || await manager.HasLiveSessionAsync(handle, ct))
+            {
+                return Results.Conflict(new { error = $"{handle} already has a Kilo session starting or running on this computer: close it first or use --restart" });
+            }
+
+            if (!manager.TryReserveDirectSession(handle, port))
+            {
+                return Results.Conflict(new { error = $"{handle} already has a Kilo session starting on this computer: close it first" });
             }
 
             var password = "kilo_" + Base64Url.Encode(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
@@ -570,12 +589,24 @@ public static class LocalApi
             return Results.Json(new { password, port, workDir = cfg.Agents[handle].WorkDir, url = $"http://127.0.0.1:{port}" }, Json);
         });
 
-        api.MapPost("/agents/{handle}/kilo-session/start", async (string handle, bool? restart, bool? fresh, bool? force, KiloSessionManager manager, CancellationToken ct) =>
-            Results.Json(await manager.StartOrRestartAsync(handle, restart ?? false, fresh ?? false, force ?? false, ct), Json))
+        api.MapPost("/agents/{handle}/kilo-session/start", async (string handle, bool? restart, bool? fresh, bool? force, HttpContext http, KiloSessionManager manager, CancellationToken ct) =>
+        {
+            int? callerPid = null;
+            if (http.Request.Headers.TryGetValue(KiloSessionCommand.CallerPidHeader, out var values)
+                && int.TryParse(values.ToString(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var pid)
+                && pid > 0)
+            {
+                callerPid = pid;
+            }
+
+            // CB-1587: force skips the running-turn and recent-activity checks of a restart.
+            return Results.Json(await manager.StartOrRestartAsync(handle, restart ?? false, fresh ?? false, ct, callerPid, force ?? false), Json);
+        })
             .Audited("kilo-session-start", c => c.HttpContext.GetRouteValue("handle")?.ToString());
 
-        api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialStore store, CancellationToken ct) =>
+        api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialStore store, KiloSessionManager manager, CancellationToken ct) =>
         {
+            manager.ReleaseDirectSession(handle);
             if (config.Current.Project is { } project)
             {
                 await store.DeleteAsync(CredentialKeys.KiloSessionPassword(project, handle), ct);

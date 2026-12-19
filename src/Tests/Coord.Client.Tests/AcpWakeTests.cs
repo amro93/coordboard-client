@@ -58,6 +58,7 @@ public sealed class AcpWakeTests
     [Theory]
     [InlineData(AcpFailure.NotInstalled)]
     [InlineData(AcpFailure.Handshake)]
+    [InlineData(AcpFailure.Timeout)]
     public async Task An_ACP_session_that_cannot_open_falls_back_to_the_CLI_for_the_same_wake_and_tells_the_board(AcpFailure failure)
     {
         var acp = new FakeAcp { OpenFailure = AcpDelivery.Failed(failure, "it did not open") };
@@ -67,11 +68,17 @@ public sealed class AcpWakeTests
         wake.Outcome.ShouldBe(WakeOutcome.Started);
         await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
         h.Runner.Last.ExitWith(0);
-        (await wake.Run!).Result.ShouldBe(RunResults.Ok);
+        var run = await wake.Run!;
+        run.Result.ShouldBe(RunResults.Ok);
 
         acp.Opens.Count.ShouldBe(1);
         await HostHarness.Eventually(() => StatusTexts(h).Any());
         StatusTexts(h).ShouldHaveSingleItem().ShouldBe($"ACP wake failed ({failure}): it did not open; this wake runs over MCP (headless CLI)");
+        h.AgentTokens.TokenCalls.ShouldContain((Handle, run.SessionId));
+        h.AgentTokens.TokenCalls.ShouldNotContain(c => c.SessionId == Guid.Empty);
+        var statusBearer = BearerFor(h, "board_status");
+        statusBearer.ShouldStartWith($"agent-jwt-{Handle}-");
+        statusBearer.ShouldNotStartWith("cbl_");
     }
 
     [Fact]
@@ -87,6 +94,11 @@ public sealed class AcpWakeTests
         h.Runner.Started.ShouldBeEmpty();
         await HostHarness.Eventually(() => StatusTexts(h).Any());
         StatusTexts(h).ShouldHaveSingleItem().ShouldStartWith("ACP turn failed (Eof): the agent exited");
+        h.AgentTokens.TokenCalls.ShouldContain((Handle, run.SessionId));
+        h.AgentTokens.TokenCalls.ShouldNotContain(c => c.SessionId == Guid.Empty);
+        var statusBearer = BearerFor(h, "board_status");
+        statusBearer.ShouldStartWith($"agent-jwt-{Handle}-");
+        statusBearer.ShouldNotStartWith("cbl_");
     }
 
     [Fact]
@@ -116,11 +128,16 @@ public sealed class AcpWakeTests
         using var h = Make(acp);
         h.Api.ToolAnswer = (tool, _) => tool == "approval_request" ? answer : $"{tool}: ok";
         var wake = await h.Host.WakeAsync(Handle, "test");
-        await wake.Run!;
+        var run = await wake.Run!;
 
         var result = await acp.Permissions!(new AcpPermissionRequest("Edit", "Edit README.md", """{"toolCallId":"t1","kind":"edit"}"""), CancellationToken.None);
 
         result.ShouldBe(allowed);
+        h.AgentTokens.TokenCalls.ShouldContain((Handle, run.SessionId));
+        h.AgentTokens.TokenCalls.ShouldNotContain(c => c.SessionId == Guid.Empty);
+        var approvalBearer = BearerFor(h, "approval_request");
+        approvalBearer.ShouldStartWith($"agent-jwt-{Handle}-");
+        approvalBearer.ShouldNotStartWith("cbl_");
         (string Tool, object Args) call;
         lock (h.Api.ToolCalls) call = h.Api.ToolCalls.Single(c => c.Tool == "approval_request");
         var args = JsonSerializer.SerializeToElement(call.Args);
@@ -230,6 +247,14 @@ public sealed class AcpWakeTests
         {
             return [.. h.Api.ToolCalls.Where(c => c.Tool == "board_status")
                 .Select(c => JsonSerializer.SerializeToElement(c.Args).GetProperty("text").GetString()!)];
+        }
+    }
+
+    private static string BearerFor(HostHarness h, string tool)
+    {
+        lock (h.Api.ToolCalls)
+        {
+            return h.Api.ToolCallsWithAuth.Single(c => c.Tool == tool).Bearer;
         }
     }
 

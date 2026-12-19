@@ -28,7 +28,8 @@ public sealed class ClientWorker(
     SupervisorState? supervisor = null,
     KiloSessionManager? kiloManager = null,
     HandAttachedRestarter? handAttached = null,
-    Agents.Acp.IAcpSessionClient? acp = null) : BackgroundService
+    Agents.Acp.IAcpSessionClient? acp = null,
+    Agents.Acp.AcpDiscovery? acpDiscovery = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -40,6 +41,22 @@ public sealed class ClientWorker(
     // CB-1294: a register was sent and not refused; it may have reached the board even if its answer never came back.
     private volatile bool _registerStarted;
     private bool _conflictShown;
+
+    private async Task DiscoverAcpAsync(Agents.Acp.AcpDiscovery discovery, List<(string Handle, string? App)> agents, CancellationToken ct)
+    {
+        try
+        {
+            await discovery.ReportAsync(agents, force: false, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The client is stopping.
+        }
+        catch (Exception e)
+        {
+            log.Write(LogKinds.Error, null, $"ACP discovery failed: {e.Message}");
+        }
+    }
 
     /// <summary>Re-check now (after sign-in, enrolment, settings change).</summary>
     public void Kick()
@@ -253,6 +270,13 @@ public sealed class ClientWorker(
         // The agents' workspaces, so the board offers merges only to agents that can merge (SOP 17, CB-97).
         var handles = host.Agents.Select(a => a.Handle).ToList();
         await workspaces.ReportAsync(handles, ct);
+        // CB-1202: which agents speak ACP v1 (homed now, at start, daily, or after a change), in the background: a slow
+        // handshake never holds up this loop, and a failure only records the agent as MCP-only.
+        if (acpDiscovery is not null)
+        {
+            var acpAgents = host.Agents.Select(a => (a.Handle, a.App)).ToList();
+            _ = DiscoverAcpAsync(acpDiscovery, acpAgents, ct);
+        }
         // Cards already on the trunk: the board records their merge without an integrator (SOP 17, CB-99).
         await trunk.VerifyAsync(handles, ct);
 

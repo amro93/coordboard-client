@@ -143,7 +143,46 @@ public sealed class AgentSetupService(
 
     private async Task GitInitAsync(string folder, CancellationToken ct)
     {
-        using var p = processes.Start(new ProcessSpec("git", ["init"], folder, new Dictionary<string, string>(), null));
+        var (initCode, initOut) = await RunGitAsync(folder, ["init"], ct);
+        if (initCode != 0)
+        {
+            throw new InvalidOperationException($"git init failed in {folder} (exit {initCode}): {initOut}. Is git installed?");
+        }
+
+        log.Write(LogKinds.Info, null, $"git init in {folder}");
+
+        var (nameCode, nameOut) = await RunGitAsync(folder, ["config", "user.name"], ct);
+        if (nameCode != 0 || string.IsNullOrWhiteSpace(nameOut))
+        {
+            var (setCode, setOut) = await RunGitAsync(folder, ["config", "user.name", "coordboard-client"], ct);
+            if (setCode != 0)
+            {
+                throw new InvalidOperationException($"git config user.name failed in {folder} (exit {setCode}): {setOut}");
+            }
+        }
+
+        var (emailCode, emailOut) = await RunGitAsync(folder, ["config", "user.email"], ct);
+        if (emailCode != 0 || string.IsNullOrWhiteSpace(emailOut))
+        {
+            var (setCode, setOut) = await RunGitAsync(folder, ["config", "user.email", "coordboard-client@localhost"], ct);
+            if (setCode != 0)
+            {
+                throw new InvalidOperationException($"git config user.email failed in {folder} (exit {setCode}): {setOut}");
+            }
+        }
+
+        var (commitCode, commitOut) = await RunGitAsync(folder, ["commit", "--allow-empty", "-m", "coordboard: workspace created"], ct);
+        if (commitCode != 0)
+        {
+            throw new InvalidOperationException($"git commit failed in {folder} (exit {commitCode}): {commitOut}");
+        }
+
+        log.Write(LogKinds.Info, null, $"initial empty commit created in {folder}");
+    }
+
+    private async Task<(int Code, string Output)> RunGitAsync(string folder, string[] args, CancellationToken ct)
+    {
+        using var p = processes.Start(new ProcessSpec("git", args, folder, new Dictionary<string, string>(), null));
         var output = new StringBuilder();
         var reading = Task.Run(async () =>
         {
@@ -156,12 +195,7 @@ public sealed class AgentSetupService(
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         var code = await p.Exit.WaitAsync(timeout.Token);
         await reading;
-        if (code != 0)
-        {
-            throw new InvalidOperationException($"git init failed in {folder} (exit {code}): {output.ToString().Trim()}. Is git installed?");
-        }
-
-        log.Write(LogKinds.Info, null, $"git init in {folder}");
+        return (code, output.ToString().Trim());
     }
 
     /// <summary>The connection test: an MCP ping sent through the client's own proxy as the agent.</summary>

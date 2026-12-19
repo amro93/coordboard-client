@@ -189,6 +189,91 @@ public sealed class CredentialStoreTests
         (await Should.ThrowAsync<InvalidOperationException>(() => store.GetAsync("k"))).Message.ShouldBe("Credential 'k' is incomplete (part 2 missing).");
     }
 
+    [Fact]
+    public async Task The_health_check_passes_a_working_store_and_leaves_no_test_secret()
+    {
+        var store = new InMemoryCredentialStore();
+        (await CredentialStoreHealth.CheckAsync(store)).ShouldBeNull();
+        store.Keys.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task The_health_check_says_what_to_install_when_secret_tool_is_missing()
+    {
+        var store = new SecretToolCredentialStore(new ThrowingRunner(new System.ComponentModel.Win32Exception(2)));
+        var problem = await CredentialStoreHealth.CheckAsync(store);
+        problem.ShouldNotBeNull();
+        problem.ShouldContain("install libsecret-tools");
+        problem.ShouldContain("coordboard-client needs secret-tool");
+    }
+
+    [Fact]
+    public async Task The_health_check_names_the_store_and_its_needs_when_the_keyring_refuses()
+    {
+        // secret-tool is installed but no Secret Service answers (no keyring running in the session).
+        var runner = new RecordingRunner
+        {
+            Respond = a => a[0] == "store"
+                ? new CommandResult(1, "", "secret-tool: The name org.freedesktop.secrets was not provided by any .service files")
+                : new CommandResult(1, "", ""),
+        };
+        var problem = await CredentialStoreHealth.CheckAsync(new SecretToolCredentialStore(runner));
+        problem.ShouldNotBeNull();
+        problem.ShouldStartWith("The Secret Service (secret-tool) could not be used: secret-tool store failed: ");
+        problem.ShouldContain("org.freedesktop.secrets");
+        problem.ShouldContain("unlocked Secret Service keyring");
+    }
+
+    [Fact]
+    public async Task The_health_check_reports_a_store_that_keeps_nothing()
+    {
+        // A locked keyring can accept the write and still answer the lookup with nothing.
+        var problem = await CredentialStoreHealth.CheckAsync(new SecretToolCredentialStore(new RecordingRunner()));
+        problem.ShouldNotBeNull();
+        problem.ShouldContain("could not be read back");
+    }
+
+    [Fact]
+    public async Task The_health_check_gives_up_on_a_store_that_does_not_answer()
+    {
+        var store = new SecretToolCredentialStore(new HangingRunner());
+        var problem = await CredentialStoreHealth.CheckAsync(store, TimeSpan.FromMilliseconds(100));
+        problem.ShouldNotBeNull();
+        problem.ShouldContain("did not answer within");
+    }
+
+    [Fact]
+    public async Task A_helper_whose_caller_gives_up_is_stopped()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await Should.ThrowAsync<OperationCanceledException>(() => new SystemCommandRunner().RunAsync("sleep", ["30"], null, cts.Token));
+        watch.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public void The_factory_hands_out_one_store_per_process()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux()) return;
+        CredentialStoreFactory.CreateForCurrentOs().ShouldBeSameAs(CredentialStoreFactory.CreateForCurrentOs());
+    }
+
+    private sealed class ThrowingRunner(Exception error) : ICommandRunner
+    {
+        public Task<CommandResult> RunAsync(string fileName, IReadOnlyList<string> args, string? stdin, CancellationToken ct) =>
+            Task.FromException<CommandResult>(error);
+    }
+
+    private sealed class HangingRunner : ICommandRunner
+    {
+        public async Task<CommandResult> RunAsync(string fileName, IReadOnlyList<string> args, string? stdin, CancellationToken ct)
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return new CommandResult(0, "", "");
+        }
+    }
+
     private sealed class RecordingRunner : ICommandRunner
     {
         public List<(string File, IReadOnlyList<string> Args, string? StdIn)> Calls { get; } = [];
@@ -268,5 +353,23 @@ public sealed class CredentialStoreTests
         again.Secret.ShouldBe(first.Secret);
         again.SignInLink(7788).ShouldBe(first.SignInLink(7788));
         (await Coordboard.Client.Local.LocalAdmin.LoadOrCreateAsync(new InMemoryCredentialStore())).Secret.ShouldNotBe(first.Secret);
+    }
+
+    [Fact]
+    public async Task Without_secret_tool_a_read_finds_nothing_and_a_write_says_what_to_install()
+    {
+        // CB-1624: a Linux machine without libsecret (a headless release server) threw Win32Exception from the process start.
+        var store = new SecretToolCredentialStore(new MissingToolRunner());
+
+        (await store.GetAsync("cli-secret")).ShouldBeNull();
+        (await store.DeleteAsync("cli-secret")).ShouldBeFalse();
+        var e = await Should.ThrowAsync<InvalidOperationException>(() => store.SetAsync("cli-secret", [1, 2, 3]));
+        e.Message.ShouldContain("secret-tool is not installed: install libsecret-tools");
+    }
+
+    private sealed class MissingToolRunner : ICommandRunner
+    {
+        public Task<CommandResult> RunAsync(string fileName, IReadOnlyList<string> args, string? stdin, CancellationToken ct) =>
+            throw new System.ComponentModel.Win32Exception(2, $"An error occurred trying to start process '{fileName}'. No such file or directory");
     }
 }

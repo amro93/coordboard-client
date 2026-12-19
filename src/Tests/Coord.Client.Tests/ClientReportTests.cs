@@ -34,7 +34,23 @@ public sealed class ClientReportTests : IDisposable
 
         public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
 
-        public string? Branch(string dir) => "agent/" + CrossPath.FileName(dir);
+        public string? Branch(string dir) => "agent/" + Coordboard.Client.Doctor.PortablePath.FileName(dir); // CB-1624: Windows-shaped fixture paths on Linux too
+    }
+
+    /// <summary>CB-1708: a probe whose folders are all gone.</summary>
+    private sealed class GoneFolderProbe : IWorkspaceProbe
+    {
+        public WorkspaceFacts Probe(string dir) => new(true, null, "abc1234");
+
+        public bool HasCommit(string dir, string hash) => false;
+
+        public (string Branch, string Ref, string Head)? Trunk(string dir) => null;
+
+        public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
+
+        public string? Branch(string dir) => null;
+
+        public bool FolderExists(string dir) => false;
     }
 
     private static HostHarness Harness(params (string Handle, string? WorkDir, bool AttachedOnly)[] agents) =>
@@ -129,6 +145,27 @@ public sealed class ClientReportTests : IDisposable
         r.CliFoundAt.ShouldBe(bundled);
         r.ResumeCommand.ShouldBe($"{bundled} --resume {session}");
         r.Status.ShouldBe("idle");
+    }
+
+    [Fact]
+    public void An_agent_whose_work_folder_is_gone_reports_no_work_folder_unless_it_is_paused()
+    {
+        // CB-1708: the board's sync view shows this as the cause, with the fix (recreate the folder or relink the agent).
+        using var h = Harness((Builder, Folder, false));
+        Add(h, Builder, "claude-code");
+        var reports = new AgentReportBuilder(h.Host, h.Config, new GoneFolderProbe(), h.Clock, _ => null, Home);
+
+        var r = reports.Build(h.Host.Find(Builder)!);
+        r.Status.ShouldBe(AgentReportBuilder.NoWorkFolder);
+        r.StatusReason.ShouldBe($"its work folder {Folder} does not exist");
+
+        using var paused = Harness((Builder, Folder, false));
+        Add(paused, Builder, "claude-code", paused: true);
+        new AgentReportBuilder(paused.Host, paused.Config, new GoneFolderProbe(), paused.Clock, _ => null, Home)
+            .Build(paused.Host.Find(Builder)!).Status.ShouldBe("paused");
+
+        // The folder exists (the usual probe): idle as before.
+        Reports(h).Build(h.Host.Find(Builder)!).Status.ShouldBe("idle");
     }
 
     [Fact]
@@ -345,6 +382,112 @@ public sealed class ClientReportTests : IDisposable
         new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock).Build(h.Host.Find(Builder)!).Gate.ShouldBeNull();
     }
 
+    [Fact]
+    public void An_agent_waiting_in_the_gate_queue_reports_waiting_with_its_position_and_eta()
+    {
+        // CB-1764: the client reads the gate lock's FIFO ticket queue and reports a queued agent as waiting with its place
+        // and estimated wait, so the board shows the gate queue with ETAs.
+        using var h = Harness((Builder, Folder, true), (Ba, @"D:\Repos\coordboard-worktrees\claude-ba", true));
+        Add(h, Builder, "claude-code");
+        Add(h, Ba, "claude-code");
+        var now = h.Clock.GetUtcNow();
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        Directory.CreateDirectory(lockDir);
+        File.WriteAllLines(Path.Combine(lockDir, "info"),
+            ["pid=4242", "who=amro", "what=ba gate", "started=1", "started_at=2026-11-26T07:57:00Z", @"dir=D:\Repos\coordboard-worktrees\claude-ba"]);
+        var beat = Path.Combine(lockDir, "beat");
+        File.WriteAllText(beat, "");
+        File.SetLastWriteTimeUtc(beat, now.UtcDateTime);
+        File.WriteAllText(lockDir + ".history", "300\n");
+        var queueDir = lockDir + ".q";
+        void Ticket(string name, int pid, string who, string what, string dir, DateTimeOffset started)
+        {
+            var d = Directory.CreateDirectory(Path.Combine(queueDir, name)).FullName;
+            File.WriteAllLines(Path.Combine(d, "info"), [$"pid={pid}", $"who={who}", $"what={what}",
+                $"started={started.ToUnixTimeSeconds()}", $"started_at={started.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}", $"dir={dir}"]);
+        }
+
+        // A stale ticket (dead process) is ignored and does not take a queue position.
+        Ticket("000000", 999999, "gone", "old gate", Folder, now.AddHours(-2));
+        var gates = new GateProbe(lockDir, h.Clock);
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, gates: gates);
+        var before = reports.StatusSignature();
+        gates.Queue().ShouldBeEmpty();
+
+        Ticket("000001", Environment.ProcessId, "kilo-xu-2", "CB-1764 review", Folder, now.AddMinutes(-1));
+        Ticket("000002", Environment.ProcessId, "claude-ba", "merge gate", @"D:\Repos\coordboard-worktrees\claude-ba", now.AddSeconds(-10));
+
+        var queue = gates.Queue();
+        queue.Select(t => (t.Position, t.What, t.Eta)).ShouldBe([(1, "CB-1764 review", TimeSpan.FromMinutes(2)), (2, "merge gate", TimeSpan.FromMinutes(7))]);
+        reports.StatusSignature().ShouldNotBe(before);
+
+        var builder = reports.Build(h.Host.Find(Builder)!);
+        builder.Status.ShouldBe("waiting");
+        builder.StatusReason.ShouldBe("queued for a gate: CB-1764 review (#1, eta ~2 min)");
+        builder.Gate.ShouldBeNull();
+
+        // The agent running the gate stays working with its gate, not queued.
+        var ba = reports.Build(h.Host.Find(Ba)!);
+        ba.Status.ShouldBe("working");
+        ba.StatusReason.ShouldBe("running a gate: ba gate since 07:57 UTC");
+        ba.Gate.ShouldBe("ba gate since 07:57 UTC");
+
+        // Once the ticket is gone (the agent got the lock or dropped out) it is no longer waiting in the queue.
+        Directory.Delete(Path.Combine(queueDir, "000001"), recursive: true);
+        var after = reports.Build(h.Host.Find(Builder)!);
+        after.Status.ShouldBe("idle");
+        after.StatusReason.ShouldBeNull();
+    }
+
+    [Fact]
+    public void A_queued_kilo_session_or_running_agent_reports_waiting_instead_of_working()
+    {
+        // CB-1764 review r1: a Kilo turn blocked in gate-lock.sh wait is still busy in its live session; a queue ticket
+        // must win over the generic busy/working reason while no gate runs in the agent's folder.
+        using var h = Harness(("kilo-dev", Folder, false), (Builder, Folder, false));
+        h.Config.Current.Agents["kilo-dev"].KiloSessionPort = 47800;
+        Add(h, "kilo-dev", "kilo");
+        Add(h, Builder, "claude-code");
+        var now = h.Clock.GetUtcNow();
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        Directory.CreateDirectory(lockDir);
+        File.WriteAllLines(Path.Combine(lockDir, "info"),
+            ["pid=4242", "who=amro", "what=ba gate", $"started={now.ToUnixTimeSeconds()}",
+                $"started_at={now.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}", @"dir=D:\Repos\coordboard-worktrees\claude-ba"]);
+        var beat = Path.Combine(lockDir, "beat");
+        File.WriteAllText(beat, "");
+        File.SetLastWriteTimeUtc(beat, now.UtcDateTime);
+        var ticketDir = Directory.CreateDirectory(Path.Combine(lockDir + ".q", "000001")).FullName;
+        File.WriteAllLines(Path.Combine(ticketDir, "info"),
+            [$"pid={Environment.ProcessId}", "who=kilo-xu-2", "what=CB-1764 review",
+                $"started={now.ToUnixTimeSeconds()}", $"started_at={now.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}", $"dir={Folder}"]);
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, kiloBusy: _ => true,
+            gates: new GateProbe(lockDir, h.Clock));
+
+        var kilo = reports.Build(h.Host.Find("kilo-dev")!);
+        kilo.Mode.ShouldBe(AgentModes.KiloSession);
+        kilo.Status.ShouldBe("waiting");
+        kilo.StatusReason.ShouldBe("queued for a gate: CB-1764 review (#1, eta ~10 min)");
+
+        var builder = h.Host.Find(Builder)!;
+        lock (builder.Gate)
+        {
+            builder.Running = true;
+        }
+
+        var run = reports.Build(builder);
+        run.Mode.ShouldBe(AgentModes.ClientRun);
+        run.Status.ShouldBe("waiting");
+        run.StatusReason.ShouldBe("queued for a gate: CB-1764 review (#1, eta ~10 min)");
+
+        // Without a ticket the Kilo session and the running client agent show their busy status again.
+        Directory.Delete(ticketDir, recursive: true);
+        var kiloAfter = reports.Build(h.Host.Find("kilo-dev")!);
+        kiloAfter.Status.ShouldBe("working");
+        kiloAfter.StatusReason.ShouldBe("a turn is running in its Kilo session");
+        reports.Build(builder).Status.ShouldBe("working");
+    }
+
     [Theory]
     [InlineData("D:/Repos/coordboard-worktrees/claude-builder-1", true)]
     [InlineData("D:/Repos/coordboard-worktrees/claude-builder-1/src/Tests", true)]
@@ -407,6 +550,95 @@ public sealed class ClientReportTests : IDisposable
         // Not probed yet (or the server did not answer): a registered session is listening, not working.
         busy = null;
         reports.Build(agent).Status.ShouldBe("listening");
+    }
+
+    [Fact]
+    public void CB1587_a_kilo_turn_waiting_on_a_permission_prompt_reports_waiting_with_the_prompt()
+    {
+        using var h = Harness(("kilo-dev", Folder, false));
+        h.Config.Current.Agents["kilo-dev"].KiloSessionPort = 47800;
+        Add(h, "kilo-dev", "kilo");
+
+        bool? busy = true;
+        string? permission = "bash: git push";
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, kiloBusy: _ => busy,
+            kiloPermission: _ => permission);
+        var agent = h.Host.Find("kilo-dev")!;
+
+        var report = reports.Build(agent);
+        report.Mode.ShouldBe(AgentModes.KiloSession);
+        report.Status.ShouldBe("waiting");
+        report.StatusReason.ShouldBe(
+            "waiting for permission (bash: git push): approve it in the Kilo window, or run coordboard-client kilo-session kilo-dev --restart");
+
+        // Answered: the turn runs on, and the status signature changes so the board hears of it on the next pulse.
+        var stuck = reports.StatusSignature();
+        permission = null;
+        reports.Build(agent).Status.ShouldBe("working");
+        reports.StatusSignature().ShouldNotBe(stuck);
+
+        // Between turns a stale prompt is not reported.
+        busy = false;
+        permission = "bash: git push";
+        reports.Build(agent).Status.ShouldBe("listening");
+    }
+
+    [Fact]
+    public void CB1739_a_kilo_session_with_nothing_on_its_port_reports_stopped_after_two_failed_probes_and_back_on_a_good_one()
+    {
+        using var h = Harness(("kilo-dev", Folder, false));
+        h.Config.Current.Agents["kilo-dev"].KiloSessionPort = 47800;
+        Add(h, "kilo-dev", "kilo");
+        var up = false;
+        var probes = new List<int>();
+        var ports = new KiloPortProbe(h.Clock, port =>
+        {
+            probes.Add(port);
+            return up;
+        });
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, kiloBusy: _ => false, kiloPorts: ports);
+        var agent = h.Host.Find("kilo-dev")!;
+
+        // One failed probe (a Kilo restart) is not enough: still listening.
+        reports.Build(agent).Status.ShouldBe("listening");
+        probes.ShouldBe([47800], "only the configured port is probed");
+        // Within 5 s the last probe answers (no second connect).
+        h.Clock.Advance(TimeSpan.FromSeconds(2));
+        reports.Build(agent).Status.ShouldBe("listening");
+        probes.Count.ShouldBe(1);
+
+        // A second failed probe at least 5 s after the first: stopped, without any push having failed.
+        h.Clock.Advance(TimeSpan.FromSeconds(4));
+        var stopped = reports.Build(agent);
+        stopped.Mode.ShouldBe(AgentModes.KiloSession);
+        stopped.Status.ShouldBe(AgentModes.KiloPushFailed);
+        stopped.StatusReason.ShouldBe("the Kilo session is not running: nothing listens on 127.0.0.1:47800");
+        probes.Count.ShouldBe(2);
+
+        // The first good probe brings it back.
+        up = true;
+        h.Clock.Advance(TimeSpan.FromSeconds(6));
+        reports.Build(agent).Status.ShouldBe("listening");
+        // And a single failure after that does not flip it again.
+        up = false;
+        h.Clock.Advance(TimeSpan.FromSeconds(6));
+        reports.Build(agent).Status.ShouldBe("listening");
+    }
+
+    [Fact]
+    public void CB1739_the_port_probe_connects_to_loopback_and_sees_a_real_listener()
+    {
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var probe = new KiloPortProbe(clock);
+        probe.Stopped("kilo-dev", port).ShouldBeFalse();
+        listener.Stop();
+        clock.Advance(KiloPortProbe.Confirm);
+        probe.Stopped("kilo-dev", port).ShouldBeFalse("one failure is not yet stopped");
+        clock.Advance(KiloPortProbe.Confirm);
+        probe.Stopped("kilo-dev", port).ShouldBeTrue("nothing listens there any more");
     }
 
     [Fact]
@@ -505,6 +737,41 @@ public sealed class ClientReportTests : IDisposable
         sent.Mode.ShouldBe(AgentModes.RunAttached);
         sent.AttachedAt.ShouldBeNull();
         sent.WrapperPid.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CB1739_the_status_pulse_sends_a_stopped_kilo_session_on_its_second_failed_probe_and_listening_on_the_first_good_one()
+    {
+        using var h = Harness(("kilo-dev", Folder, false));
+        h.Config.Current.Agents["kilo-dev"].KiloSessionPort = 47800;
+        Add(h, "kilo-dev", "kilo");
+        var up = true;
+        var ports = new KiloPortProbe(h.Clock, _ => up);
+        var builder = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, kiloBusy: _ => false, kiloPorts: ports);
+        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.DeviceTokens, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
+            h.Clock, new ActivityLog(h.Clock));
+
+        (await pulse.TickAsync(default)).ShouldBeFalse(); // the first pulse only remembers the state
+        up = false; // the machine rebooted: nothing listens on the port any more
+
+        // First failed probe (one pulse later): not yet stopped, nothing sent.
+        h.Clock.Advance(ClientStatusPulse.Interval + TimeSpan.FromSeconds(1));
+        (await pulse.TickAsync(default)).ShouldBeFalse();
+        h.Api.ClientReports.ShouldBeEmpty();
+
+        // Second failed probe at least 5 s later, on the next pulse: the report goes at once with push-failed.
+        h.Clock.Advance(ClientStatusPulse.Interval + TimeSpan.FromSeconds(1));
+        (await pulse.TickAsync(default)).ShouldBeTrue();
+        var stopped = h.Api.ClientReports.ShouldHaveSingleItem().Report.Agents.Single(a => a.Handle == "kilo-dev");
+        stopped.Status.ShouldBe(AgentModes.KiloPushFailed);
+        stopped.StatusReason.ShouldBe(KiloPortProbe.Reason(47800));
+
+        // The session is started again: the first good probe sends listening on the next pulse.
+        up = true;
+        h.Clock.Advance(ClientStatusPulse.Interval + TimeSpan.FromSeconds(1));
+        (await pulse.TickAsync(default)).ShouldBeTrue();
+        h.Api.ClientReports.Count.ShouldBe(2);
+        h.Api.ClientReports[^1].Report.Agents.Single(a => a.Handle == "kilo-dev").Status.ShouldBe("listening");
     }
 
     [Theory]

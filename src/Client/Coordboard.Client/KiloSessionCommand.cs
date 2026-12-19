@@ -7,6 +7,7 @@ using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Local;
 using Coordboard.Client.Security;
+using Coordboard.Client.Setup;
 
 namespace Coordboard.Client;
 
@@ -21,6 +22,9 @@ namespace Coordboard.Client;
 public static class KiloSessionCommand
 {
     public const int DefaultPort = 47800;
+
+    /// <summary>CB-1676: the CLI process asking the service to start/restart; it must never be killed by the cleanup.</summary>
+    public const string CallerPidHeader = "X-Coordboard-Caller-Pid";
 
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error, CancellationToken ct = default)
     {
@@ -48,11 +52,14 @@ public static class KiloSessionCommand
         if (askStart || askRestart)
         {
             var freshStart = args.Contains("--new", StringComparer.Ordinal);
-            var forceRestart = args.Contains("--force", StringComparer.Ordinal);
-            var startUrl = $"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/kilo-session/start?restart={(askRestart ? "true" : "false")}&fresh={(freshStart ? "true" : "false")}&force={(forceRestart ? "true" : "false")}";
+            // CB-1587: --force restarts past a running turn or recent activity (a session stuck on a prompt needs no --force).
+            var force = askRestart && args.Contains("--force", StringComparer.Ordinal);
+            var startUrl = $"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/kilo-session/start?restart={(askRestart ? "true" : "false")}&fresh={(freshStart ? "true" : "false")}{(force ? "&force=true" : "")}";
             try
             {
-                using var res = await local.PostAsync(startUrl, null, ct).ConfigureAwait(false);
+                using var request = new HttpRequestMessage(HttpMethod.Post, startUrl);
+                request.Headers.Add(CallerPidHeader, Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+                using var res = await local.SendAsync(request, ct).ConfigureAwait(false);
                 if (!res.IsSuccessStatusCode)
                 {
                     await error.WriteLineAsync($"kilo-session {handle}: the client answered {(int)res.StatusCode}: {await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false)}").ConfigureAwait(false);
@@ -76,28 +83,14 @@ public static class KiloSessionCommand
             }
         }
 
-        // CB-720 / CB-1584: --attach [port] [--session <id>] attaches the TUI in the current terminal tab.
-        // Port defaults to agents.<handle>.kiloSessionPort in client.json; session defaults to the active conversation on kilo serve.
-        var attachIdx = Array.IndexOf(args, "--attach");
-        if (attachIdx >= 0)
+        // CB-720: --attach [<port>] [--session <id>] attaches the TUI in the current terminal tab (password read from credential
+        // store). CB-1584: without a port it takes the session's port registered in client.json.
+        if (args.Contains("--attach", StringComparer.Ordinal))
         {
-            var rawPort = attachIdx + 1 < args.Length && !args[attachIdx + 1].StartsWith('-') ? args[attachIdx + 1] : null;
-            int attachPort;
-            if (rawPort is not null)
+            var (attachPort, attachError) = AttachPort(args, config.Current.Agents.GetValueOrDefault(handle)?.KiloSessionPort, handle);
+            if (attachError is not null)
             {
-                if (!int.TryParse(rawPort, NumberStyles.Integer, CultureInfo.InvariantCulture, out attachPort) || attachPort is < 1024 or > 65535)
-                {
-                    await error.WriteLineAsync("--attach port must be 1024-65535").ConfigureAwait(false);
-                    return 2;
-                }
-            }
-            else if (config.Current.Agents.GetValueOrDefault(handle)?.KiloSessionPort is { } savedPort)
-            {
-                attachPort = savedPort;
-            }
-            else
-            {
-                await error.WriteLineAsync($"kilo-session {handle}: no registered kiloSessionPort in client.json (pass --attach <port> or run --start first)").ConfigureAwait(false);
+                await error.WriteLineAsync(attachError).ConfigureAwait(false);
                 return 2;
             }
 
@@ -125,8 +118,8 @@ public static class KiloSessionCommand
             var workDir = config.Current.Agents.GetValueOrDefault(handle)?.WorkDir;
             var attachDir = string.IsNullOrWhiteSpace(workDir) ? Environment.CurrentDirectory : workDir;
             var attachUrl = $"http://127.0.0.1:{attachPort.ToString(CultureInfo.InvariantCulture)}";
-            var sessionId = Option(args, "--session")
-                ?? await ResolveActiveSessionIdAsync(attachPort, pw, attachDir, ct).ConfigureAwait(false);
+            // CB-1584: no --session: the conversation the board pushes to (the folder's latest), else Kilo starts a new one.
+            var sessionId = Option(args, "--session") ?? await LatestConversationAsync(attachPort, pw, attachDir, ct).ConfigureAwait(false);
             string[] attachArgs = string.IsNullOrWhiteSpace(sessionId)
                 ? ["attach", attachUrl, "--dir", attachDir]
                 : ["attach", attachUrl, "--dir", attachDir, "--session", sessionId];
@@ -181,6 +174,21 @@ public static class KiloSessionCommand
         Process? server = null;
         try
         {
+            // CB-1583: the session needs the board server in kilo.json, or it wakes with zero board tools.
+            if (Directory.Exists(dir))
+            {
+                try
+                {
+                    AgentLink.EnsureKiloBoardServer(Path.Combine(dir, "kilo.json"),
+                        Environment.ProcessPath ?? "coordboard-client", handle, config.FilePath);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+                {
+                    await error.WriteLineAsync($"kilo-session {handle}: could not add the board server to kilo.json: {e.Message}").ConfigureAwait(false);
+                    return 2;
+                }
+            }
+
             server = Start(kilo, ["serve", "--port", port.ToString(CultureInfo.InvariantCulture)], dir, reg.Password, redirect: true);
             // CB-558: kilo serve that exited (it lost the port in a race) is not ready, whatever answers on the port.
             if (!await ReadyAsync(port, ct).ConfigureAwait(false) || server.HasExited)
@@ -358,42 +366,24 @@ public static class KiloSessionCommand
     }
 
     /// <summary>
-    /// CB-1584: queries <c>kilo serve</c> for the latest active conversation in <paramref name="workDir"/> so
-    /// <c>--attach</c> opens the live turn instead of a blank chat. Returns null on any error (falls back to default).
+    /// CB-1584: the port <c>--attach</c> names, or the agent's registered Kilo session port when it names none (the next word
+    /// is missing or another option); an error text when neither gives a usable port.
     /// </summary>
-    private static async Task<string?> ResolveActiveSessionIdAsync(int port, string password, string workDir, CancellationToken ct)
+    internal static (int Port, string? Error) AttachPort(string[] args, int? registered, string handle)
     {
-        try
+        ArgumentNullException.ThrowIfNull(args);
+        var i = Array.IndexOf(args, "--attach");
+        var next = i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        if (next is not null && !next.StartsWith('-'))
         {
-            using var http = new HttpClient
-            {
-                BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"),
-                Timeout = TimeSpan.FromSeconds(3),
-            };
-            var auth = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"kilo:{password}"));
-            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", auth);
-            using var res = await http.GetAsync($"/session?roots=true&limit=1&directory={Uri.EscapeDataString(workDir)}", ct).ConfigureAwait(false);
-            if (!res.IsSuccessStatusCode)
-            {
-                return null;
-            }
-
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-            if (doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() > 0)
-            {
-                var first = doc.RootElement[0];
-                if (first.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
-                {
-                    return id.GetString();
-                }
-            }
-        }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException)
-        {
-            // best-effort: fall back to attaching without --session
+            return int.TryParse(next, NumberStyles.Integer, CultureInfo.InvariantCulture, out var port) && port is >= 1024 and <= 65535
+                ? (port, null)
+                : (0, "--attach port must be 1024-65535");
         }
 
-        return null;
+        return registered is { } r
+            ? (r, null)
+            : (0, $"no Kilo session is registered for {handle}: start one with `coordboard-client kilo-session {handle} --start`");
     }
 
     private static string? Option(string[] args, string name)

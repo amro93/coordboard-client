@@ -186,6 +186,21 @@ public sealed class EnrolRecoveryTests
         text.ShouldContain("EXPENS");
         text.ShouldContain("Next steps:");
         text.ShouldContain("Projects this sign-in can access: EXPENS");
+        text.ShouldContain("coordboard-client connect --server https://board.test/ --project EXPENS --tenant root");
+    }
+
+    [Fact]
+    public void A_wrong_key_summary_gives_a_concrete_reconnect_command_for_each_accessible_project()
+    {
+        var cfg = new ClientConfig { Server = "https://api.coordboard.com", Project = "EXPNS", Tenant = "root" };
+        var accessible = new[] { new AccessibleProject("QA1726", "QA 1726"), new AccessibleProject("CB", "Coordboard") };
+
+        var text = EnrolRecovery.Summary(cfg, "403: project EXPNS was not found, or you have no access to it", "root", accessible);
+
+        text.ShouldContain("Project \"EXPNS\" in organisation \"root\"");
+        text.ShouldContain("Projects this sign-in can access: QA1726, CB");
+        text.ShouldContain("coordboard-client connect --server https://api.coordboard.com --project QA1726 --tenant root");
+        text.ShouldContain("coordboard-client connect --server https://api.coordboard.com --project CB --tenant root");
     }
 
     [Fact]

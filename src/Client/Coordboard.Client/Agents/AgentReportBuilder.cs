@@ -26,7 +26,9 @@ public sealed partial class AgentReportBuilder
     private readonly AgentCliRegistry? _clis;
     private readonly Func<string, bool?>? _kiloBusy;
     private readonly Func<string, string?>? _kiloModel;
+    private readonly Func<string, string?>? _kiloPermission;
     private readonly GateProbe? _gates;
+    private readonly KiloPortProbe? _kiloPorts;
 
     /// <summary>CB-727: the model names Claude Code takes (<c>--model</c>), offered on the board's agent page.</summary>
     private static readonly string[] ClaudeModels = ["opus", "sonnet", "haiku"];
@@ -42,11 +44,16 @@ public sealed partial class AgentReportBuilder
     /// <param name="kiloBusy">CB-693: whether a turn is running in the agent's live Kilo session; null when unknown.</param>
     /// <param name="kiloModel">CB-705: the model the agent's live Kilo session runs ("provider/model"); null when unknown.</param>
     /// <param name="gates">CB-1310: the machine's running test gate (its gate lock); null: none is read.</param>
+    /// <param name="kiloPorts">CB-1739: whether a Kilo session's local server still listens; null: not probed.</param>
+    /// <param name="kiloPermission">CB-1587: the permission prompt a Kilo session's running turn waits on ("bash: git push"); null: none.</param>
     /// <param name="apps">The app catalog (names and settings files); tests may replace it.</param>
     public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null, AgentCliRegistry? clis = null,
-        Func<string, bool?>? kiloBusy = null, Func<string, string?>? kiloModel = null, GateProbe? gates = null, IAgentAppCatalog? apps = null)
+        Func<string, bool?>? kiloBusy = null, Func<string, string?>? kiloModel = null, GateProbe? gates = null, KiloPortProbe? kiloPorts = null,
+        Func<string, string?>? kiloPermission = null, IAgentAppCatalog? apps = null)
     {
+        _kiloPermission = kiloPermission;
         _gates = gates;
+        _kiloPorts = kiloPorts;
         _host = host;
         _config = config;
         _probe = probe;
@@ -88,6 +95,7 @@ public sealed partial class AgentReportBuilder
         var now = _clock.GetUtcNow();
         var parts = new List<string>();
         var gate = _gates?.Current();
+        var queue = _gates?.Queue() ?? [];
         foreach (var a in _host.Agents.OrderBy(x => x.Handle, StringComparer.Ordinal))
         {
             string status;
@@ -97,9 +105,15 @@ public sealed partial class AgentReportBuilder
             }
 
             var attached = _host.AttachedFor(a.Handle) is not null ? "a" : "-";
-            var kilo = _host.KiloSession(a.Handle) is not null ? (_kiloBusy?.Invoke(a.Handle) == true ? "kb" : "k") : "-";
+            // CB-1739: the port probe runs here too (at most every 5 s), so a Kilo session that stopped, or came back, is
+            // reported on the next 4 s pulse instead of the 30 s sync.
+            var kilo = _host.KiloSession(a.Handle) is { } ks
+                ? _kiloPorts?.Stopped(a.Handle, ks.Port) == true ? "ks"
+                    : _kiloBusy?.Invoke(a.Handle) == true ? _kiloPermission?.Invoke(a.Handle) is { } perm ? $"kp:{perm}" : "kb" : "k"
+                : "-";
             // CB-1310: a gate starting or ending in the agent's folder is a change the board hears of at once.
-            var gated = GateFor(gate, a.Handle) is not null ? "g" : "-";
+            // CB-1764: so is taking, losing or moving up the gate queue (the board shows its position and ETA).
+            var gated = GateFor(gate, a.Handle) is not null ? "g" : TicketFor(queue, a.Handle) is { } t ? $"q{t.Position}" : "-";
             parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}");
         }
 
@@ -147,10 +161,24 @@ public sealed partial class AgentReportBuilder
         // CB-1310: a test gate running in the agent's work folder is work, whatever the mode: an attached session running a
         // long gate makes no board call for half an hour, and its card must keep its claim lease.
         var gate = GateFor(_gates?.Current(), a.Handle);
+        // CB-1708: an agent whose work folder is gone can't run: the board's sync view says so and how to fix it.
+        if (workDir is not null && status is "idle" or "listening" or "no session" && !_probe.FolderExists(workDir))
+        {
+            status = NoWorkFolder;
+            reason = $"its work folder {workDir} does not exist";
+        }
         if (gate is not null && status is "idle" or "listening")
         {
             status = "working";
             reason = $"running a gate: {gate.Text}";
+        }
+        // CB-1764: waiting for a gate is shown on the board as waiting, with its place in the queue and estimated wait.
+        // A queue ticket wins over the generic busy/working reason too: a turn blocked in gate-lock.sh wait is still busy.
+        var ticket = gate is null ? TicketFor(_gates?.Queue() ?? [], a.Handle) : null;
+        if (ticket is not null && status is "idle" or "listening" or "working")
+        {
+            status = "waiting";
+            reason = $"queued for a gate: {ticket.Text}";
         }
 
         var since = Since(a.Handle, status, reason, now);
@@ -162,7 +190,7 @@ public sealed partial class AgentReportBuilder
                 : AgentModes.ClientRun;
 
         // CB-545: a live Kilo session the client pushes prompts into (the last push error, if any, is the status reason).
-        if (_host.KiloSession(a.Handle) is not null)
+        if (_host.KiloSession(a.Handle) is { } kiloSession)
         {
             mode = AgentModes.KiloSession;
             if (_host.SessionPusher?.LastError(a.Handle) is { } pushError)
@@ -171,11 +199,12 @@ public sealed partial class AgentReportBuilder
                 status = AgentModes.KiloPushFailed;
                 reason = pushError;
             }
-            else if (_host.SessionPusher?.PendingPermission(a.Handle) is { } perm)
+            else if (_kiloPorts?.Stopped(a.Handle, kiloSession.Port) == true)
             {
-                // CB-1587: surface pending Kilo permission prompts so operators see why the turn is paused.
-                status = "waiting-permission";
-                reason = $"waiting for Kilo permission approval ({perm})";
+                // CB-1739: nothing listens on the session's port (it died with a reboot or crash): stopped now, not after
+                // the next push fails. The board shows it as Session stopped.
+                status = AgentModes.KiloPushFailed;
+                reason = KiloPortProbe.Reason(kiloSession.Port);
             }
             else if (status is "idle" or "working" or "listening")
             {
@@ -183,10 +212,22 @@ public sealed partial class AgentReportBuilder
                 // session is between turns. Paused, at limit and other guards keep their own status.
                 status = _kiloBusy?.Invoke(a.Handle) == true ? "working" : "listening";
                 reason = status == "working" ? "a turn is running in its Kilo session" : null;
-                if (gate is not null && status == "listening")
+                // CB-1587: a turn that waits on a permission prompt nobody answers is not working: it is stuck until a
+                // person approves it in the Kilo window, or the session is restarted.
+                if (status == "working" && _kiloPermission?.Invoke(a.Handle) is { } permission)
+                {
+                    status = "waiting";
+                    reason = $"waiting for permission ({permission}): approve it in the Kilo window, or run coordboard-client kilo-session {a.Handle} --restart";
+                }
+                else if (gate is not null && status == "listening")
                 {
                     status = "working";
                     reason = $"running a gate: {gate.Text}";
+                }
+                else if (ticket is not null && status is "listening" or "idle" or "working")
+                {
+                    status = "waiting";
+                    reason = $"queued for a gate: {ticket.Text}";
                 }
             }
         }
@@ -249,6 +290,18 @@ public sealed partial class AgentReportBuilder
         return string.IsNullOrWhiteSpace(workDir) || !GateProbe.InFolder(gate.Dir, workDir) ? null : gate;
     }
 
+    /// <summary>CB-1764: the agent's queue ticket when it waits in the gate queue for its work folder, else null.</summary>
+    private GateProbe.GateTicket? TicketFor(IReadOnlyList<GateProbe.GateTicket> queue, string handle)
+    {
+        if (queue.Count == 0) return null;
+        var workDir = _config.Current.Agents.GetValueOrDefault(handle)?.WorkDir;
+        if (string.IsNullOrWhiteSpace(workDir)) return null;
+        return queue.FirstOrDefault(t => GateProbe.InFolder(t.Dir, workDir));
+    }
+
+    /// <summary>CB-1708: the status of an agent whose configured work folder does not exist.</summary>
+    public const string NoWorkFolder = "no work folder";
+
     /// <summary>The agent's status and why, in the words of the board's client page.</summary>
     public static (string Status, string? Reason) Status(AgentState a, DateTimeOffset now) => a switch
     {
@@ -299,7 +352,7 @@ public sealed partial class AgentReportBuilder
         var parts = dirs.Select(d => d.TrimEnd('\\', '/').Split('\\', '/')).ToList();
         if (parts.Count == 1)
         {
-            return CrossPath.DirectoryName(dirs[0]);
+            return Doctor.PortablePath.DirectoryName(dirs[0].TrimEnd('\\', '/'));
         }
 
         var n = 0;

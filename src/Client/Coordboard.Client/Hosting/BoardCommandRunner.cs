@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Doctor;
@@ -9,8 +10,9 @@ using Coordboard.Client.Update;
 
 namespace Coordboard.Client.Hosting;
 
-/// <summary>CB-725: one board command as the push carries it.</summary>
-public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? Agent, bool Force)
+/// <summary>CB-725: one board command as the push carries it; CB-1713 adds the console fields.</summary>
+public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? Agent, bool Force,
+    Guid? ConsoleSessionId = null, string? Text = null, string? Choice = null, string? RequestedBy = null)
 {
     /// <summary>The command in a <c>control</c> push (<c>{kind:"command", id, deviceId, command, agent, force}</c>), or null.</summary>
     public static BoardCommand? From(PushEvent e)
@@ -18,12 +20,22 @@ public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? A
         ArgumentNullException.ThrowIfNull(e);
         var d = e.Data;
         if (e.Kind != "command" || d.ValueKind != JsonValueKind.Object) return null;
-        if (!d.TryGetProperty("id", out var id) || !id.TryGetGuid(out var commandId)) return null;
-        if (!d.TryGetProperty("deviceId", out var dev) || !dev.TryGetGuid(out var deviceId)) return null;
+        if (!TryGuid(d, "id", out var commandId)) return null;
+        if (!TryGuid(d, "deviceId", out var deviceId)) return null;
         if (!d.TryGetProperty("command", out var c) || c.ValueKind != JsonValueKind.String) return null;
         var agent = d.TryGetProperty("agent", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null;
         var force = d.TryGetProperty("force", out var f) && f.ValueKind == JsonValueKind.True;
-        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force);
+        Guid? session = TryGuid(d, "consoleSessionId", out var sid) ? sid : null;
+        var text = d.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+        var choice = d.TryGetProperty("choice", out var ch) && ch.ValueKind == JsonValueKind.String ? ch.GetString() : null;
+        var by = d.TryGetProperty("requestedBy", out var rb) && rb.ValueKind == JsonValueKind.String ? rb.GetString() : null;
+        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force, session, text, choice, by);
+    }
+
+    private static bool TryGuid(JsonElement obj, string property, out Guid id)
+    {
+        id = default;
+        return obj.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String && value.TryGetGuid(out id);
     }
 }
 
@@ -74,7 +86,8 @@ public sealed class BoardCommandRunner(
     IBoardCommandActions actions,
     ActivityLog log,
     AgentStateStore? state = null,
-    TimeProvider? clock = null)
+    TimeProvider? clock = null,
+    ConsoleSessionManager? console = null)
 {
     private readonly ConcurrentDictionary<Guid, byte> _seen = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _lanes = new(StringComparer.OrdinalIgnoreCase);
@@ -146,11 +159,45 @@ public sealed class BoardCommandRunner(
     private async Task<BoardCommandOutcome> ExecuteAsync(BoardCommand c, string token, string project, Guid device, CancellationToken ct)
     {
         var h = c.Agent;
-        if (c.Kind.StartsWith("agent.", StringComparison.Ordinal) && (h is null || !actions.Knows(h)))
+        if ((c.Kind.StartsWith("agent.", StringComparison.Ordinal) || c.Kind.StartsWith("console.", StringComparison.Ordinal))
+            && (h is null || !actions.Knows(h)))
             return new("refused", $"@{h} is not homed on this client");
 
         async Task Working(string what) =>
             await api.ReportDeviceCommandAsync(token, project, device, c.Id, "working", what, ct).ConfigureAwait(false);
+
+        if (c.Kind.StartsWith("console.", StringComparison.Ordinal))
+        {
+            if (console is null) return new("refused", "this client has no console session manager");
+            switch (c.Kind)
+            {
+                case "console.open":
+                    if (c.ConsoleSessionId is not { } openId) return new("refused", "console.open needs the console session id");
+                    var opened = await console.OpenAsync(h!, openId, ct).ConfigureAwait(false);
+                    return new(opened.Status, opened.Detail);
+                case "console.prompt":
+                    var queued = await console.PromptAsync(h!, c.ConsoleSessionId, c.Text ?? "", c.RequestedBy, ct).ConfigureAwait(false);
+                    return new(queued.Status, queued.Detail);
+                case "console.cancel":
+                    var cancelled = await console.CancelAsync(h!, ct).ConfigureAwait(false);
+                    return new(cancelled.Status, cancelled.Detail);
+                case "console.close":
+                    var closed = await console.CloseAsync(h!, "closed from the board", ct).ConfigureAwait(false);
+                    return new(closed.Status, closed.Detail);
+                case "console.takeover":
+                    var tookOver = await console.TakeoverAsync(h!, c.Choice, ct).ConfigureAwait(false);
+                    return new(tookOver.Status, tookOver.Detail);
+                case "console.permission":
+                    var answered = await console.AnswerPermissionAsync(h!, c.ConsoleSessionId, c.Text ?? "", c.Choice ?? "", c.RequestedBy, ct).ConfigureAwait(false);
+                    return new(answered.Status, answered.Detail);
+                case "console.model":
+                    // CB-1717 (the console.permission case is CB-1716's, kept apart: #22509).
+                    var switched = await console.SetModelAsync(h!, c.ConsoleSessionId, c.Choice ?? "", c.RequestedBy, ct).ConfigureAwait(false);
+                    return new(switched.Status, switched.Detail);
+                default:
+                    return new("refused", $"this client does not know the command {c.Kind}: update it");
+            }
+        }
 
         switch (c.Kind)
         {
@@ -213,7 +260,7 @@ public sealed class ClientBoardCommandActions(
     {
         if (IsKilo(handle))
         {
-            var r = await kilo.StartOrRestartAsync(handle, restart: false, fresh: false, force: false, ct).ConfigureAwait(false);
+            var r = await kilo.StartOrRestartAsync(handle, restart: false, fresh: false, ct).ConfigureAwait(false);
             if (r.Outcome is KiloSessionOutcomes.Failed or KiloSessionOutcomes.Refused) throw new InvalidOperationException(r.Detail);
             host.Resume(handle);
             return r.Detail;
@@ -235,7 +282,7 @@ public sealed class ClientBoardCommandActions(
     {
         if (IsKilo(handle))
         {
-            var r = await kilo.StartOrRestartAsync(handle, restart: true, fresh: false, force: false, ct).ConfigureAwait(false);
+            var r = await kilo.StartOrRestartAsync(handle, restart: true, fresh: false, ct).ConfigureAwait(false);
             return new(r.Outcome is KiloSessionOutcomes.Started or KiloSessionOutcomes.Restarted ? "done"
                 : r.Outcome == KiloSessionOutcomes.Refused ? "refused" : "failed", r.Detail);
         }

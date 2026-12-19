@@ -18,6 +18,11 @@ public interface IAgentProcess : IDisposable
 
     void Kill();
 
+    /// <summary>CB-1714: a run outcome reported instead of the exit code (for example a wake turn cancelled by take-over).</summary>
+    string? ResultOverride => null;
+
+    string? ErrorOverride => null;
+
     /// <summary>
     /// CB-498: the graceful stop (polite stop, wait, terminate, wait, kill the tree; see <see cref="GracefulStop"/>).
     /// A process that can't be signalled (a test fake) is killed.
@@ -304,7 +309,10 @@ public static class CommandResolver
     public static string Resolve(string command) => TryFind(command) ?? command;
 
     /// <summary>The full path of the command, or null when it is not installed.</summary>
-    public static string? TryFind(string command)
+    public static string? TryFind(string command) => TryFindIn(command, null, null);
+
+    /// <summary>CB-1588: testable seam; null profile or search path means the process environment.</summary>
+    internal static string? TryFindIn(string command, string? userProfile, string? searchPath)
     {
         if (Path.IsPathRooted(command) || command.Contains(Path.DirectorySeparatorChar) || command.Contains(Path.AltDirectorySeparatorChar))
         {
@@ -318,30 +326,22 @@ public static class CommandResolver
         }
 
         if (Configured.TryGetValue(command, out var configured) && File.Exists(configured)) return configured;
-        return OnPath(command)
-            ?? (IsClaude(command) ? BundledClaude() : null)
-            ?? (IsKilo(command) ? UserInstalledKilo() : null);
+        return OnPath(command, searchPath) ?? (IsClaude(command) ? BundledClaude() : IsKilo(command) ? KiloInstall(userProfile) : null);
     }
 
     /// <summary>
-    /// CB-1588: the official Kilo Code CLI installer writes to <c>~/.kilo/bin/kilo</c> (and only appends it to
-    /// <c>~/.bashrc</c>), which non-interactive daemons do not source. Check that well-known user install path as a fallback.
+    /// CB-1588: Kilo Code's installer puts the CLI in the user's home (<c>~/.kilo/bin/kilo</c>, on Windows
+    /// <c>%USERPROFILE%\.kilo\bin\kilo.exe</c>) and only adds it to the shell startup file; a client started as a
+    /// service without the interactive shell must still find it.
     /// </summary>
-    public static string? UserInstalledKilo(string? userProfile = null)
+    public static string? KiloInstall(string? root = null)
     {
-        var home = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (string.IsNullOrWhiteSpace(home))
-        {
-            return null;
-        }
-
+        var home = root ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(home)) return null;
         var exe = OperatingSystem.IsWindows() ? "kilo.exe" : "kilo";
         var candidate = Path.Combine(home, ".kilo", "bin", exe);
         return File.Exists(candidate) ? candidate : null;
     }
-
-    private static bool IsKilo(string command) =>
-        CrossPath.FileNameWithoutExtension(command).Equals("kilo", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The Claude desktop app's own Claude Code CLI (newest version): on Windows
@@ -398,18 +398,21 @@ public static class CommandResolver
     }
 
     private static bool IsClaude(string command) =>
-        CrossPath.FileNameWithoutExtension(command).Equals("claude", StringComparison.OrdinalIgnoreCase);
+        Doctor.PortablePath.FileNameWithoutExtension(command).Equals("claude", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsKilo(string command) =>
+        Path.GetFileNameWithoutExtension(command).Equals("kilo", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The path is the Claude desktop app's bundled Claude Code (CB-357 names where the CLI was found).</summary>
     public static bool IsBundledClaude(string path) =>
         IsClaude(path) && path.Replace('\\', '/').Contains("/claude-code/", StringComparison.OrdinalIgnoreCase);
 
-    private static string? OnPath(string command)
+    private static string? OnPath(string command, string? searchPath = null)
     {
         var exts = OperatingSystem.IsWindows() && !Path.HasExtension(command)
             ? (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").Split(';', StringSplitOptions.RemoveEmptyEntries)
             : [""];
-        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        foreach (var dir in (searchPath ?? Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
             foreach (var ext in exts)
             {

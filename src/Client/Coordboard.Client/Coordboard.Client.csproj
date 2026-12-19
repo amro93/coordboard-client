@@ -42,10 +42,6 @@
     <!-- The local UI (clients/local builds into wwwroot) is served from the output folder. -->
     <None Include="wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" LinkBase="wwwroot" />
   </ItemGroup>
-  <!-- CB-1586: clean stale hashed wwwroot/assets from previous builds before copying/packing so old bundles are never shipped. -->
-  <Target Name="CleanStaleWwwrootAssets" BeforeTargets="BeforeBuild;ComputeFilesToPublish">
-    <RemoveDir Directories="$(OutputPath)wwwroot\assets" Condition="Exists('$(OutputPath)wwwroot\assets')" />
-  </Target>
   <!-- Release zips include the short launchers coordboard and cb beside the client exe (Unix scripts, Windows .cmd);
        `coordboard-client aliases` writes the same next to an installed exe. Chosen by target RID, so win-* built on Linux
        get the .cmd files. -->

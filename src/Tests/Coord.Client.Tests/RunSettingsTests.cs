@@ -10,6 +10,9 @@ namespace Coord.Client.Tests;
 /// <summary>CB-727: the board's run settings (app, model, folder, run recipe) are applied on the agent's device.</summary>
 public sealed class RunSettingsTests : IDisposable
 {
+    private const string Exe = "/opt/coordboard/coordboard-client";
+    private const string ConfigPath = "/home/me/.config/coordboard/client.json";
+
     private readonly string _root = Directory.CreateTempSubdirectory("cb727-").FullName;
 
     public void Dispose() => Directory.Delete(_root, recursive: true);
@@ -17,7 +20,7 @@ public sealed class RunSettingsTests : IDisposable
     private static AgentInfo Info(string handle, string? app = "kilo-code", string? model = null, string? workDir = null, int version = 1, int applied = 0) =>
         new(Guid.NewGuid(), handle, handle, app, model, [], false, false, null, workDir, null, null, version, applied);
 
-    private (RunSettingsApplier Applier, ConfigStore Config, ActivityLog Log) Make(AgentLocalConfig? local = null)
+    private (RunSettingsApplier Applier, ConfigStore Config, ActivityLog Log) Make(AgentLocalConfig? local = null, string? configPath = null)
     {
         var cfg = new ClientConfig { Project = "CB" };
         if (local is not null)
@@ -27,7 +30,7 @@ public sealed class RunSettingsTests : IDisposable
 
         var config = new ConfigStore(null, cfg);
         var log = new ActivityLog(TimeProvider.System);
-        return (new RunSettingsApplier(config, log), config, log);
+        return (new RunSettingsApplier(config, log, Exe, configPath), config, log);
     }
 
     [Theory]
@@ -57,9 +60,56 @@ public sealed class RunSettingsTests : IDisposable
         using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "kilo.json")));
         doc.RootElement.GetProperty("model").GetString().ShouldBe("alibaba-2/kimi-k3");
         doc.RootElement.GetProperty("mcp").GetProperty("coordboard").GetProperty("type").GetString().ShouldBe("remote");
+        doc.RootElement.GetProperty("permission").GetProperty("coordboard_*").GetString().ShouldBe("allow");
 
         // The same settings again change nothing.
         applier.Apply(Info("kilo-dev", app: "kilo-code", model: "alibaba-2/kimi-k3", workDir: folder, version: 2), pusher: null).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void A_kilo_json_without_the_board_server_gets_it_and_the_tool_permission_keeping_the_rest()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_root, "missing-server")).FullName;
+        File.WriteAllText(Path.Combine(folder, "kilo.json"), """
+            {
+              "model": "alibaba-2/glm-5.3",
+              "theme": "dark",
+              "permission": { "bash": { "git push*": "deny" } },
+              "mcp": { "other": { "type": "local" } }
+            }
+            """);
+        var (applier, _, _) = Make(new AgentLocalConfig { WorkDir = folder, App = "kilo" }, ConfigPath);
+
+        var changed = applier.Apply(Info("kilo-dev", model: "alibaba-2/glm-5.3"), pusher: null);
+
+        changed.ShouldContain("kilo.json board server coordboard");
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "kilo.json")));
+        var root = doc.RootElement;
+        root.GetProperty("model").GetString().ShouldBe("alibaba-2/glm-5.3");
+        root.GetProperty("theme").GetString().ShouldBe("dark");
+        root.GetProperty("permission").GetProperty("bash").GetProperty("git push*").GetString().ShouldBe("deny");
+        root.GetProperty("permission").GetProperty("coordboard_*").GetString().ShouldBe("allow");
+        root.GetProperty("mcp").GetProperty("other").GetProperty("type").GetString().ShouldBe("local");
+        var server = root.GetProperty("mcp").GetProperty("coordboard");
+        server.GetProperty("type").GetString().ShouldBe("local");
+        server.GetProperty("enabled").GetBoolean().ShouldBeTrue();
+        server.GetProperty("command").EnumerateArray().Select(e => e.GetString()).ShouldBe([Exe, "mcp", "kilo-dev", "--config", ConfigPath]);
+
+        applier.Apply(Info("kilo-dev", model: "alibaba-2/glm-5.3", version: 2), pusher: null).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void A_kilo_json_is_created_with_the_board_server_even_when_the_board_sets_no_model()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_root, "no-file")).FullName;
+        var (applier, _, _) = Make(new AgentLocalConfig { WorkDir = folder, App = "kilo" });
+
+        applier.Apply(Info("kilo-dev", model: null), pusher: null).ShouldContain("kilo.json board server coordboard");
+
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "kilo.json")));
+        doc.RootElement.GetProperty("mcp").GetProperty("coordboard").GetProperty("command").EnumerateArray().Select(e => e.GetString())
+            .ShouldBe([Exe, "mcp", "kilo-dev"]);
+        doc.RootElement.GetProperty("permission").GetProperty("coordboard_*").GetString().ShouldBe("allow");
     }
 
     [Fact]

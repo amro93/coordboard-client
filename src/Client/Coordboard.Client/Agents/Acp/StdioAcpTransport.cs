@@ -101,7 +101,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         foreach (var (name, value) in _agent.Environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
         try
         {
-            _proc = Process.Start(psi)!;
+            _proc = Process.Start(psi) ?? throw new AcpStartException(AcpFailure.StartFailed, $"'{_agent}' did not start");
         }
         catch (Win32Exception ex)
         {

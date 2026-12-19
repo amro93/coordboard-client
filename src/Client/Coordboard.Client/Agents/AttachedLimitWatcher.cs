@@ -47,12 +47,16 @@ public sealed partial class AttachedLimitWatcher
     private readonly string _localAppData;
     private readonly IAgentAppCatalog _apps;
     private readonly DateTime _startedUtc = DateTime.UtcNow;
+
+    // CB-1624: when a log file was created (tests set it: Linux keeps no settable creation time).
+    private readonly Func<string, DateTime> _createdUtc;
     private readonly Dictionary<(string Handle, string Path), long> _offsets = [];
 
     public AttachedLimitWatcher(AgentHost host, ConfigStore config, TimeProvider clock, ActivityLog log,
-        string? home = null, string? appData = null, string? localAppData = null, IAgentAppCatalog? apps = null)
+        string? home = null, string? appData = null, string? localAppData = null, Func<string, DateTime>? createdUtc = null, IAgentAppCatalog? apps = null)
     {
         _host = host;
+        _createdUtc = createdUtc ?? File.GetCreationTimeUtc;
         _config = config;
         _clock = clock;
         _log = log;
@@ -196,7 +200,7 @@ public sealed partial class AttachedLimitWatcher
             var length = fs.Length;
             if (!_offsets.TryGetValue((handle, file), out var offset))
             {
-                offset = File.GetCreationTimeUtc(file) >= _startedUtc - CreationSlack ? 0 : length;
+                offset = _createdUtc(file) >= _startedUtc - CreationSlack ? 0 : length;
             }
 
             if (length < offset)

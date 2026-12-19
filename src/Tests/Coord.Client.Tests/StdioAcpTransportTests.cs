@@ -15,20 +15,23 @@ public sealed class StdioAcpTransportTests
     [Fact]
     public async Task A_flood_on_stderr_never_stalls_the_agent_its_output_still_arrives()
     {
-        // 10 000 stderr lines are far more than a pipe buffer holds: an undrained stderr would block the child before its
-        // stdout line, and Exited would never complete.
+        // 1 000 stderr lines of ~200 bytes (~200 KB) are several times what a pipe buffer holds (4-64 KB): an undrained stderr
+        // would block the child before its stdout line, and Exited would never complete. CB-1762 (CB-1749): the same bytes
+        // in 10x fewer lines than before, because each cmd.exe echo costs a process step and 10 000 of them took over the
+        // old 60 s wait on a loaded machine; the 3 min ceiling is only ever reached by a real stall.
+        var pad = new string('x', 190);
         var agent = Shell(
-            "(for /L %i in (1,1,10000) do @echo stderr line %i 1>&2) & echo {\"jsonrpc\":\"2.0\"}",
-            "i=0; while [ $i -lt 10000 ]; do echo \"stderr line $i\" >&2; i=$((i+1)); done; echo '{\"jsonrpc\":\"2.0\"}'");
+            $"(for /L %i in (1,1,1000) do @echo stderr line %i {pad} 1>&2) & echo {{\"jsonrpc\":\"2.0\"}}",
+            $"i=0; while [ $i -lt 1000 ]; do echo \"stderr line $i {pad}\" >&2; i=$((i+1)); done; echo '{{\"jsonrpc\":\"2.0\"}}'");
         using var transport = new StdioAcpTransport(agent, Path.GetTempPath(), Options(), NullLogger.Instance);
         var lines = new List<string>();
         transport.MessageReceived += (_, e) => { lock (lines) lines.Add(e.Message); };
 
         transport.Start();
-        await transport.Exited.WaitAsync(TimeSpan.FromSeconds(60));
+        await transport.Exited.WaitAsync(TimeSpan.FromMinutes(3));
 
         lock (lines) lines.ShouldContain(l => l.Contains("jsonrpc"));
-        transport.StderrLines.ShouldBeGreaterThanOrEqualTo(9_000);
+        transport.StderrLines.ShouldBeGreaterThanOrEqualTo(900);
     }
 
     [Fact]

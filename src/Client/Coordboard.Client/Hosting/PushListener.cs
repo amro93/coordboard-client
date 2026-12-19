@@ -269,7 +269,7 @@ public sealed class PushListener(
         // a gap even before any event has been applied.
         if (e.Event == "ready" && e.Seq is null && saved == 0 && state is not null
             && e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("head", out var headElement)
-            && headElement.TryGetInt64(out var headSeq))
+            && headElement.ValueKind == JsonValueKind.Number && headElement.TryGetInt64(out var headSeq))
         {
             state.SaveLastSeq(project, headSeq);
         }
@@ -286,7 +286,8 @@ public sealed class PushListener(
         if (e.Event == "digest")
         {
             // CB-30: a long gap coalesced to the latest state; the events that follow skip sequence numbers up to "to".
-            if (e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("to", out var to) && to.TryGetInt64(out var until))
+            if (e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("to", out var to)
+                && to.ValueKind == JsonValueKind.Number && to.TryGetInt64(out var until))
             {
                 _digestUntil = until;
             }
@@ -309,7 +310,19 @@ public sealed class PushListener(
             }
         }
 
-        await DispatchAsync(e, ct);
+        try
+        {
+            await DispatchAsync(e, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // CB-1880: an event this client cannot handle is skipped, never retried. Left unapplied, the cursor stays put, the
+            // board replays it on every reconnect and long-poll, and no later event (board commands included) gets through.
+            var kind = e.Kind is { } k ? $", {k}" : "";
+            log.Write(LogKinds.Error, null,
+                $"push event {e.Seq?.ToString(CultureInfo.InvariantCulture) ?? "?"} ({e.Event}{kind}) could not be handled and is skipped: {ex.Message}");
+        }
+
         if (e.Seq is { } reached) state?.SaveLastSeq(project, reached);
         return true;
     }
@@ -320,6 +333,7 @@ public sealed class PushListener(
         {
             case "message":
             case "board-event":
+            case "agent.nudge":
                 if (e.ParticipantId is { } pid)
                 {
                     var agent = host.FindByParticipant(pid);
