@@ -120,7 +120,7 @@ public sealed class CommandAliasesTests
 
             var script = File.ReadAllText(Path.Combine(other, "cb" + Ext(OperatingSystem.IsWindows())));
             script.ShouldContain(OperatingSystem.IsWindows() ? exe : $"'{exe}'");
-            script.ShouldContain("$@");
+            script.ShouldContain(OperatingSystem.IsWindows() ? "%*" : "\"$@\"");
         }
         finally
         {
