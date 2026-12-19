@@ -151,7 +151,7 @@ public sealed class TokenTests
         url.GetLeftPart(UriPartial.Path).ShouldBe("https://board.test/connect/authorize");
         q["client_id"].ShouldBe("coordboard-client");
         q["redirect_uri"].ShouldBe("http://127.0.0.1:7788/callback");
-        q["scope"].ShouldBe("openid profile offline_access coord.*");
+        q["scope"].ShouldBe("openid profile offline_access coord.client");
         q["code_challenge_method"].ShouldBe("S256");
         q["response_type"].ShouldBe("code");
 
