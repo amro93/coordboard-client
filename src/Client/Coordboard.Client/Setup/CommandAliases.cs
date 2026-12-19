@@ -176,6 +176,25 @@ public static class CommandAliases
         return process ?? Environment.GetCommandLineArgs()[0];
     }
 
+    /// <summary>
+    /// Where the launchers go by default: next to the client's executable, except inside a macOS app bundle
+    /// (<c>X.app/Contents/MacOS</c>), where a new file would break the bundle's code signature: there, the folder that
+    /// holds the <c>.app</c> (where the release zip already puts its launchers).
+    /// </summary>
+    public static string DefaultDirectory(string exe)
+    {
+        ArgumentNullException.ThrowIfNull(exe);
+        var dir = Path.GetDirectoryName(exe) ?? Directory.GetCurrentDirectory();
+        var macos = new DirectoryInfo(dir);
+        if (macos.Name == "MacOS" && macos.Parent is { Name: "Contents" } contents
+            && contents.Parent is { } bundle && bundle.Name.EndsWith(".app", StringComparison.OrdinalIgnoreCase))
+        {
+            return bundle.Parent?.FullName ?? dir;
+        }
+
+        return dir;
+    }
+
     /// <summary><c>coordboard-client aliases [--dir DIR] [--force]</c>.</summary>
     public static int ExecuteAsync(string[] args, TextWriter output, TextWriter error)
     {
@@ -204,7 +223,7 @@ public static class CommandAliases
         }
 
         var exe = ResolveClientExe();
-        var target = dir ?? Path.GetDirectoryName(exe) ?? Directory.GetCurrentDirectory();
+        var target = dir ?? DefaultDirectory(exe);
         return Install(target, exe, force, output, error);
     }
 }

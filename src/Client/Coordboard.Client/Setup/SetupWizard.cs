@@ -103,8 +103,15 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         var port = AskPort(options.Port ?? backend.Port);
         if (port != backend.Port)
         {
-            await backend.SavePortAsync(port, ct).ConfigureAwait(false);
-            w.WriteLine($"  Port saved: {port} (applies when the client restarts).");
+            try
+            {
+                await backend.SavePortAsync(port, ct).ConfigureAwait(false);
+                w.WriteLine($"  Port saved: {port} (applies when the client restarts; this run keeps its current port).");
+            }
+            catch (InvalidOperationException e)
+            {
+                w.WriteLine($"  Port not changed: {e.Message}");
+            }
         }
 
         // 2. Server and project, with browser sign-in.
@@ -198,7 +205,8 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         var appKeys = apps.Count > 0 ? apps.Select(a => a.Key).ToList() : AgentApps.Known.Select(a => a.Key).ToList();
         var defaultApp = options.App is { Length: > 0 } wanted
             ? AgentApps.Find(wanted)?.Key ?? wanted
-            : apps.FirstOrDefault(a => a.Found)?.Key ?? appKeys.FirstOrDefault() ?? "claude-code";
+            : apps.FirstOrDefault(a => a.Found && McpConfigWriter.SetupRefusal(AgentApps.Find(a.Key)!) is null)?.Key
+              ?? apps.FirstOrDefault(a => a.Found)?.Key ?? appKeys.FirstOrDefault() ?? "claude-code";
         var app = AskApp(appKeys, defaultApp);
         var folder = AskFolder(options.Folder ?? backend.DefaultFolder);
         var handle = Ask("Agent handle (empty: the next free)", options.Handle ?? "");
@@ -221,7 +229,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                     ok = false;
                 }
             }
-            catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException or Coordboard.Client.Server.ServerApiException)
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.Net.Http.HttpRequestException or Coordboard.Client.Server.ServerApiException)
             {
                 w.WriteLine($"  Agent setup failed: {e.Message}");
                 ok = false;

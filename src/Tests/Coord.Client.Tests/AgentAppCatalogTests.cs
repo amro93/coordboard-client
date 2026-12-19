@@ -97,9 +97,10 @@ public sealed class AgentAppCatalogTests
         DefaultAdapters.DefaultAcp("goose").ShouldBe("goose acp");
         DefaultAdapters.DefaultAcp("Goose").ShouldBe("goose acp");
         DefaultAdapters.DefaultAcpMode("goose").ShouldBe("approve");
-        _catalog.Find("opencode")!.DefaultAcpCommand.ShouldBe("opencode acp");
+        // OpenCode speaks ACP (`opencode acp`) but stays opt-in: its headless run detects a denied shell tool, ACP does not.
+        _catalog.Find("opencode")!.DefaultAcpCommand.ShouldBeNull();
         _catalog.Find("opencode")!.DefaultAcpMode.ShouldBeNull();
-        DefaultAdapters.DefaultAcp("OpenCode").ShouldBe("opencode acp");
+        DefaultAdapters.DefaultAcp("OpenCode").ShouldBeNull();
         foreach (var key in new[] { "claude-code", "kilo-code", "antigravity", "codex", "gemini-cli" })
         {
             _catalog.Find(key)!.DefaultAcpCommand.ShouldBeNull(key);

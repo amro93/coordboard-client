@@ -1080,9 +1080,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl,
                 IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId, TraceParent: attempt?.TraceParent));
             // CB-1204: an agent with an ACP command takes the turn over ACP; when it can't be opened, the same wake runs the CLI.
-            process = await StartAcpTurnAsync(a, workDir, prompt, token, mcpUrl, cfg).ConfigureAwait(false);
             try
             {
+                process = await StartAcpTurnAsync(a, workDir, prompt, token, mcpUrl, cfg, run.FreshSession ? null : a.CliSessionId).ConfigureAwait(false);
                 process ??= _runner.Start(spec);
             }
             catch (Exception e)
@@ -2123,7 +2123,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// with the board's MCP (the run's URL and token; only to an agent that takes HTTP MCP servers). Null, after telling the
     /// board, when it can't be opened: the caller then starts the headless CLI for the same wake (the MCP path).
     /// </summary>
-    private async Task<IAgentProcess?> StartAcpTurnAsync(AgentState a, string? workDir, string prompt, string token, string mcpUrl, Config.ClientConfig cfg)
+    private async Task<IAgentProcess?> StartAcpTurnAsync(AgentState a, string? workDir, string prompt, string token, string mcpUrl, Config.ClientConfig cfg,
+        string? resumeSessionId = null)
     {
         cfg.Agents.TryGetValue(a.Handle, out var local);
         var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App;
@@ -2142,16 +2143,25 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
         var mode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         var opened = await acp.OpenAsync(command, workDir, CancellationToken.None, [board],
-            (request, ct) => AskBoardPermissionAsync(a.Handle, request, ct), mode).ConfigureAwait(false);
+            (request, ct) => AskBoardPermissionAsync(a.Handle, request, ct), mode, resumeSessionId).ConfigureAwait(false);
         if (opened.Session is not { } session)
         {
             var failure = opened.Failure!;
+            if (mode is not null)
+            {
+                // A required ACP mode (Goose's "approve": every tool call is a board approval_request) is a safety setting:
+                // the headless CLI has no approval routing, so it must not run this wake in its place.
+                _log.Write(LogKinds.Wake, a.Handle, $"ACP wake failed ({failure.Failure}): {failure.Detail}; mode {mode} is required, so the CLI does not run this wake");
+                _ = ReportAcpAsync(a.Handle, $"ACP wake failed ({failure.Failure}): {Short(failure.Detail)}; ACP mode {mode} is required, so no headless run took its place");
+                throw new InvalidOperationException($"ACP wake failed with mode {mode} required: {Short(failure.Detail)}");
+            }
+
             _log.Write(LogKinds.Wake, a.Handle, $"ACP wake failed ({failure.Failure}): {failure.Detail}; the CLI runs this wake (MCP)");
             _ = ReportAcpAsync(a.Handle, $"ACP wake failed ({failure.Failure}): {Short(failure.Detail)}; this wake runs over MCP (headless CLI)");
             return null;
         }
 
-        _log.Write(LogKinds.Wake, a.Handle, $"wake over ACP ({session.Agent ?? command.Executable}; mode {mode ?? "default"}; board MCP {(session.McpPassed ? "passed" : "not passed: the agent's own")})");
+        _log.Write(LogKinds.Wake, a.Handle, $"wake over ACP ({session.Agent ?? command.Executable}; {(session.Resumed ? "resumed session" : "new session")}; mode {mode ?? "default"}; board MCP {(session.McpPassed ? "passed" : "not passed: the agent's own")})");
         return new global::Coordboard.Client.Agents.Acp.AcpTurnProcess(session, prompt, TimeSpan.FromMinutes(cfg.MaxRunMinutes),
             failure => _ = ReportAcpAsync(a.Handle, $"ACP turn failed ({failure.Failure}): {Short(failure.Detail)}; the run ended, the next wake tries again"));
 

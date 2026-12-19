@@ -170,6 +170,23 @@ switch (command)
 }
 
 var store = new ConfigStore(configPath);
+// Every other command returned above: refuse an unknown one before --port can change the saved port.
+if (command is not ("serve" or "setup" or "connect" or "enroll"))
+{
+    Console.Error.WriteLine($"Unknown command '{command}'. Try coordboard-client help.");
+    return 2;
+}
+
+// A client already running on the configured port keeps it: --port with another port would start a second client on the
+// same client.json (both driving the same agents and device), so it is refused until that client stops.
+if (Coordboard.Client.Setup.PortOption.TryRead(rest, out var wantedPort, out _) && wantedPort is { } wanted && wanted != store.Current.Port
+    && !Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port)
+    && await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.Current.Port))
+{
+    Console.Error.WriteLine($"coordboard-client is already running on port {store.Current.Port}: stop it before moving it to port {wanted}.");
+    return 2;
+}
+
 // The local port can be given to serve and connect (and setup): validated, refused when another program uses it, then saved.
 var portOption = await Coordboard.Client.Setup.PortOption.ApplyAsync(store, rest);
 if (!portOption.Ok)
@@ -311,7 +328,7 @@ if (command is "setup")
     try
     {
         await app.StartAsync();
-        var backend = new Coordboard.Client.Setup.ClientSetupBackend(app.Services, store);
+        var backend = new Coordboard.Client.Setup.ClientSetupBackend(app.Services, store, port);
         var options = new Coordboard.Client.Setup.SetupWizardOptions(
             Server: Option(rest, "--server"),
             Project: Option(rest, "--project"),
@@ -320,15 +337,20 @@ if (command is "setup")
             Handle: Option(rest, "--handle"),
             Yes: rest.Contains("--yes"));
         var exit = await new Coordboard.Client.Setup.SetupWizard(setupConsole, backend).RunAsync(options);
-        if (exit != 0)
+        if (exit >= 2)
         {
+            // A hard failure (no server or project): nothing to finish on the local page.
             await app.StopAsync();
             return exit;
         }
 
-        Console.WriteLine("coordboard-client is running. Press Ctrl+C to stop.");
+        // A soft failure (sign-in not finished, a CLI or the agent test failed) is finished on the local page the summary
+        // just linked, so the client keeps running for it.
+        Console.WriteLine(exit == 0
+            ? "coordboard-client is running. Press Ctrl+C to stop."
+            : "Setup finished with the problems above: the client keeps running so you can finish on the local page. Press Ctrl+C to stop.");
         await app.WaitForShutdownAsync();
-        return 0;
+        return exit;
     }
     finally
     {

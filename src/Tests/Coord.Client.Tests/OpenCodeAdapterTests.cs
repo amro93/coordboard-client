@@ -37,7 +37,7 @@ public sealed class OpenCodeAdapterTests
     }
 
     [Fact]
-    public void The_command_runs_opencode_headless_and_resumes_by_session_with_ACP_defaults()
+    public void The_command_runs_opencode_headless_and_resumes_by_session_with_ACP_opt_in()
     {
         var defaults = DefaultAdapters.All["opencode"];
         defaults.Command.ShouldBe("opencode");
@@ -63,7 +63,7 @@ public sealed class OpenCodeAdapterTests
         DefaultAdapters.NormalizeApp("OpenCode").ShouldBe("opencode");
         DefaultAdapters.NormalizeApp("open-code").ShouldBe("opencode");
         DefaultAdapters.NormalizeApp("opencode-cli").ShouldBe("opencode");
-        DefaultAdapters.DefaultAcp("opencode").ShouldBe("opencode acp");
+        DefaultAdapters.DefaultAcp("opencode").ShouldBeNull("ACP is opt-in for OpenCode: set \"acp\": \"opencode acp\" in client.json");
         DefaultAdapters.DefaultAcpMode("opencode").ShouldBeNull();
     }
 

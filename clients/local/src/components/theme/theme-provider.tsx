@@ -78,7 +78,11 @@ function systemPrefersDark(): boolean {
 }
 
 function applyDarkClass(next: ResolvedTheme) {
-  document.documentElement.classList.toggle("dark", next === "dark");
+  const root = document.documentElement;
+  root.classList.toggle("dark", next === "dark");
+  // The index.html bootstrap sets the inline color-scheme for the first paint; keep it in step, else native controls
+  // (selects, inputs, scrollbars) stay in the old scheme after a switch.
+  root.style.colorScheme = next;
 }
 
 let fallbackTimer: number | undefined;
