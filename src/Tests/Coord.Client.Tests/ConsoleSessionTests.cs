@@ -132,6 +132,28 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB2087_a_prompt_for_an_acp_bridge_agent_on_the_clients_http_mcp_starts_at_once()
+    {
+        // Live FAIL 2026-12-19: the report said client-run (ACP badge, prompt box) but PromptAsync still queued
+        // behind the agent's own HTTP MCP session with reason "attached", and a restart re-attached it. That
+        // session is the bridge's board-tools channel, not a hand-attached terminal, so it must never hold the queue.
+        var (h, manager, acp) = Make();
+        using var host = h;
+        await h.Host.EnsureMcpSessionAsync(Handle, "mcp-1", isInitialize: true);
+        h.Host.AttachedFor(Handle).ShouldNotBeNull("the HTTP MCP session is attached while the prompt is sent");
+
+        var started = await manager.PromptAsync(Handle, null, "ping", "alice");
+
+        started.Status.ShouldBe("done");
+        started.Detail.ShouldBe("started", "the ACP bridge's own HTTP MCP session must not queue the prompt as attached");
+        await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count == 1);
+        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldBe("ping");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "prompt.queued");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task CB1943_a_hand_attached_run_ending_starts_the_queued_prompt_and_reports_the_run_ended()
     {
         var (h, manager, acp) = Make();

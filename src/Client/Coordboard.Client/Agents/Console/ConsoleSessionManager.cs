@@ -28,6 +28,9 @@ public interface IConsoleHost
     /// <summary>CB-1943: the hand-started interactive session attached to the agent right now, if any.</summary>
     AttachedRunView? AttachedFor(string handle);
 
+    /// <summary>CB-2087: attached-only agents are driven by a person; their HTTP MCP session is never an ACP bridge's own.</summary>
+    bool IsAttachedOnly(string handle);
+
     /// <summary>CB-2080: the agent's live Kilo session (<c>kilo serve</c>) registered on this client, or null when none runs.</summary>
     KiloSessionTarget? KiloSession(string handle);
 }
@@ -318,13 +321,19 @@ public sealed class ConsoleSessionManager(
                 if (open.Closed) return new ConsoleOutcome("refused", "the console session is closing");
                 // CB-1943: a hand-started interactive session attached as the agent holds the queue too; say so.
                 var attached = _host.AttachedFor(handle);
+                // CB-2087: an ACP bridge agent's own HTTP MCP session is its board-tools channel, not a hand-attached
+                // terminal — the same predicate the report uses, so badge, prompt box and queue agree. It re-attaches
+                // after a restart, so queueing behind it would wait forever.
+                var acpBridge = AcpBridge.IsOwnHttpMcpSession(
+                    _config.Current.Agents.GetValueOrDefault(handle)?.Acp, attached, _host.IsAttachedOnly(handle));
                 // CB-2080: an attached console prompts the live Kilo session directly; the person's own hand-attached
                 // window (and the run row it keeps) is that very session, not a turn this console has to wait behind.
                 var reason = open.TurnRunning || open.Pumping || open.Queue.Count > 0
                     ? open.QueueReason ?? "turn"
                     : open.AttachedOnly ? null
-                    : attached is not null ? "attached"
-                    : _host.IsWakeRunning(handle) ? "wake" : null;
+                    : attached is not null && !acpBridge ? "attached"
+                    // The bridge's HTTP MCP session also reads as Running, so it must not re-queue the prompt as "wake".
+                    : _host.IsWakeRunning(handle) && !acpBridge ? "wake" : null;
                 busy = reason is not null;
                 queueReason = reason;
                 open.Queue.Enqueue(new QueuedPrompt(text, by));
@@ -540,7 +549,7 @@ public sealed class ConsoleSessionManager(
         lock (open.Gate)
         {
             if (open.Closed || open.Queue.Count == 0 || open.Pumping) return;
-            if (!open.AttachedOnly && _host.IsWakeRunning(handle)) return;
+            if (WakeBlocksQueue(handle, open)) return;
             StartPumpLocked(handle, open);
         }
     }
@@ -702,6 +711,15 @@ public sealed class ConsoleSessionManager(
         return command is not null;
     }
 
+    /// <summary>
+    /// CB-2087: a wake turn blocks the console queue, except when the "running" session is the ACP bridge's own
+    /// HTTP MCP session (it reads as Running for as long as the bridge is connected). Caller holds open.Gate.
+    /// </summary>
+    private bool WakeBlocksQueue(string handle, OpenConsole open) =>
+        !open.AttachedOnly && _host.IsWakeRunning(handle)
+        && !AcpBridge.IsOwnHttpMcpSession(
+            _config.Current.Agents.GetValueOrDefault(handle)?.Acp, _host.AttachedFor(handle), _host.IsAttachedOnly(handle));
+
     private void StartPumpLocked(string handle, OpenConsole open)
     {
         if (open.Pumping) return;
@@ -717,7 +735,7 @@ public sealed class ConsoleSessionManager(
             lock (open.Gate)
             {
                 // CB-2080: the hand-attached run row can be the live Kilo session this console is attached to: no wait.
-                var wakeRunning = !open.AttachedOnly && _host.IsWakeRunning(handle);
+                var wakeRunning = WakeBlocksQueue(handle, open);
                 if (open.Closed || open.Queue.Count == 0 || wakeRunning)
                 {
                     open.Pumping = false;
@@ -986,7 +1004,7 @@ public sealed class ConsoleSessionManager(
             if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
             if (requestedSessionId is { } asked && asked != open.SessionId)
                 early = "the console session has changed; reload the page";
-            else if (open.TurnRunning || open.Pumping || open.Queue.Count > 0 || _host.IsWakeRunning(handle))
+            else if (open.TurnRunning || open.Pumping || open.Queue.Count > 0 || WakeBlocksQueue(handle, open))
                 early = "a turn is running; switch the model when it ends";
             else
                 open.LastActivityAt = _clock.GetUtcNow();
