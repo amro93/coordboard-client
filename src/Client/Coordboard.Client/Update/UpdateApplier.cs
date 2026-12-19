@@ -68,17 +68,20 @@ public interface IUpdateProcesses
 public interface IClientProbe
 {
     /// <summary>The version the client on <paramref name="port"/> answers, or null. CB-2086: <paramref name="readyToken"/>
-    /// is the one-time handshake token the new build was started with; when present the probe asks
-    /// <c>/api/local/update-ready</c> and needs no credential store or CLI secret.</summary>
-    Task<string?> VersionAsync(int port, string? readyToken, CancellationToken ct);
+    /// is the one-time handshake token the new build was started with and <paramref name="readyPath"/> the config/pointer
+    /// file beside which the build writes its readiness acknowledgement (and where the token lives). When the token is
+    /// present the probe reads that file first and asks <c>/api/local/update-ready</c> only as a fallback; neither needs
+    /// the credential store or CLI secret.</summary>
+    Task<string?> VersionAsync(int port, string? readyToken, string? readyPath, CancellationToken ct);
 }
 
 /// <summary>
 /// CB-728: the hidden <c>update-apply</c> helper, run from the NEW build: waits for the old client to stop, switches the
 /// build pointer to the new build, starts it the way the old one was started (same arguments and folder, a visible
-/// window) and waits for it to answer on its local port with the new version. When it does not: ends it, switches the
-/// pointer back, starts the old build the same way and records the rollback with a plain reason. Either outcome is
-/// written into the pointer's <c>lastUpdate</c>; the next client reports it to the board once.
+/// window) and waits for it to confirm it is up with the new version (CB-2086: a readiness acknowledgement file first,
+/// the one-time loopback readiness route as a fallback). When it does not: ends it, switches the pointer back, starts
+/// the old build the same way and records the rollback with a plain reason. Either outcome is written into the
+/// pointer's <c>lastUpdate</c>; the next client reports it to the board once.
 /// </summary>
 public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe, TimeProvider clock,
     Func<TimeSpan, CancellationToken, Task>? delay = null, TextWriter? log = null)
@@ -109,8 +112,9 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
         // build its own config back: the migrated file (new agents/fields) broke agent homing on the old build.
         var configSnapshot = ConfigSnapshot.Take(a.PointerPath, Log);
         ClientBuilds.Write(a.PointerPath, new ClientBuildPointer(a.NewDir, a.OldDir, before?.LastUpdate));
-        // CB-2086: the one-time nonce the new build answers its readiness check with. Written around the start and
-        // removed after the wait, so a probe of a healthy build does not depend on the keyring or the CLI secret.
+        // CB-2086: the one-time nonce the new build answers its readiness check with, and the acknowledgement file it
+        // writes once listening. A stale acknowledgement from an earlier attempt is removed before the start.
+        UpdateReady.Discard(a.PointerPath, Log);
         var readyToken = UpdateReady.Issue(a.PointerPath, Log);
         int? pid = null;
         string? failure;
@@ -153,6 +157,9 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
             Log($"the new build (pid {killed}) is still running after the kill; the old build may conflict with it on the port/device");
         }
 
+        // A build killed during startup may have written its acknowledgement after the first cleanup: remove it again
+        // so no later attempt mistakes it for its own build.
+        UpdateReady.Discard(a.PointerPath, Log);
         configSnapshot?.Restore(Log);
         var reason = failure;
         var pointer = new ClientBuildPointer(a.OldDir, before?.Previous, null);
@@ -182,7 +189,7 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
             string? version;
             try
             {
-                version = await probe.VersionAsync(a.Port, readyToken, ct).ConfigureAwait(false);
+                version = await probe.VersionAsync(a.Port, readyToken, a.PointerPath, ct).ConfigureAwait(false);
             }
             catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or IOException)
             {
@@ -429,19 +436,26 @@ public sealed class SystemUpdateProcesses : IUpdateProcesses
 }
 
 /// <summary>
-/// CB-2086: asks the new build for its version. With the helper's one-time nonce it uses the dedicated loopback
-/// readiness endpoint (no credential store, no CLI secret, no state/CLI probes); without one (an older call site) it
-/// falls back to <c>/api/local/state</c> with the CLI secret the client stores for its port.
+/// CB-2086: asks the new build for its version. With the helper's one-time nonce it reads the acknowledgement file the
+/// build writes beside the token once it is listening and only falls back to the dedicated loopback readiness endpoint
+/// (some sandboxes deny a .NET loopback TCP connection); neither needs the credential store or CLI secret. Without a
+/// nonce (an older call site) it uses <c>/api/local/state</c> with the CLI secret the client stores for its port.
 /// </summary>
 public sealed class LocalClientProbe(Action<string>? log = null) : IClientProbe
 {
     private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(5);
     private string? _lastProblem;
 
-    public async Task<string?> VersionAsync(int port, string? readyToken, CancellationToken ct)
+    public async Task<string?> VersionAsync(int port, string? readyToken, string? readyPath, CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(readyToken))
         {
+            if (readyPath is not null && UpdateReady.ReadAck(readyPath) is { } ack)
+            {
+                _lastProblem = null;
+                return ack.Version;
+            }
+
             return await ReadyVersionAsync(port, readyToken.Trim(), ct).ConfigureAwait(false);
         }
 

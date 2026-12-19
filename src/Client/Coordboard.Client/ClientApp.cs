@@ -112,7 +112,7 @@ public static class ClientApp
         // Program loads them once, asynchronously, and passes them in ClientOverrides.Admin; the fallback (tests) never
         // blocks on the credential store.
         s.AddSingleton(o.Admin ?? new LocalAdmin());
-        s.AddSingleton(new Update.UpdateReadyGate(o.UpdateReadyToken));
+        s.AddSingleton(new Update.UpdateReadyGate(o.UpdateReadyToken, config.FilePath));
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
         s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
         s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? Server.BoardHttp.Handler()) // CB-1101: bounded connects, TCP keepalive
@@ -198,6 +198,14 @@ public static class ClientApp
 
         var app = builder.Build();
         Configure(app);
+        // CB-2086: the build the update helper started acknowledges readiness on disk once the server is listening;
+        // the helper polls that file, so it needs no loopback TCP connection (some sandboxes deny one from .NET).
+        var updateReady = app.Services.GetRequiredService<Update.UpdateReadyGate>();
+        if (updateReady.Token is not null)
+        {
+            app.Lifetime.ApplicationStarted.Register(() => updateReady.Acknowledge(AgentReportBuilder.ClientVersion, Environment.ProcessId));
+        }
+
         return app;
     }
 
