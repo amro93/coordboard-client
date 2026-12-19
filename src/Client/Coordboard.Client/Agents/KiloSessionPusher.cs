@@ -87,6 +87,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     {
         public readonly object Gate = new();
         public CancellationTokenSource? Cts;
+        public KiloSessionTarget? Target;
         public Task Task = Task.CompletedTask;
         public string? CompactedSession; // CB-754: the conversation the watch compacted after an overflow, and when
         public DateTimeOffset CompactedAt;
@@ -215,9 +216,9 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             {
                 using var http = Client(t, password);
                 var latest = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
-                loop.Busy = latest is not null && await BusyAsync(http, latest.Id, ct).ConfigureAwait(false);
+                loop.Busy = latest is not null && await BusyAsync(http, latest.Id, t.WorkDir, ct).ConfigureAwait(false);
                 // CB-1587: a busy turn may be waiting on a permission prompt nobody sees (no TUI on the conversation).
-                loop.Permission = loop.Busy == true ? await PendingPermissionAsync(http, latest!.Id, ct).ConfigureAwait(false) : null;
+                loop.Permission = loop.Busy == true ? await PendingPermissionAsync(http, latest!.Id, t.WorkDir, ct).ConfigureAwait(false) : null;
                 // CB-705: the model the session really runs, so the board can show it (the window's pick included).
                 loop.Model = latest is null ? null : await SessionModelAsync(http, latest, ct).ConfigureAwait(false);
                 // CB-727: what the session's providers offer, for the board's model list (kept when the read fails).
@@ -280,11 +281,20 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         {
             if (!run.Task.IsCompleted)
             {
-                return; // one watcher per handle
+                if (run.Target == target)
+                {
+                    return; // one watcher per handle
+                }
+
+                run.Cts?.Cancel();
+            }
+            else
+            {
+                run.Cts?.Dispose();
             }
 
-            run.Cts?.Dispose();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(_watchStop.Token);
+            run.Target = target;
             run.Cts = cts;
             run.Task = Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, isActive, reportLimit, reportCompacted, run, cts), CancellationToken.None);
             // The previous loop removes its entry when it ends; a watcher restarted from that run puts it back.
@@ -322,7 +332,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                         return;
                     }
                     using var http = Client(t, password);
-                    using var res = await http.GetAsync("/event", HttpCompletionOption.ResponseHeadersRead, stop).ConfigureAwait(false);
+                    using var res = await http.GetAsync(WithDirectory("/event", t.WorkDir), HttpCompletionOption.ResponseHeadersRead, stop).ConfigureAwait(false);
                     res.EnsureSuccessStatusCode();
                     using var stream = await res.Content.ReadAsStreamAsync(stop).ConfigureAwait(false);
                     using var reader = new StreamReader(stream);
@@ -428,7 +438,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                             var latest = await LatestConversationAsync(http, t, stop).ConfigureAwait(false);
                             if (latest is null || (sessionId is not null && sessionId != latest.Id)) { resumed = true; break; }
                             // MUST 2: the person/Kilo may have continued it; only an idle session gets a prompt.
-                            if (await BusyAsync(http, latest.Id, stop).ConfigureAwait(false)) { resumed = true; break; }
+                            if (await BusyAsync(http, latest.Id, t.WorkDir, stop).ConfigureAwait(false)) { resumed = true; break; }
                             if (await TryPromptAsync(http, t, $"continue {card}: your last turn failed with {Short(error)}", stop).ConfigureAwait(false))
                             {
                                 resumed = true;
@@ -670,7 +680,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         // (review r2): replacing the conversation while its turn still runs would prompt a fresh one alongside it, two
         // turns in the same worktree. The turn also adds tokens, so the latest conversation is read again after it.
         var waitedFrom = clock.GetUtcNow();
-        while (await BusyAsync(http, latest.Id, ct).ConfigureAwait(false))
+        while (await BusyAsync(http, latest.Id, t.WorkDir, ct).ConfigureAwait(false))
         {
             if (clock.GetUtcNow() - waitedFrom > MaxBusyWait)
             {
@@ -1053,7 +1063,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             }
 
             var from = clock.GetUtcNow();
-            while (await BusyAsync(http, conversation.Id, ct).ConfigureAwait(false))
+            while (await BusyAsync(http, conversation.Id, t.WorkDir, ct).ConfigureAwait(false))
             {
                 if (clock.GetUtcNow() - from > CompactTimeout)
                 {
@@ -1198,11 +1208,11 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     /// pending, or the server does not offer the list (an older Kilo) or answers something else. Never throws for that.
     /// A null <paramref name="session"/> takes the first prompt of any conversation.
     /// </summary>
-    internal static async Task<KiloPermissionPrompt?> PendingPermissionAsync(HttpClient http, string? session, CancellationToken ct)
+    internal static async Task<KiloPermissionPrompt?> PendingPermissionAsync(HttpClient http, string? session, string? workDir, CancellationToken ct)
     {
         try
         {
-            using var res = await http.GetAsync("/permission", ct).ConfigureAwait(false);
+            using var res = await http.GetAsync(WithDirectory("/permission", workDir), ct).ConfigureAwait(false);
             if (!res.IsSuccessStatusCode) return null;
             using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
             return KiloPermissionPrompt.First(doc.RootElement, session);
@@ -1213,15 +1223,18 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         }
     }
 
-    private static async Task<bool> BusyAsync(HttpClient http, string session, CancellationToken ct)
+    private static async Task<bool> BusyAsync(HttpClient http, string session, string? workDir, CancellationToken ct)
     {
-        using var res = await http.GetAsync("/session/status", ct).ConfigureAwait(false);
+        using var res = await http.GetAsync(WithDirectory("/session/status", workDir), ct).ConfigureAwait(false);
         res.EnsureSuccessStatusCode();
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
         // A session missing from the map is idle; "busy" and "retry" mean a turn is going on.
         return doc.RootElement.TryGetProperty(session, out var s) && s.TryGetProperty("type", out var type)
             && type.GetString() is "busy" or "retry";
     }
+
+    private static string WithDirectory(string path, string? workDir) =>
+        workDir is null ? path : $"{path}?directory={Uri.EscapeDataString(workDir)}";
 
     private static void Ensure(HttpResponseMessage res, KiloSessionTarget t)
     {

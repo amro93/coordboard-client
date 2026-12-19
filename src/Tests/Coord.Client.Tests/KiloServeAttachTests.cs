@@ -267,6 +267,8 @@ public sealed class KiloServeAttachTests
         await serve.Prompted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         serve.PromptSessions.ShouldBe(["ses_new"]);
         serve.Prompts.Single().ShouldContain("\"text\":\"fix the test\"");
+        serve.Paths.ShouldContain(p => p == "/event?directory=%2Fwork%2Fkilo-dev");
+        serve.Paths.ShouldContain(p => p.StartsWith("/session/status?", StringComparison.Ordinal) && p.Contains("directory=%2Fwork%2Fkilo-dev", StringComparison.Ordinal));
 
         serve.Push("session.next.text.delta", new { timestamp = 1, sessionID = "ses_new", assistantMessageID = "msg_1", textID = "t1", delta = "Hello " });
         serve.Push("session.next.text.delta", new { timestamp = 2, sessionID = "ses_new", assistantMessageID = "msg_1", textID = "t1", delta = "world" });

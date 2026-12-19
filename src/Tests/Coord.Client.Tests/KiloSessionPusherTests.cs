@@ -402,6 +402,8 @@ public sealed class KiloSessionPusherTests
         prompt.Permission.ShouldBe("bash");
         pusher.PendingPermissionText("kilo-dev").ShouldBe("bash: git push, git pull");
         pusher.IsBusy("kilo-dev").ShouldBe(true);
+        kilo.Paths.ShouldContain(p => p.StartsWith("/session/status?", StringComparison.Ordinal) && p.Contains("directory=", StringComparison.Ordinal));
+        kilo.Paths.ShouldContain(p => p.StartsWith("/permission?", StringComparison.Ordinal) && p.Contains("directory=", StringComparison.Ordinal));
 
         // Answered: the list is empty and the turn runs on.
         kilo.PermissionsJson = "[]";
@@ -655,6 +657,39 @@ public sealed class KiloSessionPusherTests
     }
 
     [Fact]
+    public async Task A_watcher_follows_a_target_change_and_keeps_one_watcher_per_handle()
+    {
+        var (pusher, kilo, _) = Make();
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        kilo.EventGate = gate;
+        var watch = new WatchRunCallbacks();
+
+        pusher.Watch(Target, watch.Card, watch.Error);
+        await WaitFor(() => kilo.EventRequests == 1);
+        kilo.Paths.ShouldContain(p => p == "/event?directory=D%3A%5Cwork%5Ckilo-dev");
+
+        pusher.Watch(Target, watch.Card, watch.Error);
+        await Task.Delay(100);
+        kilo.EventRequests.ShouldBe(1);
+
+        var moved = Target with { WorkDir = @"D:\work\kilo-dev-2" };
+        pusher.Watch(moved, watch.Card, watch.Error);
+        await WaitFor(() => kilo.EventRequests == 2);
+        kilo.Paths.ShouldContain(p => p == "/event?directory=D%3A%5Cwork%5Ckilo-dev-2");
+        await Task.Delay(100);
+        pusher.IsWatching("kilo-dev").ShouldBeTrue();
+
+        gate.SetResult(true);
+    }
+
+    private sealed class WatchRunCallbacks
+    {
+        public Task<string?> Card(CancellationToken _) => Task.FromResult<string?>(null);
+
+        public Task Error(string _, string __, CancellationToken ___) => Task.CompletedTask;
+    }
+
+    [Fact]
     public async Task A_turn_that_settles_the_work_posts_no_stale_prompt()
     {
         // CB-675 review r2 (SHOULD): the prompt is built from the peek made after the turn, not before it.
@@ -663,7 +698,7 @@ public sealed class KiloSessionPusherTests
         WakePeek? open = new("fp-1", false, false, [new WakeItem("ask", "normal", "claude-ba", "CB-1", "a question")], 1);
 
         var task = pusher.NotifyAsync(Target, new KiloPushContext(_ => Task.FromResult<WakePeek?>(open)));
-        for (var i = 0; i < 100 && !kilo.Paths.Any(p => p == "/session/status"); i++) await Task.Delay(20);
+        for (var i = 0; i < 100 && !kilo.Paths.Any(p => p.StartsWith("/session/status", StringComparison.Ordinal)); i++) await Task.Delay(20);
         open = null;
         kilo.Status = "idle";
         await task;
