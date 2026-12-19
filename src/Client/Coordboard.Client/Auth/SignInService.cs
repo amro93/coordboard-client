@@ -15,7 +15,7 @@ namespace Coordboard.Client.Auth;
 public sealed class SignInService : IDisposable
 {
     public const string ClientId = "coordboard-client";
-    public const string Scopes = "openid profile offline_access coord.*";
+    public const string Scopes = "openid profile offline_access coord.client";
 
     private static readonly TimeSpan PendingLifetime = TimeSpan.FromMinutes(10);
 
