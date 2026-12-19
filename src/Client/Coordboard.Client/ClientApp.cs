@@ -36,6 +36,9 @@ public sealed class ClientOverrides
 
     public LocalAdmin? Admin { get; init; }
 
+    /// <summary>CB-2086: the one-time update readiness token this start took from the update helper's file (normally null).</summary>
+    public string? UpdateReadyToken { get; init; }
+
     public Setup.IAppLocator? AppLocator { get; init; }
 
     public AgentStateStore? StateStore { get; init; }
@@ -109,6 +112,7 @@ public static class ClientApp
         // Program loads them once, asynchronously, and passes them in ClientOverrides.Admin; the fallback (tests) never
         // blocks on the credential store.
         s.AddSingleton(o.Admin ?? new LocalAdmin());
+        s.AddSingleton(new Update.UpdateReadyGate(o.UpdateReadyToken));
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
         s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
         s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? Server.BoardHttp.Handler()) // CB-1101: bounded connects, TCP keepalive
@@ -334,6 +338,7 @@ public static class ClientApp
     {
         var config = app.Services.GetRequiredService<ConfigStore>();
         var admin = app.Services.GetRequiredService<LocalAdmin>();
+        var updateReady = app.Services.GetRequiredService<Update.UpdateReadyGate>();
         var enrolments = app.Services.GetRequiredService<Enrolments>();
 
         // CB-342: /projects/{key}/... is that project's client. The first project answers there and at the old paths;
@@ -424,7 +429,11 @@ public static class ClientApp
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } ip
                                   && ip.StartsWith("/api/local/clis/", StringComparison.OrdinalIgnoreCase)
                                   && ip.EndsWith("/install", StringComparison.OrdinalIgnoreCase));
-                var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request));
+                // CB-2086: the update helper's one-time readiness check: only this start's nonce, only that route.
+                var updateReadyOk = HttpMethods.IsGet(ctx.Request.Method)
+                                    && path.Equals("/api/local/update-ready", StringComparison.OrdinalIgnoreCase)
+                                    && updateReady.IsAuthorized(ctx.Request);
+                var ok = admin.IsAdmin(ctx.Request) || (cliPath && admin.IsCli(ctx.Request)) || updateReadyOk;
                 if (!ok && HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } pv
                     && pv.StartsWith("/api/local/attach/", StringComparison.OrdinalIgnoreCase)
                     && pv.EndsWith("/end", StringComparison.OrdinalIgnoreCase)

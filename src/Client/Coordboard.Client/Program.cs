@@ -4,6 +4,15 @@ using Coordboard.Client.Config;
 using Coordboard.Client.Local;
 using Coordboard.Client.Security;
 
+// CB-2086: the update helper starts the new build with its output going to client-serve.log and asks for timestamps,
+// so a failed start and the rolled-back restart can be told apart; the variable is cleared so children never inherit it.
+if (Environment.GetEnvironmentVariable(Coordboard.Client.Update.SystemUpdateProcesses.ServeLogTimestampVariable) is { Length: > 0 })
+{
+    Environment.SetEnvironmentVariable(Coordboard.Client.Update.SystemUpdateProcesses.ServeLogTimestampVariable, null);
+    Console.SetOut(new Coordboard.Client.Update.TimestampedWriter(Console.Out));
+    Console.SetError(new Coordboard.Client.Update.TimestampedWriter(Console.Error));
+}
+
 var (command, rest) = args.Length > 0 && !args[0].StartsWith('-') ? (args[0], args[1..]) : ("serve", args);
 var explicitConfig = Option(rest, "--config");
 var configPath = explicitConfig ?? ConfigStore.DefaultPath();
@@ -326,7 +335,10 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Cur
     return 0;
 }
 
-var app = ClientApp.Build([], new ClientOverrides { Config = store, Admin = startupAdmin, CredentialStore = startupCredentials });
+// CB-2086: the update helper leaves a one-time token for the build it starts; take it only after the instance lock, so
+// a start that finds this client already running never consumes it.
+var updateReadyToken = Coordboard.Client.Update.UpdateReady.Take(configPath);
+var app = ClientApp.Build([], new ClientOverrides { Config = store, Admin = startupAdmin, CredentialStore = startupCredentials, UpdateReadyToken = updateReadyToken });
 store.Watch();
 var admin = startupAdmin;
 var credentials = startupCredentials;

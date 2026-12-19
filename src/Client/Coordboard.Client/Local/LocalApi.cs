@@ -252,6 +252,11 @@ public static class LocalApi
             }, Json);
         });
 
+        // CB-2086: the update helper's one-time readiness check for the build it just started (authorized by its nonce,
+        // no credential store or CLI secret involved): the version is enough to tell it this build is up and which one.
+        api.MapGet("/update-ready", (Update.UpdateReadyGate ready) =>
+            ready.Token is null ? Results.NotFound() : Results.Json(new { version = AgentReportBuilder.ClientVersion }, Json));
+
         // CB-728: the board's newest client build for this machine against the running one (the console's Update button).
         api.MapGet("/update/available", async (Update.ClientUpdater updater, CancellationToken ct) =>
             Results.Json(await updater.AvailableAsync(ct), Json));
