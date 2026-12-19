@@ -62,6 +62,8 @@ public sealed class AgentSetupService(
         }
 
         var app = AgentApps.Find(req.App) ?? throw new InvalidOperationException($"Unknown agent app '{req.App}': one of {string.Join(", ", AgentApps.Known.Select(a => a.Key))}.");
+        // Before any folder, git init or board registration: an app the writer cannot wire must not leave an agent behind.
+        if (McpConfigWriter.SetupRefusal(app) is { } unsupported) throw new InvalidOperationException(unsupported);
         if (string.IsNullOrWhiteSpace(req.Folder) || !Path.IsPathFullyQualified(req.Folder.Trim()))
         {
             throw new InvalidOperationException("Choose the repository folder as a full path (e.g. C:\\source\\my-project or /home/me/my-project).");

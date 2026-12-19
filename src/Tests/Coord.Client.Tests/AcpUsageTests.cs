@@ -262,7 +262,8 @@ public sealed class AcpUsageTests
     private sealed class OneSessionClient(IAcpSession session) : IAcpSessionClient
     {
         public Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default,
-            IReadOnlyList<AcpMcpServer>? mcpServers = null, Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null) =>
+            IReadOnlyList<AcpMcpServer>? mcpServers = null, Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null,
+            string? resumeSessionId = null) =>
             Task.FromResult(new AcpOpenResult(session, null));
 
         public Task<AcpDelivery> DeliverAsync(AcpAgentCommand agent, string folder, string text, CancellationToken ct = default) =>

@@ -15,7 +15,7 @@ namespace Coordboard.Client.Agents.Acp;
 public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions options, ILogger<AcpSessionClient> logger) : IAcpSessionClient
 {
     public async Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
-        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null)
+        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null, string? resumeSessionId = null)
     {
         ArgumentNullException.ThrowIfNull(agent);
         IAcpProcessTransport transport;
@@ -31,7 +31,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         }
 
         var session = new AcpSession(agent, transport, options, logger, permissions);
-        var opened = await session.OpenAsync(folder, mcpServers ?? [], mode, ct).ConfigureAwait(false);
+        var opened = await session.OpenAsync(folder, mcpServers ?? [], mode, resumeSessionId, ct).ConfigureAwait(false);
         if (opened is not null)
         {
             await session.DisposeAsync().ConfigureAwait(false);
@@ -312,8 +312,13 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
 
         public bool McpPassed { get; private set; }
 
-        /// <summary>initialize (v1), session/new, then the requested session mode; null when all passed, else the failure.</summary>
-        public async Task<AcpDelivery?> OpenAsync(string folder, IReadOnlyList<AcpMcpServer> mcpServers, string? mode, CancellationToken ct)
+        public bool Resumed { get; private set; }
+
+        /// <summary>
+        /// initialize (v1), session/load of <paramref name="resumeSessionId"/> when the agent can load sessions (else, or when
+        /// the load fails, session/new), then the requested session mode; null when all passed, else the failure.
+        /// </summary>
+        public async Task<AcpDelivery?> OpenAsync(string folder, IReadOnlyList<AcpMcpServer> mcpServers, string? mode, string? resumeSessionId, CancellationToken ct)
         {
             var (init, failed) = await StepAsync(
                 t => _client.InitializeAsync(new InitializeParams
@@ -349,11 +354,31 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                     Headers = [.. s.Headers.Select(h => new SalmonEgg.Acp.Mcp.McpHttpHeader { Name = h.Key, Value = h.Value })],
                 }).ToList()
                 : [];
-            var (session, sessionFailed) = await StepAsync(
-                t => _client.CreateSessionAsync(new SessionNewParams { Cwd = folder, McpServers = servers }, t),
-                _options.SessionTimeout, AcpFailure.Handshake, "session/new", ct).ConfigureAwait(false);
-            if (sessionFailed is not null) return sessionFailed;
-            SessionId = session!.SessionId;
+            if (!string.IsNullOrWhiteSpace(resumeSessionId) && init.AgentCapabilities?.SupportsSessionLoading == true)
+            {
+                var (_, loadFailed) = await StepAsync(
+                    t => _client.LoadSessionAsync(new SessionLoadParams { SessionId = resumeSessionId, Cwd = folder, McpServers = servers }, t),
+                    _options.SessionTimeout, AcpFailure.Handshake, "session/load", ct).ConfigureAwait(false);
+                if (loadFailed is null)
+                {
+                    SessionId = resumeSessionId;
+                    Resumed = true;
+                }
+                else
+                {
+                    // A session the agent no longer has (pruned, another machine) is not a failed wake: start a new one.
+                    _logger.LogInformation("ACP agent {Agent} could not load session {Session}: {Failure}; opening a new one", _command.Executable, resumeSessionId, loadFailed.Failure);
+                }
+            }
+
+            if (!Resumed)
+            {
+                var (session, sessionFailed) = await StepAsync(
+                    t => _client.CreateSessionAsync(new SessionNewParams { Cwd = folder, McpServers = servers }, t),
+                    _options.SessionTimeout, AcpFailure.Handshake, "session/new", ct).ConfigureAwait(false);
+                if (sessionFailed is not null) return sessionFailed;
+                SessionId = session!.SessionId;
+            }
             if (!string.IsNullOrWhiteSpace(mode))
             {
                 var (_, modeFailed) = await StepAsync(

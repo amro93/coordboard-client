@@ -71,9 +71,28 @@ public static class McpConfigWriter
 
     private static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true };
 
+    /// <summary>The apps whose project MCP settings this writer can produce (see <see cref="Write"/>).</summary>
+    private static readonly HashSet<string> Writable = ["claude-code", "gemini-cli", "codex", "kilo-code"];
+
+    /// <summary>
+    /// Why the setup cannot write this app's MCP settings into a project folder, or null when it can. Checked before an
+    /// agent is registered on the board, so an app the writer cannot wire never leaves a registered agent behind.
+    /// </summary>
+    public static string? SetupRefusal(AgentApp app)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+        if (Writable.Contains(app.Key)) return null;
+        var link = $"`coordboard-client link <handle> --app {app.Key}`";
+        return app.Key == "goose"
+            ? "Goose's MCP settings are YAML in ~/.config/goose/config.yaml and are not rewritten by the client: run " + link +
+              " for the exact manual step, or use ACP (`goose acp`), which receives the board's MCP server from the client."
+            : $"{app.Name} is not set up from this page or the setup wizard yet: add the agent on the board, then run {link} in its folder.";
+    }
+
     /// <summary>Writes (or updates) the setting and returns its path relative to the folder.</summary>
     public static string Write(AgentApp app, string folder, string localMcpUrl)
     {
+        if (SetupRefusal(app) is { } refusal && app.Key != "goose") throw new InvalidOperationException(refusal);
         if (app.Key == "goose")
         {
             // No safe YAML merge: goose configure is interactive and the client has no YAML library. Link prints the step.

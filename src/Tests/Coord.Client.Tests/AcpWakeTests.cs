@@ -187,6 +187,43 @@ public sealed class AcpWakeTests
         acp.Opens.ShouldBeEmpty();
     }
 
+    [Fact]
+    public async Task A_required_ACP_mode_that_cannot_be_set_fails_the_wake_instead_of_running_the_unsupervised_CLI()
+    {
+        var acp = new FakeAcp { OpenFailure = AcpDelivery.Failed(AcpFailure.Handshake, "session/set_mode(approve) refused") };
+        using var h = Make(acp, app: "goose", acpMode: "approve");
+
+        var wake = await h.Host.WakeAsync(Handle, "test");
+        if (wake.Run is { } run)
+        {
+            try
+            {
+                await run;
+            }
+            catch (InvalidOperationException)
+            {
+                // the start failure surfaces as the run's exception in some paths; either way no CLI may have started
+            }
+        }
+
+        h.Runner.Started.ShouldBeEmpty("the headless CLI has no approval routing, so it must not replace an approve-mode turn");
+        await HostHarness.Eventually(() => StatusTexts(h).Any());
+        StatusTexts(h).ShouldContain(t => t.Contains("ACP mode approve is required", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task The_next_wake_resumes_the_ACP_session_the_last_one_used_and_a_fresh_wake_does_not()
+    {
+        var acp = new FakeAcp();
+        using var h = Make(acp, app: "goose");
+
+        (await (await h.Host.WakeAsync(Handle, "first")).Run!).Result.ShouldBe(RunResults.Ok);
+        (await (await h.Host.WakeAsync(Handle, "second")).Run!).Result.ShouldBe(RunResults.Ok);
+
+        acp.Resumes.Count.ShouldBe(2);
+        acp.Resumes[1].ShouldBe("s1", "the first turn's session id is resumed with session/load");
+    }
+
     private static List<string> StatusTexts(HostHarness h)
     {
         lock (h.Api.ToolCalls)
@@ -200,6 +237,8 @@ public sealed class AcpWakeTests
     {
         public List<(AcpAgentCommand Command, string Folder, IReadOnlyList<AcpMcpServer> Servers, string? Mode)> Opens { get; } = [];
 
+        public List<string?> Resumes { get; } = [];
+
         public Func<AcpPermissionRequest, CancellationToken, Task<bool>>? Permissions { get; private set; }
 
         public AcpDelivery? OpenFailure { get; init; }
@@ -211,9 +250,10 @@ public sealed class AcpWakeTests
         public FakeSession? Session { get; private set; }
 
         public Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
-            Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null)
+            Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null, string? resumeSessionId = null)
         {
             lock (Opens) Opens.Add((agent, folder, mcpServers ?? [], mode));
+            lock (Resumes) Resumes.Add(resumeSessionId);
             Permissions = permissions;
             if (OpenFailure is not null) return Task.FromResult(new AcpOpenResult(null, OpenFailure));
             Session = new FakeSession(this);

@@ -25,6 +25,12 @@ public sealed class AcpTurnProcess : IAgentProcess
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(prompt);
         _session = session;
+        // The session id first, so the run records it and the next wake can resume it (session/load).
+        if (session.SessionId is { Length: > 0 } sid)
+        {
+            _output.Writer.TryWrite(new System.Text.Json.Nodes.JsonObject { ["acp"] = new System.Text.Json.Nodes.JsonObject { ["session"] = sid } }.ToJsonString());
+        }
+
         _session.TurnEvent += OnTurnEvent;
         _ = RunAsync(prompt, timeout, onFailure);
     }

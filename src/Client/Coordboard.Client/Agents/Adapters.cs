@@ -225,7 +225,7 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
     public void ParseLine(string line, RunUsage usage, DateTimeOffset now)
     {
         // An ACP turn's neutral lines ({"acp":{...}}) fill RunUsage directly; the app parser does not see them.
-        var acp = OutputParsers.TryParseAcpLine(line, usage);
+        var acp = OutputParsers.TryParseAcpLine(line, usage, out var acpAgentError);
         if (!acp)
         {
             _parser.ParseLine(line, usage);
@@ -241,7 +241,8 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         if (acp)
         {
             // An ACP error line is checked like a headless error line (the app's own patterns, else the shared phrases).
-            if (usage.LastErrorMessage is { Length: > 0 } acpError)
+            // A failed tool's output is the tool's text (a grep hit for "usage limit"), never a limit announcement.
+            if (acpAgentError && usage.LastErrorMessage is { Length: > 0 } acpError)
             {
                 if (_limitPatterns.Length > 0)
                 {
@@ -698,8 +699,17 @@ public static partial class OutputParsers
     /// context/in/out/cost; tool calls count once per id (commands, files written and bash signals as in headless output);
     /// an error sets <see cref="RunUsage.LastErrorMessage"/> for limit detection.
     /// </summary>
-    public static bool TryParseAcpLine(string line, RunUsage usage)
+    public static bool TryParseAcpLine(string line, RunUsage usage) => TryParseAcpLine(line, usage, out _);
+
+    /// <param name="line">One output line of the run.</param>
+    /// <param name="usage">The run's usage, filled from the line.</param>
+    /// <param name="agentError">
+    /// True only for an <c>{"acp":{"error":...}}</c> line (the agent or the client failed the turn). A failed tool call's
+    /// output also sets <see cref="RunUsage.LastErrorMessage"/>, but it is the tool's own text, so it never counts here.
+    /// </param>
+    public static bool TryParseAcpLine(string line, RunUsage usage, out bool agentError)
     {
+        agentError = false;
         if (!line.StartsWith("{\"acp\":", StringComparison.Ordinal))
         {
             return false;
@@ -712,6 +722,11 @@ public static partial class OutputParsers
 
         usage.LastErrorMessage = null;
         usage.ToolCalls ??= 0;
+        if (Str(acp, "session") is { Length: > 0 } sessionId)
+        {
+            usage.ExternalSessionId = sessionId;
+        }
+
         if (Str(acp, "text") is { Length: > 0 } text)
         {
             usage.AcpText ??= new System.Text.StringBuilder();
@@ -781,6 +796,7 @@ public static partial class OutputParsers
         {
             usage.LastText = error;
             usage.LastErrorMessage = error;
+            agentError = true;
         }
 
         return true;

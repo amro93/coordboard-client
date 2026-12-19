@@ -170,7 +170,7 @@ public sealed class ClaudeCodeCli : IAgentCli
                 var isErr = root.TryGetProperty("is_error", out var ie) && ie.ValueKind == JsonValueKind.True;
                 var denied = root.TryGetProperty("permission_denials", out var pd) && pd.ValueKind == JsonValueKind.Array && pd.GetArrayLength() > 0;
                 var resultText = Str(root, "result");
-                decimal? cost = root.TryGetProperty("total_cost_usd", out var c) && c.TryGetDecimal(out var cd) ? cd : null;
+                decimal? cost = root.TryGetProperty("total_cost_usd", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetDecimal(out var cd) ? cd : null;
                 long? tokIn = null;
                 long? tokOut = null;
                 if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
@@ -299,7 +299,7 @@ public sealed class KiloCli : IAgentCli
             {
                 var reason = Str(sf, "reason");
                 var done = string.Equals(reason, "stop", StringComparison.OrdinalIgnoreCase);
-                decimal? cost = sf.TryGetProperty("cost", out var c) && c.TryGetDecimal(out var cd) ? cd : null;
+                decimal? cost = sf.TryGetProperty("cost", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetDecimal(out var cd) ? cd : null;
                 long? tokIn = null;
                 long? tokOut = null;
                 if (sf.TryGetProperty("tokens", out var t) && t.ValueKind == JsonValueKind.Object)
@@ -638,7 +638,7 @@ public sealed class OpenCodeCli : IAgentCli
             {
                 var reason = Str(sf, "reason");
                 var done = string.Equals(reason, "stop", StringComparison.OrdinalIgnoreCase);
-                decimal? cost = sf.TryGetProperty("cost", out var c) && c.TryGetDecimal(out var cd) ? cd : null;
+                decimal? cost = sf.TryGetProperty("cost", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetDecimal(out var cd) ? cd : null;
                 long? tokIn = null;
                 long? tokOut = null;
                 if (sf.TryGetProperty("tokens", out var t) && t.ValueKind == JsonValueKind.Object)

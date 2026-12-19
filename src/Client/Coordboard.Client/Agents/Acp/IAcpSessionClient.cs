@@ -15,9 +15,11 @@ public interface IAcpSessionClient
     /// or when it fails, a request is rejected, so a turn never waits on a question nobody can answer.
     /// <paramref name="mode"/> is sent as <c>session/set_mode</c> after session/new (e.g. Goose's <c>approve</c>); null
     /// keeps the agent's default mode. A mode the agent refuses fails the open, so the caller falls back to the CLI.
+    /// <paramref name="resumeSessionId"/> resumes that session with <c>session/load</c> when the agent supports it (its
+    /// <c>loadSession</c> capability); when it does not, or the load fails, a new session opens instead.
     /// </remarks>
     Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
-        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null);
+        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null, string? resumeSessionId = null);
 
     /// <summary>Opens a session, sends one prompt, waits for its stop reason and closes the session (the agent stops).</summary>
     Task<AcpDelivery> DeliverAsync(AcpAgentCommand agent, string folder, string text, CancellationToken ct = default);
@@ -39,6 +41,9 @@ public interface IAcpSession : IAsyncDisposable
 
     /// <summary>CB-1204: true when the board's MCP servers were passed to session/new (the agent reports HTTP MCP).</summary>
     bool McpPassed => false;
+
+    /// <summary>True when the session was resumed with <c>session/load</c> instead of opened new.</summary>
+    bool Resumed => false;
 
     /// <summary>Asks the agent to stop the current turn (session/cancel); the running prompt then ends with "cancelled".</summary>
     Task CancelAsync(CancellationToken ct = default);

@@ -8,7 +8,11 @@ using Coordboard.Client.Local;
 namespace Coordboard.Client.Setup;
 
 /// <summary>The real wizard actions over a running client's services (config, sign-in, CLIs, agent setup, launchers, doctor).</summary>
-public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore config) : ISetupBackend
+/// <param name="services">The running client's services.</param>
+/// <param name="config">The client's configuration store.</param>
+/// <param name="boundPort">The port the running client listens on: the local-page link uses it, because a port saved during
+/// the wizard only applies after a restart.</param>
+public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore config, int? boundPort = null) : ISetupBackend
 {
     public string ConfigPath => config.Path ?? "(in memory)";
 
@@ -20,7 +24,7 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
 
     public string DefaultFolder => services.GetRequiredService<AgentSetupService>().DefaultFolder();
 
-    public string LocalPageUrl => services.GetRequiredService<LocalAdmin>().SignInLink(config.Current.Port);
+    public string LocalPageUrl => services.GetRequiredService<LocalAdmin>().SignInLink(boundPort ?? config.Current.Port);
 
     public Task<bool> IsSignedInAsync(CancellationToken ct = default) =>
         services.GetRequiredService<SignInService>().IsSignedInAsync(ct);
@@ -45,6 +49,12 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
 
     public Task SavePortAsync(int port, CancellationToken ct = default)
     {
+        // The same check `--port` gets: a port another program holds would stop the client from starting next time.
+        if (port != boundPort && !PortOption.IsFree(port))
+        {
+            throw new InvalidOperationException($"Port {port} on 127.0.0.1 is in use by another program: keep {config.Current.Port} or choose another.");
+        }
+
         config.Update(c => c.Port = port);
         return Task.CompletedTask;
     }
@@ -102,7 +112,7 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
         var output = new StringWriter();
         var error = new StringWriter();
         var exe = CommandAliases.ResolveClientExe();
-        var dir = Path.GetDirectoryName(exe) ?? Directory.GetCurrentDirectory();
+        var dir = CommandAliases.DefaultDirectory(exe);
         var code = CommandAliases.Install(dir, exe, force, output, error);
         if (code != 0)
         {
