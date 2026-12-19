@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Coordboard.Client.Local;
 using Coordboard.Client.Security;
@@ -66,7 +67,10 @@ public interface IUpdateProcesses
 /// <summary>CB-728: asks a client on its local port which version it runs (null: no answer yet).</summary>
 public interface IClientProbe
 {
-    Task<string?> VersionAsync(int port, CancellationToken ct);
+    /// <summary>The version the client on <paramref name="port"/> answers, or null. CB-2086: <paramref name="readyToken"/>
+    /// is the one-time handshake token the new build was started with; when present the probe asks
+    /// <c>/api/local/update-ready</c> and needs no credential store or CLI secret.</summary>
+    Task<string?> VersionAsync(int port, string? readyToken, CancellationToken ct);
 }
 
 /// <summary>
@@ -105,17 +109,24 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
         // build its own config back: the migrated file (new agents/fields) broke agent homing on the old build.
         var configSnapshot = ConfigSnapshot.Take(a.PointerPath, Log);
         ClientBuilds.Write(a.PointerPath, new ClientBuildPointer(a.NewDir, a.OldDir, before?.LastUpdate));
+        // CB-2086: the one-time nonce the new build answers its readiness check with. Written around the start and
+        // removed after the wait, so a probe of a healthy build does not depend on the keyring or the CLI secret.
+        var readyToken = UpdateReady.Issue(a.PointerPath, Log);
         int? pid = null;
         string? failure;
         try
         {
             pid = processes.StartVisible(ClientBuilds.ExeIn(a.NewDir), a.ClientArgs, a.WorkDir);
             Log($"new build started (pid {pid}); waiting for it on port {a.Port}");
-            failure = await WaitHealthyAsync(a, pid.Value, ct).ConfigureAwait(false);
+            failure = await WaitHealthyAsync(a, pid.Value, readyToken, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             failure = $"the new build could not be started: {e.Message}";
+        }
+        finally
+        {
+            UpdateReady.Discard(a.PointerPath, Log);
         }
 
         if (failure is null)
@@ -158,7 +169,7 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
         return Record(a, pointer, ClientUpdateOutcomes.RolledBack, reason);
     }
 
-    private async Task<string?> WaitHealthyAsync(UpdateApplyArgs a, int pid, CancellationToken ct)
+    private async Task<string?> WaitHealthyAsync(UpdateApplyArgs a, int pid, string? readyToken, CancellationToken ct)
     {
         var deadline = clock.GetUtcNow() + StartTimeout;
         while (true)
@@ -171,7 +182,7 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
             string? version;
             try
             {
-                version = await probe.VersionAsync(a.Port, ct).ConfigureAwait(false);
+                version = await probe.VersionAsync(a.Port, readyToken, ct).ConfigureAwait(false);
             }
             catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or IOException)
             {
@@ -220,7 +231,8 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
         var writer = new StreamWriter(logPath, append: true) { AutoFlush = true };
         await using (writer.ConfigureAwait(false))
         {
-            var applier = new UpdateApplier(new SystemUpdateProcesses(), new LocalClientProbe(), TimeProvider.System, log: writer);
+            var applier = new UpdateApplier(new SystemUpdateProcesses(),
+                new LocalClientProbe(problem => writer.WriteLine($"{DateTimeOffset.UtcNow:O} probe: {problem}")), TimeProvider.System, log: writer);
             try
             {
                 var outcome = await applier.ApplyAsync(a).ConfigureAwait(false);
@@ -306,6 +318,7 @@ public sealed class ConfigSnapshot
 /// <summary>The real processes.</summary>
 public sealed class SystemUpdateProcesses : IUpdateProcesses
 {
+    internal const string ServeLogTimestampVariable = "COORDBOARD_SERVE_LOG_TIMESTAMPS";
     private readonly Doctor.AppProcesses _apps = new(new Doctor.SystemProbe());
 
     public async Task<bool> WaitForExitAsync(int pid, TimeSpan timeout, CancellationToken ct)
@@ -376,6 +389,10 @@ public sealed class SystemUpdateProcesses : IUpdateProcesses
             psi.ArgumentList.Add(a);
         }
 
+        // CB-2086: timestamp each line the child writes to client-serve.log, so a failed start and the rolled-back
+        // restart can be told apart and timed against client-update.log.
+        psi.Environment[ServeLogTimestampVariable] = "1";
+
         if ((!psi.Environment.TryGetValue("DOTNET_ROOT", out var dotnetRoot) || string.IsNullOrEmpty(dotnetRoot))
             && DotnetRootFor(RuntimeEnvironment.GetRuntimeDirectory()) is { } root)
         {
@@ -411,11 +428,23 @@ public sealed class SystemUpdateProcesses : IUpdateProcesses
     public void Kill(int pid) => _apps.KillTree(pid);
 }
 
-/// <summary>Reads <c>/api/local/state</c>'s version with the CLI secret the client stores for its port.</summary>
-public sealed class LocalClientProbe : IClientProbe
+/// <summary>
+/// CB-2086: asks the new build for its version. With the helper's one-time nonce it uses the dedicated loopback
+/// readiness endpoint (no credential store, no CLI secret, no state/CLI probes); without one (an older call site) it
+/// falls back to <c>/api/local/state</c> with the CLI secret the client stores for its port.
+/// </summary>
+public sealed class LocalClientProbe(Action<string>? log = null) : IClientProbe
 {
-    public async Task<string?> VersionAsync(int port, CancellationToken ct)
+    private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(5);
+    private string? _lastProblem;
+
+    public async Task<string?> VersionAsync(int port, string? readyToken, CancellationToken ct)
     {
+        if (!string.IsNullOrWhiteSpace(readyToken))
+        {
+            return await ReadyVersionAsync(port, readyToken.Trim(), ct).ConfigureAwait(false);
+        }
+
         var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false);
         if (string.IsNullOrEmpty(secret)) return null;
         // CB-2086: the probe is loopback-only; an inherited http_proxy must never route it off the machine
@@ -429,5 +458,137 @@ public sealed class LocalClientProbe : IClientProbe
         return doc.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     }
 
+    private async Task<string?> ReadyVersionAsync(int port, string readyToken, CancellationToken ct)
+    {
+        try
+        {
+            using var http = new HttpClient(LoopbackHandler()) { Timeout = ReadyTimeout };
+            using var req = new HttpRequestMessage(HttpMethod.Get,
+                new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}/api/local/update-ready"));
+            req.Headers.Add(UpdateReady.Header, readyToken);
+            using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return Problem($"readiness check on port {port.ToString(CultureInfo.InvariantCulture)} answered HTTP {(int)resp.StatusCode}");
+            }
+
+            var doc = await resp.Content.ReadFromJsonAsync<JsonElement>(ct).ConfigureAwait(false);
+            if (!doc.TryGetProperty("version", out var v) || v.ValueKind != JsonValueKind.String || v.GetString() is not { Length: > 0 } version)
+            {
+                return Problem("readiness check answered without a version");
+            }
+
+            _lastProblem = null;
+            return version;
+        }
+        catch (Exception e) when (e is HttpRequestException or JsonException or IOException
+                                  || (e is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            return Problem($"readiness check on port {port.ToString(CultureInfo.InvariantCulture)} failed: {e.Message}");
+        }
+    }
+
+    /// <summary>Logs a probe problem once when it changes (so a 90-second wait leaves the reason in the update log).</summary>
+    private string? Problem(string problem)
+    {
+        if (log is not null && problem != _lastProblem)
+        {
+            log(problem);
+        }
+
+        _lastProblem = problem;
+        return null;
+    }
+
     internal static HttpClientHandler LoopbackHandler() => new() { UseProxy = false };
+}
+
+/// <summary>
+/// CB-2086: prefixes every line written through it with a UTC timestamp (and flushes), used only for the new build's
+/// output in <c>client-serve.log</c> when the update helper started it.
+/// </summary>
+internal sealed class TimestampedWriter(TextWriter inner) : TextWriter
+{
+    private readonly object _gate = new();
+    private readonly StringBuilder _line = new();
+
+    public override Encoding Encoding => inner.Encoding;
+
+    public override void Write(char value)
+    {
+        lock (_gate)
+        {
+            Append(value);
+        }
+    }
+
+    public override void Write(string? value)
+    {
+        if (value is null) return;
+        lock (_gate)
+        {
+            foreach (var ch in value)
+            {
+                Append(ch);
+            }
+        }
+    }
+
+    public override void WriteLine(string? value)
+    {
+        lock (_gate)
+        {
+            if (value is not null)
+            {
+                foreach (var ch in value)
+                {
+                    if (ch is not '\r' and not '\n') _line.Append(ch);
+                }
+            }
+
+            FlushLine();
+        }
+    }
+
+    public override void Flush()
+    {
+        lock (_gate)
+        {
+            if (_line.Length > 0) FlushLine();
+            inner.Flush();
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            lock (_gate)
+            {
+                if (_line.Length > 0) FlushLine();
+            }
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private void Append(char ch)
+    {
+        if (ch == '\n')
+        {
+            FlushLine();
+        }
+        else if (ch != '\r')
+        {
+            _line.Append(ch);
+        }
+    }
+
+    private void FlushLine()
+    {
+        inner.Write($"{DateTimeOffset.UtcNow:yyyy-MM-ddTHH:mm:ss.fffZ} {_line}");
+        inner.WriteLine();
+        _line.Clear();
+        inner.Flush();
+    }
 }

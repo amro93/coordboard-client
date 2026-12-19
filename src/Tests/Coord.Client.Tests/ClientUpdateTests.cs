@@ -327,6 +327,65 @@ public sealed class ClientUpdateTests : IDisposable
     }
 
     [Fact]
+    public async Task ClientUpdate_apply_hands_the_new_build_a_one_time_readiness_token()
+    {
+        // CB-2086: the probe authenticates to the new build with a one-time nonce (no keyring, no CLI secret).
+        var a = ApplyArgs();
+        var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-12-08T10:00:00Z"));
+        string? seenFile = null;
+        var processes = new FakeUpdateProcesses
+        {
+            OnStart = _ => seenFile = File.Exists(UpdateReady.PathFor(_pointer)) ? File.ReadAllText(UpdateReady.PathFor(_pointer)) : null,
+        };
+        var probe = new FakeProbe("10.0.0+bbbbbbb");
+
+        var outcome = await new UpdateApplier(processes, probe, clock, (d, _) => { clock.Advance(d); return Task.CompletedTask; }).ApplyAsync(a);
+
+        outcome.Outcome.ShouldBe(ClientUpdateOutcomes.Updated);
+        var token = probe.Tokens.ShouldHaveSingleItem();
+        token.ShouldNotBeNullOrWhiteSpace();
+        seenFile.ShouldBe(token, "the token file is present while the new build starts");
+        File.Exists(UpdateReady.PathFor(_pointer)).ShouldBeFalse("the helper removes the token after the wait");
+    }
+
+    [Fact]
+    public async Task ClientUpdate_apply_rollback_removes_the_readiness_token()
+    {
+        var a = ApplyArgs();
+        var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-12-08T10:00:00Z"));
+        var processes = new FakeUpdateProcesses();
+        var probe = new FakeProbe();
+
+        var outcome = await new UpdateApplier(processes, probe, clock, (d, _) => { clock.Advance(d); return Task.CompletedTask; }).ApplyAsync(a);
+
+        outcome.Outcome.ShouldBe(ClientUpdateOutcomes.RolledBack);
+        probe.Tokens.ShouldNotBeEmpty();
+        probe.Tokens.ShouldAllBe(t => !string.IsNullOrWhiteSpace(t));
+        probe.Tokens.Distinct().Count().ShouldBe(1, "one token for the attempt");
+        File.Exists(UpdateReady.PathFor(_pointer)).ShouldBeFalse("no token is left behind after a rollback");
+    }
+
+    [Fact]
+    public void ClientUpdate_readiness_token_is_taken_once_and_removed()
+    {
+        var config = Path.Combine(Path.GetDirectoryName(_pointer)!, "client.json");
+        var issued = UpdateReady.Issue(_pointer).ShouldNotBeNull();
+        UpdateReady.PathFor(_pointer).ShouldBe(UpdateReady.PathFor(config));
+        File.Exists(UpdateReady.PathFor(_pointer)).ShouldBeTrue();
+        if (!OperatingSystem.IsWindows())
+        {
+            (File.GetUnixFileMode(UpdateReady.PathFor(_pointer)) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead)).ShouldBe(UnixFileMode.None);
+        }
+
+        UpdateReady.Take(config).ShouldBe(issued);
+        File.Exists(UpdateReady.PathFor(_pointer)).ShouldBeFalse("the new build consumes the token");
+        UpdateReady.Take(config).ShouldBeNull("a second start finds no token");
+        UpdateReady.Matches(issued, issued).ShouldBeTrue();
+        UpdateReady.Matches(issued, issued[..^1]).ShouldBeFalse();
+        UpdateReady.Matches(null, issued).ShouldBeFalse();
+    }
+
+    [Fact]
     public void ClientUpdate_dotnet_root_is_the_folder_holding_shared()
     {
         var dotnet = Path.GetFullPath(Path.Combine(_root, "dotnet"));
@@ -463,8 +522,12 @@ public sealed class ClientUpdateTests : IDisposable
     private sealed class FakeProbe(params string?[] answers) : IClientProbe
     {
         private int _i;
+        public List<string?> Tokens { get; } = [];
 
-        public Task<string?> VersionAsync(int port, CancellationToken ct) =>
-            Task.FromResult(answers.Length == 0 ? null : answers[Math.Min(_i++, answers.Length - 1)]);
+        public Task<string?> VersionAsync(int port, string? readyToken, CancellationToken ct)
+        {
+            Tokens.Add(readyToken);
+            return Task.FromResult(answers.Length == 0 ? null : answers[Math.Min(_i++, answers.Length - 1)]);
+        }
     }
 }
