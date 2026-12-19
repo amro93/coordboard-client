@@ -332,10 +332,16 @@ public sealed class ClientUpdateTests : IDisposable
         // CB-2086: the probe authenticates to the new build with a one-time nonce (no keyring, no CLI secret).
         var a = ApplyArgs();
         var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-12-08T10:00:00Z"));
+        UpdateReady.Acknowledge(_pointer, "an-older-build", 7).ShouldBeTrue();
         string? seenFile = null;
+        var seenAck = true;
         var processes = new FakeUpdateProcesses
         {
-            OnStart = _ => seenFile = File.Exists(UpdateReady.PathFor(_pointer)) ? File.ReadAllText(UpdateReady.PathFor(_pointer)) : null,
+            OnStart = _ =>
+            {
+                seenFile = File.Exists(UpdateReady.PathFor(_pointer)) ? File.ReadAllText(UpdateReady.PathFor(_pointer)) : null;
+                seenAck = File.Exists(UpdateReady.AckPathFor(_pointer));
+            },
         };
         var probe = new FakeProbe("10.0.0+bbbbbbb");
 
@@ -345,7 +351,39 @@ public sealed class ClientUpdateTests : IDisposable
         var token = probe.Tokens.ShouldHaveSingleItem();
         token.ShouldNotBeNullOrWhiteSpace();
         seenFile.ShouldBe(token, "the token file is present while the new build starts");
+        seenAck.ShouldBeFalse("a stale acknowledgement from an earlier attempt is removed before the start");
         File.Exists(UpdateReady.PathFor(_pointer)).ShouldBeFalse("the helper removes the token after the wait");
+        File.Exists(UpdateReady.AckPathFor(_pointer)).ShouldBeFalse("the helper removes the acknowledgement after the wait");
+    }
+
+    [Fact]
+    public async Task ClientUpdate_apply_uses_the_file_ack_when_the_http_probe_fails()
+    {
+        // CB-2086: some sandboxes refuse the helper's direct loopback TCP connection. The new build writes its version
+        // and pid in a file beside the token once it is listening, and the helper reads that without opening a socket.
+        var port = FreePort();
+        var a = ApplyArgs(port);
+        var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-12-08T10:00:00Z"));
+        (await new LocalClientProbe().VersionAsync(port, "the-nonce", _pointer, CancellationToken.None))
+            .ShouldBeNull("the HTTP fallback cannot reach the closed loopback port");
+        var processes = new FakeUpdateProcesses
+        {
+            OnStart = exe =>
+            {
+                if (exe == ClientBuilds.ExeIn(a.NewDir))
+                {
+                    UpdateReady.Acknowledge(_pointer, Next, 100).ShouldBeTrue();
+                }
+            },
+        };
+        var problems = new List<string>();
+        var probe = new LocalClientProbe(problems.Add);
+
+        var outcome = await new UpdateApplier(processes, probe, clock, (d, _) => { clock.Advance(d); return Task.CompletedTask; }).ApplyAsync(a);
+
+        outcome.Outcome.ShouldBe(ClientUpdateOutcomes.Updated);
+        problems.ShouldBeEmpty("the file acknowledgement is read first; the HTTP probe is never tried");
+        File.Exists(UpdateReady.AckPathFor(_pointer)).ShouldBeFalse("the helper removes the acknowledgement after the wait");
     }
 
     [Fact]
@@ -383,6 +421,21 @@ public sealed class ClientUpdateTests : IDisposable
         UpdateReady.Matches(issued, issued).ShouldBeTrue();
         UpdateReady.Matches(issued, issued[..^1]).ShouldBeFalse();
         UpdateReady.Matches(null, issued).ShouldBeFalse();
+
+        UpdateReady.ReadAck(config).ShouldBeNull();
+        UpdateReady.Acknowledge(config, Next, 4242).ShouldBeTrue();
+        var ack = UpdateReady.ReadAck(config).ShouldNotBeNull();
+        ack.Version.ShouldBe(Next);
+        ack.Pid.ShouldBe(4242);
+        if (!OperatingSystem.IsWindows())
+        {
+            (File.GetUnixFileMode(UpdateReady.AckPathFor(config)) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead)).ShouldBe(UnixFileMode.None);
+        }
+
+        File.WriteAllText(UpdateReady.AckPathFor(config), "{ not json");
+        UpdateReady.ReadAck(config).ShouldBeNull("a malformed acknowledgement reads as none");
+        UpdateReady.Discard(_pointer);
+        File.Exists(UpdateReady.AckPathFor(config)).ShouldBeFalse("cleanup removes the acknowledgement");
     }
 
     [Fact]
@@ -441,11 +494,18 @@ public sealed class ClientUpdateTests : IDisposable
 
     // ---- helpers ----
 
-    private UpdateApplyArgs ApplyArgs()
+    private UpdateApplyArgs ApplyArgs(int port = 7788)
     {
         var newDir = Path.Combine(_root, "builds", "coordboard-cb-client-bbbbbbb");
         ClientBuilds.Write(_pointer, new ClientBuildPointer(_running, null, null));
-        return new UpdateApplyArgs(_running, newDir, 4242, _root, 7788, _pointer, Current, Next, ["--config", "C:/cfg/client.json"]);
+        return new UpdateApplyArgs(_running, newDir, 4242, _root, port, _pointer, Current, Next, ["--config", "C:/cfg/client.json"]);
+    }
+
+    private static int FreePort()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     private ClientUpdater Updater(FakeFeed feed, FakeLauncher launcher) =>
@@ -524,7 +584,7 @@ public sealed class ClientUpdateTests : IDisposable
         private int _i;
         public List<string?> Tokens { get; } = [];
 
-        public Task<string?> VersionAsync(int port, string? readyToken, CancellationToken ct)
+        public Task<string?> VersionAsync(int port, string? readyToken, string? readyPath, CancellationToken ct)
         {
             Tokens.Add(readyToken);
             return Task.FromResult(answers.Length == 0 ? null : answers[Math.Min(_i++, answers.Length - 1)]);

@@ -17,11 +17,10 @@ namespace Coord.Client.Tests;
 /// <summary>CB-2086: the update helper's one-time readiness handshake, served only when this start was started by it.</summary>
 public sealed class UpdateReadyEndpointTests
 {
-    private static async Task<(WebApplication App, HttpClient Client)> StartAsync(string? token)
-    {
-        var app = ClientApp.Build([], new ClientOverrides
+    private static WebApplication BuildApp(string? token, string? configPath = null) =>
+        ClientApp.Build([], new ClientOverrides
         {
-            Config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
+            Config = new ConfigStore(configPath, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
             CredentialStore = new InMemoryCredentialStore(),
             ServerApi = new FakeServerApi(),
             Admin = new LocalAdmin("admin-secret", "cli-secret"),
@@ -33,6 +32,10 @@ public sealed class UpdateReadyEndpointTests
             RunWorker = false,
             ConfigureWebHost = w => w.UseTestServer(),
         });
+
+    private static async Task<(WebApplication App, HttpClient Client)> StartAsync(string? token, string? configPath = null)
+    {
+        var app = BuildApp(token, configPath);
         await app.StartAsync();
         var client = app.GetTestClient();
         client.BaseAddress = new Uri("http://127.0.0.1:7788");
@@ -97,6 +100,68 @@ public sealed class UpdateReadyEndpointTests
         {
             client.Dispose();
             await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Update_ready_writes_the_file_ack_once_it_is_listening()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "cb2086-ack-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var configPath = Path.Combine(dir, "client.json");
+        var app = BuildApp("the-nonce", configPath);
+        try
+        {
+            File.Exists(UpdateReady.AckPathFor(configPath)).ShouldBeFalse("nothing is acknowledged before the server starts listening");
+
+            await app.StartAsync();
+
+            var ack = UpdateReady.ReadAck(configPath).ShouldNotBeNull("the build acknowledges readiness on disk after it listens");
+            ack.Version.ShouldBe(AgentReportBuilder.ClientVersion);
+            ack.Pid.ShouldBe(Environment.ProcessId);
+            if (!OperatingSystem.IsWindows())
+            {
+                (File.GetUnixFileMode(UpdateReady.AckPathFor(configPath)) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead))
+                    .ShouldBe(UnixFileMode.None);
+            }
+        }
+        finally
+        {
+            await app.DisposeAsync();
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (IOException)
+            {
+                // best effort
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Update_ready_does_not_write_an_ack_when_this_start_was_not_an_update()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "cb2086-noack-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var configPath = Path.Combine(dir, "client.json");
+        var (app, client) = await StartAsync(null, configPath);
+        try
+        {
+            File.Exists(UpdateReady.AckPathFor(configPath)).ShouldBeFalse();
+        }
+        finally
+        {
+            client.Dispose();
+            await app.DisposeAsync();
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (IOException)
+            {
+                // best effort
+            }
         }
     }
 }
