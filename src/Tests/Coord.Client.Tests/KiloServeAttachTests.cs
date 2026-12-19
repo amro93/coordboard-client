@@ -311,6 +311,62 @@ public sealed class KiloServeAttachTests
     }
 
     [Fact]
+    public async Task CB2080_live_kilo_message_part_events_stream_text_reasoning_and_tool_calls()
+    {
+        var (_, serve, _, _, log) = Make();
+        await using var session = new KiloServeSession(Target, "pw-1", "ses_new", null, null, log, serve);
+        var updates = new ConcurrentQueue<AcpSessionUpdateEvent>();
+        session.UpdateReceived += updates.Enqueue;
+        session.Start();
+        await serve.EventConnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var prompt = session.PromptAsync("say hello");
+        await serve.Prompted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        serve.Push("message.updated", new { sessionID = "ses_new", info = new { id = "msg_user", role = "user" } });
+        serve.Push("message.part.updated", new { sessionID = "ses_new", part = new { id = "prt_user", sessionID = "ses_new", messageID = "msg_user", type = "text", text = "say hello" }, time = 1 });
+        serve.Push("message.part.delta", new { sessionID = "ses_new", messageID = "msg_user", partID = "prt_user", field = "text", delta = "not assistant" });
+        serve.Push("message.updated", new { sessionID = "ses_new", info = new { id = "msg_a1", role = "assistant" } });
+        serve.Push("message.part.updated", new { sessionID = "ses_new", part = new { id = "prt_r1", sessionID = "ses_new", messageID = "msg_a1", type = "reasoning", text = "", time = new { start = 1 } }, time = 1 });
+        serve.Push("message.part.delta", new { sessionID = "ses_new", messageID = "msg_a1", partID = "prt_r1", field = "text", delta = "Think" });
+        serve.Push("message.part.updated", new { sessionID = "ses_new", part = new { id = "prt_t1", sessionID = "ses_new", messageID = "msg_a1", type = "text", text = "", time = new { start = 2 } }, time = 2 });
+        serve.Push("message.part.delta", new { sessionID = "ses_new", messageID = "msg_a1", partID = "prt_t1", field = "text", delta = "Hello " });
+        serve.Push("message.part.delta", new { sessionID = "ses_new", messageID = "msg_a1", partID = "prt_t1", field = "text", delta = "world" });
+        serve.Push("message.part.updated", new { sessionID = "ses_new", part = new { id = "prt_t1", sessionID = "ses_new", messageID = "msg_a1", type = "text", text = "Hello world", time = new { start = 2, end = 3 } }, time = 3 });
+        serve.Push("message.part.updated", new { sessionID = "ses_new", part = new { id = "prt_tool1", sessionID = "ses_new", messageID = "msg_a1", type = "tool", callID = "call_1", tool = "bash", state = new { status = "running", input = new { command = "ls" }, title = "Run ls", metadata = new { }, time = new { start = 4 } } }, time = 4 });
+        serve.Push("message.part.updated", new { sessionID = "ses_new", part = new { id = "prt_tool1", sessionID = "ses_new", messageID = "msg_a1", type = "tool", callID = "call_1", tool = "bash", state = new { status = "completed", input = new { command = "ls" }, output = "a.txt", title = "Run ls", metadata = new { }, time = new { start = 4, end = 5 } } }, time = 5 });
+        serve.Push("message.part.updated", new { sessionID = "ses_new", part = new { id = "prt_tool2", sessionID = "ses_new", messageID = "msg_a1", type = "tool", callID = "call_2", tool = "read", state = new { status = "error", input = new { path = "x" }, error = "boom", metadata = new { }, time = new { start = 6, end = 7 } } }, time = 7 });
+        serve.Push("message.part.delta", new { sessionID = "ses_other", messageID = "msg_other", partID = "prt_other", field = "text", delta = "not ours" });
+        serve.Push("session.turn.close", new { sessionID = "ses_new", reason = "completed" });
+
+        var delivery = await prompt.WaitAsync(TimeSpan.FromSeconds(5));
+        delivery.Ok.ShouldBeTrue(delivery.Detail);
+        await HostHarness.Eventually(() => updates.Count(u => u.Kind == "tool_call") >= 3);
+        var list = updates.ToList();
+        list.Where(u => u.Kind == "assistant_message_chunk").Select(u => JsonSerializer.Serialize(u.Data))
+            .ShouldBe(["""{"messageId":"msg_a1","text":"Hello "}""", """{"messageId":"msg_a1","text":"world"}"""]);
+        list.Where(u => u.Kind == "thought_chunk").Select(u => JsonSerializer.Serialize(u.Data))
+            .ShouldBe(["""{"messageId":"msg_a1","text":"Think"}"""]);
+        list.ShouldNotContain(u => JsonSerializer.Serialize(u.Data).Contains("not assistant", StringComparison.Ordinal));
+        list.ShouldNotContain(u => JsonSerializer.Serialize(u.Data).Contains("not ours", StringComparison.Ordinal));
+
+        var calls = list.Where(u => u.Kind == "tool_call").Select(u => JsonSerializer.SerializeToElement(u.Data)).ToList();
+        calls.Count.ShouldBe(3);
+        calls[0].GetProperty("toolCallId").GetString().ShouldBe("call_1");
+        calls[0].GetProperty("name").GetString().ShouldBe("bash");
+        calls[0].GetProperty("kind").GetString().ShouldBe("execute");
+        calls[0].GetProperty("status").GetString().ShouldBe("in_progress");
+        calls[0].GetProperty("title").GetString().ShouldBe("Run ls");
+        calls[0].GetProperty("rawInput").GetProperty("command").GetString().ShouldBe("ls");
+        calls[1].GetProperty("toolCallId").GetString().ShouldBe("call_1");
+        calls[1].GetProperty("status").GetString().ShouldBe("completed");
+        calls[1].GetProperty("rawOutput").GetString().ShouldBe("a.txt");
+        calls[1].GetProperty("content")[0].GetProperty("text").GetString().ShouldBe("a.txt");
+        calls[2].GetProperty("toolCallId").GetString().ShouldBe("call_2");
+        calls[2].GetProperty("status").GetString().ShouldBe("failed");
+        calls[2].GetProperty("content")[0].GetProperty("text").GetString().ShouldBe("boom");
+    }
+
+    [Fact]
     public async Task CB2080_stop_posts_abort_to_the_live_conversation_and_ends_the_turn_as_cancelled()
     {
         var (_, serve, _, _, log) = Make();

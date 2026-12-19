@@ -173,7 +173,7 @@ public sealed class KiloServeAttach(IConsoleHost host, ICredentialStore credenti
 /// CB-2080: the console's view of a live Kilo conversation over the <c>kilo serve</c> HTTP API. It never starts a process
 /// and never opens a second writer: a prompt is posted to the conversation the person's Kilo window shows
 /// (<c>POST /session/{id}/prompt_async</c>) and the turn ends when the server's event stream closes it
-/// (<c>session.turn.close</c>); Stop posts <c>POST /session/{id}/abort</c>; the streamed <c>session.next.*</c> events map to
+/// (<c>session.turn.close</c>); Stop posts <c>POST /session/{id}/abort</c>; the streamed <c>session.next.*</c> and live <c>message.part.*</c> events map to
 /// the console's own update kinds. Disposing detaches only: the Kilo server and the person's window keep running.
 /// </summary>
 public sealed class KiloServeSession : IAcpSession
@@ -192,6 +192,9 @@ public sealed class KiloServeSession : IAcpSession
     private TaskCompletionSource<AcpDelivery>? _turn;
     private bool _turnPosted;
     private string? _turnError;
+    private readonly Dictionary<string, string> _messageRoles = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _partTypes = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _deltaParts = new(StringComparer.Ordinal);
     private Task? _watch;
     private int _disposed;
 
@@ -468,7 +471,11 @@ public sealed class KiloServeSession : IAcpSession
         {
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object || Str(root, "type") is not { } type) return false;
-            if (!root.TryGetProperty("properties", out var props) || props.ValueKind != JsonValueKind.Object) return false;
+            // Kilo 7.8.40 sends { type, properties }; global event wrappers use { type, data }. Accept both.
+            JsonElement props;
+            if (root.TryGetProperty("properties", out var p) && p.ValueKind == JsonValueKind.Object) props = p;
+            else if (root.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.Object) props = d;
+            else return false;
             var sid = Str(props, "sessionID");
             if (sid is not null && !string.Equals(sid, _sessionId, StringComparison.Ordinal)) return false;
             switch (type)
@@ -478,6 +485,15 @@ public sealed class KiloServeSession : IAcpSession
                     return true;
                 case "session.turn.close":
                     if (string.Equals(sid, _sessionId, StringComparison.Ordinal)) CompleteTurn(Str(props, "reason") ?? "completed");
+                    break;
+                case "message.updated":
+                    if (string.Equals(sid, _sessionId, StringComparison.Ordinal)) MessageUpdated(props);
+                    break;
+                case "message.part.updated":
+                    if (string.Equals(sid, _sessionId, StringComparison.Ordinal)) PartUpdated(props);
+                    break;
+                case "message.part.delta":
+                    if (string.Equals(sid, _sessionId, StringComparison.Ordinal)) PartDelta(props);
                     break;
                 case "session.next.text.delta":
                     if (string.Equals(sid, _sessionId, StringComparison.Ordinal) && Str(props, "delta") is { Length: > 0 } delta)
@@ -504,23 +520,126 @@ public sealed class KiloServeSession : IAcpSession
                     break;
                 case "session.error":
                     if (sid is null || string.Equals(sid, _sessionId, StringComparison.Ordinal))
-                    {
-                        var message = ErrorText(props);
-                        bool turnRunning;
-                        lock (_gate)
-                        {
-                            _turnError = message;
-                            turnRunning = _turn is not null;
-                        }
-
-                        if (!turnRunning) Emit("error", new { message });
-                    }
-
+                        RecordError(ErrorText(props));
                     break;
             }
         }
 
         return false;
+    }
+
+    /// <summary>CB-2080: message.updated carries the message role; assistant errors are kept for the closing turn.</summary>
+    private void MessageUpdated(JsonElement props)
+    {
+        if (!props.TryGetProperty("info", out var info) || info.ValueKind != JsonValueKind.Object) return;
+        var id = Str(info, "id");
+        var role = Str(info, "role");
+        if (id is not null && role is not null) _messageRoles[id] = role;
+        if (role == "assistant" && info.TryGetProperty("error", out var error)
+            && error.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+        {
+            RecordError(ErrorTextOf(error));
+        }
+    }
+
+    /// <summary>
+    /// CB-2080: Kilo 7.8.40 streams text and reasoning as message.part.delta (field=text) after a message.part.updated
+    /// with the part's type. Tool parts arrive as message.part.updated with type=tool and state pending/running/completed/error.
+    /// </summary>
+    private void PartUpdated(JsonElement props)
+    {
+        if (!props.TryGetProperty("part", out var part) || part.ValueKind != JsonValueKind.Object) return;
+        var partId = Str(part, "id");
+        var partType = Str(part, "type");
+        if (partId is not null && partType is not null) _partTypes[partId] = partType;
+        if (partType == "tool")
+        {
+            LiveToolPart(part);
+            return;
+        }
+
+        // Some servers/apps send the completed text once (no delta). Emit it only when the part is known to be the
+        // assistant's and has not already streamed through deltas; empty start parts and user echoes are ignored.
+        if (partType is "text" or "reasoning" && partId is not null && !_deltaParts.Contains(partId)
+            && Str(part, "messageID") is { } messageId && _messageRoles.GetValueOrDefault(messageId) == "assistant"
+            && Str(part, "text") is { Length: > 0 } text
+            && part.TryGetProperty("time", out var time) && time.ValueKind == JsonValueKind.Object
+            && time.TryGetProperty("end", out _))
+        {
+            _deltaParts.Add(partId);
+            Emit(partType == "reasoning" ? "thought_chunk" : "assistant_message_chunk", new { messageId, text });
+        }
+    }
+
+    private void PartDelta(JsonElement props)
+    {
+        if (Str(props, "field") is not "text") return;
+        if (Str(props, "delta") is not { Length: > 0 } delta) return;
+        var messageId = Str(props, "messageID");
+        if (messageId is not null && _messageRoles.GetValueOrDefault(messageId) == "user") return;
+        var partId = Str(props, "partID");
+        var partType = partId is null ? null : _partTypes.GetValueOrDefault(partId);
+        if (partType is not (null or "text" or "reasoning")) return;
+        if (partId is not null) _deltaParts.Add(partId);
+        Emit(partType == "reasoning" ? "thought_chunk" : "assistant_message_chunk", new { messageId, text = delta });
+    }
+
+    private void LiveToolPart(JsonElement part)
+    {
+        if (Str(part, "callID") is not { } callId) return;
+        var tool = Str(part, "tool") ?? "tool";
+        JsonElement state = part.TryGetProperty("state", out var st) && st.ValueKind == JsonValueKind.Object ? st : default;
+        var stateStatus = state.ValueKind == JsonValueKind.Object ? Str(state, "status") : null;
+        var status = stateStatus switch
+        {
+            "pending" or "running" => "in_progress",
+            "completed" => "completed",
+            "error" => "failed",
+            _ => "in_progress",
+        };
+        JsonElement? input = state.ValueKind == JsonValueKind.Object && state.TryGetProperty("input", out var i) ? i.Clone() : null;
+        var title = state.ValueKind == JsonValueKind.Object && Str(state, "title") is { Length: > 0 } t ? t : tool;
+        string? text = null;
+        object? rawOutput = null;
+        if (status == "completed" && state.ValueKind == JsonValueKind.Object)
+        {
+            text = Str(state, "output") ?? ContentText(state);
+            if (text is null && state.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.String) text = result.GetString();
+            rawOutput = state.TryGetProperty("output", out var output) ? output.Clone() : text;
+        }
+        else if (status == "failed" && state.ValueKind == JsonValueKind.Object)
+        {
+            text = Str(state, "error");
+            if (text is null && state.TryGetProperty("error", out var error) && error.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                text = ErrorTextOf(error);
+            rawOutput = new { error = text };
+        }
+
+        var content = string.IsNullOrEmpty(text) ? Array.Empty<object>() : [new { type = "content", text }];
+        Emit("tool_call", new
+        {
+            toolCallId = callId,
+            name = tool,
+            title,
+            kind = KindOf(tool),
+            status,
+            content,
+            locations = Array.Empty<object>(),
+            rawInput = input,
+            rawOutput,
+        });
+    }
+
+    private void RecordError(string message)
+    {
+        bool turnRunning;
+        lock (_gate)
+        {
+            _turnError = message;
+            turnRunning = _turn is not null;
+        }
+
+        if (!turnRunning) Emit("error", new { message });
     }
 
     private void ToolCalled(JsonElement props)
@@ -576,7 +695,13 @@ public sealed class KiloServeSession : IAcpSession
     /// <summary>CB-2080: the error text of a <c>tool.failed</c> or <c>session.error</c> event.</summary>
     private static string ErrorText(JsonElement props)
     {
-        if (!props.TryGetProperty("error", out var error) || error.ValueKind == JsonValueKind.Null) return "the Kilo turn failed";
+        if (!props.TryGetProperty("error", out var error)) return "the Kilo turn failed";
+        return ErrorTextOf(error);
+    }
+
+    private static string ErrorTextOf(JsonElement error)
+    {
+        if (error.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return "the Kilo turn failed";
         if (Message(error) is { Length: > 0 } message) return message;
         var raw = error.GetRawText();
         return raw.Length <= 300 ? raw : raw[..300];
