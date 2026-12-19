@@ -24,6 +24,12 @@ public interface IConsoleHost
     string? AppOf(string handle);
 
     void AttachConsole(ConsoleSessionManager console);
+
+    /// <summary>CB-1943: the hand-started interactive session attached to the agent right now, if any.</summary>
+    AttachedRunView? AttachedFor(string handle);
+
+    /// <summary>CB-2080: the agent's live Kilo session (<c>kilo serve</c>) registered on this client, or null when none runs.</summary>
+    KiloSessionTarget? KiloSession(string handle);
 }
 
 /// <summary>CB-1713: the result of a console command (done, refused or failed, with a plain reason).</summary>
@@ -44,7 +50,8 @@ public sealed class ConsoleSessionManager(
     IDeviceTokenSource deviceTokens,
     ActivityLog log,
     TimeProvider clock,
-    ConsoleSessionMemory? memory = null) : IHostedService, IAsyncDisposable
+    ConsoleSessionMemory? memory = null,
+    IKiloServeAttach? kilo = null) : IHostedService, IAsyncDisposable
 {
     /// <summary>
     /// A console adopted after a restart numbers its events this far past the last one it remembers sending: a batch (at most
@@ -77,6 +84,7 @@ public sealed class ConsoleSessionManager(
     private readonly ActivityLog _log = log;
     private readonly TimeProvider _clock = clock;
     private readonly ConsoleSessionMemory _memory = memory ?? ConsoleSessionMemory.For(config);
+    private readonly IKiloServeAttach _kilo = kilo ?? new NoKiloServeAttach();
 
     private sealed record QueuedPrompt(string Text, string? By);
 
@@ -102,6 +110,8 @@ public sealed class ConsoleSessionManager(
         public string? LocalToken { get; set; }
         public Action<AcpSessionUpdateEvent>? OnUpdate { get; set; }
         public Queue<QueuedPrompt> Queue { get; } = new();
+        /// <summary>CB-1943: why the prompts in Queue wait: <c>turn</c>, <c>wake</c> or <c>attached</c>.</summary>
+        public string? QueueReason { get; set; }
         public bool TurnRunning { get; set; }
         public bool TurnIsWake { get; set; }
         public string? TurnCancelReason { get; set; }
@@ -109,6 +119,12 @@ public sealed class ConsoleSessionManager(
         public bool Closed { get; set; }
         public CancellationTokenSource? TurnCts { get; set; }
         public DateTimeOffset LastActivityAt { get; set; }
+
+        /// <summary>
+        /// CB-2080: this console is attached to the person's live Kilo session (kilo serve), not an ACP process of its own:
+        /// when that session ends the console never opens a second agent process in its place.
+        /// </summary>
+        public bool AttachedOnly { get; set; }
 
         /// <summary>CB-1717: the last <c>session.models</c> sent, so an unchanged choice is not sent again.</summary>
         public string? ModelsKey { get; set; }
@@ -138,6 +154,14 @@ public sealed class ConsoleSessionManager(
                 return open.TurnRunning || open.Pumping || open.Queue.Count > 0;
             }
         }
+    }
+
+    /// <summary>CB-1943: true while an ACP console session is open for the agent (the client still owns its console).</summary>
+    public bool IsOpen(string handle)
+    {
+        var open = Find(handle);
+        if (open is null) return false;
+        lock (open.Gate) return !open.Closed;
     }
 
     public async Task<ConsoleOutcome> OpenAsync(string handle, Guid sessionId, CancellationToken ct = default)
@@ -178,17 +202,104 @@ public sealed class ConsoleSessionManager(
         return new ConsoleOutcome("done", "console session opened");
     }
 
+    /// <summary>
+    /// CB-2080: attaches the console to the agent's live hand-started Kilo session. Only a real attach is done: the
+    /// conversation the person's Kilo window shows under <c>kilo serve</c>, prompted through that same server, so no
+    /// second agent process starts and one writer (the console's turn queue and the window) keeps the conversation.
+    /// Everywhere else (an app with no live Kilo session, or a Kilo window started without kilo serve) the attach is
+    /// refused with the plain reason, uploaded as <c>attach.refused</c>; the page then offers a new console session.
+    /// </summary>
+    public async Task<ConsoleOutcome> AttachAsync(string handle, Guid sessionId, CancellationToken ct = default)
+    {
+        if (sessionId == Guid.Empty) return new ConsoleOutcome("refused", "the console session id is required");
+        var existing = Find(handle);
+        if (existing is not null)
+        {
+            lock (existing.Gate)
+            {
+                if (!existing.Closed && existing.SessionId == sessionId && existing.Session is not null)
+                    return new ConsoleOutcome("done", "the console session is already open");
+            }
+
+            await CloseAsync(handle, "replaced by an attach", ct).ConfigureAwait(false);
+        }
+
+        var app = _host.AppOf(handle) ?? _config.Current.Agents.GetValueOrDefault(handle)?.App;
+        var attached = await _kilo.AttachAsync(handle, ct).ConfigureAwait(false);
+        if (attached.Session is not { } session)
+        {
+            var reason = attached.Refused ?? "no live session could be attached";
+            await RefuseAttachAsync(handle, sessionId, app, reason, ct).ConfigureAwait(false);
+            _log.Write(LogKinds.Info, handle, $"console attach refused: {reason}");
+            return new ConsoleOutcome("refused", reason);
+        }
+
+        var open = NewOpen(handle, sessionId);
+        open.Session = session;
+        open.AttachedOnly = true;
+        lock (open.Gate)
+        {
+            open.LastAcpSessionId = session.SessionId;
+        }
+
+        open.OnUpdate = ev =>
+        {
+            open.Uploader.Enqueue(ev.Kind, ev.Data);
+            if (ev.Kind == "config_options") ReportModels(open, session);
+        };
+        session.UpdateReceived += open.OnUpdate;
+        open.Uploader.Enqueue("session.attached", new
+        {
+            mode = "existing",
+            app,
+            conversation = attached.Conversation ?? session.SessionId,
+            title = attached.Title,
+            updatedAt = attached.UpdatedAt,
+            agent = session.Agent,
+            acp = "kilo serve",
+            mcpPassed = session.McpPassed,
+        });
+        ReportModels(open, session, always: true);
+        _log.Write(LogKinds.Info, handle, $"console attached to the live {app} session {attached.Conversation ?? session.SessionId}");
+        _ = WatchSessionAsync(handle, open, session);
+        return new ConsoleOutcome("done", $"attached to the existing {app} session");
+    }
+
+    /// <summary>
+    /// CB-2080: tells the page an attach was refused (its plain reason) and leaves nothing open or remembered behind: no
+    /// console session exists to continue, so the next prompt or the page's new-session action starts fresh.
+    /// </summary>
+    private async Task RefuseAttachAsync(string handle, Guid sessionId, string? app, string reason, CancellationToken ct)
+    {
+        var open = NewOpen(handle, sessionId);
+        lock (open.Gate)
+        {
+            open.Forgotten = true;
+            open.Closed = true;
+        }
+
+        open.Uploader.Enqueue("attach.refused", new { reason, app });
+        lock (_gate)
+        {
+            if (_open.TryGetValue(handle, out var current) && ReferenceEquals(current, open)) _open.Remove(handle);
+        }
+
+        await open.Uploader.CloseAsync(ct).ConfigureAwait(false);
+    }
+
     public async Task<ConsoleOutcome> PromptAsync(string handle, Guid? requestedSessionId, string text, string? by, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(text)) return new ConsoleOutcome("refused", "the prompt is empty");
-        if (!ResolveCommand(handle, out _, out var why)) return new ConsoleOutcome("refused", why ?? "this agent has no ACP command");
 
         OpenConsole open;
         bool busy;
+        string? queueReason = null;
         lock (_gate)
         {
             if (!_open.TryGetValue(handle, out var existing))
             {
+                // An attached console has no ACP command of its own to resolve; a new one needs one.
+                if (!ResolveCommand(handle, out _, out var why)) return new ConsoleOutcome("refused", why ?? "this agent has no ACP command");
                 // After a restart, the board's prompt names the console the client had: continue it (same transcript, the
                 // agent's conversation resumed) rather than starting both again. Any other id starts a new console.
                 existing = Adopt(handle, requestedSessionId) ?? NewOpen(handle, Guid.NewGuid());
@@ -198,12 +309,42 @@ public sealed class ConsoleSessionManager(
             lock (open.Gate)
             {
                 if (open.Closed) return new ConsoleOutcome("refused", "the console session is closing");
-                busy = open.TurnRunning || open.Pumping || open.Queue.Count > 0 || _host.IsWakeRunning(handle);
+                // CB-1943: a hand-started interactive session attached as the agent holds the queue too; say so.
+                var attached = _host.AttachedFor(handle);
+                // CB-2080: an attached console prompts the live Kilo session directly; the person's own hand-attached
+                // window (and the run row it keeps) is that very session, not a turn this console has to wait behind.
+                var reason = open.TurnRunning || open.Pumping || open.Queue.Count > 0
+                    ? open.QueueReason ?? "turn"
+                    : open.AttachedOnly ? null
+                    : attached is not null ? "attached"
+                    : _host.IsWakeRunning(handle) ? "wake" : null;
+                busy = reason is not null;
+                queueReason = reason;
                 open.Queue.Enqueue(new QueuedPrompt(text, by));
                 open.LastActivityAt = _clock.GetUtcNow();
                 if (busy)
                 {
-                    open.Uploader.Enqueue("prompt.queued", new { text, by });
+                    open.QueueReason ??= reason;
+                    if (reason == "attached" && attached is not null)
+                    {
+                        open.Uploader.Enqueue("prompt.queued", new
+                        {
+                            text, by, reason,
+                            attached = new
+                            {
+                                handle,
+                                via = attached.Via,
+                                kind = AttachedKind(attached),
+                                command = attached.WrapperCommand,
+                                pid = attached.WrapperPid,
+                                since = attached.AttachedAt,
+                            },
+                        });
+                    }
+                    else
+                    {
+                        open.Uploader.Enqueue("prompt.queued", new { text, by, reason });
+                    }
                 }
                 else
                 {
@@ -214,7 +355,9 @@ public sealed class ConsoleSessionManager(
 
         if (busy)
         {
-            _log.Write(LogKinds.Info, handle, "console prompt queued until the current turn ends");
+            _log.Write(LogKinds.Info, handle, queueReason == "attached"
+                ? "console prompt queued behind the attached interactive session"
+                : "console prompt queued until the current turn ends");
             return new ConsoleOutcome("done", "queued");
         }
 
@@ -226,13 +369,17 @@ public sealed class ConsoleSessionManager(
         var open = Find(handle);
         if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
         CancellationTokenSource? turn;
+        int removed;
         lock (open.Gate)
         {
             if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
+            removed = open.Queue.Count;
             open.Queue.Clear();
+            open.QueueReason = null;
             turn = open.TurnCts;
         }
 
+        if (removed > 0) open.Uploader.Enqueue("prompt.cancelled", new { count = removed });
         if (turn is not null)
         {
             await CancelTurnAsync(turn).ConfigureAwait(false);
@@ -252,6 +399,31 @@ public sealed class ConsoleSessionManager(
         }
 
         return new ConsoleOutcome("done", "no turn was running");
+    }
+
+    /// <summary>
+    /// CB-1943: Cancel on a queued prompt: removes the prompts waiting in the console queue without stopping the running
+    /// turn (Stop does that). The page hears <c>prompt.cancelled</c>, so the bubble goes for every watcher and on reload.
+    /// </summary>
+    public Task<ConsoleOutcome> DequeueAsync(string handle, CancellationToken ct = default)
+    {
+        _ = ct;
+        var open = Find(handle);
+        if (open is null) return Task.FromResult(new ConsoleOutcome("refused", "there is no open console session"));
+        int removed;
+        lock (open.Gate)
+        {
+            if (open.Closed) return Task.FromResult(new ConsoleOutcome("refused", "the console session is closed"));
+            removed = open.Queue.Count;
+            if (removed == 0) return Task.FromResult(new ConsoleOutcome("done", "no queued prompt was waiting"));
+            open.Queue.Clear();
+            open.QueueReason = null;
+            open.LastActivityAt = _clock.GetUtcNow();
+        }
+
+        open.Uploader.Enqueue("prompt.cancelled", new { count = removed });
+        _log.Write(LogKinds.Info, handle, $"console queued prompt cancelled ({removed})");
+        return Task.FromResult(new ConsoleOutcome("done", "the queued prompt was removed"));
     }
 
     /// <summary>
@@ -361,7 +533,7 @@ public sealed class ConsoleSessionManager(
         lock (open.Gate)
         {
             if (open.Closed || open.Queue.Count == 0 || open.Pumping) return;
-            if (_host.IsWakeRunning(handle)) return;
+            if (!open.AttachedOnly && _host.IsWakeRunning(handle)) return;
             StartPumpLocked(handle, open);
         }
     }
@@ -528,14 +700,18 @@ public sealed class ConsoleSessionManager(
             QueuedPrompt prompt;
             lock (open.Gate)
             {
-                if (open.Closed || open.Queue.Count == 0 || _host.IsWakeRunning(handle))
+                // CB-2080: the hand-attached run row can be the live Kilo session this console is attached to: no wait.
+                var wakeRunning = !open.AttachedOnly && _host.IsWakeRunning(handle);
+                if (open.Closed || open.Queue.Count == 0 || wakeRunning)
                 {
                     open.Pumping = false;
-                    if (open.Queue.Count > 0 && !open.Closed && !_host.IsWakeRunning(handle)) StartPumpLocked(handle, open);
+                    if (open.Queue.Count == 0) open.QueueReason = null;
+                    if (open.Queue.Count > 0 && !open.Closed && !wakeRunning) StartPumpLocked(handle, open);
                     break;
                 }
 
                 prompt = open.Queue.Dequeue();
+                if (open.Queue.Count == 0) open.QueueReason = null;
                 open.TurnRunning = true;
                 open.LastActivityAt = _clock.GetUtcNow();
             }
@@ -547,9 +723,21 @@ public sealed class ConsoleSessionManager(
                     await DropSessionAsync(handle, open, dead, await dead.Ended.ConfigureAwait(false)).ConfigureAwait(false);
                 }
 
-                if (open.Session is null && !await EnsureSessionAsync(handle, open, CancellationToken.None).ConfigureAwait(false))
+                if (open.Session is null)
                 {
-                    continue;
+                    // CB-2080: a console attached to the live Kilo session never opens a second agent process in its place.
+                    bool attachedOnly;
+                    lock (open.Gate) attachedOnly = open.AttachedOnly;
+                    if (attachedOnly)
+                    {
+                        open.Uploader.Enqueue("error", new { message = "the attached session has ended; open a new console session to prompt again" });
+                        continue;
+                    }
+
+                    if (!await EnsureSessionAsync(handle, open, CancellationToken.None).ConfigureAwait(false))
+                    {
+                        continue;
+                    }
                 }
 
                 await RunTurnAsync(open, prompt.Text, prompt.By, TimeSpan.FromMinutes(_config.Current.MaxRunMinutes), isWake: false, CancellationToken.None).ConfigureAwait(false);
@@ -615,6 +803,7 @@ public sealed class ConsoleSessionManager(
         {
             localTokens.Revoke(token);
             var detail = opened.Failure?.Detail ?? why ?? "the ACP session could not be opened";
+            if (ReportAuthRequired(open, opened.Failure)) _log.Write(LogKinds.Error, handle, "console session refused: the agent app is signed out");
             // Its own kind, so the page shows a failed open (and what sending a prompt does next), not a generic error.
             open.Uploader.Enqueue("session.open_failed", new { failure = opened.Failure?.Failure?.ToString(), message = Short(detail), after = lostReason });
             return false;
@@ -721,8 +910,12 @@ public sealed class ConsoleSessionManager(
 
         if (onUpdate is not null) session.UpdateReceived -= onUpdate;
         if (token is not null) localTokens.Revoke(token);
-        open.Uploader.Enqueue("session.lost", new { reason = why, reopens = true });
-        _log.Write(LogKinds.Error, handle, $"console session lost ({why}); the next prompt or Restart opens a new one");
+        bool attachedOnly;
+        lock (open.Gate) attachedOnly = open.AttachedOnly;
+        open.Uploader.Enqueue("session.lost", new { reason = why, reopens = !attachedOnly });
+        _log.Write(LogKinds.Error, handle, attachedOnly
+            ? $"attached Kilo session lost ({why}); the person's window ended it or closed"
+            : $"console session lost ({why}); the next prompt or Restart opens a new one");
         try
         {
             await session.DisposeAsync().ConfigureAwait(false);
@@ -838,6 +1031,11 @@ public sealed class ConsoleSessionManager(
         lock (open.Gate) takeoverReason = open.TurnCancelReason;
         if (delivery.Failure == AcpFailure.Cancelled && takeoverReason is not null)
             delivery = AcpDelivery.Failed(AcpFailure.Cancelled, takeoverReason);
+
+        // CB-1943: the agent app is signed out (Claude Code answers "Authentication required"): the page tells the
+        // person to sign in on the device and Restart, instead of leaving a bare refusal in the transcript.
+        if (ReportAuthRequired(open, delivery))
+            _log.Write(LogKinds.Error, open.Handle, "console turn refused: the agent app is signed out");
 
         open.Uploader.Enqueue("turn.ended", new
         {
@@ -1020,6 +1218,32 @@ public sealed class ConsoleSessionManager(
         }
     }
 
+    /// <summary>CB-1943: the kind of attached interactive session the page names: a terminal (run or mcp stdio) or an MCP session.</summary>
+    private static string AttachedKind(AttachedRunView attached) =>
+        attached.Via == AttachVia.Http ? "mcp" : "terminal";
+
+    /// <summary>CB-1943: an ACP refusal caused by the agent app not being signed in on this device.</summary>
+    public static bool LooksLikeSignIn(string? detail) =>
+        detail is not null
+        && (detail.Contains("authentication required", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("not authenticated", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("sign in", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("login required", StringComparison.OrdinalIgnoreCase));
+
+    private bool ReportAuthRequired(OpenConsole open, AcpDelivery? delivery)
+    {
+        if (delivery is null || delivery.Ok || !LooksLikeSignIn(delivery.Detail)) return false;
+        open.Uploader.Enqueue("auth.required", new { app = AppFor(open.Handle), detail = Short(delivery.Detail), message = Short(delivery.Detail) });
+        return true;
+    }
+
+    private string AppFor(string handle)
+    {
+        var local = _config.Current.Agents.GetValueOrDefault(handle);
+        if (local?.App is { Length: > 0 } configured && configured != AgentLocalConfig.AttachedSessionApp) return configured;
+        return _host.AppOf(handle) is { Length: > 0 } hosted ? hosted : "agent";
+    }
+
     private static string? Short(string? detail) => detail is null ? null : detail.Length <= 300 ? detail : detail[..300];
 
     private async Task RemoveAndCloseAsync(string handle, OpenConsole open, string reason, CancellationToken ct)
@@ -1047,15 +1271,24 @@ public sealed class ConsoleSessionManager(
         CancellationTokenSource? turn;
         IAcpSession? session;
         List<(Guid Id, PendingPermission P)> pending;
+        List<QueuedPrompt> dropped;
         lock (open.Gate)
         {
             if (open.Closed) return;
             open.Closed = true;
+            dropped = [.. open.Queue];
             open.Queue.Clear();
+            open.QueueReason = null;
             turn = open.TurnCts;
             session = open.Session;
             pending = [.. open.Pending.Select(kv => (kv.Key, kv.Value))];
             open.Pending.Clear();
+        }
+
+        // CB-1943: prompts still waiting when the session closes never run: say so with a reason the page can show.
+        foreach (var q in dropped)
+        {
+            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, reason = $"the console session closed ({reason})" });
         }
 
         // CB-1716: a request still waiting when the session closes is denied, and the page says so.

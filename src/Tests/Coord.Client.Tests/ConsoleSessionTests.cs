@@ -17,10 +17,10 @@ public sealed class ConsoleSessionTests
 {
     private const string Handle = "claude-web-1";
 
-    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp) Make(bool waitForCancel = false, AcpModels? models = null, string? refuseModel = null, ConsoleSessionMemory? memory = null)
+    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp) Make(bool waitForCancel = false, AcpModels? models = null, string? refuseModel = null, ConsoleSessionMemory? memory = null, string? refusePrompt = null)
     {
         var dir = Directory.CreateTempSubdirectory("cb1713-");
-        var acp = new FakeAcp { WaitForCancel = waitForCancel, Models = models, RefuseModel = refuseModel };
+        var acp = new FakeAcp { WaitForCancel = waitForCancel, Models = models, RefuseModel = refuseModel, RefusePrompt = refusePrompt };
         var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = dir.FullName, Acp = "fake-acp" });
         h.AddAgent(Handle);
         var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, memory);
@@ -95,6 +95,122 @@ public sealed class ConsoleSessionTests
         var kinds = Uploaded(h.Api).Select(e => e.Kind).ToList();
         kinds.IndexOf("prompt.queued").ShouldBeLessThan(kinds.IndexOf("turn.started"));
         await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1943_a_prompt_behind_a_hand_attached_run_is_queued_with_the_reason_and_cancel_removes_it()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var attached = await h.Host.AttachAsync(Handle, 4242, via: AttachVia.Mcp, command: "coordboard-client mcp " + Handle);
+
+        var queued = await manager.PromptAsync(Handle, null, "behind the terminal", "alice");
+        queued.Status.ShouldBe("done");
+        queued.Detail.ShouldBe("queued");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.queued"));
+        var ev = Uploaded(h.Api).Last(e => e.Kind == "prompt.queued");
+        ev.Data.GetProperty("reason").GetString().ShouldBe("attached");
+        ev.Data.GetProperty("attached").GetProperty("handle").GetString().ShouldBe(Handle);
+        ev.Data.GetProperty("attached").GetProperty("pid").GetInt32().ShouldBe(4242);
+        ev.Data.GetProperty("attached").GetProperty("kind").GetString().ShouldBe("terminal");
+        ev.Data.GetProperty("attached").GetProperty("command").GetString().ShouldBe("coordboard-client mcp " + Handle);
+        acp.Opens.ShouldBeEmpty("the console waits for the attached terminal session to end");
+
+        // Cancel on the queued bubble removes it from the queue; no turn is stopped and no prompt runs.
+        var cancelled = await manager.DequeueAsync(Handle);
+        cancelled.Status.ShouldBe("done");
+        cancelled.Detail.ShouldContain("removed");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.cancelled"));
+        Uploaded(h.Api).Last(e => e.Kind == "prompt.cancelled").Data.GetProperty("count").GetInt32().ShouldBe(1);
+        acp.Opens.ShouldBeEmpty();
+
+        // The attached session ends after the cancel: nothing left to run.
+        (await h.Host.DetachAsync(attached.RunId, 0)).ShouldBeTrue();
+        await Task.Delay(150);
+        acp.Opens.ShouldBeEmpty();
+        acp.Session.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CB1943_a_hand_attached_run_ending_starts_the_queued_prompt_and_reports_the_run_ended()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var attached = await h.Host.AttachAsync(Handle, 4242, via: AttachVia.Mcp, command: "coordboard-client mcp " + Handle);
+        (await manager.PromptAsync(Handle, null, "start when the terminal closes", "alice")).Detail.ShouldBe("queued");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.queued"));
+
+        (await h.Host.DetachAsync(attached.RunId, 0)).ShouldBeTrue();
+
+        await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count == 1);
+        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldBe("start when the terminal closes");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        h.Host.AttachedRuns().ShouldBeEmpty("the hand-started run row is gone");
+        var run = h.Host.Runs(Handle).Single(r => r.RunId == attached.RunId);
+        run.EndedAt.ShouldNotBeNull();
+        run.Result.ShouldBe(RunResults.Ok);
+        await HostHarness.Eventually(() => h.Api.Runs.Any(r => r.Handle == Handle && r.Report.HandStarted && r.Report.EndedAt > h.Clock.GetUtcNow().AddMinutes(-1)));
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1943_a_queued_prompt_is_reported_lost_with_a_reason_when_the_session_closes()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        await h.Host.AttachAsync(Handle, 4242, via: AttachVia.Mcp, command: "coordboard-client mcp " + Handle);
+        (await manager.PromptAsync(Handle, null, "will be dropped", "alice")).Detail.ShouldBe("queued");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.queued"));
+
+        await manager.CloseAsync(Handle, "client stopped");
+
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.lost"));
+        var lost = Uploaded(h.Api).Last(e => e.Kind == "prompt.lost");
+        lost.Data.GetProperty("text").GetString().ShouldBe("will be dropped");
+        lost.Data.GetProperty("reason").GetString()!.ShouldContain("client stopped");
+        var kinds = Uploaded(h.Api).Select(e => e.Kind).ToList();
+        kinds.IndexOf("prompt.lost").ShouldBeLessThan(kinds.IndexOf("session.closed"));
+        acp.Opens.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB1943_a_signed_out_agent_app_reports_auth_required_with_the_app()
+    {
+        var (h, manager, _) = Make(refusePrompt: "Authentication required");
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        (await manager.PromptAsync(Handle, null, "hello", "alice")).Status.ShouldBe("done");
+
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "auth.required"));
+        var auth = Uploaded(h.Api).Last(e => e.Kind == "auth.required");
+        auth.Data.GetProperty("app").GetString().ShouldBe("fake");
+        auth.Data.GetProperty("detail").GetString().ShouldBe("Authentication required");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1943_an_attached_terminal_next_to_an_open_console_keeps_the_agent_client_run()
+    {
+        var (h, manager, _) = Make();
+        using var host = h;
+        var builder = new AgentReportBuilder(h.Host, h.Config, new PlainProbe(), h.Clock);
+        await h.Host.AttachAsync(Handle, 4242, via: AttachVia.Mcp, command: "coordboard-client mcp " + Handle);
+        builder.Build(h.Host.Find(Handle)!).Mode.ShouldBe(AgentModes.McpAttached, "an attached-only session is what the board sees");
+
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        builder.Build(h.Host.Find(Handle)!).Mode.ShouldBe(AgentModes.ClientRun, "the open console keeps the agent live instead of read-only hand-attached");
+
+        await manager.CloseAsync(Handle, "test");
+        h.Host.AttachedRuns().ShouldHaveSingleItem();
+    }
+
+    private sealed class PlainProbe : IWorkspaceProbe
+    {
+        public WorkspaceFacts Probe(string dir) => new(true, null, null);
+        public bool HasCommit(string dir, string hash) => false;
+        public (string Branch, string Ref, string Head)? Trunk(string dir) => null;
+        public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
+        public string? Branch(string dir) => null;
     }
 
     [Fact]
@@ -667,11 +783,169 @@ public sealed class ConsoleSessionTests
 
     #endregion
 
+    private sealed class FakeKiloAttach : IKiloServeAttach
+    {
+        public List<string> Handles { get; } = [];
+
+        public FakeSession? Session { get; set; }
+
+        public string? Refused { get; set; }
+
+        public string Conversation { get; set; } = "ses_live";
+
+        public string? Title { get; set; } = "Live Kilo work";
+
+        public DateTimeOffset? UpdatedAt { get; set; } = new(2026, 12, 19, 4, 30, 0, TimeSpan.Zero);
+
+        public Task<KiloAttachResult> AttachAsync(string handle, CancellationToken ct = default)
+        {
+            Handles.Add(handle);
+            if (Refused is not null) return Task.FromResult(KiloAttachResult.Refuse(Refused));
+            Session ??= new FakeSession(false, Conversation) { Resumed = true };
+            return Task.FromResult(KiloAttachResult.Attached(Session, Conversation, Title, UpdatedAt));
+        }
+    }
+
+    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp, FakeKiloAttach Kilo) MakeAttach(string? refused = null)
+    {
+        var dir = Directory.CreateTempSubdirectory("cb2080-");
+        var acp = new FakeAcp();
+        var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = dir.FullName, Acp = "fake-acp" });
+        h.AddAgent(Handle, app: "kilo-code");
+        var kilo = new FakeKiloAttach { Refused = refused };
+        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, kilo: kilo);
+        h.Host.AttachConsole(manager);
+        return (h, manager, acp, kilo);
+    }
+
+    [Fact]
+    public async Task CB2080_attach_uses_the_live_kilo_session_without_opening_an_acp_process()
+    {
+        var (h, manager, acp, kilo) = MakeAttach();
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+
+        var attached = await manager.AttachAsync(Handle, sessionId);
+
+        attached.Status.ShouldBe("done", attached.Detail);
+        kilo.Handles.ShouldBe([Handle]);
+        acp.Opens.ShouldBeEmpty("a real attach never starts a second agent process");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.attached"));
+        var attachedEvent = Uploaded(h.Api).Single(e => e.Kind == "session.attached");
+        attachedEvent.Data.GetProperty("mode").GetString().ShouldBe("existing");
+        attachedEvent.Data.GetProperty("app").GetString().ShouldBe("kilo-code");
+        attachedEvent.Data.GetProperty("conversation").GetString().ShouldBe("ses_live");
+        attachedEvent.Data.GetProperty("title").GetString().ShouldBe("Live Kilo work");
+        attachedEvent.Data.GetProperty("updatedAt").GetString().ShouldStartWith("2026-12-19T04:30:00");
+        attachedEvent.Data.GetProperty("acp").GetString().ShouldBe("kilo serve");
+        var models = Uploaded(h.Api).Single(e => e.Kind == "session.models");
+        models.Data.GetProperty("via").ValueKind.ShouldBe(JsonValueKind.Null, "kilo serve attach offers no ACP model switch");
+
+        // The attached live session takes prompts and streams its updates; the agent is never started over ACP.
+        (await manager.PromptAsync(Handle, sessionId, "continue", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => kilo.Session is not null && kilo.Session.Prompts.Count == 1);
+        kilo.Session!.Prompts.ShouldHaveSingleItem().ShouldBe("continue");
+        kilo.Session.Raise("assistant_message_chunk", new { messageId = "m1", text = "working" });
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "assistant_message_chunk"));
+        acp.Opens.ShouldBeEmpty();
+        (await manager.CloseAsync(Handle, "detach")).Status.ShouldBe("done");
+        kilo.Session.Disposed.ShouldBeTrue();
+        acp.Opens.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB2080_a_prompt_on_the_attached_console_reaches_the_live_session_and_is_not_queued_behind_the_window()
+    {
+        var (h, manager, acp, kilo) = MakeAttach();
+        using var host = h;
+        // The person's Kilo window is attached to the board by hand (board MCP): CB-1943 queues prompts behind such a
+        // session, but this console IS attached to that live session, so it prompts it directly.
+        await h.Host.AttachAsync(Handle, 4242, via: AttachVia.Mcp, command: "coordboard-client mcp " + Handle);
+        var sessionId = Guid.NewGuid();
+        (await manager.AttachAsync(Handle, sessionId)).Status.ShouldBe("done");
+
+        var queued = await manager.PromptAsync(Handle, sessionId, "continue in the window's conversation", "alice");
+
+        queued.Status.ShouldBe("done");
+        queued.Detail.ShouldBe("started");
+        await HostHarness.Eventually(() => kilo.Session is not null && kilo.Session.Prompts.Count == 1);
+        kilo.Session!.Prompts.ShouldHaveSingleItem().ShouldBe("continue in the window's conversation");
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "prompt.queued");
+        acp.Opens.ShouldBeEmpty();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB2080_attach_refused_plainly_when_no_live_kilo_session_exists_and_opens_nothing()
+    {
+        const string reason = "no live Kilo session is registered for @claude-web-1: only an agent running under kilo serve can be attached without starting a second agent process";
+        var (h, manager, acp, _) = MakeAttach(refused: reason);
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+
+        var result = await manager.AttachAsync(Handle, sessionId);
+
+        result.Status.ShouldBe("refused");
+        result.Detail.ShouldBe(reason);
+        acp.Opens.ShouldBeEmpty();
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "attach.refused"));
+        var refused = Uploaded(h.Api).Single(e => e.Kind == "attach.refused");
+        refused.Data.GetProperty("reason").GetString().ShouldBe(reason);
+        refused.Data.GetProperty("app").GetString().ShouldBe("kilo-code");
+        h.Api.ConsoleUploads.ShouldAllBe(u => u.Session == sessionId);
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "session.attached");
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "session.started");
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "session.closed", "a refusal leaves no console session to close");
+        manager.IsTurnRunning(Handle).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task CB2080_stop_on_the_attached_console_cancels_the_live_turn_and_closing_leaves_it_running()
+    {
+        var (h, manager, acp, kilo) = MakeAttach();
+        using var host = h;
+        kilo.Session = new FakeSession(waitForCancel: true, kilo.Conversation) { Resumed = true };
+
+        (await manager.AttachAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        (await manager.PromptAsync(Handle, null, "long work", "alice")).Status.ShouldBe("done");
+        await kilo.Session.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+
+        (await manager.CancelAsync(Handle)).Status.ShouldBe("done");
+        kilo.Session.Cancelled.ShouldBeTrue();
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        kilo.Session.Disposed.ShouldBeFalse("Stop ends the turn, not the attachment");
+        acp.Opens.ShouldBeEmpty();
+        await manager.CloseAsync(Handle, "detach");
+        acp.Opens.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB2080_an_attached_session_that_ends_never_opens_a_second_agent_process()
+    {
+        var (h, manager, acp, kilo) = MakeAttach();
+        using var host = h;
+
+        (await manager.AttachAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        kilo.Session!.Die("the Kilo session on port 47800 can't be reached");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.lost"));
+        var lost = Uploaded(h.Api).Single(e => e.Kind == "session.lost");
+        lost.Data.GetProperty("reopens").GetBoolean().ShouldBeFalse("an attached session is never replaced by a spawned one");
+        (lost.Data.GetProperty("reason").GetString() ?? "").ShouldContain("can't be reached");
+
+        (await manager.PromptAsync(Handle, null, "after the window closed", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "error"));
+        (Uploaded(h.Api).Single(e => e.Kind == "error").Data.GetProperty("message").GetString() ?? "").ShouldContain("open a new console session");
+        acp.Opens.ShouldBeEmpty("the console must not spawn an agent in place of the person's window");
+        await manager.CloseAsync(Handle, "test");
+    }
+
     private sealed class FakeAcp : IAcpSessionClient
     {
         public AcpModels? Models { get; init; }
 
         public string? RefuseModel { get; init; }
+
+        public string? RefusePrompt { get; init; }
 
         public List<(AcpAgentCommand Command, string Folder, IReadOnlyList<AcpMcpServer> Servers)> Opens { get; } = [];
 
@@ -705,7 +979,7 @@ public sealed class ConsoleSessionTests
             }
 
             Permissions = permissions;
-            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Resumed = resumeSessionId is not null };
+            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Resumed = resumeSessionId is not null, RefusePrompt = RefusePrompt };
             return Task.FromResult(new AcpOpenResult(Session, null));
         }
 
@@ -747,6 +1021,8 @@ public sealed class ConsoleSessionTests
 
         public string? RefuseModel { get; init; }
 
+        public string? RefusePrompt { get; init; }
+
         public List<string> ModelAsks { get; } = [];
 
         public Task<AcpModelSwitch> SetModelAsync(string modelId, CancellationToken ct = default)
@@ -763,6 +1039,7 @@ public sealed class ConsoleSessionTests
         {
             lock (Prompts) Prompts.Add(text);
             _promptSeen.TrySetResult();
+            if (RefusePrompt is not null) return AcpDelivery.Failed(AcpFailure.Refused, RefusePrompt);
             if (!waitForCancel) return AcpDelivery.Delivered("end_turn", "fake/1.0");
             using var reg = ct.Register(() => _cancelled.TrySetResult(AcpDelivery.Failed(AcpFailure.Cancelled, "cancelled")));
             return await _cancelled.Task;
