@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Json;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Coordboard.Client.Local;
 using Coordboard.Client.Security;
@@ -100,6 +101,9 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
                 "the running client did not stop within 10 minutes, so the new build was not started; the old build still runs");
         }
 
+        // CB-2086: snapshot client.json before the new build can migrate it. A rollback must hand the old
+        // build its own config back: the migrated file (new agents/fields) broke agent homing on the old build.
+        var configSnapshot = ConfigSnapshot.Take(a.PointerPath, Log);
         ClientBuilds.Write(a.PointerPath, new ClientBuildPointer(a.NewDir, a.OldDir, before?.LastUpdate));
         int? pid = null;
         string? failure;
@@ -116,6 +120,7 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
 
         if (failure is null)
         {
+            configSnapshot?.Discard();
             return Record(a, new ClientBuildPointer(a.NewDir, a.OldDir, null), ClientUpdateOutcomes.Updated, null);
         }
 
@@ -132,6 +137,12 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
             }
         }
 
+        if (pid is { } killed && !await processes.WaitForExitAsync(killed, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false))
+        {
+            Log($"the new build (pid {killed}) is still running after the kill; the old build may conflict with it on the port/device");
+        }
+
+        configSnapshot?.Restore(Log);
         var reason = failure;
         var pointer = new ClientBuildPointer(a.OldDir, before?.Previous, null);
         ClientBuilds.Write(a.PointerPath, pointer with { LastUpdate = Outcome(a, ClientUpdateOutcomes.RolledBack, reason) });
@@ -224,6 +235,74 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
     }
 }
 
+/// <summary>
+/// CB-2086: a byte copy of <c>client.json</c> (next to the build pointer) taken before the new build starts.
+/// Restored atomically (temp file + move) on rollback, discarded on success. Best effort: a snapshot that
+/// cannot be taken or restored is logged, never blocks the update or the rollback.
+/// </summary>
+public sealed class ConfigSnapshot
+{
+    private readonly string _configPath;
+    private readonly string _snapshotPath;
+
+    private ConfigSnapshot(string configPath, string snapshotPath)
+    {
+        _configPath = configPath;
+        _snapshotPath = snapshotPath;
+    }
+
+    public static ConfigSnapshot? Take(string pointerPath, Action<string> log)
+    {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(pointerPath));
+        if (dir is null) return null;
+        var config = Path.Combine(dir, "client.json");
+        if (!File.Exists(config)) return null;
+        var snapshot = config + ".pre-update";
+        try
+        {
+            File.Copy(config, snapshot, overwrite: true);
+            return new ConfigSnapshot(config, snapshot);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"could not snapshot client.json before the update: {e.Message}");
+            return null;
+        }
+    }
+
+    public void Restore(Action<string> log)
+    {
+        try
+        {
+            var temp = _configPath + ".restore-" + Guid.NewGuid().ToString("N");
+            File.Copy(_snapshotPath, temp);
+            File.Move(temp, _configPath, overwrite: true);
+            File.Delete(_snapshotPath);
+            log("restored the pre-update client.json for the rolled-back build");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"could not restore the pre-update client.json: {e.Message}");
+        }
+    }
+
+    public void Discard()
+    {
+        try
+        {
+            File.Delete(_snapshotPath);
+        }
+        catch (IOException)
+        {
+            // a leftover snapshot is overwritten by the next update
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // a leftover snapshot is overwritten by the next update
+        }
+    }
+}
+
 /// <summary>The real processes.</summary>
 public sealed class SystemUpdateProcesses : IUpdateProcesses
 {
@@ -257,9 +336,64 @@ public sealed class SystemUpdateProcesses : IUpdateProcesses
         }
     }
 
-    public int StartVisible(string exe, IReadOnlyList<string> args, string workDir) =>
+    public int StartVisible(string exe, IReadOnlyList<string> args, string workDir)
+    {
         // The client itself, not an agent's app: started as before (a console window on Windows, detached elsewhere).
-        _apps.StartDetached(exe, args, Directory.Exists(workDir) ? workDir : Path.GetDirectoryName(exe)!);
+        var dir = Directory.Exists(workDir) ? workDir : Path.GetDirectoryName(exe)!;
+        if (OperatingSystem.IsWindows())
+        {
+            return _apps.StartDetached(exe, args, dir);
+        }
+
+        // CB-2086: elsewhere, keep the child's output (a failed start must leave evidence, not silence) and
+        // name the runtime this helper itself is running on, so a framework-dependent build finds .NET even
+        // when the old client was started without DOTNET_ROOT in its environment. The shell redirects the child
+        // straight to the log and then execs it, so the client never writes to a pipe that closes with this helper.
+        var logPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "coordboard", "client-serve.log");
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            logPath = "/dev/null";
+        }
+
+        var psi = new ProcessStartInfo("/bin/sh")
+        {
+            UseShellExecute = false,
+            WorkingDirectory = dir,
+            InheritedHandles = [],
+        };
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add("log=\"$1\"; shift; exec >>\"$log\" 2>&1; exec \"$@\"");
+        psi.ArgumentList.Add("coordboard-client");
+        psi.ArgumentList.Add(logPath);
+        psi.ArgumentList.Add(exe);
+        foreach (var a in args)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        if ((!psi.Environment.TryGetValue("DOTNET_ROOT", out var dotnetRoot) || string.IsNullOrEmpty(dotnetRoot))
+            && DotnetRootFor(RuntimeEnvironment.GetRuntimeDirectory()) is { } root)
+        {
+            psi.Environment["DOTNET_ROOT"] = root;
+        }
+
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"{exe} did not start");
+        return process.Id;
+    }
+
+    internal static string? DotnetRootFor(string? runtimeDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(runtimeDirectory)) return null;
+        var version = new DirectoryInfo(runtimeDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        if (version.Parent?.Name is not "Microsoft.NETCore.App") return null;
+        var root = version.Parent.Parent?.Parent;
+        return root is not null && Directory.Exists(Path.Combine(root.FullName, "shared")) ? root.FullName : null;
+    }
 
     public bool IsRunning(int pid)
     {
@@ -284,7 +418,9 @@ public sealed class LocalClientProbe : IClientProbe
     {
         var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false);
         if (string.IsNullOrEmpty(secret)) return null;
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+        // CB-2086: the probe is loopback-only; an inherited http_proxy must never route it off the machine
+        // (a proxied probe reads as "the new build did not answer" and rolls back a healthy build).
+        using var http = new HttpClient(LoopbackHandler()) { Timeout = TimeSpan.FromSeconds(3) };
         using var req = new HttpRequestMessage(HttpMethod.Get, new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}/api/local/state"));
         req.Headers.Add(LocalAdmin.CliHeader, secret);
         using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
@@ -292,4 +428,6 @@ public sealed class LocalClientProbe : IClientProbe
         var doc = await resp.Content.ReadFromJsonAsync<JsonElement>(ct).ConfigureAwait(false);
         return doc.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     }
+
+    internal static HttpClientHandler LoopbackHandler() => new() { UseProxy = false };
 }
