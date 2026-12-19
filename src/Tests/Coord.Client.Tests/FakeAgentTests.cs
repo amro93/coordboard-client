@@ -119,6 +119,17 @@ public sealed class FakeAgentTests : IDisposable
     }
 
     [Fact]
+    public async Task Stderr_flood_is_drained_without_deadlock_and_acks_done()
+    {
+        var o = await RunAsync("stderr_flood");
+
+        o.Exit.ShouldBe(0, o.Stderr);
+        o.Events.Single(e => e.AckStatus is not null).AckStatus.ShouldBe("done");
+        o.Stderr.ShouldContain("flood 2999");
+        Tools(o).ShouldBe(1);
+    }
+
+    [Fact]
     public async Task Happy_emits_three_tool_events_commits_acks_done_and_exits_0()
     {
         var o = await RunAsync("happy");

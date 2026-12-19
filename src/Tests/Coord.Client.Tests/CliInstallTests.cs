@@ -174,6 +174,77 @@ public sealed class CliInstallTests
         approval.Seen.Package.ShouldBe("Google.AntigravityCLI");
     }
 
+    [Fact]
+    public async Task Codex_is_installable_with_the_npm_package_pinned_to_its_version()
+    {
+        var codex = CliInstallCatalog.TryGet("codex")!;
+        codex.Cli.ShouldBe("codex");
+        codex.Kind.ShouldBe(CliInstallKind.Npm);
+        codex.Package.ShouldBe("@openai/codex");
+        codex.Version.ShouldBe("0.179.0");
+        codex.Prerequisite.ShouldBe("npm");
+        codex.SignIn.ShouldContain("codex login");
+        var spec = CliInstallCatalog.InstallSpec(codex);
+        spec.FileName.ShouldBe("npm");
+        spec.Args.ShouldBe(["install", "-g", "@openai/codex@0.179.0"]);
+        CliInstallCatalog.PrerequisiteSpec(codex)!.FileName.ShouldBe("npm");
+        CliInstallCatalog.InstallerText(codex).ShouldBe("npm install -g @openai/codex@0.179.0");
+
+        using var temp = new TempDir();
+        var runner = new ScriptedRunner(temp);
+        var locations = await CliInstallCatalog.LocationsAsync(codex, runner, userProfile: "/home/someone");
+        locations.ShouldContain(Path.Combine(temp.Path, OperatingSystem.IsWindows() ? "codex.cmd" : "bin/codex"));
+    }
+
+    [Fact]
+    public async Task OpenCode_is_installable_with_the_v2_npm_package_pinned_to_its_version()
+    {
+        var opencode = CliInstallCatalog.TryGet("opencode")!;
+        opencode.Cli.ShouldBe("opencode");
+        opencode.Kind.ShouldBe(CliInstallKind.Npm);
+        opencode.Package.ShouldBe("@opencode/cli");
+        opencode.Version.ShouldBe("2.6.4");
+        opencode.Prerequisite.ShouldBe("npm");
+        opencode.SignIn.ShouldContain("opencode auth login");
+        var spec = CliInstallCatalog.InstallSpec(opencode);
+        spec.FileName.ShouldBe("npm");
+        spec.Args.ShouldBe(["install", "-g", "@opencode/cli@2.6.4"]);
+        CliInstallCatalog.PrerequisiteSpec(opencode)!.FileName.ShouldBe("npm");
+        CliInstallCatalog.InstallerText(opencode).ShouldBe("npm install -g @opencode/cli@2.6.4");
+
+        using var temp = new TempDir();
+        var runner = new ScriptedRunner(temp);
+        var locations = await CliInstallCatalog.LocationsAsync(opencode, runner, userProfile: "/home/someone");
+        locations.ShouldContain(Path.Combine(temp.Path, OperatingSystem.IsWindows() ? "opencode.cmd" : "bin/opencode"));
+    }
+
+    [Fact]
+    public async Task Goose_is_installable_with_its_official_script_pinned_by_goose_version()
+    {
+        var goose = CliInstallCatalog.TryGet("goose")!;
+        goose.Cli.ShouldBe("goose");
+        goose.Kind.ShouldBe(CliInstallKind.Script);
+        goose.Package.ShouldBeNull();
+        goose.Version.ShouldBe("1.64.0");
+        goose.SignIn.ShouldContain("goose configure");
+        var spec = CliInstallCatalog.InstallSpec(goose);
+        spec.Env["GOOSE_VERSION"].ShouldBe("1.64.0");
+        spec.Env["CONFIGURE"].ShouldBe("false");
+        CliInstallCatalog.InstallerText(goose).ShouldContain("download_cli");
+        if (!OperatingSystem.IsWindows())
+        {
+            spec.FileName.ShouldBe("bash");
+            string.Join(' ', spec.Args).ShouldContain("download_cli.sh");
+            string.Join(' ', spec.Args).ShouldNotContain("bash -s");
+        }
+
+        using var temp = new TempDir();
+        var runner = new ScriptedRunner(temp);
+        var locations = await CliInstallCatalog.LocationsAsync(goose, runner, userProfile: "/home/someone");
+        locations.ShouldContain(Path.Combine("/home/someone", ".local", "bin", OperatingSystem.IsWindows() ? "goose.exe" : "goose"));
+        locations.ShouldContain(Path.Combine("/home/someone", "goose", OperatingSystem.IsWindows() ? "goose.exe" : "goose"));
+    }
+
     private static ConfigStore NewConfig(TempDir temp)
     {
         var config = new ConfigStore(Path.Combine(temp.Path, "client.json"));

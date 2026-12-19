@@ -133,14 +133,14 @@ private static bool ContainsSecret(string patch) =>
 
     private static async Task<(int Code, string Out, string Err)> GitAsync(string workDir, CancellationToken ct, params string[] args)
     {
-        var psi = new ProcessStartInfo("git") { WorkingDirectory = workDir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        var psi = new ProcessStartInfo("git") { WorkingDirectory = workDir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, InheritedHandles = [] };
         foreach (var arg in args) psi.ArgumentList.Add(arg);
         return await RunAsync(psi, ct);
     }
 
     private static Task<(int Code, string Out, string Err)> ShellAsync(string workDir, string command, CancellationToken ct)
     {
-        var psi = new ProcessStartInfo(OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh") { WorkingDirectory = workDir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        var psi = new ProcessStartInfo(OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh") { WorkingDirectory = workDir, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, InheritedHandles = [] };
         psi.ArgumentList.Add(OperatingSystem.IsWindows() ? "/c" : "-c");
         psi.ArgumentList.Add(command);
         return RunAsync(psi, ct);
@@ -148,20 +148,29 @@ private static bool ContainsSecret(string patch) =>
 
     private static async Task<(int Code, string Out, string Err)> RunAsync(ProcessStartInfo psi, CancellationToken ct)
     {
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{psi.FileName} could not be started");
+        using var p = Process.Start(psi)!;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(CommandLimit);
         var output = p.StandardOutput.ReadToEndAsync(timeout.Token);
         var error = p.StandardError.ReadToEndAsync(timeout.Token);
         try
         {
-            await p.WaitForExitAsync(timeout.Token);
+            var status = await p.WaitForExitStatusAsync(timeout.Token).ConfigureAwait(false);
+            return (status.ExitCode, await output.ConfigureAwait(false), await error.ConfigureAwait(false));
         }
         catch (OperationCanceledException)
         {
-            try { p.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            try
+            {
+                p.Kill(entireProcessTree: true);
+                await p.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException)
+            {
+                // already exited
+            }
+
             return (-1, "", "verification timed out");
         }
-        return (p.ExitCode, await output, await error);
     }
 }

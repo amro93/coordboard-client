@@ -95,7 +95,10 @@ public sealed class AppProcesses : IAppProcesses
         using (p)
         {
             p.Kill(entireProcessTree: true);
-            p.WaitForExit(TimeSpan.FromSeconds(10));
+            if (!p.TryWaitForExitStatus(TimeSpan.FromSeconds(10), out _))
+            {
+                // the process could not be confirmed gone; the OS will reap it
+            }
         }
     }
 
@@ -109,7 +112,7 @@ public sealed class AppProcesses : IAppProcesses
         // CB-1256: elsewhere a plain child has no terminal (Claude Code then drops to print mode and exits): start the app
         // inside the system's terminal, or refuse with the reason (no desktop session, no terminal) before starting anything.
         var launch = VisibleConsole.For(_host, fileName, args, workDir, _env, _find);
-        var psi = new ProcessStartInfo(launch.FileName) { UseShellExecute = false, WorkingDirectory = launch.WorkDir };
+        var psi = new ProcessStartInfo(launch.FileName) { UseShellExecute = false, WorkingDirectory = launch.WorkDir, InheritedHandles = [] };
         foreach (var a in launch.Args)
         {
             psi.ArgumentList.Add(a);
@@ -126,7 +129,7 @@ public sealed class AppProcesses : IAppProcesses
     {
         var psi = _host == ConsoleHost.Windows
             ? new ProcessStartInfo(fileName, JoinArgs(args)) { UseShellExecute = true, WorkingDirectory = workDir, WindowStyle = ProcessWindowStyle.Normal }
-            : new ProcessStartInfo(fileName) { UseShellExecute = false, WorkingDirectory = workDir };
+            : new ProcessStartInfo(fileName) { UseShellExecute = false, WorkingDirectory = workDir, InheritedHandles = [] };
         if (_host != ConsoleHost.Windows)
         {
             foreach (var a in args)
@@ -421,7 +424,7 @@ public sealed class AppRestarter(
     public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe, out IReadOnlyList<ProcessInfo> unidentified)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        var appName = Path.GetFileNameWithoutExtension(exe);
+        var appName = CrossPath.FileNameWithoutExtension(exe);
         var found = new Dictionary<int, ProcessInfo>();
         var unknown = new Dictionary<int, ProcessInfo>();
         var clients = snapshot.Processes.Select(p => (Process: p, Client: ClientProcess.From(p)))
@@ -437,7 +440,7 @@ public sealed class AppRestarter(
             }
             else if (chain.FirstOrDefault(p => !IsShell(p) && ClientProcess.From(p) is null) is { } nearest)
             {
-                (ScriptRuntimes.Contains(Path.GetFileNameWithoutExtension(nearest.Name)) ? found : unknown)[nearest.Pid] = nearest;
+                (ScriptRuntimes.Contains(CrossPath.FileNameWithoutExtension(nearest.Name)) ? found : unknown)[nearest.Pid] = nearest;
             }
         }
 
@@ -465,9 +468,9 @@ public sealed class AppRestarter(
     }
 
     private static bool NameIs(ProcessInfo p, string appName) =>
-        string.Equals(Path.GetFileNameWithoutExtension(p.Name), appName, StringComparison.OrdinalIgnoreCase);
+        string.Equals(CrossPath.FileNameWithoutExtension(p.Name), appName, StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsShell(ProcessInfo p) => Shells.Contains(Path.GetFileNameWithoutExtension(p.Name));
+    private static bool IsShell(ProcessInfo p) => Shells.Contains(CrossPath.FileNameWithoutExtension(p.Name));
 
     private static string Pids(IReadOnlyList<ProcessInfo> apps) =>
         apps.Count == 0 ? "none" : string.Join(", ", apps.Select(p => $"{p.Name} {p.Pid}"));

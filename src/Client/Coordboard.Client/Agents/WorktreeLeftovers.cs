@@ -32,29 +32,29 @@ public interface IGitCommands
 }
 
 /// <summary>The real git CLI (10 s per command unless given; a failure is null, never an exception).</summary>
-public sealed class GitCli(TimeSpan? timeout = null) : IGitCommands
+public sealed class GitCli(TimeSpan? timeout = null, string executable = "git") : IGitCommands
 {
-    private readonly int _timeoutMs = (int)(timeout ?? TimeSpan.FromSeconds(10)).TotalMilliseconds;
+    private readonly TimeSpan _timeout = timeout ?? TimeSpan.FromSeconds(10);
 
     public string? Run(string dir, params string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
         try
         {
-            var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+            // .NET 11 RunAndCaptureText drains stdout and stderr together and handles the timeout (kill + wait).
+            var psi = new ProcessStartInfo(executable)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                InheritedHandles = [],
+            };
             psi.ArgumentList.Add("-C");
             psi.ArgumentList.Add(dir);
             foreach (var a in args) psi.ArgumentList.Add(a);
-            using var p = Process.Start(psi);
-            if (p is null) return null;
-            var stdout = p.StandardOutput.ReadToEndAsync();
-            var stderr = p.StandardError.ReadToEndAsync();
-            if (!p.WaitForExit(_timeoutMs))
-            {
-                p.Kill(true);
-                return null;
-            }
-            return p.ExitCode == 0 ? stdout.GetAwaiter().GetResult().TrimEnd() : null;
+            var result = Process.RunAndCaptureText(psi, _timeout);
+            return !result.ExitStatus.Canceled && result.ExitStatus.ExitCode == 0 ? result.StandardOutput.TrimEnd() : null;
         }
 #pragma warning disable CA1031 // git missing or not runnable: treated as "nothing found"
         catch (Exception)

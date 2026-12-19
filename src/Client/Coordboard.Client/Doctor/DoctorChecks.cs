@@ -8,7 +8,7 @@ namespace Coordboard.Client.Doctor;
 public sealed record ClientProcess(ProcessInfo Process, string Exe, string Mode, string? Handle, string? ConfigPath, string? Child)
 {
     /// <summary>The install folder (one per build, e.g. coordboard-cb-client-2c83c00).</summary>
-    public string Install => Path.GetFileName(Path.GetDirectoryName(Exe) ?? Exe);
+    public string Install => CrossPath.FileName(CrossPath.DirectoryName(Exe) ?? Exe);
 
     public static ClientProcess? From(ProcessInfo p)
     {
@@ -144,6 +144,13 @@ public static class DoctorChecks
 
     private static string Full(string path)
     {
+        // Doctor fixtures and logs may name Windows paths while the tests (or a WSL analysis) run on Linux: keep their
+        // Windows form instead of letting the Linux Path.GetFullPath turn them into a relative POSIX path.
+        if (!OperatingSystem.IsWindows() && CrossPath.IsWindowsAbsolute(path))
+        {
+            return path.Replace('/', '\\');
+        }
+
         try
         {
             return Path.GetFullPath(Environment.ExpandEnvironmentVariables(path));
@@ -585,8 +592,8 @@ public static class DoctorChecks
                 "Install one build and restart the wrappers and app MCP settings on it.", FixKinds.Confirm, "CB-338");
         }
 
-        var configs = clients.Select(p => p.ConfigPath).OfType<string>().Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var mine = c.ConfigPath is null ? null : Path.GetFullPath(c.ConfigPath);
+        var configs = clients.Select(p => p.ConfigPath).OfType<string>().Select(Full).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var mine = c.ConfigPath is null ? null : Full(c.ConfigPath);
         var sameDevice = configs.Where(p => !string.Equals(p, mine, StringComparison.OrdinalIgnoreCase) && DeviceOf(c, p) == c.Config.DeviceId).ToList();
         if (sameDevice.Count > 0 && c.Config.DeviceId is { } id)
         {

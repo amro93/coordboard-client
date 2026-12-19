@@ -232,6 +232,10 @@ jobs:
           exec "$DIR/coordboard-client.app/Contents/MacOS/coordboard-client" "$@"
           EOF
           chmod +x "$PACKAGE/coordboard-client"
+          # The short launchers beside the wrapper (they exec ./coordboard-client in the same folder).
+          cp "$GITHUB_WORKSPACE/deploy/launchers/coordboard" "$PACKAGE/coordboard"
+          cp "$GITHUB_WORKSPACE/deploy/launchers/cb" "$PACKAGE/cb"
+          chmod +x "$PACKAGE/coordboard" "$PACKAGE/cb"
 
       - name: Remove the temporary signing keychain
         if: ${{ always() && matrix.macos && env.MACOS_KEYCHAIN != '' }}
@@ -245,6 +249,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           PKG="$RUNNER_TEMP/publish"
           if [ -d "$RUNNER_TEMP/package" ]; then PKG="$RUNNER_TEMP/package"; fi
+          # Every zip carries both short launchers: .cmd on Windows, shell scripts elsewhere.
+          if [[ "${{ matrix.rid }}" == win-* ]]; then
+            test -f "$PKG/coordboard.cmd" && test -f "$PKG/cb.cmd"
+          else
+            test -x "$PKG/coordboard" && test -x "$PKG/cb"
+          fi
           (cd "$PKG" && zip -qry "$RUNNER_TEMP/out/${{ steps.version.outputs.file }}" .)
           cd "$RUNNER_TEMP/out"
           if command -v sha256sum >/dev/null 2>&1; then
@@ -313,8 +323,8 @@ jobs:
             unzip -q dist/$rid/*.zip -d "$dir"
             app="$dir/coordboard-client.app"
             wrapper="$dir/coordboard-client"
-            if [ ! -d "$app" ] || [ ! -x "$wrapper" ]; then
-              echo "::error::$rid: signed macOS package layout is missing"
+            if [ ! -d "$app" ] || [ ! -x "$wrapper" ] || [ ! -x "$dir/coordboard" ] || [ ! -x "$dir/cb" ]; then
+              echo "::error::$rid: signed macOS package layout is missing (app, coordboard-client, coordboard, cb)"
               exit 1
             fi
             codesign --verify --deep --strict --verbose=2 "$app"
@@ -323,7 +333,8 @@ jobs:
             xcrun stapler validate "$app"
             spctl --assess --type execute --verbose=4 "$app"
             "$wrapper" help >/dev/null
-            echo "$rid: release checklist passed (codesign Developer ID, stapler validate, spctl, client runs)"
+            "$dir/cb" help >/dev/null
+            echo "$rid: release checklist passed (codesign Developer ID, stapler validate, spctl, client and cb launcher run)"
           done
 
   release:

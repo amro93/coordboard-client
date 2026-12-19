@@ -399,7 +399,8 @@ public sealed class KiloCli : IAgentCli
         foreach (var tool in deniedTools.Where(d => !string.IsNullOrWhiteSpace(d)))
         {
             var name = System.Text.RegularExpressions.Regex.Escape(tool);
-            var pattern = $@"(?:^|[\.\!\?\n])\s*(?:sorry[, ]*|unfortunately[, ]*)?(?:i\s+(?:do\s+not|don't)\s+have\s+(?:a|an|the|any)\s+{name}(?:\s+tool)?|there\s+is\s+no\s+{name}(?:\s+tool)?)";
+            // The tool may be quoted (`shell`) or followed by an aside ("(or bash/terminal)"), as OpenCode 2 words it.
+            var pattern = $@"(?:^|[\.\!\?\n])\s*(?:sorry[, ]*|unfortunately[, ]*)?(?:i\s+(?:do\s+not|don[’']t)\s+have\s+(?:a|an|the|any)\s+[`""']?{name}[`""']?(?:\s*\([^)]*\))?(?:\s+tool)?|there\s+is\s+no\s+[`""']?{name}[`""']?(?:\s+tool)?)";
             if (System.Text.RegularExpressions.Regex.IsMatch(text, pattern,
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant))
             {
@@ -409,6 +410,347 @@ public sealed class KiloCli : IAgentCli
 
         return false;
     }
+}
+
+/// <summary>
+/// Codex CLI 0.179 (<c>codex exec --json -</c>, prompt on stdin): JSONL events <c>thread.started</c> (thread_id), item
+/// events (<c>agent_message</c>, <c>command_execution</c>, <c>file_change</c>, <c>mcp_tool_call</c>), <c>turn.completed</c>
+/// usage and <c>turn.failed</c>/<c>error</c>. Resumed with <c>exec resume &lt;sessionId&gt; --json -</c>. There is no ACP and
+/// headless Codex cannot route permissions through the board (sandbox plus <c>-a never</c> only; documented gap).
+/// </summary>
+public sealed class CodexCli : IAgentCli
+{
+    public string Name => "codex";
+    public string Provider => "openai";
+    public string Command => "codex";
+
+    public CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null)
+    {
+        var args = new List<string> { "exec" };
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            args.Add("resume");
+            args.Add(sessionId);
+        }
+
+        args.Add("--json");
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            args.Add("--model");
+            args.Add(model);
+        }
+
+        args.Add("-");
+        return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal), prompt);
+    }
+
+    public CliEvent? Parse(string line, CliRunContext? context = null)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return null;
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(line);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var type = Str(root, "type");
+            if (type == "thread.started")
+            {
+                return new CliEvent(SessionId: Str(root, "thread_id"));
+            }
+
+            if (type == "item.completed" && root.TryGetProperty("item", out var item) && item.ValueKind == JsonValueKind.Object)
+            {
+                var kind = Str(item, "type");
+                if (kind is "agent_message" or "assistant_message")
+                {
+                    return new CliEvent(Text: Str(item, "text"));
+                }
+
+                if (kind == "error")
+                {
+                    var msg = Str(item, "message") ?? Str(item, "text");
+                    var kindOf = AgentCliClassifier.ClassifyText(msg ?? "");
+                    return new CliEvent(Text: msg, IsError: true, ErrorMessage: msg,
+                        FailureKind: kindOf == CliFailureKind.None ? CliFailureKind.AgentFailure : kindOf);
+                }
+
+                if (kind is "command_execution" or "file_change" or "mcp_tool_call")
+                {
+                    var target = kind switch
+                    {
+                        "command_execution" => Str(item, "command"),
+                        "file_change" => item.TryGetProperty("changes", out var changes) && changes.ValueKind == JsonValueKind.Array
+                            ? changes.EnumerateArray().Select(c => Str(c, "path")).FirstOrDefault(p => p is { Length: > 0 })
+                            : null,
+                        _ => (Str(item, "server") is { Length: > 0 } server ? server + "." : "") + (Str(item, "tool") ?? ""),
+                    };
+                    var status = Str(item, "status");
+                    var toolError = status is "failed" or "error";
+                    var errMsg = toolError ? Str(item, "aggregated_output") ?? (item.TryGetProperty("error", out var e) && e.ValueKind != JsonValueKind.Null
+                        ? (e.ValueKind == JsonValueKind.String ? e.GetString() : Str(e, "message")) : null) : null;
+                    return new CliEvent(ToolName: kind, ToolTarget: target, ToolError: toolError, ErrorMessage: errMsg);
+                }
+
+                return null;
+            }
+
+            if (type is "turn.failed" or "error")
+            {
+                string? msg = null;
+                if (root.TryGetProperty("error", out var err))
+                {
+                    msg = err.ValueKind == JsonValueKind.String ? err.GetString() : Str(err, "message") ?? Str(err, "type");
+                }
+
+                msg ??= Str(root, "message");
+                var kindOf = AgentCliClassifier.ClassifyText(msg ?? "");
+                return new CliEvent(IsError: true, ErrorMessage: msg,
+                    FailureKind: kindOf == CliFailureKind.None ? CliFailureKind.AgentFailure : kindOf);
+            }
+
+            if (type == "turn.completed")
+            {
+                long? tokIn = null;
+                long? tokOut = null;
+                if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
+                {
+                    tokIn = Num(u, "input_tokens");
+                    tokOut = Num(u, "output_tokens");
+                }
+
+                return new CliEvent(TurnCompleted: true, TokensIn: tokIn, TokensOut: tokOut);
+            }
+
+            return null;
+        }
+    }
+
+    public CliFailureKind ClassifyStderr(string line) => AgentCliClassifier.ClassifyText(line);
+
+    private static string? Str(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static long Num(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+}
+
+/// <summary>
+/// OpenCode 2.6 (npm <c>@opencode/cli</c>): <c>opencode run --format json --auto &lt;message&gt;</c>, resumed with
+/// <c>--session &lt;id&gt;</c>. The event stream is the sst/opencode shape Kilo uses (text, tool_use, step_finish, each with
+/// sessionID) with OpenCode 2's names (<c>shell</c>, tokens' <c>reasoning</c>) and errors at <c>error.message</c>.
+/// </summary>
+public sealed class OpenCodeCli : IAgentCli
+{
+    public string Name => "opencode";
+    public string Provider => "opencode";
+    public string Command => "opencode";
+
+    public CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null)
+    {
+        var args = new List<string> { "run", "--format", "json", "--auto" };
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            args.Add("--session");
+            args.Add(sessionId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            args.Add("--model");
+            args.Add(model);
+        }
+
+        args.Add(prompt);
+        return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
+    }
+
+    public CliEvent? Parse(string line, CliRunContext? context = null)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return null;
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(line);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var sessionId = Str(root, "sessionID");
+            var type = Str(root, "type");
+            if (type == "text" && root.TryGetProperty("part", out var textPart))
+            {
+                var text = Str(textPart, "text");
+                var denied = KiloCli.ExplainsMissingTool(text, context?.DeniedTools);
+                return new CliEvent(SessionId: sessionId, Text: text, PermissionDenied: denied,
+                    FailureKind: denied ? CliFailureKind.PermissionDenied : CliFailureKind.None);
+            }
+
+            if (type == "tool_use" && root.TryGetProperty("part", out var part))
+            {
+                var tool = Str(part, "tool");
+                var status = part.TryGetProperty("state", out var st) ? Str(st, "status") : null;
+                var toolErr = string.Equals(status, "error", StringComparison.OrdinalIgnoreCase);
+                var errMsg = toolErr && st.ValueKind == JsonValueKind.Object ? (Str(st, "error") ?? Str(st, "output")) : null;
+                var denied = toolErr && errMsg is not null
+                    && (errMsg.Contains("prevents you from using", StringComparison.OrdinalIgnoreCase)
+                        || errMsg.Contains("permission", StringComparison.OrdinalIgnoreCase));
+                return new CliEvent(
+                    SessionId: sessionId,
+                    ToolName: tool,
+                    ToolError: toolErr,
+                    ErrorMessage: errMsg,
+                    PermissionDenied: denied,
+                    FailureKind: denied ? CliFailureKind.PermissionDenied : CliFailureKind.None);
+            }
+
+            if (type == "step_finish" && root.TryGetProperty("part", out var sf))
+            {
+                var reason = Str(sf, "reason");
+                var done = string.Equals(reason, "stop", StringComparison.OrdinalIgnoreCase);
+                decimal? cost = sf.TryGetProperty("cost", out var c) && c.TryGetDecimal(out var cd) ? cd : null;
+                long? tokIn = null;
+                long? tokOut = null;
+                if (sf.TryGetProperty("tokens", out var t) && t.ValueKind == JsonValueKind.Object)
+                {
+                    var cacheRead = t.TryGetProperty("cache", out var cache) && cache.ValueKind == JsonValueKind.Object ? Num(cache, "read") : 0;
+                    tokIn = Num(t, "input") + cacheRead;
+                    tokOut = Num(t, "output") + Num(t, "reasoning");
+                }
+
+                return new CliEvent(SessionId: sessionId, TurnCompleted: done, CostUsd: cost, TokensIn: tokIn, TokensOut: tokOut);
+            }
+
+            if (type == "error")
+            {
+                string? msg = null;
+                if (root.TryGetProperty("error", out var err))
+                {
+                    if (err.ValueKind == JsonValueKind.String)
+                    {
+                        msg = err.GetString();
+                    }
+                    else if (err.ValueKind == JsonValueKind.Object)
+                    {
+                        msg = err.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object ? Str(data, "message") : null;
+                        msg ??= Str(err, "message") ?? Str(err, "name") ?? Str(err, "type");
+                    }
+                }
+
+                msg ??= Str(root, "message");
+                var kind = AgentCliClassifier.ClassifyText(msg ?? "");
+                if (kind == CliFailureKind.None)
+                {
+                    kind = CliFailureKind.AgentFailure;
+                }
+
+                return new CliEvent(SessionId: sessionId, IsError: true, ErrorMessage: msg, FailureKind: kind);
+            }
+
+            return null;
+        }
+    }
+
+    public CliFailureKind ClassifyStderr(string line) => AgentCliClassifier.ClassifyText(line);
+
+    /// <summary>
+    /// The tools <c>opencode.json</c> (or <c>opencode.jsonc</c>) in the run's folder denies outright: OpenCode 2 hides a
+    /// denied tool, so the model answers "I don't have a `shell` tool"; a test can then read it as a permission denial.
+    /// </summary>
+    public static CliRunContext ContextFromProject(string workdir)
+    {
+        var denied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in new[] { Path.Combine(workdir, "opencode.json"), Path.Combine(workdir, "opencode.jsonc") })
+        {
+            if (!File.Exists(file))
+            {
+                continue;
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(file),
+                    new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                // OpenCode 2: permissions: [{ action, resource, effect }].
+                if (doc.RootElement.TryGetProperty("permissions", out var perms) && perms.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var p in perms.EnumerateArray())
+                    {
+                        if (p.ValueKind != JsonValueKind.Object
+                            || !string.Equals(Str(p, "effect"), "deny", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var resource = Str(p, "resource");
+                        if ((resource is null || resource == "*") && Str(p, "action") is { Length: > 0 } action)
+                        {
+                            denied.Add(action);
+                        }
+                    }
+                }
+
+                // V1-shaped permission: { "shell": "deny", ... }.
+                if (doc.RootElement.TryGetProperty("permission", out var legacy) && legacy.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var p in legacy.EnumerateObject())
+                    {
+                        if (p.Value.ValueKind == JsonValueKind.String && string.Equals(p.Value.GetString(), "deny", StringComparison.OrdinalIgnoreCase))
+                        {
+                            denied.Add(p.Name);
+                        }
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
+            {
+                // A config the client cannot read is treated as nothing denied; the output still shows the failure.
+            }
+        }
+
+        return new CliRunContext(workdir, denied);
+    }
+
+    private static string? Str(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static long Num(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
 }
 
 /// <summary>
@@ -614,6 +956,208 @@ public sealed class AntigravityCli : IAgentCli
 }
 
 /// <summary>
+/// Goose 1.64 headless (<c>goose run --output-format stream-json --text &lt;prompt&gt;</c>), resumed with
+/// <c>--resume --session-id &lt;id&gt;</c>. The id is on the non-quiet banner line (<c>\____)   20261219_2 · /work</c>);
+/// the turn's usage is the final <c>complete</c> line; tool calls and responses are message content blocks. ACP
+/// (<c>goose acp</c>, mode <c>approve</c>) is the primary path; this is the headless fallback.
+/// </summary>
+public sealed partial class GooseCli : IAgentCli
+{
+    public string Name => "goose";
+    public string Provider => "goose";
+    public string Command => "goose";
+
+    public CliCommandSpec Build(string workdir, string prompt, string? sessionId = null, string? model = null, IReadOnlyDictionary<string, string>? env = null)
+    {
+        var args = new List<string> { "run", "--output-format", "stream-json" };
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            args.Add("--resume");
+            args.Add("--session-id");
+            args.Add(sessionId);
+        }
+
+        args.Add("--text");
+        args.Add(prompt);
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            args.Add("--model");
+            args.Add(model);
+        }
+
+        return new CliCommandSpec(Command, args, workdir, env ?? new Dictionary<string, string>(StringComparer.Ordinal));
+    }
+
+    public CliEvent? Parse(string line, CliRunContext? context = null)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return null;
+        }
+
+        if (!line.TrimStart().StartsWith('{'))
+        {
+            var banner = BannerSession().Match(line);
+            return banner.Success ? new CliEvent(SessionId: banner.Groups[1].Value) : null;
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(line);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var sessionId = Str(root, "session_id") ?? Str(root, "sessionId");
+            var type = Str(root, "type");
+            if (type is "error" or "failed" || (root.TryGetProperty("error", out var topError) && topError.ValueKind != JsonValueKind.Null))
+            {
+                root.TryGetProperty("error", out var err);
+                var msg = err.ValueKind == JsonValueKind.String ? err.GetString()
+                    : err.ValueKind == JsonValueKind.Object ? Str(err, "message") ?? Str(err, "error") : Str(root, "message");
+                msg ??= Str(root, "message");
+                var kind = AgentCliClassifier.ClassifyText(msg ?? "");
+                if (kind == CliFailureKind.None)
+                {
+                    kind = CliFailureKind.AgentFailure;
+                }
+
+                return new CliEvent(SessionId: sessionId, IsError: true, ErrorMessage: msg, FailureKind: kind);
+            }
+
+            if (type == "complete")
+            {
+                return new CliEvent(
+                    SessionId: sessionId,
+                    TurnCompleted: true,
+                    CostUsd: Cost(root),
+                    TokensIn: Long(root, "input_tokens", "inputTokens"),
+                    TokensOut: Long(root, "output_tokens", "outputTokens"));
+            }
+
+            var message = root.TryGetProperty("message", out var envelope) && envelope.ValueKind == JsonValueKind.Object ? envelope
+                : root.TryGetProperty("role", out _) || root.TryGetProperty("content", out _) ? root : default;
+            if (message.ValueKind != JsonValueKind.Object)
+            {
+                return sessionId is { Length: > 0 } ? new CliEvent(SessionId: sessionId) : null;
+            }
+
+            sessionId = Str(message, "session_id") ?? Str(message, "sessionId") ?? sessionId;
+            if (!message.TryGetProperty("content", out var content))
+            {
+                return sessionId is { Length: > 0 } ? new CliEvent(SessionId: sessionId) : null;
+            }
+
+            string? text = null;
+            string? tool = null;
+            string? target = null;
+            string? error = null;
+            if (content.ValueKind == JsonValueKind.String)
+            {
+                text = content.GetString();
+            }
+            else if (content.ValueKind == JsonValueKind.Array)
+            {
+                var builder = new System.Text.StringBuilder();
+                foreach (var block in content.EnumerateArray())
+                {
+                    if (block.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    var blockType = Str(block, "type");
+                    if (blockType is "text" or "Text" or "output_text")
+                    {
+                        builder.Append(Str(block, "text"));
+                    }
+                    else if (blockType is "toolRequest" or "tool_use" or "toolCall")
+                    {
+                        var call = block.TryGetProperty("toolCall", out var tc) && tc.ValueKind == JsonValueKind.Object ? tc : block;
+                        var value = call.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.Object ? v : call;
+                        // One event per line carries the first tool request; the adapter parser reads every block.
+                        tool ??= Str(value, "name") ?? Str(call, "name") ?? Str(block, "name");
+                        if (value.TryGetProperty("arguments", out var args) && args.ValueKind == JsonValueKind.Object)
+                        {
+                            target ??= Str(args, "path") ?? Str(args, "file_path") ?? Str(args, "Path") ?? Str(args, "command") ?? Str(args, "cmd");
+                        }
+                        else if (value.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
+                        {
+                            target ??= Str(inp, "path") ?? Str(inp, "file_path") ?? Str(inp, "command");
+                        }
+                    }
+                    else if (blockType == "error")
+                    {
+                        error = Str(block, "message");
+                    }
+                }
+
+                if (builder.Length > 0)
+                {
+                    text = builder.ToString();
+                }
+            }
+
+            if (error is not null)
+            {
+                var kind = AgentCliClassifier.ClassifyText(error);
+                return new CliEvent(SessionId: sessionId, Text: error, IsError: true, ErrorMessage: error,
+                    FailureKind: kind == CliFailureKind.None ? CliFailureKind.AgentFailure : kind);
+            }
+
+            return text is not null || tool is not null || sessionId is { Length: > 0 }
+                ? new CliEvent(SessionId: sessionId, ToolName: tool, ToolTarget: target, Text: text)
+                : null;
+        }
+    }
+
+    public CliFailureKind ClassifyStderr(string line) => AgentCliClassifier.ClassifyText(line);
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\s*\\____\)\s+([A-Za-z0-9_-]{1,128})\s+·", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex BannerSession();
+
+    private static decimal? Cost(JsonElement root)
+    {
+        foreach (var key in new[] { "cost", "costUsd", "totalCostUsd" })
+        {
+            if (root.TryGetProperty(key, out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetDecimal(out var d))
+            {
+                return d;
+            }
+        }
+
+        return null;
+    }
+
+    private static long? Long(JsonElement e, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n))
+            {
+                return n;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? Str(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+}
+
+/// <summary>
 /// CB-500 (sop-v2/13 §3): the adapter for <c>fake-agent</c> (src/Client/Coordboard.FakeAgent), the deterministic stand-in
 /// the supervisor's chaos tests run instead of a real CLI. Its stream is Claude Code's stream-json plus a
 /// <c>board_ack</c> line. A card picks the behaviour with the label <c>fake-mode:&lt;mode&gt;</c>; the run gets it as FAKE_MODE.
@@ -623,7 +1167,7 @@ public sealed class FakeAgentCli(string? command = null) : IAgentCli
 {
     /// <summary>The modes fake-agent knows (kept equal to Coordboard.FakeAgent.Program.Modes; a test checks it).</summary>
     public static readonly string[] Modes =
-        ["happy", "no_ack", "hang", "crash", "loop", "ack_blocked", "rate_limit", "usage_limit", "bad_scope", "failing_tests", "slow_ack", "disk_full"];
+        ["happy", "no_ack", "hang", "crash", "loop", "ack_blocked", "rate_limit", "usage_limit", "bad_scope", "failing_tests", "slow_ack", "disk_full", "stderr_flood"];
 
     public const string LabelPrefix = "fake-mode:";
 
@@ -927,10 +1471,14 @@ public sealed class AgentCliRegistry
             try
             {
                 proc?.Kill();
+                if (proc is not null)
+                {
+                    await proc.Exit.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
+                }
             }
-            catch
+            catch (Exception e) when (e is InvalidOperationException or TimeoutException or ObjectDisposedException)
             {
-                // Best effort kill on timed-out --version check.
+                // Best effort kill and wait on a timed-out --version check.
             }
 
             return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: null, Reason: "--version timed out", Source: source);

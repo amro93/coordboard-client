@@ -103,7 +103,8 @@ public static class ClientApp
         var credentials = o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs();
         s.AddSingleton(credentials);
         // The page secret and per-port CLI secret survive restarts, so the printed link and live wrappers keep working.
-        s.AddSingleton(o.Admin ?? LocalAdmin.LoadOrCreateAsync(credentials, config.Current.Port).GetAwaiter().GetResult());
+        // Program loads them asynchronously and passes them in ClientOverrides.Admin (the fallback is for tests).
+        s.AddSingleton(o.Admin ?? new LocalAdmin());
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
         s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
         s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? Server.BoardHttp.Handler()) // CB-1101: bounded connects, TCP keepalive
@@ -135,6 +136,18 @@ public static class ClientApp
         s.AddSingleton<IAgentCli, ClaudeCodeCli>();
         s.AddSingleton<IAgentCli, KiloCli>();
         s.AddSingleton<IAgentCli, AntigravityCli>(); // CB-504
+        s.AddSingleton<IAgentCli, CodexCli>();
+        s.AddSingleton<IAgentCli, OpenCodeCli>();
+        s.AddSingleton<IAgentCli, GooseCli>();
+        s.AddSingleton<IAgentAppCatalog, AgentAppCatalog>();
+        s.AddSingleton<IOutputParser, ClaudeStreamJsonParser>();
+        s.AddSingleton<IOutputParser, CodexJsonParser>();
+        s.AddSingleton<IOutputParser, KiloJsonParser>();
+        s.AddSingleton<IOutputParser, OpenCodeJsonParser>();
+        s.AddSingleton<IOutputParser, AntigravityStreamJsonParser>();
+        s.AddSingleton<IOutputParser, GooseStreamJsonParser>();
+        s.AddSingleton<IOutputParser, TextOutputParser>();
+        s.AddSingleton<IOutputParserRegistry>(sp => new OutputParserRegistry(sp.GetServices<IOutputParser>()));
         // CB-1207: ACP v1 sessions with local agents (SalmonEgg.Acp); used by the nudge bridge (CB-1204), MCP stays the fallback.
         s.AddSingleton<Agents.Acp.AcpOptions>();
         s.AddSingleton<Agents.Acp.IAcpTransportFactory, Agents.Acp.StdioAcpTransportFactory>();
@@ -216,7 +229,8 @@ public static class ClientApp
         s.AddSingleton(sp => new AgentReportBuilder(sp.GetRequiredService<AgentHost>(), config, sp.GetRequiredService<IWorkspaceProbe>(), sp.GetRequiredService<TimeProvider>(),
             clis: sp.GetRequiredService<AgentCliRegistry>(), kiloBusy: sp.GetRequiredService<KiloSessionPusher>().IsBusy,
             kiloModel: sp.GetRequiredService<KiloSessionPusher>().CurrentModel,
-            gates: new GateProbe(null, sp.GetRequiredService<TimeProvider>()))); // CB-1310: a running gate is its agent's activity
+            gates: new GateProbe(null, sp.GetRequiredService<TimeProvider>()),
+            apps: sp.GetRequiredService<IAgentAppCatalog>())); // CB-1310: a running gate is its agent's activity
         s.AddSingleton<ClientReporter>();
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
@@ -247,13 +261,13 @@ public static class ClientApp
         s.AddSingleton(sp => new Doctor.DoctorFixer(ct => sp.GetRequiredService<Doctor.DoctorService>().RunAsync(ct),
             sp.GetServices<Doctor.IDoctorFix>(), sp.GetRequiredService<TimeProvider>()));
         // CB-370: restart an agent's app on the same conversation (doctor restart).
-        s.AddSingleton<AppConversationLocator>(_ => new AppConversationLocator());
+        s.AddSingleton<AppConversationLocator>(sp => new AppConversationLocator(apps: sp.GetRequiredService<IAgentAppCatalog>()));
         s.AddSingleton<Doctor.IAppProcesses>(sp => new Doctor.AppProcesses(sp.GetRequiredService<Doctor.ISystemProbe>()));
         s.AddSingleton<Doctor.AppRestarter>();
         // CB-1145: Open window for Claude Code (its conversation) and Antigravity (its folder).
         s.AddSingleton(sp => new AgentWindowOpener(config, sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<AgentStateStore>(),
             sp.GetRequiredService<AppConversationLocator>(), sp.GetRequiredService<Doctor.IAppProcesses>(), sp.GetRequiredService<TimeProvider>(),
-            sp.GetRequiredService<ActivityLog>()));
+            sp.GetRequiredService<ActivityLog>(), apps: sp.GetRequiredService<IAgentAppCatalog>()));
         // CB-1254: an agent homed here with no work folder gets one set up and recorded in client.json. A client without a
         // client.json file (an in-memory config) has nowhere to record it, so it sets up nothing.
         if (config.FilePath is { } file)
@@ -263,7 +277,8 @@ public static class ClientApp
                     ? Path.GetFullPath(file)
                     : null,
                 api: sp.GetRequiredService<IServerApi>(), deviceTokens: sp.GetRequiredService<IDeviceTokenSource>(),
-                log: sp.GetRequiredService<ActivityLog>(), clock: sp.GetRequiredService<TimeProvider>()));
+                log: sp.GetRequiredService<ActivityLog>(), clock: sp.GetRequiredService<TimeProvider>(),
+                apps: sp.GetRequiredService<IAgentAppCatalog>()));
         }
 
         s.AddSingleton<KiloSessionManager>();

@@ -78,7 +78,8 @@ public sealed class SessionContinuityTests
     public void An_app_without_resume_arguments_or_without_a_recorded_conversation_cannot_resume()
     {
         var cfg = new ClientConfig();
-        SessionContinuity.CannotResume(cfg, "codex", null).ShouldBe("the agent app cannot resume a session");
+        SessionContinuity.CannotResume(cfg, "codex", null).ShouldBe("no resumable conversation was recorded");
+        SessionContinuity.CannotResume(cfg, "codex", "019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b").ShouldBeNull();
         SessionContinuity.CannotResume(cfg, "gemini", null).ShouldBe("the agent app cannot resume a session");
         SessionContinuity.CannotResume(cfg, "kilo", null).ShouldBe("no resumable conversation was recorded");
         SessionContinuity.CannotResume(cfg, "kilo", "ses_1").ShouldBeNull();

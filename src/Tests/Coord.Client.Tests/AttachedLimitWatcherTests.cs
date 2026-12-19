@@ -114,16 +114,17 @@ public sealed class AttachedLimitWatcherTests : IDisposable
         Directory.CreateDirectory(folder);
         var transcript = Path.Combine(folder, "old-session.jsonl");
         File.WriteAllText(transcript, ClaudeLimit + "\n"); // history: an earlier limit, long handled
-        File.SetCreationTimeUtc(transcript, DateTime.UtcNow.AddMinutes(-10));
+        // Age the transcript past the watcher's CreationSlack (2 s): Linux cannot set a file's creation time, so waiting
+        // works on every OS where the watcher runs (the test takes ~2.2 s).
+        await Task.Delay(TimeSpan.FromSeconds(2.2));
         var watcher = new AttachedLimitWatcher(h.Host, h.Config, h.Clock, h.Log, home: home, appData: Path.Combine(_root, "appdata"));
 
-        // Not attached: never read.
-        File.AppendAllText(transcript, ClaudeLimit + "\n");
+        // Not attached: never read (the existing transcript is skipped once the agent attaches).
         (await watcher.TickAsync(default)).ShouldBeEmpty();
 
         h.Host.IsOwnerAlive = (_, _) => true;
         await h.Host.AttachAsync(handle, 4242, via: AttachVia.Run, command: "claude");
-        (await watcher.TickAsync(default)).ShouldBeEmpty(); // the old lines are history
+        (await watcher.TickAsync(default)).ShouldBeEmpty(); // the old lines are history; the offset records the end of them
         File.AppendAllText(transcript, ClaudeProse + "\n" + ClaudeOtherError + "\n");
         (await watcher.TickAsync(default)).ShouldBeEmpty();
 

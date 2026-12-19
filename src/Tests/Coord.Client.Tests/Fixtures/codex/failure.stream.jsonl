@@ -1,0 +1,5 @@
+# codex-cli 0.179.0 | codex exec --json - failing turn (error and turn.failed) — NOT captured: `codex login status` is 'Not logged in'; shapes from the Codex CLI 0.179.0 docs | written 2026-12-19
+{"type":"thread.started","thread_id":"019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5d"}
+{"type":"turn.started"}
+{"type":"error","message":"stream error: exceeded retry limit"}
+{"type":"turn.failed","error":{"message":"stream error: exceeded retry limit"}}

@@ -41,9 +41,12 @@ public sealed class AgentFolders(
     ActivityLog? log = null,
     TimeProvider? clock = null,
     string? userHome = null,
-    Func<string, bool>? canWrite = null)
+    Func<string, bool>? canWrite = null,
+    IAgentAppCatalog? apps = null)
 {
     public const string FindingCheck = "agent work folder";
+
+    private readonly IAgentAppCatalog _apps = apps ?? AgentAppCatalog.Default;
 
     /// <summary>How long a failed set-up waits before the client tries again (a hand fix is seen at once).</summary>
     public static readonly TimeSpan RetryAfter = TimeSpan.FromMinutes(10);
@@ -62,12 +65,7 @@ public sealed class AgentFolders(
     public static string HomeBranch(string handle) => $"agent/{FolderName(handle)}-home";
 
     /// <summary>The <c>--app</c> value of <c>coordboard-client link</c> for an app key (claude-code: claude).</summary>
-    public static string LinkApp(string? app) => DefaultAdapters.NormalizeApp(string.IsNullOrWhiteSpace(app) ? "claude-code" : app) switch
-    {
-        "claude-code" => "claude",
-        "kilo-code" => "kilo",
-        var other => other,
-    };
+    public static string LinkApp(string? app) => AgentAppCatalog.Default.LinkArgument(app);
 
     /// <summary>The Open window refusal for an agent with no work folder on this computer (CB-1254 acceptance 1).</summary>
     public static string NoFolderRefusal(string handle, string? app) =>
@@ -195,9 +193,9 @@ public sealed class AgentFolders(
             }
 
             MakeFolder(handle, folder, repo, undo);
-            if (LinkApp(app) is "claude" or "kilo")
+            if (_apps.For(app).Linkable)
             {
-                Snapshot(LinkedFiles(app, folder), undo);
+                Snapshot([.. _apps.LinkedFiles(app, folder)], undo);
                 AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath);
             }
 
@@ -265,7 +263,7 @@ public sealed class AgentFolders(
             return WorkFolderCheck.OtherProjectLink(folder, other, cfg.Project);
         }
 
-        if (link.Linked || LinkApp(app) is not ("claude" or "kilo"))
+        if (link.Linked || !_apps.For(app).Linkable)
         {
             return null;
         }
@@ -481,16 +479,8 @@ public sealed class AgentFolders(
         return top;
     }
 
-    /// <summary>The folder's files <see cref="AgentLink.Link"/> writes for the app.</summary>
-    private static string[] LinkedFiles(string app, string folder) => LinkApp(app) switch
-    {
-        "claude" => [Path.Combine(folder, ".mcp.json"), Path.Combine(folder, ".claude", "settings.local.json")],
-        "kilo" => [Path.Combine(folder, "kilo.json")],
-        _ => [],
-    };
-
     /// <summary>Keeps the files as they are, so a failed set-up puts them back (or removes the ones it wrote).</summary>
-    private static void Snapshot(string[] files, List<Action> undo)
+    private static void Snapshot(IReadOnlyList<string> files, List<Action> undo)
     {
         foreach (var file in files)
         {

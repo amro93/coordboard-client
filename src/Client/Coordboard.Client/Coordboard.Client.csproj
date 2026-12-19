@@ -46,4 +46,23 @@
   <Target Name="CleanStaleWwwrootAssets" BeforeTargets="BeforeBuild;ComputeFilesToPublish">
     <RemoveDir Directories="$(OutputPath)wwwroot\assets" Condition="Exists('$(OutputPath)wwwroot\assets')" />
   </Target>
+  <!-- Release zips include the short launchers coordboard and cb beside the client exe (Unix scripts, Windows .cmd);
+       `coordboard-client aliases` writes the same next to an installed exe. Chosen by target RID, so win-* built on Linux
+       get the .cmd files. -->
+  <Target Name="AddCommandAliases" AfterTargets="Publish">
+    <PropertyGroup>
+      <_TargetIsWindows Condition="'$(RuntimeIdentifier)' != '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win'))">true</_TargetIsWindows>
+      <_TargetIsWindows Condition="'$(RuntimeIdentifier)' != '' and !$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win'))">false</_TargetIsWindows>
+      <_TargetIsWindows Condition="'$(RuntimeIdentifier)' == ''">$([MSBuild]::IsOSPlatform('Windows'))</_TargetIsWindows>
+      <_LauncherSource>$(MSBuildProjectDirectory)/../../../deploy/launchers</_LauncherSource>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(_TargetIsWindows)' == 'true'">
+      <_CommandAlias Include="$(_LauncherSource)/coordboard.cmd;$(_LauncherSource)/cb.cmd" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(_TargetIsWindows)' != 'true'">
+      <_CommandAlias Include="$(_LauncherSource)/coordboard;$(_LauncherSource)/cb" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_CommandAlias)" DestinationFolder="$(PublishDir)" />
+    <Exec Condition="'$(_TargetIsWindows)' != 'true'" Command="chmod +x &quot;$(PublishDir)coordboard&quot; &quot;$(PublishDir)cb&quot;" />
+  </Target>
 </Project>

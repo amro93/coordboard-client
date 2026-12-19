@@ -19,6 +19,7 @@ public sealed class KiloSessionManagerTests
     {
         public HashSet<int> UsedPorts { get; } = [];
         public string? KiloPath { get; set; } = @"C:\tools\kilo.exe";
+        public string? ClientExe { get; set; }
         public List<(int Port, string WorkDir, string Password, string? ClientBinDir)> ServesStarted { get; } = [];
         public List<string> ServesExe { get; } = [];
         public List<(string Handle, int Port, string WorkDir, string? Conv, string? ClientExe)> TabsStarted { get; } = [];
@@ -79,7 +80,9 @@ public sealed class KiloSessionManagerTests
         var pusher = new KiloSessionPusher(creds, h.Log, h.Clock, http);
         var launcher = new FakeLauncher();
         var procs = new FakeProcesses();
-        var mgr = new KiloSessionManager(h.Config, h.Host, creds, procs, pusher, h.Clock, h.Log, launcher, http, @"C:\client\coordboard-client.exe");
+        var clientExe = Path.Combine(dir, OperatingSystem.IsWindows() ? "coordboard-client.exe" : "coordboard-client");
+        launcher.ClientExe = clientExe;
+        var mgr = new KiloSessionManager(h.Config, h.Host, creds, procs, pusher, h.Clock, h.Log, launcher, http, clientExe);
         return (h, mgr, creds, launcher, procs);
     }
 
@@ -105,10 +108,10 @@ public sealed class KiloSessionManagerTests
         res.Port.ShouldBe(KiloSessionCommand.DefaultPort);
         res.Conversation.ShouldBe("ses_123");
         launcher.ServesStarted.Count.ShouldBe(1);
-        launcher.ServesStarted[0].ClientBinDir.ShouldBe(@"C:\client");
+        launcher.ServesStarted[0].ClientBinDir.ShouldBe(Path.GetDirectoryName(launcher.ClientExe));
         launcher.TabsStarted.Count.ShouldBe(1);
         launcher.TabsStarted[0].Conv.ShouldBe("ses_123");
-        launcher.TabsStarted[0].ClientExe.ShouldBe(@"C:\client\coordboard-client.exe");
+        launcher.TabsStarted[0].ClientExe.ShouldBe(launcher.ClientExe);
         h.Config.Current.Agents["kilo-1"].KiloSessionPort.ShouldBe(KiloSessionCommand.DefaultPort);
         h.Host.IsAttachedOnly("kilo-1").ShouldBeTrue();
     }

@@ -53,6 +53,7 @@ public sealed class SystemProbe(bool listeners = true) : ISystemProbe
             // characters corrupted the JSON and the probe came back empty. Ask for UTF-8 on both sides.
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
+            InheritedHandles = [],
         };
         foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);" + script })
         {
@@ -64,25 +65,26 @@ public sealed class SystemProbe(bool listeners = true) : ISystemProbe
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
-            var json = await process.StandardOutput.ReadToEndAsync(timeout.Token).ConfigureAwait(false);
-            var stderr = await process.StandardError.ReadToEndAsync(timeout.Token).ConfigureAwait(false);
-            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-            if (process.ExitCode != 0)
-                return SystemSnapshot.Empty with { Error = string.IsNullOrWhiteSpace(stderr) ? $"the process probe exited {process.ExitCode}" : stderr.Trim() };
+            // .NET 11: drain both pipes together, then wait for exit with the same deadline.
+            var (json, stderr) = await process.ReadAllTextAsync(timeout.Token).ConfigureAwait(false);
+            var status = await process.WaitForExitStatusAsync(timeout.Token).ConfigureAwait(false);
+            if (status.ExitCode != 0)
+                return SystemSnapshot.Empty with { Error = string.IsNullOrWhiteSpace(stderr) ? $"the process probe exited {status.ExitCode}" : stderr.Trim() };
             return Parse(json);
         }
         finally
         {
-            if (!process.HasExited)
+            try
             {
-                try
+                process.Kill(entireProcessTree: true);
+                if (!process.TryWaitForExitStatus(TimeSpan.FromSeconds(5), out _))
                 {
-                    process.Kill(entireProcessTree: true);
+                    // the probe process could not be confirmed gone; the OS will reap it
                 }
-                catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
-                {
-                    // already exited
-                }
+            }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // already exited
             }
         }
     }

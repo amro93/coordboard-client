@@ -1,0 +1,2 @@
+# opencode 2.6.4 (@opencode/cli from npm) | opencode run --format json --auto --model no-such/model-x "hi" (exit 1) | captured 2026-12-19
+{"type":"error","timestamp":1797640971928,"sessionID":"ses_d743f998affeD33Av6VAlv9G7K","error":{"type":"provider.no-route","message":"Model unavailable: no-such/model-x"}}

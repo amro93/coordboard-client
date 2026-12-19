@@ -21,7 +21,7 @@ public static class LinkCommand
         var app = Option(args, "--app");
         if (handle is null || app is null)
         {
-            Console.Error.WriteLine("usage: coordboard-client link <handle> --app claude|kilo|antigravity [--folder DIR] [--force] [--config client.json]");
+            Console.Error.WriteLine("usage: coordboard-client link <handle> --app claude|kilo|antigravity|codex|opencode|goose [--folder DIR] [--force] [--config client.json]");
             Console.Error.WriteLine("  --force  record DIR as the agent's work folder even when another one is recorded, and link a repository's main checkout (CB-1304)");
             return 2;
         }

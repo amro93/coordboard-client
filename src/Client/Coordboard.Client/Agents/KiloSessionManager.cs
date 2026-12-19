@@ -104,6 +104,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
+            InheritedHandles = [],
         };
         psi.ArgumentList.Add("serve");
         psi.ArgumentList.Add("--port");
@@ -116,7 +117,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
             psi.Environment["PATH"] = clientBinDir + Path.PathSeparator + existingPath;
         }
 
-        var proc = Process.Start(psi) ?? throw new InvalidOperationException($"could not start {kiloExe} serve");
+        var proc = Process.Start(psi)!;
         proc.OutputDataReceived += (_, _) => { };
         proc.ErrorDataReceived += (_, _) => { };
         proc.BeginOutputReadLine();
@@ -169,6 +170,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                     {
                         WorkingDirectory = workDir,
                         UseShellExecute = false,
+                        InheritedHandles = [],
                     };
                     wtPsi.ArgumentList.Add("-w");
                     wtPsi.ArgumentList.Add("coordboard");
@@ -193,7 +195,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
 
             // CB-1582: on Linux/macOS a plain child has no TTY so Kilo's TUI opens no window; reuse VisibleConsole (CB-1256).
             var launch = VisibleConsole.For(_host, clientExe, attachArgs, workDir, _env, _find);
-            var psi = new ProcessStartInfo(launch.FileName) { UseShellExecute = false, WorkingDirectory = launch.WorkDir };
+            var psi = new ProcessStartInfo(launch.FileName) { UseShellExecute = false, WorkingDirectory = launch.WorkDir, InheritedHandles = [] };
             foreach (var a in launch.Args) psi.ArgumentList.Add(a);
             return _start(psi);
         }
@@ -210,13 +212,13 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
         ProcessStartInfo kiloPsi;
         if (_host == ConsoleHost.Windows)
         {
-            kiloPsi = new ProcessStartInfo(kiloExe) { WorkingDirectory = workDir, UseShellExecute = false };
+            kiloPsi = new ProcessStartInfo(kiloExe) { WorkingDirectory = workDir, UseShellExecute = false, InheritedHandles = [] };
             foreach (var a in kiloArgs) kiloPsi.ArgumentList.Add(a);
         }
         else
         {
             var launch = VisibleConsole.For(_host, kiloExe, kiloArgs, workDir, _env, _find);
-            kiloPsi = new ProcessStartInfo(launch.FileName) { WorkingDirectory = launch.WorkDir, UseShellExecute = false };
+            kiloPsi = new ProcessStartInfo(launch.FileName) { WorkingDirectory = launch.WorkDir, UseShellExecute = false, InheritedHandles = [] };
             foreach (var a in launch.Args) kiloPsi.ArgumentList.Add(a);
         }
 

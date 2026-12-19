@@ -311,7 +311,7 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
   await page.route(/\/api\/local\/doctor(\?.*)?$/, (route) => route.fulfill({ json: doctorReport }));
   await page.route(/\/api\/local\/settings(\?.*)?$/, (route) =>
     route.fulfill({
-      json: { server: "https://localhost:7030", tenant: "acme", project: "BIM", deviceName: "dev-laptop", contextLimitTokens: 150_000, maxRunMinutes: 60, boardWebUrl: "https://board.test" },
+      json: { server: "https://localhost:7030", tenant: "acme", project: "BIM", deviceName: "dev-laptop", contextLimitTokens: 150_000, maxRunMinutes: 60, boardWebUrl: "https://board.test", port: 7788 },
     }),
   );
   await page.route(/\/api\/local\/setup(\?.*)?$/, (route) =>

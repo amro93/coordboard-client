@@ -89,18 +89,22 @@ test("Escape closes the confirm question but keeps the agent drawer open", async
 });
 
 test.describe("accessible pages (WCAG 2.2 AA)", () => {
-  for (const route of NAV) {
-    test(`${route} has no serious or critical axe violations`, async ({ page }) => {
-      await mockConsole(page);
-      await page.goto(`/#/${route}`);
-      await expect(page.locator("main")).toBeVisible();
-      // Let the mocked EventSource deliver its first snapshot.
-      await page.waitForTimeout(150);
+  for (const mode of ["light", "dark"] as const) {
+    for (const route of NAV) {
+      test(`${route} (${mode}) has no serious or critical axe violations`, async ({ page }) => {
+        await page.addInitScript((m) => localStorage.setItem("fsh.theme", m), mode);
+        await mockConsole(page);
+        await page.goto(`/#/${route}`);
+        await expect(page.locator("main")).toBeVisible();
+        expect(await page.evaluate(() => document.documentElement.classList.contains("dark"))).toBe(mode === "dark");
+        // Let the mocked EventSource deliver its first snapshot.
+        await page.waitForTimeout(150);
 
-      const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
-      const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
-      expect(serious, JSON.stringify(serious.map((v) => ({ id: v.id, impact: v.impact, help: v.help })), null, 2)).toEqual([]);
-    });
+        const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
+        const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
+        expect(serious, JSON.stringify(serious.map((v) => ({ id: v.id, impact: v.impact, help: v.help })), null, 2)).toEqual([]);
+      });
+    }
   }
 });
 

@@ -109,7 +109,7 @@ public sealed class AgentSetupTests : IAsyncLifetime
     public void Detects_the_installed_agent_apps_on_path()
     {
         var apps = AgentApps.Detect(new FakeLocator("claude", "kilo"));
-        apps.Select(a => a.Key).ShouldBe(["claude-code", "gemini-cli", "codex", "kilo-code"]);
+        apps.Select(a => a.Key).ShouldBe(["claude-code", "gemini-cli", "codex", "kilo-code", "antigravity", "opencode", "goose"]);
         apps.Where(a => a.Found).Select(a => (a.Key, a.Command)).ShouldBe([("claude-code", "claude"), ("kilo-code", "kilo")]);
         AgentApps.Find("Claude Code")!.Key.ShouldBe("claude-code");
         AgentApps.Find("kilocode")!.ConfigFile.ShouldBe("kilo.json");
@@ -182,6 +182,9 @@ public sealed class AgentSetupTests : IAsyncLifetime
             ["gemini-cli"] = false,
             ["codex"] = false,
             ["kilo-code"] = true,
+            ["antigravity"] = false,
+            ["opencode"] = false,
+            ["goose"] = false,
         }, ignoreOrder: true, body);
     }
 

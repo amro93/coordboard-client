@@ -51,6 +51,9 @@ switch (command)
         return await AlertsCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "skills":
         return Coordboard.Client.Setup.LinkCommand.InstallSkills(rest);
+    case "aliases":
+        // Short launchers coordboard and cb next to the executable (or --dir), for the folders people keep on PATH.
+        return Coordboard.Client.Setup.CommandAliases.ExecuteAsync(rest, Console.Out, Console.Error);
     case "remove":
         return await RemoveProjectAsync(rest, new ConfigStore(configPath));
     case "wait":
@@ -85,7 +88,18 @@ switch (command)
         return await MergeKeyCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "help" or "--help" or "-h":
         Console.WriteLine("""
-            coordboard-client                      run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
+            coordboard (cb, coordboard-client)     run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
+            coordboard-client aliases [--dir DIR] [--force]
+                                                   write the coordboard and cb launchers next to the client exe (or in
+                                                   DIR), never replacing a different file unless --force; says whether
+                                                   the folder is on PATH
+            coordboard-client serve --port N       listen on another local port (1024-65535; saved in client.json; also
+                                                   accepted by connect and setup)
+            coordboard-client setup [--server URL --project KEY] [--port N] [--app APP --folder DIR --handle NAME] [--yes]
+                                                   terminal setup wizard: current state, port, server/project with browser
+                                                   sign-in, CLI detection for all six apps with an optional install,
+                                                   agent app/folder/handle, launchers, doctor check, summary with the
+                                                   local page link; --yes takes the defaults without asking
             coordboard-client connect --server URL --project KEY [--tenant T] [--name "Office PC"]
                                                    set server/project, sign in in the browser (SSO), enrol this device
                                                    (a project admin's device is approved at once), then choose the agent
@@ -99,7 +113,7 @@ switch (command)
             An agent of another project is named PROJECT/handle in run, mcp and link; doctor takes --project KEY.
             coordboard-client run <handle> [--takeover [--force]] -- <command> [args]
                                                    start an agent by hand with COORDBOARD_AGENT_TOKEN / COORDBOARD_MCP_URL set
-            coordboard-client link <handle> --app claude|kilo|antigravity [--folder DIR] [--force]
+            coordboard-client link <handle> --app claude|kilo|antigravity|codex|opencode|goose [--folder DIR] [--force]
                                                    connect an app you run to the board as that agent (board-connect):
                                                    writes its MCP setting to run `coordboard-client mcp <handle>`
                                                    and records the folder as the agent's work folder here when it has
@@ -156,6 +170,14 @@ switch (command)
 }
 
 var store = new ConfigStore(configPath);
+// The local port can be given to serve and connect (and setup): validated, refused when another program uses it, then saved.
+var portOption = await Coordboard.Client.Setup.PortOption.ApplyAsync(store, rest);
+if (!portOption.Ok)
+{
+    Console.Error.WriteLine(portOption.Error);
+    return 2;
+}
+
 var autoSignIn = false;
 string? signInProject = null;
 if (command is "connect" or "enroll")
@@ -221,36 +243,44 @@ if (command is "connect" or "enroll")
     signInProject = project;
     autoSignIn = true;
 }
-else if (command != "serve")
+else if (command is not ("serve" or "setup"))
 {
     Console.Error.WriteLine($"Unknown command '{command}'. Try coordboard-client help.");
     return 2;
 }
 
+// The page secret and per-port CLI secret are loaded once, asynchronously, and passed through ClientOverrides.Admin.
+var startupCredentials = CredentialStoreFactory.CreateForCurrentOs();
+var startupAdmin = await LocalAdmin.LoadOrCreateAsync(startupCredentials, store.Current.Port);
+
 // One client per port: a second start prints the running client's page link (the page secret is stable) and exits.
-if (!LocalPortIsFree(store.Current.Port))
+if (!Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port))
 {
-    if (!await IsCoordboardClientAsync(store.Current.Port))
+    if (!await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.Current.Port))
     {
         Console.Error.WriteLine($"Port {store.Current.Port} on 127.0.0.1 is used by another program. Stop it, or set \"port\" in {configPath}.");
         return 2;
     }
 
-    var running = await LocalAdmin.LoadOrCreateAsync(CredentialStoreFactory.CreateForCurrentOs());
+    var running = startupAdmin;
     Console.WriteLine($"coordboard-client is already running on http://127.0.0.1:{store.Current.Port}.");
     Console.WriteLine($"Open the local UI: {running.SignInLink(store.Current.Port)}");
     if (command is "connect" or "enroll")
     {
         Console.WriteLine("The project is saved in client.json; the running client picks it up. Sign in for it on the local page.");
     }
+    else if (command is "setup")
+    {
+        Console.WriteLine("The setup wizard needs to start the client itself: stop the running client and run setup again, or use the local page.");
+    }
 
     return 0;
 }
 
-var app = ClientApp.Build([], new ClientOverrides { Config = store });
+var app = ClientApp.Build([], new ClientOverrides { Config = store, Admin = startupAdmin, CredentialStore = startupCredentials });
 store.Watch();
-var admin = app.Services.GetRequiredService<LocalAdmin>();
-var credentials = app.Services.GetRequiredService<ICredentialStore>();
+var admin = startupAdmin;
+var credentials = startupCredentials;
 var port = store.Current.Port;
 var cliKey = CredentialKeys.CliSecret(port);
 await credentials.SetStringAsync(cliKey, admin.CliSecret);
@@ -273,6 +303,38 @@ app.Lifetime.ApplicationStarted.Register(() =>
         });
     }
 });
+
+if (command is "setup")
+{
+    // The terminal wizard (sop-v2/15): the local API listens while it runs so browser sign-in can finish its callback.
+    var setupConsole = new Coordboard.Client.Setup.ConsoleSetupConsole();
+    try
+    {
+        await app.StartAsync();
+        var backend = new Coordboard.Client.Setup.ClientSetupBackend(app.Services, store);
+        var options = new Coordboard.Client.Setup.SetupWizardOptions(
+            Server: Option(rest, "--server"),
+            Project: Option(rest, "--project"),
+            App: Option(rest, "--app"),
+            Folder: Option(rest, "--folder"),
+            Handle: Option(rest, "--handle"),
+            Yes: rest.Contains("--yes"));
+        var exit = await new Coordboard.Client.Setup.SetupWizard(setupConsole, backend).RunAsync(options);
+        if (exit != 0)
+        {
+            await app.StopAsync();
+            return exit;
+        }
+
+        Console.WriteLine("coordboard-client is running. Press Ctrl+C to stop.");
+        await app.WaitForShutdownAsync();
+        return 0;
+    }
+    finally
+    {
+        await credentials.DeleteAsync(cliKey);
+    }
+}
 
 try
 {
@@ -303,7 +365,7 @@ static async Task<int> RemoveProjectAsync(string[] rest, ConfigStore store)
         return 2;
     }
 
-    if (LocalPortIsFree(store.Current.Port) && entry is not null)
+    if (Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port) && entry is not null)
     {
         await Coordboard.Client.Hosting.Enrolments.ForgetLocallyAsync(CredentialStoreFactory.CreateForCurrentOs(),
             Coordboard.Client.Agents.AgentStateStore.For(store), entry, CancellationToken.None);
@@ -311,37 +373,6 @@ static async Task<int> RemoveProjectAsync(string[] rest, ConfigStore store)
 
     Console.WriteLine($"{project} removed: its device key, sign-in and agents are gone from this machine.");
     return 0;
-}
-
-// The running client answers its local API without a cookie with a 401 that names its sign-in link.
-static async Task<bool> IsCoordboardClientAsync(int port)
-{
-    try
-    {
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-        using var r = await http.GetAsync(new Uri($"http://127.0.0.1:{port}/api/local/state"));
-        return r.StatusCode == System.Net.HttpStatusCode.Unauthorized
-               && (await r.Content.ReadAsStringAsync()).Contains("sign-in link the client printed", StringComparison.Ordinal);
-    }
-    catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
-    {
-        return false;
-    }
-}
-
-static bool LocalPortIsFree(int port)
-{
-    try
-    {
-        var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, port);
-        l.Start();
-        l.Stop();
-        return true;
-    }
-    catch (System.Net.Sockets.SocketException)
-    {
-        return false;
-    }
 }
 
 // CB-728: only the client's exe trampolines (never `dotnet coordboard-client.dll`, as the tests run it).

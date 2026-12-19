@@ -159,7 +159,7 @@ public sealed class SupervisorCheckTests
     [InlineData("claude-stream-json", true)]
     [InlineData("kilo-json", true)]
     [InlineData("antigravity-stream-json", true)]
-    [InlineData("codex-json", false)]
+    [InlineData("codex-json", true)]
     [InlineData("text", false)]
     public void Only_apps_whose_output_shows_every_tool_call_start_a_run_at_zero_tool_calls(string parser, bool counts)
     {

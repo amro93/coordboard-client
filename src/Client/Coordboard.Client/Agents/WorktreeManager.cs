@@ -602,21 +602,18 @@ public sealed partial class WorktreeManager(
 
     private async Task<(int Code, string Out, string Err)> ExecGitDirAsync(string gitDir, CancellationToken ct, params string[] args)
     {
-        var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, InheritedHandles = [] };
         psi.ArgumentList.Add("--git-dir");
         psi.ArgumentList.Add(gitDir);
         if (_gitEnv is not null) foreach (var (key, value) in _gitEnv) psi.Environment[key] = value;
         foreach (var a in args) psi.ArgumentList.Add(a);
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException("git could not be started");
-        var stdout = p.StandardOutput.ReadToEndAsync(ct);
-        var stderr = p.StandardError.ReadToEndAsync(ct);
-        await p.WaitForExitAsync(ct).ConfigureAwait(false);
-        return (p.ExitCode, (await stdout.ConfigureAwait(false)).Trim(), (await stderr.ConfigureAwait(false)).Trim());
+        var result = await Process.RunAndCaptureTextAsync(psi, ct).ConfigureAwait(false);
+        return (result.ExitStatus.ExitCode, result.StandardOutput.Trim(), result.StandardError.Trim());
     }
 
     private async Task<(int Code, string Out, string Err)> ExecGitAsync(string? dir, CancellationToken ct, params string[] args)
     {
-        var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, InheritedHandles = [] };
         if (dir is not null)
         {
             psi.ArgumentList.Add("-C");
@@ -624,10 +621,7 @@ public sealed partial class WorktreeManager(
         }
         if (_gitEnv is not null) foreach (var (key, value) in _gitEnv) psi.Environment[key] = value;
         foreach (var a in args) psi.ArgumentList.Add(a);
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException("git could not be started");
-        var stdout = p.StandardOutput.ReadToEndAsync(ct);
-        var stderr = p.StandardError.ReadToEndAsync(ct);
-        await p.WaitForExitAsync(ct).ConfigureAwait(false);
-        return (p.ExitCode, (await stdout.ConfigureAwait(false)).Trim(), (await stderr.ConfigureAwait(false)).Trim());
+        var result = await Process.RunAndCaptureTextAsync(psi, ct).ConfigureAwait(false);
+        return (result.ExitStatus.ExitCode, result.StandardOutput.Trim(), result.StandardError.Trim());
     }
 }

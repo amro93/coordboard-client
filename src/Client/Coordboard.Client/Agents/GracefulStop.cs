@@ -65,7 +65,7 @@ public static class GracefulStop
 
         try
         {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            process.Kill(entireProcessTree: true);
         }
         catch (InvalidOperationException)
         {
@@ -84,11 +84,11 @@ public static class GracefulStop
         try
         {
             var (file, args) = Helper(pid);
-            var psi = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true };
+            var psi = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, InheritedHandles = [] };
             foreach (var a in args) psi.ArgumentList.Add(a);
-            using var helper = Process.Start(psi);
-            if (helper is null || !helper.WaitForExit(TimeSpan.FromSeconds(10))) return false;
-            return helper.ExitCode == 0;
+            using var helper = Process.Start(psi)!;
+            if (!helper.TryWaitForExitStatus(TimeSpan.FromSeconds(10), out var helperStatus)) return false;
+            return helperStatus.ExitCode == 0;
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {

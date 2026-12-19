@@ -123,12 +123,15 @@ public static class WorkFolderCheck
     /// project when its handle is written <c>PROJECT/handle</c> (CB-342) for another project, or its <c>--config</c> names a
     /// client.json of another project.
     /// </summary>
-    public static FolderLink BoardLink(string? app, string folder, string? project, string? configPath = null)
+    public static FolderLink BoardLink(string? app, string folder, string? project, string? configPath = null, IAgentAppCatalog? apps = null)
     {
-        var args = DefaultAdapters.NormalizeApp(string.IsNullOrWhiteSpace(app) ? "claude-code" : app) switch
+        var profile = (apps ?? AgentAppCatalog.Default).For(string.IsNullOrWhiteSpace(app) ? "claude-code" : app);
+        var args = profile.SettingsKind switch
         {
-            "claude-code" => ServerArgs(Path.Combine(folder, ".mcp.json"), root => root["mcpServers"]?[AgentLink.ServerName]?["args"]),
-            "kilo-code" => ServerArgs(Path.Combine(folder, "kilo.json"), root => root["mcp"]?[AgentLink.ServerName]?["command"], skip: 1),
+            AgentSettingsKind.ClaudeMcpJson => ServerArgs(Path.Combine(folder, ".mcp.json"), root => root["mcpServers"]?[AgentLink.ServerName]?["args"]),
+            AgentSettingsKind.KiloJson => ServerArgs(Path.Combine(folder, "kilo.json"), root => root["mcp"]?[AgentLink.ServerName]?["command"], skip: 1),
+            AgentSettingsKind.OpenCodeJson => ServerArgs(Path.Combine(folder, "opencode.json"),
+                root => root["mcp"]?["servers"]?[AgentLink.ServerName]?["command"], skip: 1),
             _ => [],
         };
         if (args is null)

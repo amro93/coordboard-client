@@ -82,6 +82,12 @@ public sealed class RunUsage
     public string? TranscriptPath { get; set; }
     /// <summary>CB-503: external CLI session ID captured from the output stream (e.g. Kilo's <c>sessionID</c>).</summary>
     public string? ExternalSessionId { get; set; }
+    /// <summary>Goose streams assistant text in fragments of one message; the parser appends fragments with the same id.</summary>
+    internal string? LastStreamMessageId { get; set; }
+    /// <summary>An ACP turn's streamed agent text chunks (joined for <see cref="LastText"/>).</summary>
+    internal System.Text.StringBuilder? AcpText { get; set; }
+    /// <summary>The tool-call ids an ACP turn reported, so updates of one call count it once.</summary>
+    internal HashSet<string>? AcpToolIds { get; set; }
     /// <summary>CB-503: error message from the last parsed JSON error event, used for limit-pattern matching.</summary>
     public string? LastErrorMessage { get; set; }
 
@@ -115,19 +121,23 @@ public interface IAdapterFactory
     IAgentAdapter For(string app);
 }
 
-public sealed class AdapterFactory(ConfigStore config) : IAdapterFactory
+public sealed class AdapterFactory(ConfigStore config, IOutputParserRegistry? parsers = null) : IAdapterFactory
 {
     public IAgentAdapter For(string app) =>
-        new TemplateAdapter(DefaultAdapters.NormalizeApp(app), DefaultAdapters.Resolve(config.Current, app));
+        new TemplateAdapter(DefaultAdapters.NormalizeApp(app), DefaultAdapters.Resolve(config.Current, app), parsers);
 }
 
 /// <summary>
 /// Adapter driven by a command template from <c>client.json</c> (or the built-in defaults). The
 /// local token and MCP URL are passed as <c>COORDBOARD_AGENT_TOKEN</c> / <c>COORDBOARD_MCP_URL</c>.
 /// </summary>
-public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgentAdapter
+public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputParserRegistry? parsers = null) : IAgentAdapter
 {
     public string App { get; } = app;
+
+    private readonly IOutputParser _parser = (parsers ?? OutputParserRegistry.Default).For(template.Parser)
+        ?? (parsers ?? OutputParserRegistry.Default).For("text")
+        ?? throw new InvalidOperationException($"No output parser registry entry for '{template.Parser}' or the text fallback.");
 
     // CB-435: the app's own limit patterns, when configured, replace the built-in phrases. A pattern that does not
     // compile is skipped (named in InvalidLimitPatterns, which the host logs) so the adapter still runs.
@@ -210,37 +220,42 @@ public sealed class TemplateAdapter(string app, AdapterConfig template) : IAgent
         return new ProcessSpec(template.Command, args, ctx.WorkDir, env, stdin);
     }
 
-    public bool CountsToolCalls => OutputParsers.CountsToolCalls(template.Parser);
+    public bool CountsToolCalls => _parser.CountsToolCalls;
 
     public void ParseLine(string line, RunUsage usage, DateTimeOffset now)
     {
-        switch (template.Parser.ToLowerInvariant())
+        // An ACP turn's neutral lines ({"acp":{...}}) fill RunUsage directly; the app parser does not see them.
+        var acp = OutputParsers.TryParseAcpLine(line, usage);
+        if (!acp)
         {
-            case "claude-stream-json":
-                OutputParsers.ParseClaudeStreamJson(line, usage);
-                break;
-            case "codex-json":
-                OutputParsers.ParseCodexJson(line, usage);
-                break;
-            case "kilo-json":
-                OutputParsers.ParseKiloJson(line, usage);
-                break;
-            case "antigravity-stream-json":
-                OutputParsers.ParseAntigravityStreamJson(line, usage);
-                break;
-            default:
-                if (!string.IsNullOrWhiteSpace(line))
-                {
-                    usage.LastText = line.Trim();
-                }
-
-                break;
+            _parser.ParseLine(line, usage);
         }
 
         // JSON-speaking apps: only their error lines (and non-JSON stderr) can announce a usage limit,
         // so an agent writing about "limits" in its own text is never mistaken for one.
         if (string.Equals(template.LimitDetection, "off", StringComparison.OrdinalIgnoreCase))
         {
+            return;
+        }
+
+        if (acp)
+        {
+            // An ACP error line is checked like a headless error line (the app's own patterns, else the shared phrases).
+            if (usage.LastErrorMessage is { Length: > 0 } acpError)
+            {
+                if (_limitPatterns.Length > 0)
+                {
+                    if (_limitPatterns.Any(r => OutputParsers.SafeIsMatch(r, "Error: " + acpError)))
+                    {
+                        OutputParsers.DetectLimit(acpError, usage, now, anyPhrase: true);
+                    }
+                }
+                else
+                {
+                    OutputParsers.DetectLimit(acpError, usage, now);
+                }
+            }
+
             return;
         }
 
@@ -314,7 +329,7 @@ public static partial class OutputParsers
     /// first line and counts each call). Codex and plain text don't, so their count stays unknown (null).
     /// </summary>
     public static bool CountsToolCalls(string? parser) =>
-        (parser ?? "").ToLowerInvariant() is "claude-stream-json" or "kilo-json" or "antigravity-stream-json";
+        (parser ?? "").ToLowerInvariant() is "claude-stream-json" or "kilo-json" or "opencode-json" or "codex-json" or "antigravity-stream-json" or "goose-stream-json";
 
     /// <summary>
     /// Claude Code <c>--output-format stream-json</c>: <c>assistant</c> lines carry per-turn usage (the
@@ -357,7 +372,7 @@ public static partial class OutputParsers
                             if (toolName is "Write" or "Edit" or "MultiEdit" or "NotebookEdit"
                                 && (Str(inp, "file_path") ?? Str(inp, "path")) is { Length: > 0 } filePath)
                             {
-                                usage.FilesWritten.Add(Path.GetFileName(filePath));
+                                usage.FilesWritten.Add(CrossPath.FileName(filePath));
                             }
                             else if (toolName == "Bash" && Str(inp, "command") is { Length: > 0 } cmd)
                             {
@@ -459,23 +474,132 @@ public static partial class OutputParsers
     /// <summary>Codex <c>exec --json</c>: <c>turn.completed</c> carries usage; <c>agent_message</c> items carry text.</summary>
     public static void ParseCodexJson(string line, RunUsage usage)
     {
+        usage.LastErrorMessage = null;
         if (!TryParse(line, out var root))
         {
             return;
         }
 
         var type = Str(root, "type");
-        if (type == "turn.completed" && root.TryGetProperty("usage", out var u))
+        if (type == "thread.started")
         {
-            var input = Num(u, "input_tokens");
-            usage.TokensIn = (usage.TokensIn ?? 0) + input;
-            usage.TokensOut = (usage.TokensOut ?? 0) + Num(u, "output_tokens");
-            usage.ContextTokens = input + Num(u, "output_tokens");
+            if (Str(root, "thread_id") is { Length: > 0 } thread)
+            {
+                usage.ExternalSessionId = thread;
+            }
+
+            usage.ToolCalls ??= 0;
         }
-        else if (type == "item.completed" && root.TryGetProperty("item", out var item)
-                 && Str(item, "type") is "agent_message" or "assistant_message" && Str(item, "text") is { Length: > 0 } text)
+        else if (type == "turn.completed")
         {
-            usage.LastText = text;
+            usage.ToolCalls ??= 0;
+            if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
+            {
+                // OpenAI's input_tokens already include cached_input_tokens (a detail, not an addition).
+                var input = Num(u, "input_tokens");
+                var output = Num(u, "output_tokens");
+                usage.TokensIn = (usage.TokensIn ?? 0) + input;
+                usage.TokensOut = (usage.TokensOut ?? 0) + output;
+                usage.ContextTokens = input + output;
+            }
+        }
+        else if (type == "item.completed" && root.TryGetProperty("item", out var item) && item.ValueKind == JsonValueKind.Object)
+        {
+            ParseCodexItem(item, usage);
+        }
+        else if (type is "turn.failed" or "error")
+        {
+            string? msg = null;
+            if (root.TryGetProperty("error", out var err))
+            {
+                msg = err.ValueKind == JsonValueKind.String ? err.GetString() : Str(err, "message") ?? Str(err, "type");
+            }
+
+            msg ??= Str(root, "message");
+            if (!string.IsNullOrWhiteSpace(msg))
+            {
+                usage.LastText = msg;
+                usage.LastErrorMessage = msg;
+            }
+        }
+    }
+
+    private static void ParseCodexItem(JsonElement item, RunUsage usage)
+    {
+        usage.ToolCalls ??= 0;
+        var kind = Str(item, "type");
+        if (kind is "agent_message" or "assistant_message")
+        {
+            if (Str(item, "text") is { Length: > 0 } text)
+            {
+                usage.LastText = text;
+            }
+
+            return;
+        }
+
+        if (kind == "error")
+        {
+            if ((Str(item, "message") ?? Str(item, "text")) is { Length: > 0 } error)
+            {
+                usage.LastText = error;
+                usage.LastErrorMessage = error;
+            }
+
+            return;
+        }
+
+        if (kind is not ("command_execution" or "file_change" or "mcp_tool_call"))
+        {
+            return;
+        }
+
+        usage.ToolsUsed.Add(kind);
+        usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
+        if (kind == "command_execution")
+        {
+            if (Str(item, "command") is { Length: > 0 } command)
+            {
+                var sanitized = RunSummaryBuilder.SanitizeCommand(command);
+                if (sanitized.Length > 0 && usage.CommandsRun.Count < 16)
+                {
+                    usage.CommandsRun.Add(sanitized);
+                }
+            }
+
+            if (Str(item, "aggregated_output") is { Length: > 0 } output)
+            {
+                RunSummaryBuilder.ExtractBashSignals(output, usage);
+            }
+
+            if (Str(item, "status") is "failed" or "error")
+            {
+                if (Str(item, "aggregated_output") is { Length: > 0 } failure)
+                {
+                    usage.LastErrorMessage = failure;
+                }
+            }
+        }
+        else if (kind == "file_change" && item.TryGetProperty("changes", out var changes) && changes.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var change in changes.EnumerateArray())
+            {
+                if (Str(change, "path") is { Length: > 0 } path)
+                {
+                    usage.FilesWritten.Add(CrossPath.FileName(path));
+                }
+            }
+        }
+        else if (kind == "mcp_tool_call")
+        {
+            if (item.TryGetProperty("error", out var err) && err.ValueKind != JsonValueKind.Null)
+            {
+                var msg = err.ValueKind == JsonValueKind.String ? err.GetString() : Str(err, "message");
+                if (!string.IsNullOrWhiteSpace(msg))
+                {
+                    usage.LastErrorMessage = msg;
+                }
+            }
         }
     }
 
@@ -523,7 +647,7 @@ public static partial class OutputParsers
                         if ((Str(inp, "filePath") ?? Str(inp, "file_path") ?? Str(inp, "path")) is { Length: > 0 } filePath
                             && toolName is "write" or "edit" or "apply_patch")
                         {
-                            usage.FilesWritten.Add(Path.GetFileName(filePath));
+                            usage.FilesWritten.Add(CrossPath.FileName(filePath));
                         }
                         if (Str(inp, "command") is { Length: > 0 } cmd && toolName is "bash" or "background_process")
                         {
@@ -560,6 +684,223 @@ public static partial class OutputParsers
         {
             var msg = err.TryGetProperty("data", out var data) ? Str(data, "message") : null;
             msg ??= Str(err, "name");
+            if (!string.IsNullOrWhiteSpace(msg))
+            {
+                usage.LastText = msg;
+                usage.LastErrorMessage = msg;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reads one neutral ACP turn line written by <c>AcpTurnProcess</c>: <c>{"acp":{"text|usage|tool|error":...}}</c>.
+    /// Returns true when the line was one (so the app's own parser must not see it). Text chunks are joined; usage fills
+    /// context/in/out/cost; tool calls count once per id (commands, files written and bash signals as in headless output);
+    /// an error sets <see cref="RunUsage.LastErrorMessage"/> for limit detection.
+    /// </summary>
+    public static bool TryParseAcpLine(string line, RunUsage usage)
+    {
+        if (!line.StartsWith("{\"acp\":", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!TryParse(line, out var root) || !root.TryGetProperty("acp", out var acp) || acp.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        usage.LastErrorMessage = null;
+        usage.ToolCalls ??= 0;
+        if (Str(acp, "text") is { Length: > 0 } text)
+        {
+            usage.AcpText ??= new System.Text.StringBuilder();
+            usage.AcpText.Append(text);
+            usage.LastText = usage.AcpText.ToString();
+        }
+
+        if (acp.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
+        {
+            var context = LongOrNull(u, "contextTokens");
+            if (context is > 0) usage.ContextTokens = context;
+            var input = LongOrNull(u, "inputTokens");
+            if (input is not null) usage.TokensIn = input;
+            var output = LongOrNull(u, "outputTokens");
+            if (output is not null) usage.TokensOut = output;
+            if (u.TryGetProperty("costUsd", out var cost) && cost.ValueKind == JsonValueKind.Number && cost.TryGetDecimal(out var d))
+            {
+                usage.CostUsd = d;
+            }
+        }
+
+        if (acp.TryGetProperty("tool", out var tool) && tool.ValueKind == JsonValueKind.Object)
+        {
+            var id = Str(tool, "id");
+            usage.AcpToolIds ??= new HashSet<string>(StringComparer.Ordinal);
+            var first = id is not { Length: > 0 } || usage.AcpToolIds.Add(id);
+            var name = Str(tool, "name") ?? Str(tool, "kind") ?? "tool";
+            var kind = Str(tool, "kind") ?? "";
+            if (first)
+            {
+                usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
+            }
+
+            usage.ToolsUsed.Add(name);
+            if (Str(tool, "command") is { Length: > 0 } command)
+            {
+                var sanitized = RunSummaryBuilder.SanitizeCommand(command);
+                if (sanitized.Length > 0 && usage.CommandsRun.Count < 16 && !usage.CommandsRun.Contains(sanitized))
+                {
+                    usage.CommandsRun.Add(sanitized);
+                }
+            }
+
+            if (IsWriteTool(name, kind) && tool.TryGetProperty("files", out var files) && files.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var f in files.EnumerateArray())
+                {
+                    if (f.ValueKind == JsonValueKind.String && f.GetString() is { Length: > 0 } path)
+                    {
+                        usage.FilesWritten.Add(CrossPath.FileName(path));
+                    }
+                }
+            }
+
+            if (Str(tool, "output") is { Length: > 0 } bashOutput && IsShellTool(name, kind))
+            {
+                RunSummaryBuilder.ExtractBashSignals(bashOutput, usage);
+            }
+
+            if (tool.TryGetProperty("isError", out var isError) && isError.ValueKind == JsonValueKind.True)
+            {
+                usage.LastErrorMessage = Str(tool, "error") ?? Str(tool, "output") ?? "a tool call failed";
+            }
+        }
+
+        if (Str(acp, "error") is { Length: > 0 } error)
+        {
+            usage.LastText = error;
+            usage.LastErrorMessage = error;
+        }
+
+        return true;
+    }
+
+    private static bool IsWriteTool(string name, string kind) =>
+        kind.Contains("edit", StringComparison.OrdinalIgnoreCase) || kind.Contains("write", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("write", StringComparison.OrdinalIgnoreCase) || name.Contains("edit", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("patch", StringComparison.OrdinalIgnoreCase) || name.Contains("create", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsShellTool(string name, string kind) =>
+        kind.Contains("execute", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("shell", StringComparison.OrdinalIgnoreCase) || name.Contains("bash", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("terminal", StringComparison.OrdinalIgnoreCase) || name.Contains("command", StringComparison.OrdinalIgnoreCase);
+
+    private static long? LongOrNull(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : null;
+
+    /// <summary>
+    /// OpenCode 2.6 (<c>opencode run --format json --auto &lt;message&gt;</c>): the same JSONL event shape as Kilo (both are
+    /// sst/opencode): <c>text</c>, <c>tool_use</c> and <c>step_finish</c> events, every line carrying <c>sessionID</c> (the
+    /// <c>--session</c> resume id). OpenCode 2 names the shell tool <c>shell</c>, writes files with <c>path</c>, reports
+    /// reasoning tokens beside output, and puts a failed model's message at <c>error.message</c> (<c>error.type</c> as the
+    /// code). V1-shaped <c>data.message</c> and <c>name</c> errors are read as well.
+    /// </summary>
+    public static void ParseOpenCodeJson(string line, RunUsage usage)
+    {
+        usage.LastErrorMessage = null;
+        if (!TryParse(line, out var root))
+        {
+            return;
+        }
+
+        if (Str(root, "sessionID") is { Length: > 0 } sid)
+        {
+            usage.ExternalSessionId = sid;
+        }
+
+        var type = Str(root, "type");
+        usage.ToolCalls ??= 0;
+        if (type == "text" && root.TryGetProperty("part", out var textPart) && Str(textPart, "text") is { Length: > 0 } text)
+        {
+            usage.LastText = text;
+            // Same CB-670 rule as Kilo: a tool removed by the run's opencode.json deny makes the model answer "I don't
+            // have a `shell` tool"; when the config denied it, that answer is a permission denial.
+            usage.PermissionDenied = KiloCli.ExplainsMissingTool(text, usage.DeniedTools);
+            usage.DeniedTool = usage.PermissionDenied
+                ? usage.DeniedTools?.FirstOrDefault(d => text.Contains(d, StringComparison.OrdinalIgnoreCase))
+                : null;
+            if (usage.PermissionDenied) usage.LastErrorMessage = text;
+        }
+        else if (type == "tool_use" && root.TryGetProperty("part", out var part))
+        {
+            if (Str(part, "tool") is { Length: > 0 } toolName)
+            {
+                usage.PermissionDenied = false;
+                usage.DeniedTool = null;
+                usage.ToolsUsed.Add(toolName);
+                usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
+                if (part.TryGetProperty("state", out var state) && state.ValueKind == JsonValueKind.Object)
+                {
+                    if (state.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
+                    {
+                        if ((Str(inp, "path") ?? Str(inp, "filePath") ?? Str(inp, "file_path")) is { Length: > 0 } filePath
+                            && toolName is "write" or "edit" or "apply_patch")
+                        {
+                            usage.FilesWritten.Add(CrossPath.FileName(filePath));
+                        }
+
+                        if (Str(inp, "command") is { Length: > 0 } cmd && toolName is "shell" or "bash" or "background_process")
+                        {
+                            var sanitized = RunSummaryBuilder.SanitizeCommand(cmd);
+                            if (sanitized.Length > 0 && usage.CommandsRun.Count < 16)
+                                usage.CommandsRun.Add(sanitized);
+                        }
+                    }
+
+                    if (toolName is "shell" or "bash" or "background_process"
+                        && (Str(state, "output") ?? Str(state, "error")) is { Length: > 0 } output)
+                    {
+                        RunSummaryBuilder.ExtractBashSignals(output, usage);
+                    }
+                }
+            }
+        }
+        else if (type == "step_finish" && root.TryGetProperty("part", out var sf))
+        {
+            if (sf.TryGetProperty("cost", out var cost) && cost.ValueKind == JsonValueKind.Number && cost.TryGetDecimal(out var d))
+            {
+                usage.CostUsd = (usage.CostUsd ?? 0m) + d;
+            }
+
+            if (sf.TryGetProperty("tokens", out var t) && t.ValueKind == JsonValueKind.Object)
+            {
+                var input = Num(t, "input");
+                var output = Num(t, "output");
+                var reasoning = Num(t, "reasoning");
+                var cacheRead = t.TryGetProperty("cache", out var c) && c.ValueKind == JsonValueKind.Object ? Num(c, "read") : 0;
+                usage.TokensIn = (usage.TokensIn ?? 0) + input + cacheRead;
+                usage.TokensOut = (usage.TokensOut ?? 0) + output + reasoning;
+                usage.ContextTokens = input + cacheRead + output + reasoning;
+            }
+        }
+        else if (type == "error")
+        {
+            string? msg = null;
+            if (root.TryGetProperty("error", out var err))
+            {
+                if (err.ValueKind == JsonValueKind.String)
+                {
+                    msg = err.GetString();
+                }
+                else if (err.ValueKind == JsonValueKind.Object)
+                {
+                    msg = err.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object ? Str(data, "message") : null;
+                    msg ??= Str(err, "message") ?? Str(err, "name");
+                }
+            }
+
+            msg ??= Str(root, "message");
             if (!string.IsNullOrWhiteSpace(msg))
             {
                 usage.LastText = msg;
@@ -612,7 +953,7 @@ public static partial class OutputParsers
                     // 1.5.22 advertises write_to_file/replace_file_content but reports the step as write_file (cli-versions.md).
                     if (target is { Length: > 0 } && tool is "write_file" or "write_to_file" or "replace_file_content" or "multi_replace_file_content" or "edit_file")
                     {
-                        usage.FilesWritten.Add(Path.GetFileName(target));
+                        usage.FilesWritten.Add(CrossPath.FileName(target));
                     }
                     else if (target is { Length: > 0 } && tool is "run_command" or "run_terminal_command")
                     {
@@ -661,6 +1002,303 @@ public static partial class OutputParsers
             {
                 MarkDenied(usage, denied[0], $"permission denied: {string.Join(", ", denied)}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Goose <c>run --output-format stream-json</c> (the headless fallback when ACP cannot open): one JSON object per
+    /// message or event. Handles both the envelope (<c>{"type":"message","message":{...}}</c>) and a bare message
+    /// (<c>{"role":"assistant","content":[...]}</c>), camelCase and snake_case usage fields, and Goose's content blocks
+    /// (<c>text</c>, <c>toolRequest</c>, <c>toolResponse</c>, <c>thinking</c>). ACP is the primary path for Goose; this
+    /// parser keeps the MCP fallback at parity (session id, context tokens, tool calls, files, commands, cost).
+    /// </summary>
+    public static void ParseGooseStreamJson(string line, RunUsage usage)
+    {
+        usage.LastErrorMessage = null;
+        if (!TryParse(line, out var root))
+        {
+            // The banner (non-quiet runs) carries the session id on a non-JSON line:
+            // "   \____)    20261219_2 · /path" — the id --resume --session-id takes.
+            if (GooseBannerSession().Match(line) is { Success: true } banner)
+            {
+                usage.ExternalSessionId = banner.Groups["id"].Value;
+            }
+
+            return;
+        }
+
+        usage.ToolCalls ??= 0;
+        if ((Str(root, "session_id") ?? Str(root, "sessionId")) is { Length: > 0 } sid)
+        {
+            usage.ExternalSessionId = sid;
+        }
+
+        var type = Str(root, "type");
+        var hasError = root.TryGetProperty("error", out var err) && err.ValueKind != JsonValueKind.Null;
+        if (type is "error" or "failed" || hasError)
+        {
+            var msg = err.ValueKind == JsonValueKind.String ? err.GetString()
+                : err.ValueKind == JsonValueKind.Object ? Str(err, "message") ?? Str(err, "error") : Str(root, "message");
+            msg ??= Str(root, "message");
+            if (!string.IsNullOrWhiteSpace(msg))
+            {
+                usage.LastText = msg;
+                usage.LastErrorMessage = msg;
+            }
+
+            usage.LastStreamMessageId = null;
+            return;
+        }
+
+        if (root.TryGetProperty("message", out var envelope) && envelope.ValueKind == JsonValueKind.Object)
+        {
+            ParseGooseMessage(envelope, usage);
+            return;
+        }
+
+        if (root.TryGetProperty("role", out _) || root.TryGetProperty("content", out _))
+        {
+            ParseGooseMessage(root, usage);
+        }
+        else if (type == "complete")
+        {
+            // The turn's totals: snake_case on the wire, camelCase in newer builds.
+            ParseGooseUsage(root, usage);
+        }
+        else if (type is "text" or "assistant" or "result" && Str(root, "text") is { Length: > 0 } text)
+        {
+            usage.LastText = text;
+        }
+    }
+
+    private static void ParseGooseMessage(JsonElement message, RunUsage usage)
+    {
+        if ((Str(message, "session_id") ?? Str(message, "sessionId")) is { Length: > 0 } sid)
+        {
+            usage.ExternalSessionId = sid;
+        }
+
+        if (message.TryGetProperty("metadata", out var metadata) && metadata.ValueKind == JsonValueKind.Object
+            && metadata.TryGetProperty("usage", out var metaUsage) && metaUsage.ValueKind == JsonValueKind.Object)
+        {
+            ParseGooseUsage(metaUsage, usage);
+        }
+
+        if (message.TryGetProperty("usage", out var directUsage) && directUsage.ValueKind == JsonValueKind.Object)
+        {
+            ParseGooseUsage(directUsage, usage);
+        }
+
+        var role = Str(message, "role");
+        if (!message.TryGetProperty("content", out var content))
+        {
+            if (Str(message, "text") is { Length: > 0 } plain)
+            {
+                usage.LastText = plain;
+            }
+
+            return;
+        }
+
+        if (content.ValueKind == JsonValueKind.String)
+        {
+            if (role is null or "assistant" && content.GetString() is { Length: > 0 } text)
+            {
+                usage.LastText = text;
+            }
+
+            return;
+        }
+
+        if (content.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        var builder = new System.Text.StringBuilder();
+        foreach (var block in content.EnumerateArray())
+        {
+            if (block.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var blockType = Str(block, "type");
+            if (blockType is "text" or "Text" or "output_text")
+            {
+                if (Str(block, "text") is { Length: > 0 } t)
+                {
+                    builder.Append(t);
+                }
+            }
+            else if (blockType is "toolRequest" or "tool_use" or "toolCall")
+            {
+                ParseGooseToolRequest(block, usage);
+            }
+            else if (blockType is "toolResponse" or "tool_result")
+            {
+                ParseGooseToolResponse(block, usage);
+            }
+            else if (blockType == "error")
+            {
+                var msg = Str(block, "message") ?? Str(message, "message");
+                if (!string.IsNullOrWhiteSpace(msg))
+                {
+                    usage.LastText = msg;
+                    usage.LastErrorMessage = msg;
+                    usage.LastStreamMessageId = null;
+                }
+            }
+        }
+
+        if (builder.Length > 0)
+        {
+            var id = Str(message, "id");
+            if (id is not null && id == usage.LastStreamMessageId && role == "assistant" && usage.LastText is { Length: > 0 } prev)
+            {
+                usage.LastText = prev + builder.ToString();
+            }
+            else
+            {
+                usage.LastText = builder.ToString();
+                usage.LastStreamMessageId = id;
+            }
+        }
+    }
+
+    private static void ParseGooseUsage(JsonElement u, RunUsage usage)
+    {
+        static long? N(JsonElement e, params string[] names)
+        {
+            foreach (var n in names)
+            {
+                if (e.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var x))
+                {
+                    return x;
+                }
+            }
+
+            return null;
+        }
+
+        // Goose's input_tokens already include cache_read_input_tokens (total = input + output), unlike Claude Code's.
+        var input = N(u, "inputTokens", "input_tokens");
+        var output = N(u, "outputTokens", "output_tokens");
+        if (input is not null)
+        {
+            usage.TokensIn = (usage.TokensIn ?? 0) + input;
+        }
+
+        if (output is not null)
+        {
+            usage.TokensOut = (usage.TokensOut ?? 0) + output;
+        }
+
+        var total = N(u, "totalTokens", "total_tokens");
+        if (total is not null)
+        {
+            usage.ContextTokens = total;
+        }
+        else if (input is not null)
+        {
+            usage.ContextTokens = input + (output ?? 0);
+        }
+
+        foreach (var key in new[] { "cost", "costUsd", "totalCostUsd" })
+        {
+            if (u.TryGetProperty(key, out var cost) && cost.ValueKind == JsonValueKind.Number && cost.TryGetDecimal(out var d))
+            {
+                usage.CostUsd = (usage.CostUsd ?? 0m) + d;
+                break;
+            }
+        }
+    }
+
+    private static void ParseGooseToolRequest(JsonElement block, RunUsage usage)
+    {
+        var call = block.TryGetProperty("toolCall", out var tc) && tc.ValueKind == JsonValueKind.Object ? tc : block;
+        var value = call.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.Object ? v : call;
+        var name = Str(call, "name") ?? Str(block, "name") ?? Str(block, "toolName") ?? Str(value, "name");
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        usage.ToolsUsed.Add(name);
+        usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
+        if (!value.TryGetProperty("arguments", out var args))
+        {
+            args = value.TryGetProperty("input", out var inp) ? inp : default;
+        }
+
+        if (args.ValueKind == JsonValueKind.String)
+        {
+            try
+            {
+                using var parsed = JsonDocument.Parse(args.GetString()!);
+                args = parsed.RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+                args = default;
+            }
+        }
+
+        if (args.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        if ((Str(args, "path") ?? Str(args, "file_path") ?? Str(args, "filePath")) is { Length: > 0 } path
+            && (name.Contains("write", StringComparison.OrdinalIgnoreCase) || name.Contains("edit", StringComparison.OrdinalIgnoreCase)))
+        {
+            usage.FilesWritten.Add(CrossPath.FileName(path));
+        }
+
+        if (Str(args, "command") is { Length: > 0 } command
+            && (name.Contains("shell", StringComparison.OrdinalIgnoreCase) || name.Contains("bash", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("command", StringComparison.OrdinalIgnoreCase) || name.Contains("terminal", StringComparison.OrdinalIgnoreCase)))
+        {
+            var sanitized = RunSummaryBuilder.SanitizeCommand(command);
+            if (sanitized.Length > 0 && usage.CommandsRun.Count < 16)
+            {
+                usage.CommandsRun.Add(sanitized);
+            }
+        }
+    }
+
+    private static void ParseGooseToolResponse(JsonElement block, RunUsage usage)
+    {
+        var result = block.TryGetProperty("toolResult", out var tr) && tr.ValueKind == JsonValueKind.Object ? tr : block;
+        var value = result.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.Object ? v : result;
+        var text = new System.Text.StringBuilder();
+        void Add(string? s)
+        {
+            if (!string.IsNullOrEmpty(s))
+            {
+                text.AppendLine(s);
+            }
+        }
+
+        // Goose 1.64: toolResult.value.structuredContent.{stdout,stderr} and content[].text.
+        if (value.TryGetProperty("structuredContent", out var structured) && structured.ValueKind == JsonValueKind.Object)
+        {
+            Add(Str(structured, "stdout"));
+            Add(Str(structured, "stderr"));
+        }
+
+        if (value.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in content.EnumerateArray())
+            {
+                Add(Str(item, "text"));
+            }
+        }
+
+        Add(Str(value, "output"));
+        if (text.Length > 0)
+        {
+            RunSummaryBuilder.ExtractBashSignals(text.ToString(), usage);
         }
     }
 
@@ -772,6 +1410,9 @@ public static partial class OutputParsers
 
     [GeneratedRegex(@"hit your limit|usage limit|weekly limit|quota exceeded|out of (credits|quota)", RegexOptions.IgnoreCase)]
     private static partial Regex LimitPhrase();
+
+    [GeneratedRegex(@"^\s*\\____\)\s+(?<id>[A-Za-z0-9_-]{1,128})\s+·", RegexOptions.CultureInvariant)]
+    private static partial Regex GooseBannerSession();
 
 
 

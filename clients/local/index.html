@@ -4,10 +4,93 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>coordboard client</title>
+    <!-- Fonts — the same three the dashboard loads eagerly: Figtree (body), Outfit (display), JetBrains Mono. -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Figtree:wght@300..900&family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&family=Outfit:wght@100..900&display=swap"
+    />
+    <!--
+      Theme + appearance bootstrap — runs synchronously before React mounts so the first paint matches the saved
+      mode (light, dark or system), font, accent and density (the dashboard's keys: fsh.theme, fsh.font, fsh.accent,
+      fsh.density). Any async load would flash the wrong theme.
+    -->
     <script>
-      try {
-        if (window.matchMedia("(prefers-color-scheme: dark)").matches) document.documentElement.classList.add("dark");
-      } catch (_) {}
+      (function () {
+        var SHARED_FALLBACKS =
+          "ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
+        var FONT_FAMILIES = {
+          geist: "'Geist', " + SHARED_FALLBACKS,
+          "inter-tight": "'Inter Tight', " + SHARED_FALLBACKS,
+          "dm-sans": "'DM Sans', " + SHARED_FALLBACKS,
+          "ibm-plex": "'IBM Plex Sans', " + SHARED_FALLBACKS,
+          manrope: "'Manrope', " + SHARED_FALLBACKS,
+          "plus-jakarta": "'Plus Jakarta Sans', " + SHARED_FALLBACKS,
+          outfit: "'Outfit', " + SHARED_FALLBACKS,
+          sora: "'Sora', " + SHARED_FALLBACKS,
+          lexend: "'Lexend', " + SHARED_FALLBACKS,
+          figtree: "'Figtree', " + SHARED_FALLBACKS,
+          onest: "'Onest', " + SHARED_FALLBACKS,
+          "roboto-flex": "'Roboto Flex', " + SHARED_FALLBACKS,
+        };
+        var EAGER_FONTS = { figtree: 1, outfit: 1, "jetbrains-mono": 1 };
+        var LAZY_FONTS_HREF =
+          "https://fonts.googleapis.com/css2?" +
+          [
+            "family=DM+Sans:opsz,wght@9..40,100..1000",
+            "family=Geist:wght@100..900",
+            "family=IBM+Plex+Sans:wght@100;200;300;400;500;600;700",
+            "family=Inter+Tight:wght@100..900",
+            "family=Lexend:wght@100..900",
+            "family=Manrope:wght@200..800",
+            "family=Onest:wght@100..900",
+            "family=Plus+Jakarta+Sans:wght@200..800",
+            "family=Roboto+Flex:opsz,wght@8..144,100..1000",
+            "family=Sora:wght@100..800",
+            "display=swap",
+          ].join("&");
+        var ACCENTS = ["rose", "indigo", "violet", "sky", "emerald", "amber"];
+
+        try {
+          var stored = localStorage.getItem("fsh.theme");
+          var prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var resolved = stored === "dark" || stored === "light" ? stored : prefersDark ? "dark" : "light";
+          document.documentElement.classList.toggle("dark", resolved === "dark");
+          document.documentElement.style.colorScheme = resolved;
+
+          var savedFont = localStorage.getItem("fsh.font");
+          if (savedFont && FONT_FAMILIES[savedFont]) {
+            document.documentElement.style.setProperty("--font-sans", FONT_FAMILIES[savedFont]);
+            if (!EAGER_FONTS[savedFont]) {
+              var lazyLink = document.createElement("link");
+              lazyLink.rel = "stylesheet";
+              lazyLink.id = "fsh-lazy-fonts";
+              lazyLink.href = LAZY_FONTS_HREF;
+              document.head.appendChild(lazyLink);
+            }
+          }
+
+          var savedAccent = localStorage.getItem("fsh.accent");
+          if (savedAccent && savedAccent !== "rose" && ACCENTS.indexOf(savedAccent) !== -1) {
+            document.documentElement.classList.add("accent-" + savedAccent);
+          }
+
+          if (localStorage.getItem("fsh.density") === "compact") {
+            document.documentElement.classList.add("density-compact");
+          }
+
+          if (localStorage.getItem("fsh.reduce-motion") === "true") {
+            document.documentElement.classList.add("reduce-motion");
+          }
+        } catch (_) {
+          /* localStorage may be unavailable (privacy mode): use the system theme. */
+        }
+
+        requestAnimationFrame(function () {
+          document.documentElement.classList.add("theme-ready");
+        });
+      })();
     </script>
   </head>
   <body class="h-full bg-background text-foreground antialiased">

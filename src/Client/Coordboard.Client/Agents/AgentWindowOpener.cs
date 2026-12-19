@@ -26,7 +26,8 @@ public sealed class AgentWindowOpener(
     TimeProvider clock,
     ActivityLog log,
     Func<string, string?>? find = null,
-    string? clientExe = null)
+    string? clientExe = null,
+    IAgentAppCatalog? apps = null)
 {
     public const string Done = "done";
     public const string Refused = "refused";
@@ -36,6 +37,7 @@ public sealed class AgentWindowOpener(
     public const string TakeoverReason = "stopped by takeover: Open window on the board opened the agent in a window";
 
     private readonly Func<string, string?> _find = find ?? CommandResolver.TryFind;
+    private readonly IAgentAppCatalog _apps = apps ?? AgentAppCatalog.Default;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     /// <summary>How long a running headless turn gets to end after the stop.</summary>
@@ -73,17 +75,18 @@ public sealed class AgentWindowOpener(
         var app = DefaultAdapters.NormalizeApp(local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp
             ? la
             : host.Find(handle)?.App ?? "generic");
+        var profile = _apps.For(app);
         var workDir = local?.WorkDir is { Length: > 0 } w && Directory.Exists(w) ? w : null;
-        if (workDir is null && app is "claude-code" or "antigravity")
+        if (workDir is null && profile.SupportsWindow)
         {
             // CB-1254: an agent homed here with no folder gets one set up (host.Folders); else the refusal says how to fix it.
             workDir = (await host.EnsureWorkFolderAsync(handle, ct).ConfigureAwait(false)).Folder;
         }
 
-        return app switch
+        return profile.Window switch
         {
-            "claude-code" => await ClaudeAsync(handle, workDir, ct).ConfigureAwait(false),
-            "antigravity" => Antigravity(handle, workDir),
+            AgentWindowKind.ClaudeConversation => await ClaudeAsync(handle, workDir, ct).ConfigureAwait(false),
+            AgentWindowKind.Folder => Antigravity(handle, workDir),
             _ => new(Refused, $"@{handle} runs {app}, which has no window to open; Restart starts it again on its conversation"),
         };
     }

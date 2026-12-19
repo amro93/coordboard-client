@@ -128,6 +128,8 @@ export type Settings = {
   boardWebUrl: string | null;
   /** CB-720: auto-start a Kilo session when work waits with no session for N minutes (0 = off). */
   kiloAutoStartMinutes?: number | null;
+  /** The local port (1024-65535); a change applies after the client restarts. */
+  port?: number | null;
 };
 
 export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "stop" | "kill" | "interrupt" | "send-message";

@@ -15,7 +15,7 @@ namespace Coordboard.Client.Agents.Acp;
 public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions options, ILogger<AcpSessionClient> logger) : IAcpSessionClient
 {
     public async Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
-        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null)
+        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null)
     {
         ArgumentNullException.ThrowIfNull(agent);
         IAcpProcessTransport transport;
@@ -31,7 +31,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         }
 
         var session = new AcpSession(agent, transport, options, logger, permissions);
-        var opened = await session.OpenAsync(folder, mcpServers ?? [], ct).ConfigureAwait(false);
+        var opened = await session.OpenAsync(folder, mcpServers ?? [], mode, ct).ConfigureAwait(false);
         if (opened is not null)
         {
             await session.DisposeAsync().ConfigureAwait(false);
@@ -91,6 +91,160 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             _guard = new FrameGuard(transport);
             _client = new AcpClient(_guard, null, null, null);
             _client.PermissionRequestReceived += OnPermissionRequest;
+            _client.SessionUpdateReceived += OnSessionUpdate;
+            _client.ErrorOccurred += OnClientError;
+            _guard.MessageReceived += OnRawFrame;
+        }
+
+        public event Action<AcpSessionEvent>? TurnEvent;
+
+        private void Emit(AcpSessionEvent ev)
+        {
+            try
+            {
+                TurnEvent?.Invoke(ev);
+            }
+#pragma warning disable CA1031 // a subscriber's failure must never take down the transport's read thread
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                _logger.LogDebug("ACP agent {Agent}: turn event handler failed ({Error})", _command.Executable, ex.GetType().Name);
+            }
+        }
+
+        private void OnClientError(object? sender, string message)
+        {
+            if (!string.IsNullOrWhiteSpace(message)) Emit(new AcpErrorEvent(message));
+        }
+
+        /// <summary>
+        /// Translates the session's <c>session/update</c> notifications into normalized turn events: agent text, usage
+        /// (standard <c>usage_update</c>) and tool-call states. Other updates (plans, mode, commands) are ignored.
+        /// </summary>
+        private void OnSessionUpdate(object? sender, SessionUpdateEventArgs e)
+        {
+            switch (e.Update)
+            {
+                case AgentMessageUpdate msg:
+                    if (msg.Content is TextContentBlock { Text: { Length: > 0 } chunk })
+                    {
+                        Emit(new AcpTextEvent(chunk));
+                    }
+
+                    break;
+                case UsageUpdate u:
+                {
+                    decimal? cost = null;
+                    if (u.Cost is { } c && (string.IsNullOrEmpty(c.Currency) || string.Equals(c.Currency, "USD", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        cost = (decimal)c.Amount;
+                    }
+
+                    Emit(new AcpUsageEvent(
+                        ContextTokens: u.Used > 0 ? (long)u.Used : null,
+                        ContextLimit: u.Size > 0 ? (long)u.Size : null,
+                        CostUsd: cost));
+                    break;
+                }
+                case ToolCallUpdate tool:
+                    Emit(ToolEvent(tool));
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// The prompt response's usage extension (Goose 1.64: <c>"usage":{"totalTokens":8607,"inputTokens":8603,
+        /// "outputTokens":4}</c>), read from the raw frame because SalmonEgg 1.2.0's <c>SessionPromptResponse</c> keeps only
+        /// the stop reason. Everything else in a frame is left to the ACP client.
+        /// </summary>
+        private void OnRawFrame(object? sender, AcpTransportMessageReceivedEventArgs e)
+        {
+            if (string.IsNullOrWhiteSpace(e.Message)) return;
+            try
+            {
+                using var doc = JsonDocument.Parse(e.Message);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object
+                    || !root.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object
+                    || !result.TryGetProperty("usage", out var u) || u.ValueKind != JsonValueKind.Object)
+                {
+                    return;
+                }
+
+                var input = LongOrNull(u, "inputTokens", "input_tokens");
+                var output = LongOrNull(u, "outputTokens", "output_tokens");
+                var total = LongOrNull(u, "totalTokens", "total_tokens")
+                    ?? (input is not null ? input + (output ?? 0) : null);
+                if (input is not null || output is not null || total is not null)
+                {
+                    Emit(new AcpUsageEvent(InputTokens: input, OutputTokens: output, ContextTokens: total));
+                }
+            }
+            catch (JsonException)
+            {
+                // A malformed frame is the FrameGuard's business (it fails the running step).
+            }
+        }
+
+        private static AcpToolCallEvent ToolEvent(ToolCallUpdate t)
+        {
+            var status = t.Status?.Value;
+            var kind = t.Kind?.Value;
+            var files = new List<string>();
+            if (t.Locations is { Count: > 0 })
+            {
+                foreach (var loc in t.Locations)
+                {
+                    if (!string.IsNullOrWhiteSpace(loc.Path) && !files.Contains(loc.Path)) files.Add(loc.Path);
+                }
+            }
+
+            string? command = null;
+            if (t.RawInput is { } rawInput && rawInput.ValueKind == JsonValueKind.Object)
+            {
+                command = Str(rawInput, "command") ?? Str(rawInput, "cmd");
+                var path = Str(rawInput, "path") ?? Str(rawInput, "file_path") ?? Str(rawInput, "filePath");
+                if (path is { Length: > 0 } && !files.Contains(path)) files.Insert(0, path);
+            }
+
+            string? output = null;
+            if (t.RawOutput is { } rawOutput)
+            {
+                output = rawOutput.ValueKind switch
+                {
+                    JsonValueKind.String => rawOutput.GetString(),
+                    JsonValueKind.Object => Str(rawOutput, "stdout") ?? Str(rawOutput, "output") ?? Str(rawOutput, "content") ?? rawOutput.GetRawText(),
+                    _ => rawOutput.GetRawText(),
+                };
+                if (output is { Length: > 8192 }) output = output[..8192];
+            }
+
+            var isError = status is "failed" or "error";
+            string? error = null;
+            if (isError)
+            {
+                error = t.RawOutput is { } errObj && errObj.ValueKind == JsonValueKind.Object
+                    ? Str(errObj, "error") ?? Str(errObj, "stderr") ?? Str(errObj, "message") ?? output
+                    : output ?? t.Title;
+            }
+
+            return new AcpToolCallEvent(t.ToolCallId, t.Name ?? kind, t.Title, kind, status, command, files, isError, error, output);
+        }
+
+        private static string? Str(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+        private static long? LongOrNull(JsonElement e, params string[] names)
+        {
+            foreach (var name in names)
+            {
+                if (e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n))
+                {
+                    return n;
+                }
+            }
+
+            return null;
         }
 
         private void OnPermissionRequest(object? sender, PermissionRequestEventArgs e) => _ = AnswerPermissionAsync(e);
@@ -158,8 +312,8 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
 
         public bool McpPassed { get; private set; }
 
-        /// <summary>initialize (v1) then session/new; null when both passed, else the failure.</summary>
-        public async Task<AcpDelivery?> OpenAsync(string folder, IReadOnlyList<AcpMcpServer> mcpServers, CancellationToken ct)
+        /// <summary>initialize (v1), session/new, then the requested session mode; null when all passed, else the failure.</summary>
+        public async Task<AcpDelivery?> OpenAsync(string folder, IReadOnlyList<AcpMcpServer> mcpServers, string? mode, CancellationToken ct)
         {
             var (init, failed) = await StepAsync(
                 t => _client.InitializeAsync(new InitializeParams
@@ -200,6 +354,14 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 _options.SessionTimeout, AcpFailure.Handshake, "session/new", ct).ConfigureAwait(false);
             if (sessionFailed is not null) return sessionFailed;
             SessionId = session!.SessionId;
+            if (!string.IsNullOrWhiteSpace(mode))
+            {
+                var (_, modeFailed) = await StepAsync(
+                    t => _client.SetSessionModeAsync(new SessionSetModeParams(SessionId, mode), t),
+                    _options.SessionTimeout, AcpFailure.Handshake, $"session/set_mode({mode})", ct).ConfigureAwait(false);
+                if (modeFailed is not null) return modeFailed;
+            }
+
             return null;
         }
 
@@ -240,6 +402,9 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
             _client.PermissionRequestReceived -= OnPermissionRequest;
+            _client.SessionUpdateReceived -= OnSessionUpdate;
+            _client.ErrorOccurred -= OnClientError;
+            _guard.MessageReceived -= OnRawFrame;
             await _lifetime.CancelAsync().ConfigureAwait(false);
             _lifetime.Dispose();
             try

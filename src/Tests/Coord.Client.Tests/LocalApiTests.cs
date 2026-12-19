@@ -462,6 +462,59 @@ public sealed class LocalApiTests : IAsyncLifetime
         (call.Args?.ToString() ?? "").ShouldContain("claude-code");
     }
 
+    private async Task<HttpResponseMessage> PutSettingsAsync(int? port)
+    {
+        var req = Req(HttpMethod.Put, "/api/local/settings");
+        req.Content = JsonContent.Create(new
+        {
+            server = _config.Current.Server,
+            tenant = _config.Current.Tenant,
+            project = _config.Current.Project,
+            deviceName = _config.Current.DeviceName,
+            contextLimitTokens = _config.Current.ContextLimitTokens,
+            maxRunMinutes = _config.Current.MaxRunMinutes,
+            boardWebUrl = _config.Current.BoardWebUrl,
+            kiloAutoStartMinutes = _config.Current.KiloAutoStartMinutes,
+            port,
+        });
+        return await _client.SendAsync(req);
+    }
+
+    [Fact]
+    public async Task Settings_return_the_port_and_save_a_new_one()
+    {
+        var get = await _client.SendAsync(Req(HttpMethod.Get, "/api/local/settings"));
+        (await get.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("port").GetInt32().ShouldBe(7788);
+
+        var put = await PutSettingsAsync(9000);
+
+        put.StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        _config.Current.Port.ShouldBe(9000);
+        var after = await _client.SendAsync(Req(HttpMethod.Get, "/api/local/settings"));
+        (await after.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("port").GetInt32().ShouldBe(9000);
+    }
+
+    [Fact]
+    public async Task Settings_refuse_a_port_outside_1024_to_65535_or_not_a_number()
+    {
+        foreach (var bad in new[] { 0, 1023, 65536, 70000 })
+        {
+            var res = await PutSettingsAsync(bad);
+            res.StatusCode.ShouldBe(HttpStatusCode.BadRequest, $"port {bad}");
+            _config.Current.Port.ShouldBe(7788);
+        }
+
+        var raw = Req(HttpMethod.Put, "/api/local/settings");
+        raw.Content = new StringContent("""{"port":"abc"}""", System.Text.Encoding.UTF8, "application/json");
+        (await _client.SendAsync(raw)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        _config.Current.Port.ShouldBe(7788);
+
+        (await PutSettingsAsync(1024)).StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        _config.Current.Port.ShouldBe(1024);
+        (await PutSettingsAsync(65535)).StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        _config.Current.Port.ShouldBe(65535);
+    }
+
     [Fact]
     public async Task Interrupt_and_send_message_take_the_text_in_the_body_not_the_url()
     {

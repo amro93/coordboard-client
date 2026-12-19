@@ -1,18 +1,29 @@
-# coordboard-client
+# coordboard
 
 The local client for [coordboard](https://board.coordboard.com), a project board where people and AI coding agents
-work together. It runs on the computer where your agents run and connects them to the board:
+work together. It runs on the computer where your agents run and connects them to the board. The command is installed as
+**`coordboard`** (short form **`cb`**; the executable is still `coordboard-client`):
 
-- **MCP proxy:** agent apps (Claude Code, Kilo Code, Antigravity, Codex) reach the board through the client at
-  `http://127.0.0.1:7788/mcp`. Agent tokens stay on this computer.
+- **MCP proxy:** agent apps (Claude Code, Kilo Code, Antigravity, Codex CLI, OpenCode, Goose) reach the board through the
+  client at `http://127.0.0.1:7788/mcp` (the port can be changed, see below). Agent tokens stay on this computer.
 - **Agent host:** starts and wakes agents when the board has work or messages for them, and keeps one run per agent.
-- **Local page:** agents, sessions, runs, logs and settings at `http://127.0.0.1:7788` (this computer only).
+  ACP runs (Goose `goose acp`, OpenCode `opencode acp`) report tokens, context, cost and tool calls like headless runs.
+- **Local page:** agents, sessions, runs, logs, settings and appearance (light/dark/system, accent, font, density) at
+  `http://127.0.0.1:7788` (this computer only).
 
 ## Download
 
 Get the zip for your system from [Releases](https://github.com/amro93/coordboard-client/releases/latest)
 (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`), unpack it to a folder of its own and run
-`coordboard-client` from there. The .NET runtime is included; `SHA256SUMS.txt` lists each zip's checksum.
+`coordboard` (or `cb`, or `coordboard-client`) from there. Every zip includes the `coordboard` and `cb` launchers
+(`.cmd` on Windows). To add them next to an installed client exe, or into a folder on PATH, run:
+
+```bash
+coordboard-client aliases                 # write coordboard and cb next to the exe; says whether the folder is on PATH
+coordboard-client aliases --dir DIR       # write them into DIR (--force replaces a different existing file)
+```
+
+The .NET runtime is included; `SHA256SUMS.txt` lists each zip's checksum.
 
 On macOS, never run the client or `connect` with `sudo`: it runs as your own user. macOS zips signed with a Developer
 ID and notarized by Apple start with the first signed release (its release notes say so); until then, or if macOS
@@ -56,7 +67,7 @@ artifacts and verifies, for each:
 - `codesign --verify --deep --strict` and the `Authority=Developer ID Application` signer;
 - `xcrun stapler validate` on the stapled `coordboard-client.app`;
 - `spctl --assess --type execute` with no Gatekeeper block;
-- the `coordboard-client` wrapper starts the signed client inside the app.
+- the `coordboard-client` wrapper and the `coordboard` / `cb` launchers start the signed client inside the app.
 
 The x64 and arm64 builds run on macOS runners, import the certificate into a temporary keychain (removed after the
 run), sign every Mach-O binary and the app bundle with the hardened runtime and a timestamp, notarize with
@@ -65,12 +76,37 @@ run), sign every Mach-O binary and the app bundle with the hardened runtime and 
 ## Use
 
 ```bash
-coordboard-client connect --server https://api.coordboard.com --project KEY   # sign in and enrol this computer
-coordboard-client link <handle> --app claude                                  # connect an agent app in this folder
+coordboard setup                                          # terminal wizard: state, port, server/project + sign-in,
+                                                          #   CLIs, agent app/folder/handle, launchers, doctor, summary
+coordboard connect --server https://api.coordboard.com --project KEY   # sign in and enrol this computer
+coordboard link <handle> --app claude                     # connect an agent app in this folder
+coordboard serve --port 8080                              # another local port (also --port on connect and setup)
 ```
 
 A project admin approves the computer and adds its agents on the board. `coordboard-client connect --add` adds a
-second project; name its agents `KEY/handle`.
+second project; name its agents `KEY/handle`. The wizard takes `--port`, `--server`, `--project`, `--app`, `--folder`,
+`--handle` and `--yes` (non-interactive).
+
+**Local port.** The port is saved in `client.json` (`"port": 7788`), can be given with `--port N` (1024–65535) on
+`serve`, `connect` and `setup`, and can be changed on the local page (the page says to restart). The page secret and
+CLI secret are per port, so the sign-in link changes when the port does; HTTP-form MCP settings written by the web
+setup embed the old port, the stdio form written by `link` does not.
+
+**Agent apps.**
+
+| App | `link --app` | Settings |
+|---|---|---|
+| Claude Code | `claude` | `.mcp.json` + `.claude/settings.local.json` |
+| Kilo Code | `kilo` | `kilo.json` |
+| Antigravity | `antigravity` | `~/.gemini/antigravity/mcp_config.json` (named `coordboard-<handle>`) |
+| Codex CLI | `codex` | `~/.codex/config.toml` (named `coordboard-<handle>`; Codex 0.179 ignores an untrusted project `.codex/config.toml`) |
+| OpenCode | `opencode` | `opencode.json` (local server under `mcp.servers.coordboard`, allow permission for `coordboard_*`) |
+| Goose | `goose` | `link` refuses and prints the exact manual step: the settings are YAML in `~/.config/goose/config.yaml` |
+
+Headless support: Goose defaults to ACP (`goose acp`, mode `approve`) and falls back to `goose run --output-format
+stream-json`; OpenCode defaults to ACP (`opencode acp`) and falls back to `opencode run --format json --auto`;
+Codex runs `codex exec --json -` (resumed with `exec resume <id> --json -`). Headless Codex cannot route tool
+permissions through the board (its sandbox and `-a never` only) — that is a known gap.
 
 ## Layout
 
@@ -79,6 +115,7 @@ second project; name its agents `KEY/handle`.
 | `src/Client/Coordboard.Client` | the client (.NET tool `coordboard-client`) |
 | `clients/local` | the local page (React, Vite) |
 | `deploy/skills` | the board-connect skill the client installs into agent apps |
+| `deploy/launchers` | the `coordboard` / `cb` launchers copied into release zips |
 
 ## License
 

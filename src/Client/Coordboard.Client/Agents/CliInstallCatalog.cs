@@ -29,7 +29,8 @@ public sealed record CliInstallRecipe(
     IReadOnlyList<string> SignIn,
     string? WindowsScript = null,
     string? UnixScript = null,
-    string? InstallNote = null);
+    string? InstallNote = null,
+    IReadOnlyDictionary<string, string>? ScriptEnv = null);
 
 /// <summary>
 /// CB-656: the install recipes and where each installer puts the binary. One entry per CLI (data, not scattered code), so
@@ -42,6 +43,14 @@ public static class CliInstallCatalog
     public const string ClaudeInstallerUrlUnix = "https://claude.ai/install.sh";
     public const string AntigravityInstallerUrl = "https://antigravity.google/cli/install.ps1";
     public const string AntigravityInstallerUrlUnix = "https://antigravity.google/cli/install.sh";
+    public const string GooseInstallerUrl = "https://github.com/aaif-goose/goose/releases/download/v1.64.0/download_cli.sh";
+    public const string GooseInstallerUrlPs1 = "https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1";
+
+    private static readonly IReadOnlyDictionary<string, string> GooseScriptEnv = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["GOOSE_VERSION"] = "{version}",
+        ["CONFIGURE"] = "false",
+    };
 
     private static readonly IReadOnlyList<CliInstallRecipe> Recipes =
     [
@@ -57,6 +66,16 @@ public static class CliInstallCatalog
             "winget Google.AntigravityCLI --exact --version 1.5.22 (or the official installer on macOS/Linux)", ["agy"],
             WindowsScript: AntigravityInstallerUrl, UnixScript: AntigravityInstallerUrlUnix,
             InstallNote: "Approving this install accepts the package agreements (the license) and the winget source agreements for you (the client passes --accept-package-agreements and --accept-source-agreements: winget runs without a console, so it cannot ask)."),
+        // Codex CLI 0.179.0: npm @openai/codex (verified: `codex-cli 0.179.0`), sign in with `codex login`.
+        new("codex", "openai", "codex", "Codex CLI", CliInstallKind.Npm, "@openai/codex", "0.179.0", "npm",
+            "npm @openai/codex@0.179.0", ["codex login"]),
+        // OpenCode 2.6.4: npm @opencode/cli (verified: installs `opencode`/`opencode2` 2.6.4; @opencode/cli is the v2 CLI).
+        new("opencode", "opencode", "opencode", "OpenCode", CliInstallKind.Npm, "@opencode/cli", "2.6.4", "npm",
+            "npm @opencode/cli@2.6.4", ["opencode auth login"]),
+        // docs/getting-started/installation: the official download script, pinned through GOOSE_VERSION and run non-interactively.
+        new("goose", "goose", "goose", "Goose", CliInstallKind.Script, null, "1.64.0", null,
+            "the official installer (macOS/Linux https://github.com/aaif-goose/goose/releases/download/v1.64.0/download_cli.sh, Windows download_cli.ps1), pinned to 1.64.0 with GOOSE_VERSION and CONFIGURE=false",
+            ["goose configure"], WindowsScript: GooseInstallerUrlPs1, UnixScript: GooseInstallerUrl, ScriptEnv: GooseScriptEnv),
     ];
 
     private static readonly Dictionary<string, CliInstallRecipe> ByCli =
@@ -101,6 +120,19 @@ public static class CliInstallCatalog
     private static ProcessSpec ScriptSpec(CliInstallRecipe recipe)
     {
         var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        var versionFromEnv = false;
+        if (recipe.ScriptEnv is { Count: > 0 })
+        {
+            foreach (var (key, value) in recipe.ScriptEnv)
+            {
+                env[key] = value.Replace("{version}", recipe.Version ?? "", StringComparison.Ordinal);
+                if (value.Contains("{version}", StringComparison.Ordinal))
+                {
+                    versionFromEnv = true;
+                }
+            }
+        }
+
         var windows = OperatingSystem.IsWindows();
         var url = windows ? recipe.WindowsScript : recipe.UnixScript;
         if (string.IsNullOrWhiteSpace(url))
@@ -108,18 +140,18 @@ public static class CliInstallCatalog
             throw new InvalidOperationException($"{recipe.DisplayName} has no official installer script for this OS");
         }
 
-        var version = string.IsNullOrWhiteSpace(recipe.Version) ? "" : " " + recipe.Version;
+        var version = string.IsNullOrWhiteSpace(recipe.Version) || versionFromEnv ? "" : " " + recipe.Version;
         if (windows)
         {
-            // The pinned version is the script's argument; Windows PowerShell needs -ExecutionPolicy Bypass to run an irm
-            // script (named in the approval request).
-            var command = string.IsNullOrWhiteSpace(recipe.Version)
+            // The pinned version is the script's argument (or GOOSE_VERSION when the script reads it); Windows PowerShell
+            // needs -ExecutionPolicy Bypass to run an irm script (named in the approval request).
+            var command = string.IsNullOrWhiteSpace(recipe.Version) || versionFromEnv
                 ? $"irm {url} | iex"
                 : $"& ([scriptblock]::Create((irm {url}))){version}";
             return new("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], null, env, null);
         }
 
-        var unix = string.IsNullOrWhiteSpace(recipe.Version)
+        var unix = string.IsNullOrWhiteSpace(recipe.Version) || versionFromEnv
             ? $"curl -fsSL {url} | bash"
             : $"curl -fsSL {url} | bash -s {recipe.Version}";
         return new("bash", ["-lc", unix], null, env, null);
@@ -189,6 +221,12 @@ public static class CliInstallCatalog
                 break;
             case CliInstallKind.Script:
                 paths.Add(Path.Combine(profile, ".local", "bin", recipe.Command + exe));
+                if (recipe.Cli == "goose")
+                {
+                    // The Git Bash/MSYS2 install on Windows defaults to %USERPROFILE%\goose.
+                    paths.Add(Path.Combine(profile, "goose", recipe.Command + exe));
+                }
+
                 break;
             case CliInstallKind.Winget when OperatingSystem.IsWindows():
                 paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -235,8 +273,12 @@ public static class CliInstallCatalog
             try
             {
                 proc?.Kill();
+                if (proc is not null)
+                {
+                    await proc.Exit.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
+                }
             }
-            catch
+            catch (Exception e) when (e is InvalidOperationException or TimeoutException or ObjectDisposedException)
             {
                 // already gone
             }

@@ -44,6 +44,7 @@ public sealed class SystemProcessRunner : IProcessRunner
             UseShellExecute = false,
             CreateNoWindow = true,
             WorkingDirectory = string.IsNullOrWhiteSpace(spec.WorkDir) ? Environment.CurrentDirectory : spec.WorkDir,
+            InheritedHandles = [],
         };
         if (OperatingSystem.IsWindows())
         {
@@ -107,12 +108,13 @@ public sealed class SystemProcessRunner : IProcessRunner
         {
             try
             {
-                if (!_process.HasExited)
+                _process.Kill(entireProcessTree: true);
+                if (!_process.TryWaitForExitStatus(TimeSpan.FromSeconds(5), out _))
                 {
-                    _process.Kill(entireProcessTree: true);
+                    // the agent tree could not be confirmed gone in 5 s; the OS will reap it
                 }
             }
-            catch (InvalidOperationException)
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
                 // already gone
             }
@@ -339,7 +341,7 @@ public static class CommandResolver
     }
 
     private static bool IsKilo(string command) =>
-        Path.GetFileNameWithoutExtension(command).Equals("kilo", StringComparison.OrdinalIgnoreCase);
+        CrossPath.FileNameWithoutExtension(command).Equals("kilo", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The Claude desktop app's own Claude Code CLI (newest version): on Windows
@@ -396,7 +398,7 @@ public static class CommandResolver
     }
 
     private static bool IsClaude(string command) =>
-        Path.GetFileNameWithoutExtension(command).Equals("claude", StringComparison.OrdinalIgnoreCase);
+        CrossPath.FileNameWithoutExtension(command).Equals("claude", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The path is the Claude desktop app's bundled Claude Code (CB-357 names where the CLI was found).</summary>
     public static bool IsBundledClaude(string path) =>

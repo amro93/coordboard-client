@@ -316,6 +316,13 @@ public sealed class AgentLocalConfig
     /// <summary>CB-1204: environment for the ACP command (e.g. <c>CLAUDE_CODE_EXECUTABLE</c>, CB-1661). No secrets here.</summary>
     public Dictionary<string, string>? AcpEnv { get; set; }
 
+    /// <summary>
+    /// The ACP session mode to set after session/new (e.g. Goose's <c>approve</c>, <c>auto</c> or <c>smart_approve</c>).
+    /// Unset: the app's default (<see cref="DefaultAdapters.DefaultAcpMode"/>), which routes Goose tool calls through the
+    /// board's approval_request.
+    /// </summary>
+    public string? AcpMode { get; set; }
+
     /// <summary>True when the client must never start or claim for this agent itself.</summary>
     public bool IsAttachedOnly => AttachedOnly || KiloSessionPort is not null // CB-545: while its Kilo session is registered
         || string.Equals(App, AttachedSessionApp, StringComparison.OrdinalIgnoreCase);
@@ -366,10 +373,24 @@ public static class DefaultAdapters
             // CB-435: Kilo prints its events as JSON, so only its own error lines (and stderr) count as a limit.
             LimitPatterns = [KiloLimitPattern],
         },
+        ["opencode"] = new()
+        {
+            // OpenCode 2.6 (sst/opencode v2, npm @opencode/cli): `opencode run --format json --auto <message>`. ACP
+            // (`opencode acp`) is the default path; this is the headless fallback and the resume id comes from sessionID.
+            Command = "opencode",
+            FreshArgs = ["run", "--format", "json", "--auto", "{prompt}"],
+            ResumeArgs = ["run", "--format", "json", "--auto", "--session", "{cliSessionId}", "{prompt}"],
+            ModelArgs = ["--model", "{model}"],
+            PromptVia = "arg",
+            Parser = "opencode-json",
+        },
         ["codex"] = new()
         {
             Command = "codex",
             FreshArgs = ["exec", "--json", "-"],
+            // Verified `codex exec resume --help` (0.179.0): SESSION_ID then --json, "-" reads the prompt from stdin.
+            // The thread id comes from the first `thread.started` event (thread_id).
+            ResumeArgs = ["exec", "resume", "{cliSessionId}", "--json", "-"],
             ModelArgs = ["--model", "{model}"],
             PromptVia = "stdin",
             Parser = "codex-json",
@@ -393,6 +414,22 @@ public static class DefaultAdapters
             ModelArgs = ["--model", "{model}"],
             PromptVia = "arg",
             Parser = "antigravity-stream-json",
+        },
+        ["goose"] = new()
+        {
+            // Goose CLI (block/goose 1.64+): `goose run` is the headless fallback when ACP (`goose acp`) cannot open.
+            // ACP is the default path for Goose (see DefaultAdapters.DefaultAcp): session/load resumes, session updates
+            // feed usage/tool metrics, and the board's HTTP MCP is passed in session/new.
+            Command = "goose",
+            FreshArgs = ["run", "--output-format", "stream-json", "--text", "{prompt}"],
+            ResumeArgs = ["run", "--output-format", "stream-json", "--resume", "--session-id", "{cliSessionId}", "--text", "{prompt}"],
+            ModelArgs = ["--model", "{model}"],
+            PromptVia = "arg",
+            Parser = "goose-stream-json",
+            // Goose compacts its own conversation (and reports its context window through ACP usage_update).
+            CanCompact = true,
+            // Goose `run --resume --session-id` keeps the same session after a polite stop or kill.
+            ResumeAfterStop = true,
         },
         // Anything else: the command must be set in client.json.
         ["generic"] = new() { Command = "", FreshArgs = ["{prompt}"], PromptVia = "arg", Parser = "text" },
@@ -422,7 +459,21 @@ public static class DefaultAdapters
     public static bool ResumesAfterStop(ClientConfig config, string app) =>
         Resolve(config, app).ResumeAfterStop ?? NormalizeApp(app) == "claude-code";
 
-    /// <summary>Maps the server's app names ("Claude Code", "claude", "kilo") to adapter keys.</summary>
+    /// <summary>
+    /// The ACP command an app uses when the agent has no explicit <see cref="AgentLocalConfig.Acp"/>:
+    /// Goose speaks ACP v1 natively (`goose acp`); every other app stays opt-in through client.json.
+    /// </summary>
+    public static string? DefaultAcp(string? app) =>
+        Agents.AgentAppCatalog.Default.Find(app)?.DefaultAcpCommand;
+
+    /// <summary>
+    /// The ACP mode an app starts in when no <see cref="AgentLocalConfig.AcpMode"/> is configured. Goose defaults to
+    /// <c>approve</c> so every tool call becomes a board approval_request instead of running unattended.
+    /// </summary>
+    public static string? DefaultAcpMode(string? app) =>
+        Agents.AgentAppCatalog.Default.Find(app)?.DefaultAcpMode;
+
+    /// <summary>Maps the server's app names ("Claude Code", "claude", "kilo", "Goose") to adapter keys.</summary>
     public static string NormalizeApp(string app)
     {
         var a = app.Trim().ToLowerInvariant().Replace(' ', '-').Replace('_', '-');
@@ -433,6 +484,8 @@ public static class DefaultAdapters
             "codex" or "codex-cli" or "openai-codex" => "codex",
             "gemini" or "gemini-cli" => "gemini-cli",
             "antigravity" or "anti-gravity" or "agy" => "antigravity",
+            "goose" or "goose-ai" or "block-goose" or "blockgoose" => "goose",
+            "opencode" or "open-code" or "opencode-ai" or "opencode-cli" or "open-code-cli" => "opencode",
             _ => a,
         };
     }

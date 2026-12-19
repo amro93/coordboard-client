@@ -35,9 +35,10 @@ function SettingsFields({ initial, onDone, onSaved }: { initial: Settings; onDon
   const set = (k: keyof Settings) => (v: string) =>
     setForm((f) => ({
       ...f,
-      [k]: k === "contextLimitTokens" || k === "maxRunMinutes" || k === "kiloAutoStartMinutes" ? (v ? Number(v) : null) : v || null,
+      [k]: k === "contextLimitTokens" || k === "maxRunMinutes" || k === "kiloAutoStartMinutes" || k === "port" ? (v ? Number(v) : null) : v || null,
     }));
   const retarget = (form.server ?? "") !== (initial.server ?? "") || (form.project ?? "") !== (initial.project ?? "");
+  const portChanged = (form.port ?? null) !== (initial.port ?? null);
   const keyProblem = !!form.project?.trim() && !projectKeyValid(form.project);
 
   const submit = (e: FormEvent) => {
@@ -57,7 +58,14 @@ function SettingsFields({ initial, onDone, onSaved }: { initial: Settings; onDon
         <Field label={t("settings.maxRun")} value={String(form.maxRunMinutes ?? "")} onChange={set("maxRunMinutes")} type="number" />
         <Field label={t("settings.kiloAutoStart")} value={String(form.kiloAutoStartMinutes ?? 0)} onChange={set("kiloAutoStartMinutes")} type="number" />
         <Field label={t("settings.boardWebUrl")} value={form.boardWebUrl ?? ""} onChange={set("boardWebUrl")} type="url" />
+        <Field label={t("settings.port")} value={String(form.port ?? "")} onChange={set("port")} type="number" />
       </div>
+      <p className="text-xs text-muted-foreground">{t("settings.portHint")}</p>
+      {portChanged && (
+        <p className="text-xs text-status-waiting-text" data-testid="settings-port-restart" role="status">
+          {t("settings.portRestart")}
+        </p>
+      )}
       <p className="text-xs text-muted-foreground">{t("settings.boardWebUrlHint")}</p>
       {keyProblem && <p className="text-xs text-status-stuck-text">{t("settings.projectKeyRule")}</p>}
       {retarget && initial.server && <p className="text-xs text-status-waiting-text">{t("settings.retargetWarning")}</p>}

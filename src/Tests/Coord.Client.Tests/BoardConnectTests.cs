@@ -62,12 +62,104 @@ public sealed class BoardConnectTests : IDisposable
     }
 
     [Fact]
+    public void OpenCode_gets_a_local_server_under_mcp_servers_with_a_coordboard_allow_permission()
+    {
+        const string Existing = """
+            {"$schema":"https://opencode.ai/config.json","mcp":{"servers":{"other":{"type":"local","command":["x"]}}},"permissions":[{"action":"shell","resource":"*","effect":"ask"}]}
+            """;
+        var text = AgentLink.OpenCodeJson(Existing, Exe, "opencode-dev", Cfg);
+        var json = JsonNode.Parse(text)!;
+        json["mcp"]!["servers"]!["other"]!["command"]!.AsArray().First()!.GetValue<string>().ShouldBe("x");
+        var server = json["mcp"]!["servers"]!["coordboard"]!;
+        server["type"]!.GetValue<string>().ShouldBe("local");
+        server["command"]!.AsArray().Select(a => a!.GetValue<string>()).ShouldBe([Exe, "mcp", "opencode-dev", "--config", Cfg]);
+        var permissions = json["permissions"]!.AsArray();
+        permissions.Count.ShouldBe(2);
+        permissions[0]!["action"]!.GetValue<string>().ShouldBe("shell");
+        permissions[1]!["action"]!.GetValue<string>().ShouldBe("coordboard_*");
+        permissions[1]!["resource"]!.GetValue<string>().ShouldBe("*");
+        permissions[1]!["effect"]!.GetValue<string>().ShouldBe("allow");
+
+        // Idempotent: a second write does not add a second permission rule.
+        var again = JsonNode.Parse(AgentLink.OpenCodeJson(text, Exe, "opencode-dev", Cfg))!;
+        again["permissions"]!.AsArray().Count.ShouldBe(2);
+        text.ShouldNotContain("TOKEN", Case.Insensitive);
+        text.ShouldNotContain("Bearer", Case.Insensitive);
+        Should.Throw<InvalidOperationException>(() => AgentLink.OpenCodeJson("{not json", Exe, "a", null))
+            .Message.ShouldContain("not valid JSON");
+    }
+
+    [Fact]
+    public void OpenCode_link_writes_and_excludes_the_file_and_refuses_an_invalid_one()
+    {
+        Directory.CreateDirectory(Path.Combine(_dir, ".git", "info"));
+        var written = AgentLink.Link("opencode", "opencode-dev", _dir, Exe, Cfg);
+        written.ShouldBe([Path.Combine(_dir, "opencode.json")]);
+        File.Exists(Path.Combine(_dir, "opencode.json")).ShouldBeTrue();
+        JsonNode.Parse(File.ReadAllText(Path.Combine(_dir, "opencode.json")))!["mcp"]!["servers"]!["coordboard"].ShouldNotBeNull();
+        var exclude = File.ReadAllLines(Path.Combine(_dir, ".git", "info", "exclude"));
+        exclude.ShouldContain("/opencode.json");
+        exclude.ShouldContain("/opencode.json*");
+
+        File.WriteAllText(Path.Combine(_dir, "opencode.json"), "{broken");
+        Should.Throw<InvalidOperationException>(() => AgentLink.Link("opencode", "opencode-dev", _dir, Exe, Cfg));
+    }
+
+    [Fact]
     public void Antigravity_gets_a_named_server_in_its_user_config_other_servers_kept()
     {
         var json = JsonNode.Parse(AgentLink.AntigravityMcpConfig("""{"mcpServers":{"stitch":{"serverUrl":"https://x"}}}""", Exe, "antigravity-dev", Cfg))!;
         json["mcpServers"]!["stitch"]!["serverUrl"]!.GetValue<string>().ShouldBe("https://x");
         json["mcpServers"]!["coordboard-antigravity-dev"]!["args"]!.AsArray().Select(a => a!.GetValue<string>()).ShouldBe(["mcp", "antigravity-dev", "--config", Cfg]);
         Should.Throw<InvalidOperationException>(() => AgentLink.AntigravityMcpConfig("{not json", Exe, "a", null));
+    }
+
+    [Fact]
+    public void Codex_gets_a_stdio_server_in_its_config_toml_keeping_other_settings_and_servers()
+    {
+        const string Existing = """
+            model = "o4"
+
+            [mcp_servers.other]
+            command = "other"
+            args = ["x"]
+            """;
+        var user = AgentLink.CodexConfigToml(Existing, Exe, "codex-dev", Cfg);
+        user.ShouldContain("model = \"o4\"");
+        user.ShouldContain("[mcp_servers.other]");
+        user.ShouldContain("[mcp_servers.coordboard-codex-dev]");
+        user.ShouldContain(@"command = ""D:\\tools\\coordboard-client.exe""");
+        user.ShouldContain(@"args = [""mcp"", ""codex-dev"", ""--config"", ""D:\\tools\\client.json""]");
+        // Relinking replaces the section, not duplicates it.
+        var again = AgentLink.CodexConfigToml(user, Exe, "codex-dev", Cfg);
+        again.Split("[mcp_servers.coordboard-codex-dev]").Length.ShouldBe(2);
+        again.ShouldContain("[mcp_servers.other]");
+
+        var project = AgentLink.CodexProjectToml("", Exe, "codex-dev", null);
+        project.ShouldContain("[mcp_servers.coordboard]");
+        project.ShouldContain(@"args = [""mcp"", ""codex-dev""]");
+
+        var profile = Path.Combine(_dir, "home");
+        var written = AgentLink.Link("codex", "codex-dev", Path.Combine(_dir, "repo"), Exe, Cfg, userProfile: profile);
+        written.ShouldBe([Path.Combine(profile, ".codex", "config.toml")]);
+        File.ReadAllText(Path.Combine(profile, ".codex", "config.toml")).ShouldContain("[mcp_servers.coordboard-codex-dev]");
+    }
+
+    [Fact]
+    public void Goose_link_refuses_and_gives_the_exact_manual_step()
+    {
+        var ex = Should.Throw<InvalidOperationException>(() => AgentLink.Link("goose", "goose-dev", _dir, Exe, Cfg));
+        ex.Message.ShouldContain("~/.config/goose/config.yaml");
+        ex.Message.ShouldContain("goose configure");
+        ex.Message.ShouldContain("type: stdio");
+        ex.Message.ShouldContain($"cmd: {Exe}");
+        ex.Message.ShouldContain("      - mcp\n      - goose-dev\n      - --config\n");
+        ex.Message.ShouldContain(Cfg);
+        ex.Message.ShouldNotContain("Bearer");
+        if (Directory.Exists(_dir))
+        {
+            Directory.GetFileSystemEntries(_dir).ShouldBeEmpty("nothing is written for goose");
+        }
     }
 
     [Fact]

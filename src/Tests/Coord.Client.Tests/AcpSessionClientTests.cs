@@ -168,6 +168,46 @@ public sealed class AcpSessionClientTests
     }
 
     [Fact]
+    public async Task A_requested_mode_is_sent_after_session_new()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
+
+        var opened = await client.OpenAsync(Agent, "/work", default, null, null, "approve");
+
+        opened.Ok.ShouldBeTrue(opened.Failure?.Detail);
+        await using var session = opened.Session!;
+        agent.Methods.ShouldBe(["initialize", "session/new", "session/set_mode"]);
+        agent.SessionMode.ShouldBe("approve");
+        agent.SessionIdForMode.ShouldBe("s1");
+    }
+
+    [Fact]
+    public async Task A_mode_the_agent_refuses_fails_the_open_as_a_handshake_failure()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.RefuseMode);
+
+        var opened = await client.OpenAsync(Agent, "/work", default, null, null, "approve");
+
+        opened.Ok.ShouldBeFalse();
+        opened.Session.ShouldBeNull();
+        opened.Failure!.Failure.ShouldBe(AcpFailure.Handshake);
+        opened.Failure.Detail.ShouldNotBeNull().ShouldContain("session/set_mode");
+        agent.Disposed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task Without_a_mode_no_set_mode_is_sent()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
+
+        var opened = await client.OpenAsync(Agent, "/work");
+
+        opened.Ok.ShouldBeTrue(opened.Failure?.Detail);
+        await using var session = opened.Session!;
+        agent.Methods.ShouldBe(["initialize", "session/new"]);
+    }
+
+    [Fact]
     public void CB1204_an_ACP_command_line_parses_into_executable_and_arguments()
     {
         AcpAgentCommand.Parse(" agy  acp ")!.ShouldSatisfyAllConditions(
@@ -294,7 +334,7 @@ public sealed class AcpSessionClientTests
     /// <summary>An in-memory ACP v1 agent: answers JSON-RPC requests the way the mode says.</summary>
     private sealed class FakeAgentTransport(FakeAgentTransport.Mode mode) : IAcpProcessTransport
     {
-        public enum Mode { Normal, WaitsForCancel, Protocol2, InitError, MalformedOnPrompt, SilentOnPrompt, ExitsOnPrompt, HttpMcp, PermissionOnPrompt }
+        public enum Mode { Normal, WaitsForCancel, Protocol2, InitError, MalformedOnPrompt, SilentOnPrompt, ExitsOnPrompt, HttpMcp, PermissionOnPrompt, RefuseMode }
 
         private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _promptSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -318,6 +358,12 @@ public sealed class AcpSessionClientTests
 
         /// <summary>CB-1204: the mcpServers session/new was given (raw JSON).</summary>
         public string? SessionMcpServers { get; private set; }
+
+        /// <summary>The mode session/set_mode asked for, when it was called.</summary>
+        public string? SessionMode { get; private set; }
+
+        /// <summary>The session session/set_mode was given.</summary>
+        public string? SessionIdForMode { get; private set; }
 
         /// <summary>CB-1204: the client's answer to the agent's session/request_permission (raw JSON result).</summary>
         public string? PermissionAnswer { get; private set; }
@@ -386,6 +432,13 @@ public sealed class AcpSessionClientTests
                         default: Reply(id, """{"stopReason":"end_turn"}"""); break;
                     }
 
+                    break;
+                case "session/set_mode":
+                    var modeParams = root.GetProperty("params");
+                    SessionIdForMode = modeParams.GetProperty("sessionId").GetString();
+                    SessionMode = modeParams.GetProperty("modeId").GetString();
+                    if (mode == Mode.RefuseMode) Reply(id, error: """{"code":-32602,"message":"unknown mode"}""");
+                    else Reply(id, "{}");
                     break;
                 case "session/cancel":
                     if (mode == Mode.WaitsForCancel && _pendingPromptId is { } pid) Reply(pid, """{"stopReason":"cancelled"}""");

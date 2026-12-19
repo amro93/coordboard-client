@@ -21,6 +21,7 @@ namespace Coordboard.FakeAgent;
 /// <item><c>failing_tests</c>: commits the FAKE_TESTS_FAIL marker (so <c>fake-agent verify</c> fails), acks done.</item>
 /// <item><c>slow_ack</c>: sleeps <c>FAKE_SLEEP</c> seconds (default 30), then acks done (zombie tests).</item>
 /// <item><c>disk_full</c>: 1 tool event, a git "No space left on device" error on stderr, exit 1 (chaos C18, CB-513).</item>
+/// <item><c>stderr_flood</c>: ~400 KB on stderr (more than a pipe buffer) before a normal ack and exit 0 (pipe drain test).</item>
 /// </list>
 /// The ack is a stream line <c>{"type":"board_ack","status":...,"note":...}</c>; with <c>FAKE_ACK_COMMAND</c> set it also runs
 /// that command with the status and note as arguments. With <c>FAKE_ACK_BOARD=1</c> it acks on the board itself: one MCP
@@ -35,7 +36,7 @@ public static class Program
     public const string FailMarker = "FAKE_TESTS_FAIL";
 
     public static readonly string[] Modes =
-        ["happy", "no_ack", "hang", "crash", "loop", "ack_blocked", "rate_limit", "usage_limit", "bad_scope", "failing_tests", "slow_ack", "disk_full"];
+        ["happy", "no_ack", "hang", "crash", "loop", "ack_blocked", "rate_limit", "usage_limit", "bad_scope", "failing_tests", "slow_ack", "disk_full", "stderr_flood"];
 
     public static int Main(string[] args)
     {
@@ -76,6 +77,16 @@ public static class Program
                 run.Tool("Edit", "src/x.txt");
                 run.Commit("src/x.txt", "x", "fake work without ack");
                 return run.Result(ok: true, "stopped without an ack");
+            case "stderr_flood":
+                run.Tool("Read", "README.md");
+                // Far more than a 64 KB pipe buffer: the parent must drain stderr while the child writes it.
+                for (var i = 0; i < 3000; i++)
+                {
+                    Console.Error.WriteLine($"fake-agent: flood {i:D4} " + new string('x', 120));
+                }
+
+                run.Ack("done", "stderr flood ok");
+                return run.Result(ok: true, "stderr flood ok");
             case "hang":
                 run.Tool("Bash", "sleep");
                 Thread.Sleep(Timeout.Infinite);
@@ -173,11 +184,11 @@ public static class Program
             Emit(new { type = "board_ack", session_id = session, status, note });
             if (Environment.GetEnvironmentVariable("FAKE_ACK_COMMAND") is { Length: > 0 } command)
             {
-                var psi = new ProcessStartInfo(command) { UseShellExecute = false };
+                var psi = new ProcessStartInfo(command) { UseShellExecute = false, InheritedHandles = [] };
                 psi.ArgumentList.Add(status);
                 psi.ArgumentList.Add(note);
-                using var p = Process.Start(psi);
-                p?.WaitForExit();
+                using var p = Process.Start(psi)!;
+                p.WaitForExit();
             }
 
             if (Environment.GetEnvironmentVariable("FAKE_ACK_BOARD") == "1")
@@ -249,19 +260,23 @@ public static class Program
 
         private static void Git(params string[] args)
         {
-            var psi = new ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            // .NET 11: capture stdout and stderr together; a child writing a lot to either stream cannot deadlock.
+            var psi = new ProcessStartInfo("git")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                InheritedHandles = [],
+            };
             foreach (var a in args)
             {
                 psi.ArgumentList.Add(a);
             }
 
-            using var p = Process.Start(psi)!;
-            p.StandardOutput.ReadToEnd();
-            var err = p.StandardError.ReadToEnd();
-            p.WaitForExit();
-            if (p.ExitCode != 0)
+            var result = Process.RunAndCaptureText(psi, TimeSpan.FromSeconds(30));
+            if (result.ExitStatus.ExitCode != 0)
             {
-                Console.Error.WriteLine($"fake-agent: git {string.Join(' ', args)} failed: {err.Trim()}");
+                Console.Error.WriteLine($"fake-agent: git {string.Join(' ', args)} failed: {result.StandardError.Trim()}");
                 Environment.Exit(3);
             }
         }
