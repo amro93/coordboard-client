@@ -13,7 +13,8 @@ Date: 2026-12-19, commit `3556ebb`.
 | `dotnet tool install -g coordboard-client --add-source artifacts` | OK, `coordboard-client 10.0.0` |
 | `dotnet test src/Tests/Coord.Client.Tests` | 1090 passed, 25 failed, 15 skipped (see below) |
 | Run `coordboard-client` | OK after the keyring workaround: local page `http://127.0.0.1:7788` returns 200 |
-| `connect` / `link` | Not tried: they enrol a machine on the real board |
+| `connect --project CB` | Works after the sign-in scope fix (branch `claude/signin-scope-coord-client`): device enrolled and approved |
+| `link` | Not tried yet: no agents set up |
 
 ## Snags, in the order hit
 
@@ -40,6 +41,19 @@ Date: 2026-12-19, commit `3556ebb`.
    dbus-run-session -- sh -c 'echo -n <pw> | gnome-keyring-daemon --unlock --components=secrets >/dev/null; exec coordboard-client'
    ```
    This keyring lives only as long as that process, so stored tokens are lost when the client stops.
+
+6. **Browser sign-in failed: `invalid_request` / ID2051, "not allowed to use the specified scope".** The client asks for
+   `openid profile offline_access coord.*`. For `client_id=coordboard-client`, the board's authorize endpoint returns 400 for
+   `coord.*`, `coord.read` and `coord.client coord.read`, and accepts only `coord.client` (or no coord scope at all).
+   Fix: `SignInService.Scopes` now asks for `coord.client`. `AgentTokenSource` still asks for `coord.*` when it creates
+   agent tokens; that may need the same change.
+7. **Sign-in on a machine with no browser of its own.** The redirect goes to `http://127.0.0.1:7788/callback`, so a sign-in
+   done in another machine's browser lands on that machine, not this one. Workaround: copy the callback URL from the
+   browser and send it to the client (`curl '<url>'`). The client forgets a pending sign-in after 10 minutes.
+8. **An expired sign-in attempt gets a misleading error page.** It says "Unknown or expired sign-in attempt", but then
+   lists a mistyped project key, a wrong tenant or missing access as likely causes. A timeout should just say "start again".
+9. **`POST /api/local/signin` returns 500 without a desktop browser.** It seems to fail on `IBrowserLauncher.Open`
+   (inferred, not traced); it could still return `authorizeUrl` for the person to open.
 
 ## Suggestions
 
