@@ -90,10 +90,37 @@ public interface IAcpSession : IAsyncDisposable
     /// </summary>
     Task<AcpModelSwitch> SetModelAsync(string modelId, CancellationToken ct = default) =>
         Task.FromResult(AcpModelSwitch.Refused("this agent offers no model choice over ACP"));
+
+    /// <summary>
+    /// CB-1937: the session modes the agent offers over ACP (its <c>modes</c> state at session/new and every
+    /// <c>current_mode_update</c>), as it last reported them; null when it offers no mode choice.
+    /// </summary>
+    AcpModes? Modes => null;
+
+    /// <summary>
+    /// CB-1937: switches the session's mode with <c>session/set_mode</c>. The result carries the mode the agent now
+    /// runs, or the agent's reason when it refused.
+    /// </summary>
+    Task<AcpModeSwitch> SetModeAsync(string modeId, CancellationToken ct = default) =>
+        Task.FromResult(AcpModeSwitch.Refused("this agent offers no session modes over ACP"));
 }
 
 /// <summary>CB-1717: one model the agent offers.</summary>
 public sealed record AcpModelChoice(string Id, string Name);
+
+/// <summary>CB-1937: one session mode the agent offers (ACP SessionMode: id, name, description).</summary>
+public sealed record AcpModeChoice(string Id, string Name, string? Description = null);
+
+/// <summary>CB-1937: the agent's session mode choice: the mode it runs now and the modes it offers.</summary>
+public sealed record AcpModes(string? Current, IReadOnlyList<AcpModeChoice> Available);
+
+/// <summary>CB-1937: the outcome of a mode switch: the mode the agent now runs, or why it refused.</summary>
+public sealed record AcpModeSwitch(bool Ok, string? Current, string? Error)
+{
+    public static AcpModeSwitch Switched(string? current) => new(true, current, null);
+
+    public static AcpModeSwitch Refused(string error) => new(false, null, error);
+}
 
 /// <summary>
 /// CB-1717: the agent's model choice for a session. <see cref="Via"/> is "config" (a config option, <see cref="ConfigId"/>)
