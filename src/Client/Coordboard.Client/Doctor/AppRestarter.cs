@@ -100,10 +100,29 @@ public sealed class AppProcesses : IAppProcesses
 
         using (p)
         {
-            p.Kill(entireProcessTree: true);
-            if (!p.TryWaitForExitStatus(TimeSpan.FromSeconds(10), out _))
+            try
             {
-                // the process could not be confirmed gone; the OS will reap it
+                p.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+                return; // already gone
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                return; // already gone or cannot be signalled
+            }
+
+            // CB-2197: TryWaitForExitStatus throws PlatformNotSupportedException on Unix for a process this one did not
+            // start (a Kilo serve that outlived a client update), which aborted the restart after the kill. WaitForExit
+            // (TimeSpan) polls the process and works for a non-child; either way the wait is best effort.
+            try
+            {
+                p.WaitForExit(TimeSpan.FromSeconds(10));
+            }
+            catch (Exception e) when (e is NotSupportedException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // the kill was sent; the OS will reap it
             }
         }
     }

@@ -960,14 +960,14 @@ public sealed class KiloSessionManager(
             if (nodes.Count == 0) return;
             if (!nodes.Any(keep.Contains))
             {
-                processes.KillTree(root);
+                TryKill(() => processes.KillTree(root));
                 foreach (var pid in nodes) killed.Add(pid);
                 return;
             }
 
             foreach (var pid in nodes.Where(pid => !keep.Contains(pid)))
             {
-                processes.Kill(pid);
+                TryKill(() => processes.Kill(pid));
                 killed.Add(pid);
             }
         }
@@ -1014,6 +1014,19 @@ public sealed class KiloSessionManager(
         foreach (var pid in pidsToKill)
         {
             KillRoot(pid);
+        }
+    }
+
+    /// <summary>CB-2197: one process that cannot be confirmed or signalled must not abort the restart of the others.</summary>
+    private static void TryKill(Action kill)
+    {
+        try
+        {
+            kill();
+        }
+        catch (Exception e) when (e is NotSupportedException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            // the process is gone or the kill is best effort; the serve start and port check report a real failure
         }
     }
 

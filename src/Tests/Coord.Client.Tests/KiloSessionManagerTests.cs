@@ -54,10 +54,20 @@ public sealed class KiloSessionManagerTests
         public SystemSnapshot Snapshot { get; set; } = SystemSnapshot.Empty;
         public List<int> KilledPids { get; } = [];
         public List<int> SingleKilledPids { get; } = [];
+        public HashSet<int> UnconfirmableKills { get; } = [];
 
         public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) => Task.FromResult(Snapshot);
-        public void KillTree(int pid) => KilledPids.Add(pid);
-        public void Kill(int pid) => SingleKilledPids.Add(pid);
+        public void KillTree(int pid)
+        {
+            if (UnconfirmableKills.Contains(pid)) throw new PlatformNotSupportedException("On Unix, it's impossible to obtain the exit status of a non-child process.");
+            KilledPids.Add(pid);
+        }
+
+        public void Kill(int pid)
+        {
+            if (UnconfirmableKills.Contains(pid)) throw new PlatformNotSupportedException("On Unix, it's impossible to obtain the exit status of a non-child process.");
+            SingleKilledPids.Add(pid);
+        }
         public int StartVisible(string fileName, IReadOnlyList<string> args, string workDir) => 9001;
         public int StartDetached(string fileName, IReadOnlyList<string> args, string workDir) => 9001;
     }
@@ -226,6 +236,36 @@ public sealed class KiloSessionManagerTests
         procs.KilledPids.ShouldContain(102);
         procs.KilledPids.ShouldContain(103);
         procs.KilledPids.ShouldNotContain(104);
+        launcher.ServesStarted.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Restart_survives_a_kill_that_cannot_be_confirmed_for_one_process()
+    {
+        var staleMs = HostHarness.Start.AddMinutes(-10).ToUnixTimeMilliseconds();
+        var http = new FakeKiloHttp(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/session/status") return JsonResp(new Dictionary<string, object>());
+            if (path == "/session") return JsonResp(new[] { new { id = "ses_123", time = new { updated = staleMs } } });
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        var (h, mgr, creds, launcher, procs) = Create(http, c => c.Agents["kilo-1"].KiloSessionPort = 47801);
+        using var _ = h;
+        await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "old_pw");
+        procs.Snapshot = new SystemSnapshot(
+        [
+            new ProcessInfo(101, 0, "kilo", "kilo serve --port 47801", null),
+            new ProcessInfo(102, 0, "kilo", "kilo attach http://127.0.0.1:47801", null),
+            new ProcessInfo(103, 0, "coordboard-client", "coordboard-client mcp kilo-1", null),
+        ], new Dictionary<int, IReadOnlyList<int>>());
+        procs.UnconfirmableKills.Add(101);
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: true);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Restarted);
+        procs.KilledPids.ShouldContain(102);
+        procs.KilledPids.ShouldContain(103);
         launcher.ServesStarted.Count.ShouldBe(1);
     }
 
