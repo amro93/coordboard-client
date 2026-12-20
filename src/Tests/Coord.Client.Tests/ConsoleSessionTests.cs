@@ -18,10 +18,10 @@ public sealed class ConsoleSessionTests
 {
     private const string Handle = "claude-web-1";
 
-    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp) Make(bool waitForCancel = false, AcpModels? models = null, string? refuseModel = null, ConsoleSessionMemory? memory = null, string? refusePrompt = null)
+    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp) Make(bool waitForCancel = false, AcpModels? models = null, string? refuseModel = null, ConsoleSessionMemory? memory = null, string? refusePrompt = null, AcpModes? modes = null, string? refuseMode = null)
     {
         var dir = Directory.CreateTempSubdirectory("cb1713-");
-        var acp = new FakeAcp { WaitForCancel = waitForCancel, Models = models, RefuseModel = refuseModel, RefusePrompt = refusePrompt };
+        var acp = new FakeAcp { WaitForCancel = waitForCancel, Models = models, RefuseModel = refuseModel, RefusePrompt = refusePrompt, Modes = modes, RefuseMode = refuseMode };
         var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = dir.FullName, Acp = "fake-acp" });
         h.AddAgent(Handle);
         var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, memory);
@@ -98,10 +98,10 @@ public sealed class ConsoleSessionTests
         acp.Session.Raise("tool_call", new { toolCallId = "t1", name = "Bash", title = "Run build", status = "completed", content = new[] { new { type = "content", text = "ok" } } });
         acp.Session.Raise("plan", new { entries = new[] { new { content = "step", status = "pending", priority = "medium" } } });
 
-        // session.started, session.models (CB-1717), then the three updates.
-        await HostHarness.Eventually(() => Uploaded(h.Api).Count >= 5);
+        // session.started, session.models (CB-1717), modes (CB-1937), then the three updates.
+        await HostHarness.Eventually(() => Uploaded(h.Api).Count >= 6);
         var events = Uploaded(h.Api);
-        events.Select(e => e.Sequence).ShouldBe([1L, 2L, 3L, 4L, 5L]);
+        events.Select(e => e.Sequence).ShouldBe([1L, 2L, 3L, 4L, 5L, 6L]);
         events.Select(e => e.Kind).ShouldContain("assistant_message_chunk");
         events.Select(e => e.Kind).ShouldContain("tool_call");
         events.Select(e => e.Kind).ShouldContain("plan");
@@ -468,6 +468,99 @@ public sealed class ConsoleSessionTests
         Last(h.Api, "model.refused").Data.GetProperty("reason").GetString()!.ShouldContain("turn is running");
         Uploaded(h.Api).Any(e => e.Kind == "model.changed").ShouldBeFalse();
         await manager.CancelAsync(Handle);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    private static readonly AcpModes ThreeModes = new("default",
+    [
+        new AcpModeChoice("default", "Default", "Ask before acting"),
+        new AcpModeChoice("plan", "Plan", "Plan before editing"),
+        new AcpModeChoice("acceptEdits", "Accept edits", "Edit files without asking"),
+    ]);
+
+    [Fact]
+    public async Task CB1937_the_session_reports_the_agents_modes_and_a_switch_calls_set_mode_with_the_requester()
+    {
+        var (h, manager, acp) = Make(modes: ThreeModes);
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "modes"));
+        var offered = Last(h.Api, "modes").Data;
+        offered.GetProperty("current").GetString().ShouldBe("default");
+        var available = offered.GetProperty("available").EnumerateArray().ToList();
+        available.Select(m => m.GetProperty("id").GetString()).ShouldBe(["default", "plan", "acceptEdits"]);
+        available[1].GetProperty("name").GetString().ShouldBe("Plan");
+        available[1].GetProperty("description").GetString().ShouldBe("Plan before editing");
+
+        var switched = await manager.SetModeAsync(Handle, sessionId, "plan", "alice");
+
+        switched.Status.ShouldBe("done", switched.Detail);
+        acp.Session!.ModeAsks.ShouldBe(["plan"]);
+        await HostHarness.Eventually(() => Last(h.Api, "modes").Data.GetProperty("current").GetString() == "plan");
+        Last(h.Api, "modes").Data.GetProperty("by").GetString().ShouldBe("alice");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1937_a_current_mode_update_the_agent_reports_uploads_a_modes_event_again()
+    {
+        var (h, manager, acp) = Make(modes: ThreeModes);
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "modes"));
+
+        acp.Session!.Modes = acp.Session.Modes! with { Current = "acceptEdits" };
+        acp.Session.Raise("modes", new { current = "acceptEdits" });
+
+        await HostHarness.Eventually(() => Last(h.Api, "modes").Data.GetProperty("current").GetString() == "acceptEdits");
+        var updated = Last(h.Api, "modes").Data;
+        updated.GetProperty("available").EnumerateArray().Select(m => m.GetProperty("id").GetString()).ShouldBe(["default", "plan", "acceptEdits"]);
+        updated.GetProperty("by").ValueKind.ShouldBe(JsonValueKind.Null);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1937_a_refused_mode_switch_reports_the_reason_and_keeps_the_reported_mode()
+    {
+        var (h, manager, _) = Make(modes: ThreeModes, refuseMode: "plan is not available in this workspace");
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+
+        var switched = await manager.SetModeAsync(Handle, sessionId, "plan", "alice");
+
+        switched.Status.ShouldBe("refused");
+        switched.Detail.ShouldContain("plan is not available in this workspace");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "mode.refused"));
+        var refused = Last(h.Api, "mode.refused").Data;
+        refused.GetProperty("mode").GetString().ShouldBe("plan");
+        refused.GetProperty("reason").GetString()!.ShouldContain("not available in this workspace");
+        refused.GetProperty("by").GetString().ShouldBe("alice");
+        Last(h.Api, "modes").Data.GetProperty("current").GetString().ShouldBe("default");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1937_an_agent_without_modes_reports_none_and_refuses_a_switch()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "modes"));
+        var offered = Last(h.Api, "modes").Data;
+        offered.GetProperty("current").ValueKind.ShouldBe(JsonValueKind.Null);
+        offered.GetProperty("available").GetArrayLength().ShouldBe(0);
+
+        var switched = await manager.SetModeAsync(Handle, sessionId, "plan", "alice");
+
+        switched.Status.ShouldBe("refused");
+        switched.Detail.ShouldContain("no session modes");
+        acp.Session!.ModeAsks.ShouldBeEmpty();
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "mode.refused"));
+        Last(h.Api, "mode.refused").Data.GetProperty("reason").GetString()!.ShouldContain("no session modes");
         await manager.CloseAsync(Handle, "test");
     }
 
@@ -1053,6 +1146,10 @@ public sealed class ConsoleSessionTests
 
         public string? RefuseModel { get; init; }
 
+        public AcpModes? Modes { get; init; }
+
+        public string? RefuseMode { get; init; }
+
         public string? RefusePrompt { get; init; }
 
         public List<(AcpAgentCommand Command, string Folder, IReadOnlyList<AcpMcpServer> Servers)> Opens { get; } = [];
@@ -1087,7 +1184,7 @@ public sealed class ConsoleSessionTests
             }
 
             Permissions = permissions;
-            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Resumed = resumeSessionId is not null, RefusePrompt = RefusePrompt };
+            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Modes = Modes, RefuseMode = RefuseMode, Resumed = resumeSessionId is not null, RefusePrompt = RefusePrompt };
             return Task.FromResult(new AcpOpenResult(Session, null));
         }
 
@@ -1139,6 +1236,20 @@ public sealed class ConsoleSessionTests
             if (RefuseModel is not null) return Task.FromResult(AcpModelSwitch.Refused(RefuseModel));
             Models = Models! with { Current = modelId };
             return Task.FromResult(AcpModelSwitch.Switched(modelId));
+        }
+
+        public AcpModes? Modes { get; set; }
+
+        public string? RefuseMode { get; init; }
+
+        public List<string> ModeAsks { get; } = [];
+
+        public Task<AcpModeSwitch> SetModeAsync(string modeId, CancellationToken ct = default)
+        {
+            ModeAsks.Add(modeId);
+            if (RefuseMode is not null) return Task.FromResult(AcpModeSwitch.Refused(RefuseMode));
+            Modes = Modes! with { Current = modeId };
+            return Task.FromResult(AcpModeSwitch.Switched(modeId));
         }
 
         public void Raise(string kind, object data) => UpdateReceived?.Invoke(new AcpSessionUpdateEvent(kind, data));

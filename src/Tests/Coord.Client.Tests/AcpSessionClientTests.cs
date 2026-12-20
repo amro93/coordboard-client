@@ -331,6 +331,84 @@ public sealed class AcpSessionClientTests
     }
 
     [Fact]
+    public async Task CB1937_the_session_modes_are_read_and_set_mode_switches_them()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.SessionModes);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        session.Modes.ShouldNotBeNull();
+        session.Modes!.Current.ShouldBe("default");
+        session.Modes.Available.Select(m => m.Id).ShouldBe(["default", "plan", "bypassPermissions"]);
+        session.Modes.Available[1].Name.ShouldBe("Plan");
+        session.Modes.Available[1].Description.ShouldBe("Plan before editing");
+
+        var switched = await session.SetModeAsync("plan");
+
+        switched.Ok.ShouldBeTrue(switched.Error);
+        switched.Current.ShouldBe("plan");
+        session.Modes.Current.ShouldBe("plan");
+        agent.Methods.ShouldContain("session/set_mode");
+        agent.SessionIdForMode.ShouldBe("s1");
+        agent.SessionMode.ShouldBe("plan");
+        var calls = agent.Methods.Count(m => m == "session/set_mode");
+        var unknown = await session.SetModeAsync("frobnicate");
+        unknown.Ok.ShouldBeFalse();
+        unknown.Error.ShouldNotBeNull().ShouldContain("does not offer that mode");
+        agent.Methods.Count(m => m == "session/set_mode").ShouldBe(calls);
+    }
+
+    [Fact]
+    public async Task CB1937_a_refused_mode_switch_returns_the_agents_reason_and_keeps_the_reported_mode()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.SessionModesRefuseSet);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        var switched = await session.SetModeAsync("plan");
+
+        switched.Ok.ShouldBeFalse();
+        switched.Error.ShouldNotBeNull().ShouldContain("unknown mode");
+        session.Modes!.Current.ShouldBe("default");
+        (await session.PromptAsync("hi")).Ok.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task CB1937_a_current_mode_update_is_reported_as_a_modes_event()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.SessionModesUpdateOnPrompt);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+        var events = new List<AcpSessionUpdateEvent>();
+        session.UpdateReceived += events.Add;
+
+        (await session.PromptAsync("hi")).Ok.ShouldBeTrue();
+
+        var modeEvent = events.Where(e => e.Kind == "modes").ShouldHaveSingleItem();
+        var data = JsonSerializer.SerializeToElement(modeEvent.Data);
+        data.GetProperty("current").GetString().ShouldBe("plan");
+        var available = data.GetProperty("available").EnumerateArray().ToList();
+        available.Select(m => m.GetProperty("id").GetString()).ShouldBe(["default", "plan", "bypassPermissions"]);
+        available[1].GetProperty("description").GetString().ShouldBe("Plan before editing");
+        session.Modes!.Current.ShouldBe("plan");
+    }
+
+    [Fact]
+    public async Task CB1937_an_agent_without_session_modes_has_none_and_refuses_a_switch()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        session.Modes.ShouldBeNull();
+        var switched = await session.SetModeAsync("plan");
+
+        switched.Ok.ShouldBeFalse();
+        switched.Error.ShouldNotBeNull().ShouldContain("no session modes");
+        agent.Methods.ShouldNotContain("session/set_mode");
+    }
+
+    [Fact]
     public async Task An_initialize_error_is_a_handshake_failure()
     {
         var (client, _) = Make(FakeAgentTransport.Mode.InitError);
@@ -511,7 +589,7 @@ public sealed class AcpSessionClientTests
     /// <summary>An in-memory ACP v1 agent: answers JSON-RPC requests the way the mode says.</summary>
     private sealed class FakeAgentTransport(FakeAgentTransport.Mode mode) : IAcpProcessTransport
     {
-        public enum Mode { Normal, WaitsForCancel, Protocol2, InitError, MalformedOnPrompt, SilentOnPrompt, ExitsOnPrompt, HttpMcp, PermissionOnPrompt, UpdatesOnPrompt, ModelsBlock, ModelsBlockRefuses, ConfigModel, RefuseMode, NoiseOnPrompt }
+        public enum Mode { Normal, WaitsForCancel, Protocol2, InitError, MalformedOnPrompt, SilentOnPrompt, ExitsOnPrompt, HttpMcp, PermissionOnPrompt, UpdatesOnPrompt, ModelsBlock, ModelsBlockRefuses, ConfigModel, RefuseMode, NoiseOnPrompt, SessionModes, SessionModesUpdateOnPrompt, SessionModesRefuseSet }
 
         private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _promptSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -601,6 +679,8 @@ public sealed class AcpSessionClientTests
                         Mode.ModelsBlock or Mode.ModelsBlockRefuses =>
                             """{"sessionId":"s1","models":{"currentModelId":"sonnet","availableModels":[{"modelId":"sonnet","name":"Sonnet"},{"modelId":"opus","name":"Opus"}]}}""",
                         Mode.ConfigModel => """{"sessionId":"s1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"},{"value":"opus","name":"Opus"}]}]}""",
+                        Mode.SessionModes or Mode.SessionModesUpdateOnPrompt or Mode.SessionModesRefuseSet =>
+                            """{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default","description":"Ask before acting"},{"id":"plan","name":"Plan","description":"Plan before editing"},{"id":"bypassPermissions","name":"Bypass permissions","description":"Skip all permission prompts"}]}}""",
                         _ => """{"sessionId":"s1"}""",
                     });
                     break;
@@ -638,6 +718,10 @@ public sealed class AcpSessionClientTests
                             Notify("""{"sessionUpdate":"plan","entries":[{"content":"step","status":"pending","priority":"medium"}]}""");
                             Reply(id, """{"stopReason":"end_turn"}""");
                             break;
+                        case Mode.SessionModesUpdateOnPrompt:
+                            Notify("""{"sessionUpdate":"current_mode_update","currentModeId":"plan"}""");
+                            Reply(id, """{"stopReason":"end_turn"}""");
+                            break;
                         default: Reply(id, """{"stopReason":"end_turn"}"""); break;
                     }
 
@@ -646,7 +730,7 @@ public sealed class AcpSessionClientTests
                     var modeParams = root.GetProperty("params");
                     SessionIdForMode = modeParams.GetProperty("sessionId").GetString();
                     SessionMode = modeParams.GetProperty("modeId").GetString();
-                    if (mode == Mode.RefuseMode) Reply(id, error: """{"code":-32602,"message":"unknown mode"}""");
+                    if (mode is Mode.RefuseMode or Mode.SessionModesRefuseSet) Reply(id, error: """{"code":-32602,"message":"unknown mode"}""");
                     else Reply(id, "{}");
                     break;
                 case "session/cancel":
