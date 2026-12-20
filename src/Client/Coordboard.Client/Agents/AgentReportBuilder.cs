@@ -159,8 +159,12 @@ public sealed partial class AgentReportBuilder
         var workDir = string.IsNullOrWhiteSpace(local?.WorkDir) ? null : local!.WorkDir;
         var branch = workDir is null ? null : _probe.Branch(workDir);
         // CB-2176: Kilo headless sessions run with auto-approve on by default (kiloAutoApprove = false opts out), shown
-        // on the board's Agents page so the PO sees the permission mode the session starts with.
-        var autoApprove = appKey == "kilo-code" ? (local?.KiloAutoApprove ?? true ? "on" : "off") : null;
+        // on the board's Agents page so the PO sees the permission mode the session actually runs with. Only report on
+        // when the flag is on and the folder's kilo.json really allows the tools (an explicit ask/deny stays off).
+        var kiloConfig = workDir is null ? null : Path.Combine(workDir, KiloAutoApprove.FileName);
+        var autoApprove = appKey == "kilo-code"
+            ? (local?.KiloAutoApprove ?? true) && KiloAutoApprove.IsOn(kiloConfig) ? "on" : "off"
+            : null;
         // CB-1310: a test gate running in the agent's work folder is work, whatever the mode: an attached session running a
         // long gate makes no board call for half an hour, and its card must keep its claim lease.
         var gate = GateFor(_gates?.Current(), a.Handle);

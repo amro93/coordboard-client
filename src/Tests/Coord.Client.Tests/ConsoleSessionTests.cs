@@ -60,6 +60,26 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task A_kilo_console_session_without_a_work_folder_does_not_write_kilo_json_in_the_temp_folder()
+    {
+        // CB-2176 review r1: the temp folder is a fallback for the ACP cwd, never a place to write auto-approve:
+        // every Kilo run started under %TEMP% would pick it up.
+        var acp = new FakeAcp();
+        using var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = "", App = "kilo", Acp = "fake-acp" });
+        h.AddAgent(Handle, app: "kilo-code");
+        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        h.Host.AttachConsole(manager);
+        var tempKilo = Path.Combine(Path.GetTempPath(), KiloAutoApprove.FileName);
+        var before = File.Exists(tempKilo) ? File.ReadAllText(tempKilo) : null;
+
+        var opened = await manager.OpenAsync(Handle, Guid.NewGuid());
+
+        opened.Status.ShouldBe("done", opened.Detail);
+        (File.Exists(tempKilo) ? File.ReadAllText(tempKilo) : null).ShouldBe(before);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task A_console_session_streams_numbered_updates_and_revokes_its_token_on_close()
     {
         var (h, manager, acp) = Make();

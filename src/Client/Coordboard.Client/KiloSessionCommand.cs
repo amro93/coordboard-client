@@ -171,6 +171,7 @@ public static class KiloSessionCommand
         }
 
         var dir = string.IsNullOrWhiteSpace(reg.WorkDir) ? Environment.CurrentDirectory : reg.WorkDir;
+        var realWorkDir = !string.IsNullOrWhiteSpace(reg.WorkDir) && Directory.Exists(reg.WorkDir);
         Process? server = null;
         try
         {
@@ -182,7 +183,11 @@ public static class KiloSessionCommand
                     var kiloJson = Path.Combine(dir, "kilo.json");
                     AgentLink.EnsureKiloBoardServer(kiloJson,
                         Environment.ProcessPath ?? "coordboard-client", handle, config.FilePath);
-                    KiloAutoApprove.Ensure(kiloJson, config.Current.Agents.GetValueOrDefault(handle)?.KiloAutoApprove ?? true);
+                    // CB-2176: never write auto-approve into the current-directory fallback, only the agent's work folder.
+                    if (realWorkDir)
+                    {
+                        KiloAutoApprove.Ensure(kiloJson, config.Current.Agents.GetValueOrDefault(handle)?.KiloAutoApprove ?? true);
+                    }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
                 {

@@ -2203,7 +2203,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         // CB-2176: a headless Kilo ACP wake gets auto-approve on before its process starts (default on; opt-out in client.json).
-        if (DefaultAdapters.NormalizeApp(app ?? "") == "kilo-code" && (local?.KiloAutoApprove ?? true))
+        // Only the agent's real work folder is written: a missing folder never creates a kilo.json elsewhere.
+        if (DefaultAdapters.NormalizeApp(app ?? "") == "kilo-code" && (local?.KiloAutoApprove ?? true) && Directory.Exists(workDir))
         {
             try
             {
