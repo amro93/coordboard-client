@@ -133,6 +133,13 @@ public sealed class ConsoleSessionManager(
         /// <summary>CB-1717: the last <c>session.models</c> sent, so an unchanged choice is not sent again.</summary>
         public string? ModelsKey { get; set; }
 
+        /// <summary>CB-1937: the last <c>modes</c> state sent, so an unchanged choice is not sent again.</summary>
+        public string? ModesKey { get; set; }
+
+        /// <summary>CB-1937: the mode a <c>console.mode</c> asked for and who asked, until the agent reports its mode.</summary>
+        public string? PendingMode { get; set; }
+        public string? PendingModeBy { get; set; }
+
         /// <summary>
         /// CB-1716: tool kinds (kind plus tool name) allowed for the rest of this console session. It lives on this object,
         /// so Restart, console.close and the idle close (which replace or drop it) forget it.
@@ -255,6 +262,11 @@ public sealed class ConsoleSessionManager(
 
         open.OnUpdate = ev =>
         {
+            if (ev.Kind == "modes")
+            {
+                ReportModes(open, session);
+                return;
+            }
             open.Uploader.Enqueue(ev.Kind, ev.Data);
             if (ev.Kind == "config_options") ReportModels(open, session);
         };
@@ -271,6 +283,7 @@ public sealed class ConsoleSessionManager(
             mcpPassed = session.McpPassed,
         });
         ReportModels(open, session, always: true);
+        ReportModes(open, session, always: true);
         _log.Write(LogKinds.Info, handle, $"console attached to the live {app} session {attached.Conversation ?? session.SessionId}");
         _ = WatchSessionAsync(handle, open, session);
         return new ConsoleOutcome("done", $"attached to the existing {app} session");
@@ -868,6 +881,12 @@ public sealed class ConsoleSessionManager(
         open.LocalToken = token;
         open.OnUpdate = ev =>
         {
+            // CB-1937: the agent's own mode changed (current_mode_update): report the modes state with who asked, if anyone did.
+            if (ev.Kind == "modes")
+            {
+                ReportModes(open, session);
+                return;
+            }
             open.Uploader.Enqueue(ev.Kind, ev.Data);
             // CB-1717: the agent changed its model config option: the page follows what the agent reports.
             if (ev.Kind == "config_options") ReportModels(open, session);
@@ -886,6 +905,7 @@ public sealed class ConsoleSessionManager(
         }
 
         ReportModels(open, session, always: true);
+        ReportModes(open, session, always: true);
         _log.Write(LogKinds.Info, handle, lostReason is null
             ? $"console session opened ({session.Agent ?? command.Executable})"
             : $"console session reopened ({session.Agent ?? command.Executable}; {(session.Resumed ? "conversation resumed" : "new conversation")}) after: {lostReason}");
@@ -1004,6 +1024,34 @@ public sealed class ConsoleSessionManager(
     }
 
     /// <summary>
+    /// CB-1937: tells the page which session modes the agent offers and which one it runs (<c>modes</c>); reported at
+    /// session/new and on every current_mode_update. A change asked from the console carries the person who asked.
+    /// </summary>
+    private static void ReportModes(OpenConsole open, IAcpSession session, bool always = false)
+    {
+        var modes = session.Modes;
+        string? by;
+        lock (open.Gate)
+        {
+            var key = modes is null
+                ? ""
+                : $"{modes.Current}|{string.Join(',', modes.Available.Select(m => $"{m.Id}:{m.Name}:{m.Description}"))}";
+            if (!always && key == open.ModesKey) return;
+            open.ModesKey = key;
+            by = open.PendingModeBy;
+            open.PendingMode = null;
+            open.PendingModeBy = null;
+        }
+
+        open.Uploader.Enqueue("modes", new
+        {
+            current = modes?.Current,
+            available = modes?.Available.Select(m => new { id = m.Id, name = m.Name, description = m.Description }).ToList() ?? [],
+            by,
+        });
+    }
+
+    /// <summary>
     /// CB-1717: <c>console.model</c>: switches the open session's model over ACP. Refused while a turn runs, when the
     /// agent offers no model choice, or for a model it does not list. On success the transcript gets <c>model.changed</c>
     /// (a separator line) and the page the model the agent now reports; on the agent's refusal <c>model.refused</c> with its
@@ -1050,6 +1098,72 @@ public sealed class ConsoleSessionManager(
     {
         open.Uploader.Enqueue("model.refused", new { model, reason, by });
         if (session is not null) ReportModels(open, session, always: true);
+        return new ConsoleOutcome("refused", reason);
+    }
+
+    /// <summary>
+    /// CB-1937: <c>console.mode</c>: switches the open session's mode with <c>session/set_mode</c>. Refused while a turn
+    /// runs, when the agent offers no modes, or for a mode it does not list. The page follows the agent's confirmation
+    /// (a <c>modes</c> event carrying the person who asked); a refusal reaches the page as <c>mode.refused</c>.
+    /// </summary>
+    public async Task<ConsoleOutcome> SetModeAsync(string handle, Guid? requestedSessionId, string modeId, string? by, CancellationToken ct = default)
+    {
+        var wanted = modeId?.Trim() ?? "";
+        if (wanted.Length == 0) return new ConsoleOutcome("refused", "no mode was chosen");
+        var open = Find(handle);
+        if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
+        IAcpSession? session;
+        string? early = null;
+        lock (open.Gate)
+        {
+            session = open.Session;
+            if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
+            if (requestedSessionId is { } asked && asked != open.SessionId)
+                early = "the console session has changed; reload the page";
+            else if (open.TurnRunning || open.Pumping || open.Queue.Count > 0 || WakeBlocksQueue(handle, open))
+                early = "a turn is running; switch the mode when it ends";
+            else
+                open.LastActivityAt = _clock.GetUtcNow();
+        }
+
+        if (early is null && session is null) early = "the ACP session is not open";
+        if (early is null && session!.Modes is null) early = "this agent offers no session modes over ACP";
+        if (early is not null) return RefuseMode(open, session, wanted, early, by);
+
+        lock (open.Gate)
+        {
+            open.PendingMode = wanted;
+            open.PendingModeBy = by;
+        }
+
+        var result = await session!.SetModeAsync(wanted, ct).ConfigureAwait(false);
+        if (!result.Ok) return RefuseMode(open, session, wanted, Short(result.Error) ?? "the agent refused the mode switch", by);
+
+        // The agent's current_mode_update may already have reported the new mode; ReportModes skips an unchanged state.
+        ReportModes(open, session);
+        lock (open.Gate)
+        {
+            if (string.Equals(session.Modes?.Current, wanted, StringComparison.Ordinal))
+            {
+                open.PendingMode = null;
+                open.PendingModeBy = null;
+            }
+        }
+
+        _log.Write(LogKinds.Info, handle, $"console mode switched to {result.Current}");
+        return new ConsoleOutcome("done", $"mode switched to {result.Current}");
+    }
+
+    private static ConsoleOutcome RefuseMode(OpenConsole open, IAcpSession? session, string mode, string reason, string? by)
+    {
+        lock (open.Gate)
+        {
+            open.PendingMode = null;
+            open.PendingModeBy = null;
+        }
+
+        open.Uploader.Enqueue("mode.refused", new { mode, reason, by });
+        if (session is not null) ReportModes(open, session, always: true);
         return new ConsoleOutcome("refused", reason);
     }
 

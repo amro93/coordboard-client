@@ -277,6 +277,12 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 Models = fromConfig;
             }
 
+            // CB-1937: the agent reports its current mode changed (its own action or our session/set_mode): follow it.
+            if (e.Update is CurrentModeUpdate modeChange)
+            {
+                Modes = Modes is { } modes ? modes with { Current = modeChange.ModeId } : new AcpModes(modeChange.ModeId, []);
+            }
+
             if (UpdateReceived is not { } sink) return;
             AcpSessionUpdateEvent? mapped = e.Update switch
             {
@@ -292,6 +298,11 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 ConfigOptionUpdate c => new("config_options", new
                 {
                     options = MapOptions(e.View is { HasConfigOptions: true } ? e.View.ConfigOptions : c.ConfigOptions ?? []),
+                }),
+                CurrentModeUpdate => new("modes", new
+                {
+                    current = Modes?.Current,
+                    available = Modes?.Available.Select(m => new { id = m.Id, name = m.Name, description = m.Description }).ToList() ?? [],
                 }),
                 _ => null,
             };
@@ -442,13 +453,14 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 : [];
             if (!string.IsNullOrWhiteSpace(resumeSessionId) && init.AgentCapabilities?.SupportsSessionLoading == true)
             {
-                var (_, loadFailed) = await StepAsync(
+                var (loaded, loadFailed) = await StepAsync(
                     t => _client.LoadSessionAsync(new SessionLoadParams { SessionId = resumeSessionId, Cwd = folder, McpServers = servers }, t),
                     _options.LoadTimeout, AcpFailure.Handshake, "session/load", ct).ConfigureAwait(false);
                 if (loadFailed is null)
                 {
                     SessionId = resumeSessionId;
                     Resumed = true;
+                    Modes = ModesFromState(loaded?.Modes);
                 }
                 else
                 {
@@ -465,6 +477,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 if (sessionFailed is not null) return sessionFailed;
                 SessionId = session!.SessionId;
                 Models = ModelsFromConfig(session.ConfigOptions) ?? ModelsFromBlock(_guard.SessionModels);
+                Modes = ModesFromState(session.Modes);
             }
             else
             {
@@ -483,6 +496,21 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         }
 
         public AcpModels? Models { get; private set; }
+
+        /// <summary>CB-1937: the session's mode state (session/new's modes, then every current_mode_update); null when none.</summary>
+        public AcpModes? Modes { get; private set; }
+
+        /// <summary>CB-1937: the session/new or session/load "modes" state as the session's mode choice; null when absent.</summary>
+        internal static AcpModes? ModesFromState(SessionModesState? state)
+        {
+            if (state is null) return null;
+            var available = state.AvailableModes?
+                .Where(m => !string.IsNullOrWhiteSpace(m.Id))
+                .Select(m => new AcpModeChoice(m.Id!, string.IsNullOrWhiteSpace(m.Name) ? m.Id! : m.Name!, m.Description))
+                .ToList() ?? [];
+            if (available.Count == 0 && string.IsNullOrWhiteSpace(state.CurrentModeId)) return null;
+            return new AcpModes(string.IsNullOrWhiteSpace(state.CurrentModeId) ? null : state.CurrentModeId, available);
+        }
 
         /// <summary>
         /// CB-1717: a config option of category "model" (ACP's session config options) as the session's model choice; null
@@ -548,6 +576,24 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             // set_model answers with an empty result: success means the agent now runs that model.
             Models = models with { Current = modelId };
             return AcpModelSwitch.Switched(modelId);
+        }
+
+        public async Task<AcpModeSwitch> SetModeAsync(string modeId, CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed == 1, this);
+            if (Modes is not { } modes) return AcpModeSwitch.Refused("this agent offers no session modes over ACP");
+            if (string.IsNullOrWhiteSpace(modeId)
+                || (modes.Available.Count > 0 && !modes.Available.Any(m => string.Equals(m.Id, modeId, StringComparison.Ordinal))))
+            {
+                return AcpModeSwitch.Refused("the agent does not offer that mode");
+            }
+
+            var (_, refused) = await StepAsync(
+                t => _client.SetSessionModeAsync(new SessionSetModeParams(SessionId, modeId), t),
+                _options.SessionTimeout, AcpFailure.Refused, "session/set_mode", ct).ConfigureAwait(false);
+            if (refused is not null) return AcpModeSwitch.Refused(refused.Detail ?? "the agent refused the mode switch");
+            Modes = modes with { Current = modeId };
+            return AcpModeSwitch.Switched(modeId);
         }
 
         public async Task<AcpDelivery> PromptAsync(string text, CancellationToken ct = default, TimeSpan? timeout = null)
