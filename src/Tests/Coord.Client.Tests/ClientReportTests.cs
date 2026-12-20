@@ -4,6 +4,7 @@ using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
 
 namespace Coord.Client.Tests;
 
@@ -488,6 +489,33 @@ public sealed class ClientReportTests : IDisposable
         var after = reports.Build(h.Host.Find(Builder)!);
         after.Status.ShouldBe("idle");
         after.StatusReason.ShouldBeNull();
+    }
+
+    [Fact]
+    public void A_kilo_agent_reports_auto_approve_on_unless_opted_out_and_other_apps_report_none()
+    {
+        // CB-2176: the PO sees the permission mode a headless Kilo session starts with on the Agents page.
+        var kiloDir = Path.Combine(_tmp, "kilo-dev");
+        Directory.CreateDirectory(kiloDir);
+        using var h = Harness(("kilo-dev", kiloDir, false), (Builder, Folder, false));
+        h.Config.Current.Agents["kilo-dev"].KiloSessionPort = 47800;
+        Add(h, "kilo-dev", "kilo");
+        Add(h, Builder, "claude-code");
+        var reports = Reports(h);
+
+        reports.Build(h.Host.Find("kilo-dev")!).AutoApprove.ShouldBe("off", "no kilo.json yet: the tools would still prompt");
+        var kiloJson = Path.Combine(kiloDir, KiloAutoApprove.FileName);
+        File.WriteAllText(kiloJson, """{"permission":{"edit":"allow","bash":"allow","webfetch":"allow"}}""");
+        reports.Build(h.Host.Find("kilo-dev")!).AutoApprove.ShouldBe("on");
+        reports.Build(h.Host.Find(Builder)!).AutoApprove.ShouldBeNull();
+
+        // Review r1: an explicit deny/ask left in place by Ensure means the session still prompts, so the report must not say on.
+        File.WriteAllText(kiloJson, """{"permission":{"edit":"deny","bash":"allow","webfetch":"allow"}}""");
+        reports.Build(h.Host.Find("kilo-dev")!).AutoApprove.ShouldBe("off");
+
+        File.WriteAllText(kiloJson, """{"permission":{"edit":"allow","bash":"allow","webfetch":"allow"}}""");
+        h.Config.Current.Agents["kilo-dev"].KiloAutoApprove = false;
+        reports.Build(h.Host.Find("kilo-dev")!).AutoApprove.ShouldBe("off");
     }
 
     [Fact]

@@ -7,6 +7,7 @@ using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Proxy;
 using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Agents.AgentConsole;
 
@@ -802,7 +803,27 @@ public sealed class ConsoleSessionManager(
         if (!ResolveCommand(handle, out var command, out var why)) return false;
         var cfg = _config.Current;
         var local = cfg.Agents.GetValueOrDefault(handle);
-        var folder = local?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir) ? dir : Path.GetTempPath();
+        var workDir = local?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir) ? dir : null;
+        var folder = workDir ?? Path.GetTempPath();
+        // CB-2176: a headless Kilo console session gets auto-approve on before its ACP process starts (default on;
+        // agents.<handle>.kiloAutoApprove = false opts out). Only the agent's own work folder is written: never the
+        // temp fallback, where every Kilo run started under %TEMP% would pick the config up.
+        var appKey = DefaultAdapters.NormalizeApp(_host.AppOf(handle) ?? local?.App ?? "");
+        if (appKey == "kilo-code" && (local?.KiloAutoApprove ?? true) && workDir is not null)
+        {
+            try
+            {
+                if (KiloAutoApprove.Ensure(Path.Combine(workDir, KiloAutoApprove.FileName), enabled: true))
+                {
+                    _log.Write(LogKinds.Info, handle, "console session: auto-approve on (edit/bash/webfetch allowed in kilo.json)");
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            {
+                _log.Write(LogKinds.Error, handle, $"console session: could not update kilo.json for auto-approve: {e.Message}");
+            }
+        }
+
         var token = localTokens.Issue(new AgentBinding(cfg.Project ?? "", handle, open.SessionId, Guid.NewGuid()));
         var mcp = new AcpMcpServer("coordboard", _host.McpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
         string? resume;

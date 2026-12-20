@@ -220,7 +220,8 @@ public sealed record AgentReport(
     string? Model = null,
     IReadOnlyList<string>? Models = null, // CB-727: the models this device can run for the agent
     int? SettingsVersion = null, // CB-727: the board's run-settings version this client applied
-    string? Gate = null); // CB-1310: a test gate running in the agent's work folder ("coord tests since 03:12 UTC"): activity
+    string? Gate = null, // CB-1310: a test gate running in the agent's work folder ("coord tests since 03:12 UTC"): activity
+    string? AutoApprove = null); // CB-2176: Kilo auto-approve for a headless session ("on" / "off"); null for other apps
 
 /// <summary>CB-357: how an agent runs on its client.</summary>
 public static class AgentModes

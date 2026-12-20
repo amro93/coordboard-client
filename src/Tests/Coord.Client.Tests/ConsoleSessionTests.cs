@@ -5,6 +5,7 @@ using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Config;
 using Coordboard.Client.Proxy;
 using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
 
 namespace Coord.Client.Tests;
 
@@ -38,6 +39,45 @@ public sealed class ConsoleSessionTests
 
     private static string TokenOf(FakeAcp acp) =>
         acp.Opens.First().Servers.First().Headers["Authorization"].Replace("Bearer ", "", StringComparison.Ordinal);
+
+    [Fact]
+    public async Task A_kilo_console_session_writes_auto_approve_before_opening_its_acp_process()
+    {
+        // CB-2176: a headless Kilo console starts with auto-approve on, so a tool call runs without a permission prompt.
+        var dir = Directory.CreateTempSubdirectory("cb2176-console-");
+        var acp = new FakeAcp();
+        using var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = dir.FullName, App = "kilo", Acp = "fake-acp" });
+        h.AddAgent(Handle, app: "kilo-code");
+        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        h.Host.AttachConsole(manager);
+
+        var opened = await manager.OpenAsync(Handle, Guid.NewGuid());
+
+        opened.Status.ShouldBe("done", opened.Detail);
+        KiloAutoApprove.IsOn(Path.Combine(dir.FullName, "kilo.json")).ShouldBeTrue();
+        acp.Opens.ShouldHaveSingleItem();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task A_kilo_console_session_without_a_work_folder_does_not_write_kilo_json_in_the_temp_folder()
+    {
+        // CB-2176 review r1: the temp folder is a fallback for the ACP cwd, never a place to write auto-approve:
+        // every Kilo run started under %TEMP% would pick it up.
+        var acp = new FakeAcp();
+        using var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = "", App = "kilo", Acp = "fake-acp" });
+        h.AddAgent(Handle, app: "kilo-code");
+        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        h.Host.AttachConsole(manager);
+        var tempKilo = Path.Combine(Path.GetTempPath(), KiloAutoApprove.FileName);
+        var before = File.Exists(tempKilo) ? File.ReadAllText(tempKilo) : null;
+
+        var opened = await manager.OpenAsync(Handle, Guid.NewGuid());
+
+        opened.Status.ShouldBe("done", opened.Detail);
+        (File.Exists(tempKilo) ? File.ReadAllText(tempKilo) : null).ShouldBe(before);
+        await manager.CloseAsync(Handle, "test");
+    }
 
     [Fact]
     public async Task A_console_session_streams_numbered_updates_and_revokes_its_token_on_close()
