@@ -240,11 +240,15 @@ timeout, unknown method — with `MUSE_ACP_NO_BOARD=1` so tests post nothing.
   cards of type `test_case` (or tc-labelled) under the story. A "Test cases:"
   section in the description is for humans and does not satisfy the gate —
   write both. Parent done only when test cases pass; never close by rollup.
-- **Sprint mechanics:** `sprint_close` does NOT carry unfinished cards over
-  (it carries only open release work): at every close, move each unfinished
-  card with `sprint_move_card` and count it in the next sprint's plan. Plan to merge/QA capacity, not builder
-  appetite; name over-capacity before the sprint starts. Board times may be UTC —
-  convert to the PO's timezone explicitly, every time.
+- **Sprint mechanics:** `sprint_close` does NOT auto-carry unfinished cards
+  (only open release work carries into the next sprint for its release notes).
+  Triage carry-over yourself at every close: move unfinished cards with
+  `sprint_move_card`, or they stay behind in the closed sprint and silently
+  drop out of the next plan. Auto-carryover is planned work (CB-1922,
+  backlog), not live — verify before relying on it. Plan to merge/QA
+  capacity, not builder appetite; name over-capacity before the sprint
+  starts. Board times may be UTC — convert to the PO's timezone explicitly,
+  every time.
 
 ## 10. What to report back to your PO
 
