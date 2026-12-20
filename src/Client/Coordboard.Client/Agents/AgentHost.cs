@@ -6,6 +6,7 @@ using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Proxy;
 using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Agents;
 
@@ -2199,6 +2200,19 @@ var readOnly = a.Card?.PlanRequired ?? false;
         {
             _log.Write(LogKinds.Wake, a.Handle, "ACP wake skipped: the agent has no work folder; the CLI runs this wake");
             return null;
+        }
+
+        // CB-2176: a headless Kilo ACP wake gets auto-approve on before its process starts (default on; opt-out in client.json).
+        if (DefaultAdapters.NormalizeApp(app ?? "") == "kilo-code" && (local?.KiloAutoApprove ?? true))
+        {
+            try
+            {
+                KiloAutoApprove.Ensure(Path.Combine(workDir, KiloAutoApprove.FileName), enabled: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            {
+                _log.Write(LogKinds.Wake, a.Handle, $"could not update kilo.json for auto-approve: {e.Message}");
+            }
         }
 
         var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });

@@ -644,10 +644,15 @@ public sealed class KiloSessionManager(
                 {
                     log.Write(LogKinds.Info, handle, $"kilo-session: added the board server to {kiloJson}");
                 }
+
+                if (KiloAutoApprove.Ensure(kiloJson, local.KiloAutoApprove))
+                {
+                    log.Write(LogKinds.Info, handle, "kilo-session: auto-approve on (edit/bash/webfetch allowed in kilo.json)");
+                }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
             {
-                return new(handle, KiloSessionOutcomes.Failed, $"could not add the board server to kilo.json: {e.Message}");
+                return new(handle, KiloSessionOutcomes.Failed, $"could not update kilo.json for the session: {e.Message}");
             }
         }
 

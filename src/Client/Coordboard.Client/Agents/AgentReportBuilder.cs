@@ -158,6 +158,9 @@ public sealed partial class AgentReportBuilder
         var appName = _apps.DisplayName(appKey, serverApp);
         var workDir = string.IsNullOrWhiteSpace(local?.WorkDir) ? null : local!.WorkDir;
         var branch = workDir is null ? null : _probe.Branch(workDir);
+        // CB-2176: Kilo headless sessions run with auto-approve on by default (kiloAutoApprove = false opts out), shown
+        // on the board's Agents page so the PO sees the permission mode the session starts with.
+        var autoApprove = appKey == "kilo-code" ? (local?.KiloAutoApprove ?? true ? "on" : "off") : null;
         // CB-1310: a test gate running in the agent's work folder is work, whatever the mode: an attached session running a
         // long gate makes no board call for half an hour, and its card must keep its claim lease.
         var gate = GateFor(_gates?.Current(), a.Handle);
@@ -258,7 +261,7 @@ public sealed partial class AgentReportBuilder
             // An interactive session: the app keeps its own conversation, the board can't start its next turn.
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
-                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text);
+                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove);
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
@@ -286,7 +289,7 @@ public sealed partial class AgentReportBuilder
         }
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
-            null, null, null, null, status, reason, since, nextWake, model, models, applied, gate?.Text);
+            null, null, null, null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove);
     }
 
     /// <summary>CB-1310: the running gate when it runs in the agent's work folder (or below it), else null.</summary>

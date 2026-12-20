@@ -491,6 +491,23 @@ public sealed class ClientReportTests : IDisposable
     }
 
     [Fact]
+    public void A_kilo_agent_reports_auto_approve_on_unless_opted_out_and_other_apps_report_none()
+    {
+        // CB-2176: the PO sees the permission mode a headless Kilo session starts with on the Agents page.
+        using var h = Harness(("kilo-dev", Folder, false), (Builder, Folder, false));
+        h.Config.Current.Agents["kilo-dev"].KiloSessionPort = 47800;
+        Add(h, "kilo-dev", "kilo");
+        Add(h, Builder, "claude-code");
+        var reports = Reports(h);
+
+        reports.Build(h.Host.Find("kilo-dev")!).AutoApprove.ShouldBe("on");
+        reports.Build(h.Host.Find(Builder)!).AutoApprove.ShouldBeNull();
+
+        h.Config.Current.Agents["kilo-dev"].KiloAutoApprove = false;
+        reports.Build(h.Host.Find("kilo-dev")!).AutoApprove.ShouldBe("off");
+    }
+
+    [Fact]
     public void A_queued_kilo_session_or_running_agent_reports_waiting_instead_of_working()
     {
         // CB-1764 review r1: a Kilo turn blocked in gate-lock.sh wait is still busy in its live session; a queue ticket

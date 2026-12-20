@@ -179,12 +179,14 @@ public static class KiloSessionCommand
             {
                 try
                 {
-                    AgentLink.EnsureKiloBoardServer(Path.Combine(dir, "kilo.json"),
+                    var kiloJson = Path.Combine(dir, "kilo.json");
+                    AgentLink.EnsureKiloBoardServer(kiloJson,
                         Environment.ProcessPath ?? "coordboard-client", handle, config.FilePath);
+                    KiloAutoApprove.Ensure(kiloJson, config.Current.Agents.GetValueOrDefault(handle)?.KiloAutoApprove ?? true);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
                 {
-                    await error.WriteLineAsync($"kilo-session {handle}: could not add the board server to kilo.json: {e.Message}").ConfigureAwait(false);
+                    await error.WriteLineAsync($"kilo-session {handle}: could not update kilo.json for the session: {e.Message}").ConfigureAwait(false);
                     return 2;
                 }
             }

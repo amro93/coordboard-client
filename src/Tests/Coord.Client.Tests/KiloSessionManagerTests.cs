@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Coordboard.Client;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
@@ -154,11 +155,46 @@ public sealed class KiloSessionManagerTests
         root.GetProperty("theme").GetString().ShouldBe("dark");
         root.GetProperty("permission").GetProperty("bash").GetProperty("git push*").GetString().ShouldBe("deny");
         root.GetProperty("permission").GetProperty("coordboard_*").GetString().ShouldBe("allow");
+        root.GetProperty("permission").GetProperty("edit").GetString().ShouldBe("allow");
+        root.GetProperty("permission").GetProperty("webfetch").GetString().ShouldBe("allow");
+        root.GetProperty("permission").GetProperty("bash").ValueKind.ShouldBe(JsonValueKind.Object, "an explicit bash permission rule (the worktree guard) is kept");
         var server = root.GetProperty("mcp").GetProperty("coordboard");
         server.GetProperty("type").GetString().ShouldBe("local");
         server.GetProperty("enabled").GetBoolean().ShouldBeTrue();
         server.GetProperty("command").EnumerateArray().Select(e => e.GetString())
             .ShouldBe([launcher.ClientExe, "mcp", "kilo-1"]);
+    }
+
+    [Fact]
+    public async Task Start_turns_kilo_auto_approve_on_by_default_and_honours_a_per_agent_opt_out()
+    {
+        var http = new FakeKiloHttp(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/session/status") return JsonResp(new Dictionary<string, object>());
+            if (path == "/session") return JsonResp(new[] { new { id = "ses_123", time = new { updated = 1000L } } });
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        var onDir = Path.Combine(Path.GetTempPath(), "cb-kilo-on-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(onDir);
+        var (hOn, mgrOn, _, _, _) = Create(http, workDir: onDir);
+        using var _ = hOn;
+        (await mgrOn.StartOrRestartAsync("kilo-1", restart: false)).Outcome.ShouldBe(KiloSessionOutcomes.Started);
+        var on = JsonNode.Parse(File.ReadAllText(Path.Combine(onDir, "kilo.json")))!;
+        foreach (var tool in new[] { "edit", "bash", "webfetch" })
+        {
+            on["permission"]![tool]!.GetValue<string>().ShouldBe("allow", $"{tool} is allowed so a headless turn never waits on a prompt");
+        }
+
+        var offDir = Path.Combine(Path.GetTempPath(), "cb-kilo-off-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(offDir);
+        var (hOff, mgrOff, _, _, _) = Create(http, c => c.Agents["kilo-1"].KiloAutoApprove = false, workDir: offDir);
+        using var __ = hOff;
+        (await mgrOff.StartOrRestartAsync("kilo-1", restart: false)).Outcome.ShouldBe(KiloSessionOutcomes.Started);
+        var off = JsonNode.Parse(File.ReadAllText(Path.Combine(offDir, "kilo.json")))!;
+        off["permission"]!["edit"].ShouldBeNull("the per-agent opt-out keeps Kilo's own permission prompts");
+        off["permission"]!["bash"].ShouldBeNull();
+        off["permission"]!["webfetch"].ShouldBeNull();
     }
 
     [Fact]

@@ -307,6 +307,13 @@ public sealed class AgentLocalConfig
     public int? KiloSessionPort { get; set; }
 
     /// <summary>
+    /// CB-2176: a headless Kilo session gets auto-approve on at start (permission edit/bash/webfetch = allow in its
+    /// kilo.json), so a tool call never stalls on a prompt nobody can answer. On by default; set false to opt this
+    /// agent out and keep Kilo's prompts.
+    /// </summary>
+    public bool KiloAutoApprove { get; set; } = true;
+
+    /// <summary>
     /// CB-1204: the agent's ACP command line (<c>agy acp</c>, <c>claude-agent-acp</c>, <c>kilo acp</c>). While set, a wake run
     /// sends its prompt to the agent over ACP (stdio, ACP v1) instead of starting the headless CLI; when the agent can't be
     /// started or opened over ACP, the board is told and the same wake runs the headless CLI (the MCP path). Unset: no ACP.
