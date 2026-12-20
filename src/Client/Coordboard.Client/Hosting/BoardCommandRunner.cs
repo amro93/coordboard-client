@@ -201,6 +201,10 @@ public sealed class BoardCommandRunner(
                     // CB-1717 (the console.permission case is CB-1716's, kept apart: #22509).
                     var switched = await console.SetModelAsync(h!, c.ConsoleSessionId, c.Choice ?? "", c.RequestedBy, ct).ConfigureAwait(false);
                     return new(switched.Status, switched.Detail);
+                case "console.mode":
+                    // CB-1937: the mode pill sends this command; the agent confirms with current_mode_update.
+                    var modeChanged = await console.SetModeAsync(h!, c.ConsoleSessionId, c.Choice ?? "", c.RequestedBy, ct).ConfigureAwait(false);
+                    return new(modeChanged.Status, modeChanged.Detail);
                 default:
                     return new("refused", $"this client does not know the command {c.Kind}: update it");
             }

@@ -3,6 +3,7 @@ using Coordboard.Client.Agents;
 using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
 using Coordboard.Client.Proxy;
 using Coordboard.Client.Server;
 using Coordboard.Client.Setup;
@@ -499,6 +500,42 @@ public sealed class ConsoleSessionTests
         acp.Session!.ModeAsks.ShouldBe(["plan"]);
         await HostHarness.Eventually(() => Last(h.Api, "modes").Data.GetProperty("current").GetString() == "plan");
         Last(h.Api, "modes").Data.GetProperty("by").GetString().ShouldBe("alice");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    private sealed class NoopBoardActions : IBoardCommandActions
+    {
+        public bool InTurn(string handle) => false;
+        public bool IsKilo(string handle) => false;
+        public bool IsHandAttached(string handle) => false;
+        public bool Knows(string handle) => true;
+        public Task<string> StartAsync(string handle, CancellationToken ct) => Task.FromResult("started");
+        public string Stop(string handle) => "stopped";
+        public Task<BoardCommandOutcome> RestartAsync(string handle, CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "restarted"));
+        public Task<BoardCommandOutcome> OpenWindowAsync(string handle, CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "window open"));
+        public string Fresh(string handle) => "fresh next wake";
+        public Task<BoardCommandOutcome> FixAsync(CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "healthy now"));
+        public void RestartClient() { }
+    }
+
+    [Fact]
+    public async Task CB1937_a_board_console_mode_command_reaches_set_mode_and_reports_done()
+    {
+        var (h, manager, acp) = Make(modes: ThreeModes);
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "modes"));
+        var runner = new BoardCommandRunner(h.Api, h.DeviceTokens, h.Config, new NoopBoardActions(), h.Log, console: manager);
+        var commandId = Guid.NewGuid();
+        var command = new BoardCommand(commandId, h.Config.Current.DeviceId!.Value, "console.mode", Handle, false, sessionId, Choice: "plan", RequestedBy: "alice");
+
+        var outcome = await runner.RunAsync(command, CancellationToken.None);
+
+        outcome.ShouldNotBeNull();
+        outcome!.Status.ShouldBe("done", outcome.Detail);
+        acp.Session!.ModeAsks.ShouldBe(["plan"]);
+        h.Api.CommandSteps.Where(s => s.Command == commandId).Last().Status.ShouldBe("done");
         await manager.CloseAsync(Handle, "test");
     }
 
