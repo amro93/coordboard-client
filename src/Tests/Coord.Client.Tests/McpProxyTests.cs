@@ -24,11 +24,13 @@ public sealed class McpProxyTests
 
     private sealed class Rig
     {
-        public Rig(Func<HttpRequestMessage, byte[], HttpResponseMessage>? respond = null)
+        public Rig(Func<HttpRequestMessage, byte[], HttpResponseMessage>? respond = null, TimeSpan? clientTimeout = null)
         {
             Handler = new RecordingHandler(respond ?? ((_, _) => Json200("""{"jsonrpc":"2.0","id":1,"result":{}}""")));
             var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM" });
-            Proxy = new McpProxy(new HttpClient(Handler), config, Tokens, AgentTokens, Loops, new ActivityLog(new FakeTimeProvider()));
+            // Like ClientApp's board HttpClient (CB-1101): no overall timeout unless a test sets one.
+            var http = new HttpClient(Handler) { Timeout = clientTimeout ?? Timeout.InfiniteTimeSpan };
+            Proxy = new McpProxy(http, config, Tokens, AgentTokens, Loops, new ActivityLog(new FakeTimeProvider()));
             Binding = new AgentBinding("BIM", "claude-web-1", Guid.NewGuid(), Guid.NewGuid());
             Token = Tokens.Issue(Binding);
         }
@@ -294,6 +296,66 @@ public sealed class McpProxyTests
 
         ctx.Response.StatusCode.ShouldBe(200);
         rig.Handler.Calls.Count.ShouldBe(2);
+    }
+
+    // CB-2196: what SocketsHttpHandler throws when a connect runs past BoardHttp.ConnectTimeout.
+    private static TaskCanceledException ConnectTimedOut() =>
+        new("A connection could not be established within the configured ConnectTimeout.", new TimeoutException());
+
+    [Fact]
+    public async Task A_connect_timeout_is_retried_for_a_tools_call_because_it_never_reached_the_board()
+    {
+        var n = 0;
+        var rig = new Rig((_, _) => Interlocked.Increment(ref n) == 1
+            ? throw ConnectTimedOut()
+            : Json200("""{"jsonrpc":"2.0","id":1,"result":{}}"""));
+        rig.Proxy.RetryDelays = [TimeSpan.Zero];
+
+        var ctx = await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}"""), bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(200);
+        rig.Handler.Calls.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task A_connect_timeout_is_retried_for_a_non_tool_call()
+    {
+        var n = 0;
+        var rig = new Rig((_, _) => Interlocked.Increment(ref n) == 1
+            ? throw ConnectTimedOut()
+            : Json200("""{"jsonrpc":"2.0","id":1,"result":{}}"""));
+        rig.Proxy.RetryDelays = [TimeSpan.Zero];
+
+        var ctx = await rig.SendAsync(Encoding.UTF8.GetBytes("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""), bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(200);
+        rig.Handler.Calls.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task Connect_timeouts_past_the_retries_answer_502_instead_of_escaping()
+    {
+        var rig = new Rig((_, _) => throw ConnectTimedOut());
+        rig.Proxy.RetryDelays = [TimeSpan.Zero, TimeSpan.Zero];
+
+        var ctx = await rig.SendAsync(Call("task_get", """{"key":"BIM-1"}"""), bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(502);
+        ResponseText(ctx).ShouldContain("unreachable");
+        rig.Handler.Calls.Count.ShouldBe(3);
+    }
+
+    [Fact]
+    public async Task A_tools_call_timeout_is_not_retried_when_the_client_has_an_overall_timeout()
+    {
+        // An overall timeout can fire after the board ran the call: never replay a write then (CB-514).
+        var rig = new Rig((_, _) => throw ConnectTimedOut(), clientTimeout: TimeSpan.FromSeconds(100));
+        rig.Proxy.RetryDelays = [TimeSpan.Zero];
+
+        var ctx = await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}"""), bearer: rig.Token);
+
+        ctx.Response.StatusCode.ShouldBe(502);
+        rig.Handler.Calls.Count.ShouldBe(1);
     }
 
     [Theory]

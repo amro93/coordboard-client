@@ -481,13 +481,31 @@ public sealed class McpProxy(
 
                 return response;
             }
-            catch (HttpRequestException) when (retry < RetryDelays.Length)
+            catch (Exception e) when (e is HttpRequestException || IsTimeout(e, ct))
             {
                 // Refused or unreachable: the request never reached the board, so even a tools/call may be sent again.
+                // CB-2196: a connect past BoardHttp.ConnectTimeout is a TaskCanceledException around a TimeoutException,
+                // not an HttpRequestException. The board HttpClient has no overall timeout, so there it can only be the
+                // connect. With an overall timeout the board may have run a tools/call already, so that is not repeated.
+                var replaySafe = e is HttpRequestException || !toolCall || http.Timeout == Timeout.InfiniteTimeSpan;
+                if (!replaySafe || retry >= RetryDelays.Length)
+                {
+                    if (e is HttpRequestException)
+                    {
+                        throw;
+                    }
+
+                    throw new HttpRequestException("Timed out reaching the coordboard server.", e);
+                }
+
                 await Task.Delay(RetryDelays[retry++], ct);
             }
         }
     }
+
+    /// <summary>CB-2196: an HTTP timeout, told apart from the caller (the agent's request) going away.</summary>
+    private static bool IsTimeout(Exception e, CancellationToken ct) =>
+        e is OperationCanceledException { InnerException: TimeoutException } && !ct.IsCancellationRequested;
 
     private static bool Retryable(HttpResponseMessage response, bool toolCall) => toolCall
         ? response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable
