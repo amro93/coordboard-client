@@ -207,8 +207,8 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
   });
 
   const install = useMutation({
-    mutationFn: async (cli: string) => {
-      setPending(cli);
+    mutationFn: async ({ findingId, cli }: { findingId: string; cli: string }) => {
+      setPending(findingId);
       return installCli(cli);
     },
     onSuccess: (result) => {
@@ -283,8 +283,7 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
                   onInstall={() => {
                     if (!f.installCli) return;
                     if (window.confirm(t("build.installConfirm", { cli: f.installCli }))) {
-                      setPending(f.id);
-                      install.mutate(f.installCli);
+                      install.mutate({ findingId: f.id, cli: f.installCli });
                     }
                   }}
                 />

@@ -127,8 +127,13 @@ test("the doctor offers the missing Claude ACP adapter with the same install flo
   };
   await page.route(/\/api\/local\/doctor(\?.*)?$/, (route) => route.fulfill({ json: report }));
   const posts: string[] = [];
+  let releaseInstall!: () => void;
+  const installGate = new Promise<void>((resolve) => {
+    releaseInstall = resolve;
+  });
   await page.route(/\/api\/local\/clis\/claude-agent-acp\/install$/, async (route) => {
     posts.push(route.request().url());
+    await installGate;
     await route.fulfill({
       json: {
         cli: "claude-agent-acp",
@@ -146,8 +151,17 @@ test("the doctor offers the missing Claude ACP adapter with the same install flo
 
   await page.goto("/#/doctor");
   await expect(page.getByTestId("finding-acp-adapter-missing:claude-main")).toContainText("Claude ACP adapter not installed");
-  await page.getByTestId("install-acp-adapter-missing:claude-main").click();
+  const installButton = page.getByTestId("install-acp-adapter-missing:claude-main");
+  await installButton.click();
 
   await expect.poll(() => posts.length).toBe(1);
+  await expect(installButton).toBeDisabled();
+  await expect(installButton).toContainText("Installing");
+  await installButton.evaluate((el) => (el as HTMLButtonElement).click());
+  await page.waitForTimeout(100);
+  expect(posts.length).toBe(1);
+  releaseInstall();
+
   await expect(page.getByTestId("doctor-install-result")).toContainText("0.118.1");
+  await expect(installButton).toBeEnabled();
 });

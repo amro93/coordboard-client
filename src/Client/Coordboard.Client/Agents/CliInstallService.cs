@@ -67,9 +67,25 @@ public sealed class CliInstallService(
             var (prerequisiteExit, lines) = await CliInstallCatalog.RunAsync(runner, prerequisite, PrerequisiteTimeout, ct).ConfigureAwait(false);
             if (prerequisiteExit != 0)
             {
+                var minNode = recipe.MinNodeMajor ?? 18;
                 var detail = recipe.Prerequisite == "npm"
-                    ? "npm is required to install " + recipe.DisplayName + " with npm (Node.js 18+). Install Node.js first; the client does not install it."
+                    ? $"npm is required to install {recipe.DisplayName} with npm (Node.js {minNode}+). Install Node.js {minNode} or newer first; the client does not install it."
                     : recipe.Prerequisite + " is required to install " + recipe.DisplayName + ". Install it first; the client does not install it.";
+                Record(name, "install-requested", detail, false, who);
+                return new(name, MissingPrerequisite, detail, Output: Tail(lines));
+            }
+        }
+
+        if (recipe.MinNodeMajor is { } minNodeVersion && CliInstallCatalog.NodeVersionSpec(recipe) is { } nodeSpec)
+        {
+            var (nodeExit, lines) = await CliInstallCatalog.RunAsync(runner, nodeSpec, PrerequisiteTimeout, ct).ConfigureAwait(false);
+            var reported = lines.FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))?.Trim();
+            var major = nodeExit == 0 ? CliInstallCatalog.NodeMajor(reported) : null;
+            if (major is null || major < minNodeVersion)
+            {
+                var detail = major is null
+                    ? $"Node.js {minNodeVersion}+ is required to install {recipe.DisplayName} with npm; it was not found or did not report a version. Install Node.js {minNodeVersion} or newer first; the client does not install it."
+                    : $"Node.js {minNodeVersion}+ is required to install {recipe.DisplayName} with npm (found Node.js {reported}). Install Node.js {minNodeVersion} or newer first; the client does not install it.";
                 Record(name, "install-requested", detail, false, who);
                 return new(name, MissingPrerequisite, detail, Output: Tail(lines));
             }

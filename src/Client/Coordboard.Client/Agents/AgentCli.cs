@@ -1310,12 +1310,14 @@ public sealed class AgentCliRegistry
     private readonly Func<string, string?> _find;
     private readonly Func<string, string?>? _configuredPath;
     private readonly Func<IAgentCli, CancellationToken, Task<IReadOnlyList<CliInstall>>> _installs;
+    private readonly Func<CliInstallRecipe, CancellationToken, Task<IReadOnlyList<CliInstall>>> _recipeInstalls;
     private readonly TimeSpan _checkTimeout;
     private readonly ConcurrentDictionary<string, CliStatus> _statuses = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CliStatus> _recipeStatuses = new(StringComparer.OrdinalIgnoreCase);
 
     public AgentCliRegistry(IEnumerable<IAgentCli> clis, IProcessRunner? runner = null, Func<string, string?>? find = null, TimeSpan? checkTimeout = null, Func<string, string?>? configuredPath = null,
-        Func<IAgentCli, CancellationToken, Task<IReadOnlyList<CliInstall>>>? installs = null)
+        Func<IAgentCli, CancellationToken, Task<IReadOnlyList<CliInstall>>>? installs = null,
+        Func<CliInstallRecipe, CancellationToken, Task<IReadOnlyList<CliInstall>>>? recipeInstalls = null)
     {
         _configuredPath = configuredPath;
         _clis = clis.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
@@ -1326,6 +1328,7 @@ public sealed class AgentCliRegistry
         _runner = runner ?? new SystemProcessRunner();
         _find = find ?? CommandResolver.TryFind;
         _installs = installs ?? ((cli, ct) => CliDetection.FindAsync(cli, _runner, ct));
+        _recipeInstalls = recipeInstalls ?? ((recipe, ct) => CliInstallCatalog.RecipeLocationsAsync(recipe, _runner, ct));
         _checkTimeout = checkTimeout ?? TimeSpan.FromSeconds(10);
         // CB-655 MUST: every start/lookup resolves through CommandResolver, so seed the setting here (a run must use
         // the same path the status shows, not the bare name on PATH). CB-2205: recipe commands too (the ACP adapter).
@@ -1459,7 +1462,11 @@ public sealed class AgentCliRegistry
             Reason: null, Source: usedSource, Candidates: used);
     }
 
-    /// <summary>CB-2205: an installable recipe with no run adapter yet (the Claude ACP adapter): its saved path or PATH.</summary>
+    /// <summary>
+    /// CB-2205: an installable recipe with no run adapter yet (the Claude ACP adapter): its saved path, PATH, then the
+    /// recipe's own install locations (npm global read from <c>npm prefix -g</c>), so an already installed adapter is
+    /// reported with its version and never offered Install again.
+    /// </summary>
     private async Task<CliStatus> CheckRecipeAsync(CliInstallRecipe recipe, CancellationToken ct)
     {
         var paths = new List<(string Path, string Source)>();
@@ -1472,6 +1479,20 @@ public sealed class AgentCliRegistry
         var configured = _configuredPath?.Invoke(recipe.Cli);
         Add(configured, "setting");
         Add(_find(recipe.Command), "PATH");
+        var lookedAt = new List<string> { "setting", "PATH" };
+        try
+        {
+            foreach (var location in await _recipeInstalls(recipe, ct).ConfigureAwait(false))
+            {
+                lookedAt.Add(location.Source);
+                if (File.Exists(location.Path)) Add(location.Path, location.Source);
+            }
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // A missing npm never hides the saved path or PATH candidate.
+        }
+
         var checkedCandidates = new List<CliCandidate>();
         var checkedStatuses = new List<CliStatus>();
         foreach (var (path, source) in paths)
@@ -1489,7 +1510,7 @@ public sealed class AgentCliRegistry
             CommandResolver.SetConfigured(recipe.Command, null);
             if (checkedStatuses.Count == 1) return checkedStatuses[0] with { Candidates = checkedCandidates };
             return new CliStatus(recipe.Cli, recipe.Provider, Available: false, Path: null, Version: null,
-                Reason: $"{recipe.Command} not found; looked at setting, PATH",
+                Reason: $"{recipe.Command} not found; looked at {string.Join(", ", lookedAt.Distinct(StringComparer.OrdinalIgnoreCase))}",
                 Source: configured is { Length: > 0 } ? "setting" : null, Candidates: checkedCandidates);
         }
 

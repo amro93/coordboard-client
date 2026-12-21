@@ -23,6 +23,7 @@ public sealed class CliInstallTests
         var registry = new AgentCliRegistry([new KiloCli()], runner,
             find: _ => runner.Installed ? runner.InstalledPath : null,
             installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            recipeInstalls: NoRecipeInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
         var store = AgentStateStore.InMemory();
         var approval = new FakeApproval();
@@ -52,6 +53,7 @@ public sealed class CliInstallTests
         var runner = new ScriptedRunner(temp);
         var registry = new AgentCliRegistry([new KiloCli()], runner, find: _ => null,
             installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            recipeInstalls: NoRecipeInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
         var service = new CliInstallService(registry, new CliPathService(config, registry), runner,
             new FakeApproval(new InstallApproval(false, Message: "no")), AgentStateStore.InMemory(), config,
@@ -73,6 +75,7 @@ public sealed class CliInstallTests
         var runner = new ScriptedRunner(temp) { NpmAvailable = false };
         var registry = new AgentCliRegistry([new KiloCli()], runner, find: _ => null,
             installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            recipeInstalls: NoRecipeInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
         var approval = new FakeApproval();
         var service = new CliInstallService(registry, new CliPathService(config, registry), runner, approval,
@@ -159,6 +162,7 @@ public sealed class CliInstallTests
         var runner = new AgyRunner(installed);
         var registry = new AgentCliRegistry([new KiloCli()], runner, find: _ => null,
             installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            recipeInstalls: NoRecipeInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
         var approval = new FakeApproval();
         var service = new CliInstallService(registry, new CliPathService(config, registry, runner), runner, approval,
@@ -257,10 +261,12 @@ public sealed class CliInstallTests
         adapter.Package.ShouldBe("@agentclientprotocol/claude-agent-acp");
         adapter.Version.ShouldBe("0.118.1");
         adapter.Prerequisite.ShouldBe("npm");
+        adapter.MinNodeMajor.ShouldBe(22);
         var spec = CliInstallCatalog.InstallSpec(adapter);
         spec.FileName.ShouldBe("npm");
         spec.Args.ShouldBe(["install", "-g", "@agentclientprotocol/claude-agent-acp@0.118.1"]);
         CliInstallCatalog.PrerequisiteSpec(adapter)!.FileName.ShouldBe("npm");
+        CliInstallCatalog.NodeVersionSpec(adapter)!.FileName.ShouldBe("node");
         CliInstallCatalog.InstallerText(adapter).ShouldBe("npm install -g @agentclientprotocol/claude-agent-acp@0.118.1");
 
         using var temp = new TempDir();
@@ -279,6 +285,7 @@ public sealed class CliInstallTests
         var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner,
             find: name => name == AcpRegistry.ClaudeAdapter ? runner.InstalledPath : null,
             installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            recipeInstalls: NoRecipeInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
 
         var present = (await registry.CheckRecipesAsync()).Single(s => s.Name == "claude-agent-acp");
@@ -288,7 +295,7 @@ public sealed class CliInstallTests
         present.UpgradeAvailable.ShouldBeFalse();
 
         var missingRegistry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
-            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]), configuredPath: _ => null);
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]), recipeInstalls: NoRecipeInstalls, configuredPath: _ => null);
         var missing = (await missingRegistry.CheckRecipesAsync()).Single(s => s.Name == "claude-agent-acp");
         missing.Available.ShouldBeFalse();
         missing.PinnedVersion.ShouldBe("0.118.1");
@@ -308,6 +315,7 @@ public sealed class CliInstallTests
         config.Update(c => c.AgentClis["claude-agent-acp"] = new AgentCliPath { Path = runner.InstalledPath });
         var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
             installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            recipeInstalls: NoRecipeInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
         var before = (await registry.CheckRecipesAsync()).Single(s => s.Name == "claude-agent-acp");
         before.Available.ShouldBeTrue();
@@ -341,7 +349,7 @@ public sealed class CliInstallTests
         var config = NewConfig(temp);
         var runner = new AdapterRunner(temp) { NpmAvailable = false };
         var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
-            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]), configuredPath: _ => null);
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]), recipeInstalls: NoRecipeInstalls, configuredPath: _ => null);
         var approval = new FakeApproval();
         var service = new CliInstallService(registry, new CliPathService(config, registry, runner), runner, approval,
             AgentStateStore.InMemory(), config, new FakeTimeProvider(HostHarness.Start));
@@ -350,7 +358,88 @@ public sealed class CliInstallTests
 
         result.Outcome.ShouldBe(CliInstallService.MissingPrerequisite);
         result.Detail.ShouldContain("npm");
-        result.Detail.ShouldContain("Node.js");
+        result.Detail.ShouldContain("Node.js 22+");
+        result.Detail.ShouldNotContain("Node.js 18+");
+        result.Detail.ShouldContain("Claude ACP adapter");
+        approval.Calls.ShouldBe(0);
+        runner.Specs.Any(s => s.Args.Contains("install")).ShouldBeFalse();
+        config.Current.AgentClis.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_node_version_below_22_for_the_adapter_is_refused_with_an_accurate_prerequisite_message()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var config = NewConfig(temp);
+        var runner = new AdapterRunner(temp) { NodeVersion = "v20.11.0" };
+        var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]), recipeInstalls: NoRecipeInstalls, configuredPath: _ => null);
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(config, registry, runner), runner, approval,
+            AgentStateStore.InMemory(), config, new FakeTimeProvider(HostHarness.Start));
+
+        var result = await service.InstallAsync("claude-agent-acp");
+
+        result.Outcome.ShouldBe(CliInstallService.MissingPrerequisite);
+        result.Detail.ShouldContain("Node.js 22+");
+        result.Detail.ShouldContain("v20.11.0");
+        result.Detail.ShouldNotContain("Node.js 18+");
+        approval.Calls.ShouldBe(0);
+        runner.Specs.Any(s => s.FileName == "node" && s.Args.SequenceEqual(["--version"])).ShouldBeTrue();
+        runner.Specs.Any(s => s.Args.Contains("install")).ShouldBeFalse();
+        config.Current.AgentClis.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task An_adapter_installed_only_in_the_npm_global_folder_is_detected_without_being_on_PATH_or_saved()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var runner = new AdapterRunner(temp) { Version = "0.118.1" };
+        Directory.CreateDirectory(Path.GetDirectoryName(runner.InstalledPath)!);
+        File.WriteAllText(runner.InstalledPath, "");
+        var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            recipeInstalls: (recipe, ct) => CliInstallCatalog.RecipeLocationsAsync(recipe, runner, ct, userProfile: "/nonexistent-profile"),
+            configuredPath: _ => null);
+
+        var adapter = (await registry.CheckRecipesAsync()).Single(s => s.Name == "claude-agent-acp");
+
+        adapter.Available.ShouldBeTrue();
+        adapter.Path.ShouldBe(runner.InstalledPath);
+        adapter.Version.ShouldBe("0.118.1");
+        adapter.Source.ShouldBe("detected at npm global");
+        adapter.Candidates!.ShouldContain(c => c.Path == runner.InstalledPath && c.Source == "npm global" && c.InUse);
+
+        using var config = NewConfig(temp);
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(config, registry, runner), runner, approval,
+            AgentStateStore.InMemory(), config, new FakeTimeProvider(HostHarness.Start));
+        var result = await service.InstallAsync("claude-agent-acp");
+        result.Outcome.ShouldBe(CliInstallService.AlreadyAvailable);
+        approval.Calls.ShouldBe(0);
+        runner.Specs.Any(s => s.Args.Contains("install")).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task A_missing_node_for_the_adapter_names_node_22_and_installs_nothing()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var config = NewConfig(temp);
+        var runner = new AdapterRunner(temp) { NodeMissing = true };
+        var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]), recipeInstalls: NoRecipeInstalls,
+            configuredPath: _ => null);
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(config, registry, runner), runner, approval,
+            AgentStateStore.InMemory(), config, new FakeTimeProvider(HostHarness.Start));
+
+        var result = await service.InstallAsync("claude-agent-acp");
+
+        result.Outcome.ShouldBe(CliInstallService.MissingPrerequisite);
+        result.Detail.ShouldContain("Node.js 22+");
         result.Detail.ShouldContain("Claude ACP adapter");
         approval.Calls.ShouldBe(0);
         runner.Specs.Any(s => s.Args.Contains("install")).ShouldBeFalse();
@@ -367,6 +456,7 @@ public sealed class CliInstallTests
         var runner = new AdapterRunner(temp);
         var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
             installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            recipeInstalls: NoRecipeInstalls,
             configuredPath: name => h.Config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
         var acp = new FakeAcpClient();
         var discovery = new AcpDiscovery(acp, h.Api, h.DeviceTokens, h.Config, h.Clock, h.Log);
@@ -387,6 +477,9 @@ public sealed class CliInstallTests
         report.Agent.ShouldBe("claude-agent-acp/0.118.1");
         report.Reason.ShouldBeNull();
     }
+
+    private static Task<IReadOnlyList<CliInstall>> NoRecipeInstalls(CliInstallRecipe _, CancellationToken __) =>
+        Task.FromResult<IReadOnlyList<CliInstall>>([]);
 
     private static ConfigStore NewConfig(TempDir temp)
     {
@@ -499,6 +592,12 @@ public sealed class CliInstallTests
 
         public string Version { get; set; } = "0.118.0";
 
+        public string NodeVersion { get; set; } = "v22.12.0";
+
+        public bool NodeAvailable { get; set; } = true;
+
+        public bool NodeMissing { get; set; }
+
         public string InstalledPath { get; } = OperatingSystem.IsWindows()
             ? Path.Combine(temp.Path, "claude-agent-acp.cmd")
             : Path.Combine(temp.Path, "bin", "claude-agent-acp");
@@ -511,7 +610,24 @@ public sealed class CliInstallTests
             var p = new FakeProcess(spec);
             var isNpm = string.Equals(spec.FileName, "npm", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(spec.FileName, "npm.cmd", StringComparison.OrdinalIgnoreCase);
-            if (isNpm)
+            if (string.Equals(spec.FileName, "node", StringComparison.OrdinalIgnoreCase))
+            {
+                if (NodeMissing)
+                {
+                    throw new System.ComponentModel.Win32Exception(2, "The system cannot find the file specified.");
+                }
+
+                if (NodeAvailable)
+                {
+                    p.Emit(NodeVersion);
+                    p.ExitWith(0);
+                }
+                else
+                {
+                    p.ExitWith(1);
+                }
+            }
+            else if (isNpm)
             {
                 if (spec.Args.SequenceEqual(["--version"]))
                 {
