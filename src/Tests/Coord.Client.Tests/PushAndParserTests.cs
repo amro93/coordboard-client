@@ -64,6 +64,17 @@ public sealed class PushListenerTests
     }
 
     [Fact]
+    public async Task A_self_flagged_message_push_does_not_wake_the_agent()
+    {
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
+        await push.DispatchAsync(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}","self":true}""")), default);
+        await Task.Delay(100);
+        h.Runner.Started.Count.ShouldBe(0);
+    }
+
+    [Fact]
     public async Task After_a_reconnect_the_client_wakes_its_agents_once_to_catch_up()
     {
         using var h = new HostHarness();

@@ -337,6 +337,12 @@ public sealed class PushListener(
                 if (e.ParticipantId is { } pid)
                 {
                     var agent = host.FindByParticipant(pid);
+                    if (e.IsSelf)
+                    {
+                        log.Write(LogKinds.Push, agent?.Handle, $"{e.Event} (self; not waking)");
+                        break;
+                    }
+
                     log.Write(LogKinds.Push, agent?.Handle, $"{e.Event}{(e.Kind is { } k ? $" ({k})" : "")}");
                     await host.WakeByParticipantAsync(pid, $"push {e.Event}", ct);
                 }

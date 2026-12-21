@@ -289,6 +289,10 @@ public sealed record PushEvent(string Event, JsonElement Data, long? Seq = null)
 
     public string? Kind =>
         Data.ValueKind == JsonValueKind.Object && Data.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null;
+
+    /// <summary>CB-2179: a self-flagged message push is for an external bridge listener, never a wake for this client.</summary>
+    public bool IsSelf =>
+        Data.ValueKind == JsonValueKind.Object && Data.TryGetProperty("self", out var s) && s.ValueKind == JsonValueKind.True;
 }
 
 /// <summary>
