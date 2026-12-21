@@ -32,7 +32,9 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
     public async Task<IReadOnlyList<SetupCli>> DetectClisAsync(CancellationToken ct = default)
     {
         var registry = services.GetRequiredService<AgentCliRegistry>();
-        var statuses = await registry.EnsureCheckedAsync(ct).ConfigureAwait(false);
+        await registry.EnsureCheckedAsync(ct).ConfigureAwait(false);
+        var statuses = await registry.EnsureRecipesCheckedAsync(ct).ConfigureAwait(false);
+        statuses = [.. statuses, .. registry.Statuses];
         var list = new List<SetupCli>();
         foreach (var recipe in CliInstallCatalog.All)
         {

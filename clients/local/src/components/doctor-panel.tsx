@@ -5,8 +5,10 @@ import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "rec
 import {
   fixDoctor,
   getDoctor,
+  installCli,
   restartAgent,
   type AppRestartResult,
+  type CliInstallResult,
   type DoctorFinding,
   type DoctorFixReport,
 } from "@/api/local";
@@ -33,11 +35,13 @@ function Finding({
   pending,
   onFix,
   onRestart,
+  onInstall,
 }: {
   f: DoctorFinding;
   pending: boolean;
   onFix: () => void;
   onRestart: () => void;
+  onInstall: () => void;
 }) {
   const { t } = useTranslation();
   // D17 v2/CB-419: a one-click button only for a fix the client owns (auto). A disruptive fix asks first (confirm)
@@ -61,6 +65,11 @@ function Finding({
           {restartable && (
             <Button onClick={onRestart} disabled={pending} data-testid={`restart-${f.id}`}>
               {t("doctor.restart")}
+            </Button>
+          )}
+          {f.installCli && (
+            <Button onClick={onInstall} disabled={pending} data-testid={`install-${f.id}`}>
+              {pending ? t("build.installing") : t("build.install")}
             </Button>
           )}
         </span>
@@ -177,6 +186,7 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
   const [confirm, setConfirm] = useState<DoctorFinding | null>(null);
   const [fixed, setFixed] = useState<DoctorFixReport | null>(null);
   const [restarted, setRestarted] = useState<AppRestartResult | null>(null);
+  const [installed, setInstalled] = useState<CliInstallResult | null>(null);
 
   // The check starts a process scan (about a second), so it runs once a minute, not with the 3 s state poll.
   const report = useQuery({ queryKey: ["doctor"], queryFn: getDoctor, refetchInterval: 60_000 });
@@ -193,6 +203,24 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
     onSettled: () => {
       setPending(null);
       void queryClient.invalidateQueries({ queryKey: ["doctor"] });
+    },
+  });
+
+  const install = useMutation({
+    mutationFn: async ({ findingId, cli }: { findingId: string; cli: string }) => {
+      setPending(findingId);
+      return installCli(cli);
+    },
+    onSuccess: (result) => {
+      setInstalled(result);
+      setFixed(null);
+      setRestarted(null);
+    },
+    onSettled: () => {
+      setPending(null);
+      void queryClient.invalidateQueries({ queryKey: ["doctor"] });
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      void queryClient.invalidateQueries({ queryKey: ["actions"] });
     },
   });
 
@@ -252,14 +280,20 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
                   pending={pending === f.id}
                   onFix={() => fix.mutate(f.id)}
                   onRestart={() => setConfirm(f)}
+                  onInstall={() => {
+                    if (!f.installCli) return;
+                    if (window.confirm(t("build.installConfirm", { cli: f.installCli }))) {
+                      install.mutate({ findingId: f.id, cli: f.installCli });
+                    }
+                  }}
                 />
               ))}
             </ul>
           </section>
         ))}
-        {(fix.isError || restart.isError) && (
+        {(fix.isError || restart.isError || install.isError) && (
           <p role="alert" className="text-sm text-status-stuck-text">
-            {t("common.error", { message: (fix.error ?? restart.error)!.message })}
+            {t("common.error", { message: (fix.error ?? restart.error ?? install.error)!.message })}
           </p>
         )}
         <div aria-live="polite" className="mt-2 grid gap-2">
@@ -281,6 +315,12 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
                 {t("doctor.restartResult", { handle: restarted.handle })}: {restarted.outcome}
               </p>
               <p className="text-xs text-muted-foreground">{restarted.detail}</p>
+            </section>
+          )}
+          {installed && (
+            <section className="rounded-md border p-2" data-testid="doctor-install-result">
+              <p className={installed.ok ? "text-sm text-status-ok-text" : "text-sm text-status-stuck-text"}>{installed.detail}</p>
+              {installed.signIn && <p className="text-xs text-muted-foreground">{installed.signIn}</p>}
             </section>
           )}
         </div>

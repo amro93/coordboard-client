@@ -1,3 +1,4 @@
+using Coordboard.Client.Agents;
 using Coordboard.Client.Agents.Acp;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -60,6 +61,23 @@ public sealed class StdioAcpTransportTests
 
         ex.Failure.ShouldBe(AcpFailure.NotInstalled);
         StdioAcpTransport.ResolveExecutable(name).ShouldBeNull();
+    }
+
+    [Fact]
+    public void A_configured_cli_path_resolves_the_acp_executable()
+    {
+        using var scope = CommandResolver.Isolate();
+        var file = Path.Combine(Path.GetTempPath(), "claude-agent-acp-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllText(file, "");
+        try
+        {
+            CommandResolver.SetConfigured("claude-agent-acp", file);
+            StdioAcpTransport.ResolveExecutable("claude-agent-acp").ShouldBe(file);
+        }
+        finally
+        {
+            File.Delete(file);
+        }
     }
 
     [Fact]

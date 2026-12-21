@@ -18,11 +18,14 @@ public static class AcpRegistry
     /// <summary>CB-1745: the claude-agent-acp adapter launches the Claude Code CLI named in this environment variable.</summary>
     public const string ClaudeExecutableVariable = "CLAUDE_CODE_EXECUTABLE";
 
+    /// <summary>CB-2205: the npm package's executable that gives Claude Code an ACP server.</summary>
+    public const string ClaudeAdapter = "claude-agent-acp";
+
     private static readonly Dictionary<string, AcpAgentCommand> Known = new(StringComparer.Ordinal)
     {
         ["kilo-code"] = new("kilo", ["acp"]),
         ["antigravity"] = new("agy", ["acp"]),
-        ["claude-code"] = new("claude-agent-acp", []),
+        ["claude-code"] = new(ClaudeAdapter, []),
     };
 
     /// <summary>The ACP command for the agent, or null with the reason it is MCP-only.</summary>
@@ -40,6 +43,14 @@ public static class AcpRegistry
         return Known.TryGetValue(key, out var cmd)
             ? (WithClaudeExecutable(environment is null ? cmd : cmd with { Environment = environment }), null)
             : (null, $"no ACP command known for {(key.Length == 0 ? "this app" : key)}");
+    }
+
+    /// <summary>CB-2205: whether an executable is the Claude Code ACP adapter (a bare name or a path, with or without a .cmd/.exe suffix).</summary>
+    public static bool IsClaudeAdapter(string? executable)
+    {
+        if (string.IsNullOrWhiteSpace(executable)) return false;
+        var name = Path.GetFileNameWithoutExtension(executable.Trim().Replace('\\', '/'));
+        return name.Equals(ClaudeAdapter, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>CB-1745: the client environment's CLAUDE_CODE_EXECUTABLE when it points at an existing Claude Code CLI.</summary>
@@ -139,7 +150,7 @@ public sealed class AcpDiscovery(IAcpSessionClient acp, IServerApi api, IDeviceT
             foreach (var (handle, app) in agents)
             {
                 var local = cfg.Agents.GetValueOrDefault(handle);
-                var key = $"{local?.App ?? app}|{local?.Acp}|{local?.WorkDir}|{AcpRegistry.ClaudeExecutable()}";
+                var key = $"{local?.App ?? app}|{local?.Acp}|{local?.WorkDir}|{AcpRegistry.ClaudeExecutable()}|{ResolvedCommand(local?.App ?? app, local?.Acp)}";
                 var now = clock.GetUtcNow();
                 _state.TryGetValue(handle, out var prior);
                 var sameKey = prior is not null && string.Equals(prior.Key, key, StringComparison.Ordinal);
@@ -189,8 +200,15 @@ public sealed class AcpDiscovery(IAcpSessionClient acp, IServerApi api, IDeviceT
     private static TimeSpan Backoff(int failures) =>
         FailureBackoff[Math.Clamp(failures - 1, 0, FailureBackoff.Length - 1)];
 
+    /// <summary>CB-2205: the resolved ACP executable is part of the check's key, so installing or updating an adapter rechecks the agent.</summary>
+    private static string ResolvedCommand(string? app, string? acp) =>
+        AcpRegistry.For(app, acp).Command is { } command
+            ? StdioAcpTransport.ResolveExecutable(command.Executable) ?? command.Executable
+            : "";
+
     private static string Reason(AcpAgentCommand command, AcpDelivery failure) => failure.Failure switch
     {
+        AcpFailure.NotInstalled when AcpRegistry.IsClaudeAdapter(command.Executable) => "Claude ACP adapter not installed",
         AcpFailure.NotInstalled => $"{command.Executable} is not installed",
         AcpFailure.Timeout => $"{command}: no answer in time ({failure.Detail})",
         AcpFailure.ProtocolVersion => failure.Detail ?? "another ACP protocol than 1",

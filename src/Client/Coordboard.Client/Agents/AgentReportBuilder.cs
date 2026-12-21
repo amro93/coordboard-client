@@ -126,7 +126,7 @@ public sealed partial class AgentReportBuilder
         var cfg = _config.Current;
         var agents = _host.Agents.OrderBy(a => a.Handle, StringComparer.Ordinal).Select(Build).ToList();
         var dirs = cfg.Agents.Values.Select(v => v.WorkDir).Where(d => !string.IsNullOrWhiteSpace(d)).Select(d => d!).ToList();
-        return new ClientReport(ClientVersion, cfg.Port, CommonRoot(dirs), agents, _clis?.Statuses);
+        return new ClientReport(ClientVersion, cfg.Port, CommonRoot(dirs), agents, _clis?.AllStatuses);
     }
 
     public AgentReport Build(AgentState a)

@@ -1,3 +1,4 @@
+using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Server;
@@ -27,7 +28,9 @@ public sealed class CliInstallService(
     ConfigStore config,
     TimeProvider clock,
     ClientActionQueue? queue = null,
-    Func<CliInstallRecipe, CancellationToken, Task<IReadOnlyList<string>>>? locations = null)
+    Func<CliInstallRecipe, CancellationToken, Task<IReadOnlyList<string>>>? locations = null,
+    AgentHost? host = null,
+    AcpDiscovery? acpDiscovery = null)
 {
     private readonly Func<CliInstallRecipe, CancellationToken, Task<IReadOnlyList<string>>> _locations =
         locations ?? ((recipe, ct) => CliInstallCatalog.LocationsAsync(recipe, runner, ct));
@@ -52,7 +55,8 @@ public sealed class CliInstallService(
         var name = recipe.Cli;
 
         var present = await CurrentAsync(name, ct).ConfigureAwait(false);
-        if (present is { Available: true })
+        var upgrade = present is { Available: true } && CliInstallCatalog.IsNewerPinned(present.Version, recipe.Version);
+        if (present is { Available: true } && !upgrade)
         {
             Record(name, "install", $"{recipe.DisplayName} is already installed at {present.Path}", true, who);
             return new(name, AlreadyAvailable, $"{recipe.DisplayName} is already installed.", present.Path, present.Version, SignIn(recipe));
@@ -63,15 +67,32 @@ public sealed class CliInstallService(
             var (prerequisiteExit, lines) = await CliInstallCatalog.RunAsync(runner, prerequisite, PrerequisiteTimeout, ct).ConfigureAwait(false);
             if (prerequisiteExit != 0)
             {
+                var minNode = recipe.MinNodeMajor ?? 18;
                 var detail = recipe.Prerequisite == "npm"
-                    ? "npm is required to install " + recipe.DisplayName + " with npm (Node.js 18+). Install Node.js first; the client does not install it."
+                    ? $"npm is required to install {recipe.DisplayName} with npm (Node.js {minNode}+). Install Node.js {minNode} or newer first; the client does not install it."
                     : recipe.Prerequisite + " is required to install " + recipe.DisplayName + ". Install it first; the client does not install it.";
                 Record(name, "install-requested", detail, false, who);
                 return new(name, MissingPrerequisite, detail, Output: Tail(lines));
             }
         }
 
-        Record(name, "install-requested", $"{recipe.Source} (asks the PO's approval; nothing is installed yet)", true, who);
+        if (recipe.MinNodeMajor is { } minNodeVersion && CliInstallCatalog.NodeVersionSpec(recipe) is { } nodeSpec)
+        {
+            var (nodeExit, lines) = await CliInstallCatalog.RunAsync(runner, nodeSpec, PrerequisiteTimeout, ct).ConfigureAwait(false);
+            var reported = lines.FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))?.Trim();
+            var major = nodeExit == 0 ? CliInstallCatalog.NodeMajor(reported) : null;
+            if (major is null || major < minNodeVersion)
+            {
+                var detail = major is null
+                    ? $"Node.js {minNodeVersion}+ is required to install {recipe.DisplayName} with npm; it was not found or did not report a version. Install Node.js {minNodeVersion} or newer first; the client does not install it."
+                    : $"Node.js {minNodeVersion}+ is required to install {recipe.DisplayName} with npm (found Node.js {reported}). Install Node.js {minNodeVersion} or newer first; the client does not install it.";
+                Record(name, "install-requested", detail, false, who);
+                return new(name, MissingPrerequisite, detail, Output: Tail(lines));
+            }
+        }
+
+        var fromVersion = upgrade ? present!.Version : null;
+        Record(name, "install-requested", $"{recipe.Source} (asks the PO's approval; nothing is {(upgrade ? "changed" : "installed")} yet)", true, who);
         InstallApproval decision;
         try
         {
@@ -124,19 +145,38 @@ public sealed class CliInstallService(
             return new(name, Installed, detail, Version: version, SignIn: SignIn(recipe), Output: tail);
         }
 
-        var installed = $"{recipe.DisplayName} {version ?? ""} installed at {path}; its path is saved and the status is refreshed.";
+        var installed = upgrade && fromVersion is { Length: > 0 }
+            ? $"{recipe.DisplayName} upgraded from {fromVersion} to {version ?? ""} at {path}; its path is saved and the status is refreshed."
+            : $"{recipe.DisplayName} {version ?? ""} installed at {path}; its path is saved and the status is refreshed.";
         Record(name, "install", installed + TailText(tail), true, who);
+        await RediscoverAcpAsync(name, ct).ConfigureAwait(false);
         return new(name, Installed, installed, path, version, SignIn(recipe, refreshed), tail);
+    }
+
+    /// <summary>CB-2205: after installing the Claude ACP adapter, re-run ACP discovery for the agents (no client restart).</summary>
+    private async Task RediscoverAcpAsync(string cli, CancellationToken ct)
+    {
+        if (acpDiscovery is null || host is null || !string.Equals(cli, AcpRegistry.ClaudeAdapter, StringComparison.OrdinalIgnoreCase)) return;
+        try
+        {
+            var agents = host.Agents.Select(a => (a.Handle, a.App)).ToList();
+            await acpDiscovery.ReportAsync(agents, force: true, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is InvalidOperationException or ServerApiException or HttpRequestException or IOException)
+        {
+            // The worker's next loop rechecks too: the resolved adapter path is part of discovery's key.
+        }
     }
 
     /// <summary>
     /// The CLI's current status, after one shared self-check (it is not run again while it is valid). A CLI with no run
-    /// adapter yet is not in the registry: its saved path is validated directly.
+    /// adapter yet is still checked from its recipe (its saved path, then PATH); its saved path is validated directly.
     /// </summary>
     private async Task<CliStatus?> CurrentAsync(string cli, CancellationToken ct)
     {
         await clis.EnsureCheckedAsync(ct).ConfigureAwait(false);
-        var status = clis.Statuses.FirstOrDefault(s => Same(s.Name, cli));
+        await clis.EnsureRecipesCheckedAsync(ct).ConfigureAwait(false);
+        var status = clis.AllStatuses.FirstOrDefault(s => Same(s.Name, cli));
         if (status is not null) return status;
         if (paths.Get(cli) is not { Length: > 0 } saved || !File.Exists(saved)) return null;
         try
@@ -153,8 +193,10 @@ public sealed class CliInstallService(
     private async Task<(CliStatus? Status, string? Path)> LocateAndSaveAsync(CliInstallRecipe recipe, CancellationToken ct)
     {
         clis.Invalidate();
-        var status = (await clis.CheckAllAsync(ct).ConfigureAwait(false))
-            .FirstOrDefault(s => Same(s.Name, recipe.Cli) && s.Available && s.Path is not null);
+        var statuses = (await clis.CheckAllAsync(ct).ConfigureAwait(false))
+            .Concat(await clis.CheckRecipesAsync(ct).ConfigureAwait(false))
+            .ToList();
+        var status = statuses.FirstOrDefault(s => Same(s.Name, recipe.Cli) && s.Available && s.Path is not null);
         if (status?.Path is { } found)
         {
             return (await SaveAsync(recipe.Cli, found, ct).ConfigureAwait(false), found);

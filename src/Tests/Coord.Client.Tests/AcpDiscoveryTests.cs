@@ -1,3 +1,4 @@
+using Coordboard.Client.Agents;
 using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Config;
 using Shouldly;
@@ -110,6 +111,52 @@ public sealed class AcpDiscoveryTests
         h.Api.Acps.Count.ShouldBe(4);
         h.Api.Acps.ShouldAllBe(x => !x.Report.Supported && x.Report.Protocol == null && x.Report.Reason != null);
         acp.Opened.Select(o => o.Command.Executable).ShouldBe(["kilo", "agy", "claude-agent-acp"]); // muse: no handshake at all
+    }
+
+    [Fact]
+    public async Task A_missing_claude_adapter_is_reported_as_Claude_ACP_adapter_not_installed()
+    {
+        using var scope = CommandResolver.Isolate();
+        var (h, acp, d) = Setup();
+        using var _ = h;
+        acp.Answers["claude-agent-acp"] = () => new AcpOpenResult(null, AcpDelivery.Failed(AcpFailure.NotInstalled, "'claude-agent-acp' is not installed on this computer"));
+
+        var result = await d.CheckAsync("claude-1", "claude-code");
+
+        result.Supported.ShouldBeFalse();
+        result.ToString().ShouldBe("MCP-only (Claude ACP adapter not installed)");
+    }
+
+    [Fact]
+    public async Task Installing_the_claude_adapter_changes_the_key_and_rechecks_without_a_restart()
+    {
+        using var scope = CommandResolver.Isolate();
+        var installed = Path.Combine(Path.GetTempPath(), $"claude-agent-acp-{Guid.NewGuid():N}.cmd");
+        File.WriteAllText(installed, "");
+        try
+        {
+            var (h, acp, d) = Setup(c => c.Agents["claude-main"] = new AgentLocalConfig { App = "claude-code" });
+            using var _ = h;
+            acp.Answers["claude-agent-acp"] = () => new AcpOpenResult(null, AcpDelivery.Failed(AcpFailure.NotInstalled, "not installed"));
+            await d.ReportAsync([("claude-main", "claude-code")], force: false);
+            h.Api.Acps.ShouldHaveSingleItem().Report.Supported.ShouldBeFalse();
+            h.Api.Acps[0].Report.Reason.ShouldBe("Claude ACP adapter not installed");
+            acp.Opened.Count.ShouldBe(1);
+
+            CommandResolver.SetConfigured(AcpRegistry.ClaudeAdapter, installed);
+            acp.Answers["claude-agent-acp"] = () => new AcpOpenResult(new OpenSession("claude-agent-acp/0.118.1", []), null);
+            h.Clock.Advance(TimeSpan.FromMinutes(1));
+            await d.ReportAsync([("claude-main", "claude-code")], force: false);
+
+            acp.Opened.Count.ShouldBe(2);
+            h.Api.Acps.Count.ShouldBe(2);
+            h.Api.Acps[^1].Report.Supported.ShouldBeTrue();
+            h.Api.Acps[^1].Report.Protocol.ShouldBe(1);
+        }
+        finally
+        {
+            File.Delete(installed);
+        }
     }
 
     [Fact]

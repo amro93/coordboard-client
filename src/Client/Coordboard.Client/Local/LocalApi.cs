@@ -383,7 +383,7 @@ public static class LocalApi
                         CliAvailable = app is null ? (bool?)null : clis.Get(app) is null ? null : clis.IsAvailable(app),
                     };
                 }),
-                clis = clis.Statuses,
+                clis = clis.AllStatuses,
             }, Json);
         });
 
@@ -1009,12 +1009,13 @@ public static class LocalApi
     }
 
     /// <summary>
-    /// CB-656: the registry's CLI statuses plus every installable recipe the client has no run adapter for yet, so its row
-    /// and Install button show before the adapter lands. A saved path is validated with --version; a missing one is "not installed".
+    /// CB-656/CB-2205: the registry's CLI statuses (including installable recipes with no run adapter yet, like the Claude
+    /// ACP adapter) so every row and its Install/Upgrade button shows. A saved path is validated with --version; a missing
+    /// one is "not installed".
     /// </summary>
     private static async Task<IReadOnlyList<CliStatus>> CliStatusesAsync(AgentCliRegistry clis, CliPathService paths, CancellationToken ct)
     {
-        var list = clis.Statuses.ToList();
+        var list = clis.AllStatuses.ToList();
         foreach (var recipe in CliInstallCatalog.All)
         {
             if (list.Any(s => string.Equals(DefaultAdapters.NormalizeApp(s.Name), recipe.Cli, StringComparison.OrdinalIgnoreCase))) continue;
@@ -1023,7 +1024,7 @@ public static class LocalApi
             {
                 try
                 {
-                    saved = await paths.CheckAsync(recipe.Cli, path, ct);
+                    saved = await paths.CheckAsync(recipe.Cli, path, ct).ConfigureAwait(false);
                 }
                 catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
                 {
@@ -1035,7 +1036,7 @@ public static class LocalApi
                 Reason: "not installed", Source: null));
         }
 
-        return [.. list.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase)];
+        return [.. list.Select(CliInstallCatalog.WithPin).OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase)];
     }
 
     private static void Record(AgentStateStore store, ConfigStore config, TimeProvider clock, string? handle, string action, string result, bool ok,

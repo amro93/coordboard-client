@@ -1,4 +1,5 @@
 using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Config;
 using Coordboard.Client.Doctor;
 using Coordboard.Client.Hosting;
@@ -66,6 +67,41 @@ public sealed class DoctorChecksTests
 
         findings.ShouldHaveSingleItem();
         findings[0].Id.ShouldBe("waiting-for-session:kilo-1");
+    }
+
+    [Fact]
+    public void AcpAdapterMissing_flags_a_claude_code_agent_without_the_adapter_and_offers_its_install()
+    {
+        var cfg = new ClientConfig();
+        cfg.Agents["claude-main"] = new AgentLocalConfig { App = "claude-code" };
+        var agent = new AgentState("claude-main");
+        var context = new DoctorContext(Now, cfg, null, ["claude-main"], [agent], [], "ok", "ok", SystemSnapshot.Empty, _ => null, _ => null);
+
+        var finding = DoctorChecks.AcpAdapterMissing(context).ShouldHaveSingleItem();
+
+        finding.Id.ShouldBe("acp-adapter-missing:claude-main");
+        finding.Check.ShouldBe("acp-adapter");
+        finding.Title.ShouldBe("Claude ACP adapter not installed");
+        finding.InstallCli.ShouldBe(AcpRegistry.ClaudeAdapter);
+        finding.FixKind.ShouldBe(FixKinds.Manual);
+        finding.Evidence.ShouldContain("claude-agent-acp");
+    }
+
+    [Fact]
+    public void AcpAdapterMissing_is_empty_when_the_adapter_resolves_or_acp_is_off_or_the_app_is_not_claude_code()
+    {
+        var cfg = new ClientConfig();
+        cfg.Agents["claude-main"] = new AgentLocalConfig { App = "claude-code" };
+        cfg.Agents["claude-off"] = new AgentLocalConfig { App = "claude-code", Acp = "none" };
+        cfg.Agents["kilo-main"] = new AgentLocalConfig { App = "kilo" };
+        var agents = new[] { new AgentState("claude-main"), new AgentState("claude-off"), new AgentState("kilo-main") };
+        var present = new DoctorContext(Now, cfg, null, ["claude-main"], agents, [], "ok", "ok", SystemSnapshot.Empty,
+            c => c == AcpRegistry.ClaudeAdapter ? "/usr/bin/claude-agent-acp" : null, _ => null);
+        DoctorChecks.AcpAdapterMissing(present).ShouldBeEmpty();
+
+        var missing = new DoctorContext(Now, cfg, null, ["claude-main"], agents, [], "ok", "ok", SystemSnapshot.Empty, _ => null, _ => null);
+
+        DoctorChecks.AcpAdapterMissing(missing).Select(f => f.Agent).ShouldBe(["claude-main"]);
     }
 
     [Fact]

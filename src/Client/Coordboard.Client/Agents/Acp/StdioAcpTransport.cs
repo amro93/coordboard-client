@@ -238,23 +238,14 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         }
     }
 
-    /// <summary>The full path of an executable: as given when rooted, else the first match on PATH (with PATHEXT on Windows).</summary>
+    /// <summary>
+    /// The full path of an executable: as given when rooted or a path, else the configured CLI path (CB-655/CB-2205: the
+    /// npm global path an install saved) and then PATH (with PATHEXT on Windows).
+    /// </summary>
     internal static string? ResolveExecutable(string name)
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
         if (Path.IsPathRooted(name)) return File.Exists(name) ? name : null;
-        var exts = OperatingSystem.IsWindows() && !Path.HasExtension(name)
-            ? (Environment.GetEnvironmentVariable("PATHEXT") ?? ".EXE;.CMD;.BAT").Split(';', StringSplitOptions.RemoveEmptyEntries)
-            : [""];
-        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            foreach (var ext in exts)
-            {
-                var candidate = Path.Combine(dir.Trim('"'), name + ext.ToLowerInvariant());
-                if (File.Exists(candidate)) return candidate;
-            }
-        }
-
-        return null;
+        return CommandResolver.TryFind(name);
     }
 }

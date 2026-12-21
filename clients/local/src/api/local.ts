@@ -319,6 +319,8 @@ export type DoctorFinding = {
   fix: string;
   fixKind: "auto" | "confirm" | "manual";
   card: string | null;
+  /** CB-2205: the CLI this finding's install button installs through the PO-approved flow. */
+  installCli?: string | null;
 };
 /** CB-371: `confirm` = findings whose fix waits for a person's OK (the console prompt). */
 export type DoctorReport = { at: string; processes: number; findings: DoctorFinding[]; healthy: boolean; confirm?: DoctorFinding[] };
@@ -436,7 +438,12 @@ export const auditExportUrl = (f: AuditFilters) => `${BASE}/audit${query(f, "csv
 
 /** CB-420: the Policies page: this machine's limits, each agent's app/model/roles/switches, and the agent CLIs (CB-501). */
 export type CliCandidate = { path: string; source: string; version: string | null; runs: boolean; inUse: boolean };
-export type CliStatus = { name: string; provider: string; available: boolean; path: string | null; version: string | null; reason: string | null; source?: string | null; candidates?: CliCandidate[] | null };
+export type CliStatus = {
+  name: string; provider: string; available: boolean; path: string | null; version: string | null; reason: string | null;
+  source?: string | null; candidates?: CliCandidate[] | null;
+  /** CB-2205: the recipe's pinned version and whether the installed one is older. */
+  pinnedVersion?: string | null; upgradeAvailable?: boolean;
+};
 export type AgentPolicy = {
   handle: string;
   app: string | null;

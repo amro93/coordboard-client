@@ -1,3 +1,4 @@
+using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Config;
 
 namespace Coordboard.Client.Agents;
@@ -30,7 +31,8 @@ public sealed record CliInstallRecipe(
     string? WindowsScript = null,
     string? UnixScript = null,
     string? InstallNote = null,
-    IReadOnlyDictionary<string, string>? ScriptEnv = null);
+    IReadOnlyDictionary<string, string>? ScriptEnv = null,
+    int? MinNodeMajor = null);
 
 /// <summary>
 /// CB-656: the install recipes and where each installer puts the binary. One entry per CLI (data, not scattered code), so
@@ -58,6 +60,10 @@ public static class CliInstallCatalog
         new("claude-code", "anthropic", "claude", "Claude Code", CliInstallKind.Script, null, "2.1.332", null,
             "the official installer (Windows https://claude.ai/install.ps1, macOS/Linux https://claude.ai/install.sh), pinned to 2.1.332",
             ["claude"], WindowsScript: ClaudeInstallerUrl, UnixScript: ClaudeInstallerUrlUnix),
+        // docs/dev/cli-versions.md: the Claude ACP adapter 0.118.1, npm @agentclientprotocol/claude-agent-acp (needs npm and Node.js 22+).
+        new(AcpRegistry.ClaudeAdapter, "anthropic", AcpRegistry.ClaudeAdapter, "Claude ACP adapter", CliInstallKind.Npm,
+            "@agentclientprotocol/claude-agent-acp", "0.118.1", "npm",
+            "npm install -g @agentclientprotocol/claude-agent-acp@0.118.1", ["claude"], MinNodeMajor: 22),
         // docs/dev/cli-versions.md: Kilo Code 7.8.40, npm @kilocode/cli (needs Node.js 18+).
         new("kilo-code", "kilo", "kilo", "Kilo Code", CliInstallKind.Npm, "@kilocode/cli", "7.8.40", "npm",
             "npm install -g @kilocode/cli@7.8.40", ["kilo"]),
@@ -83,9 +89,41 @@ public static class CliInstallCatalog
 
     public static IReadOnlyList<CliInstallRecipe> All => Recipes;
 
-    /// <summary>The recipe for a CLI name ("kilo", "kilo-code", "claude", "claude-code", "agy", "antigravity"), or null.</summary>
+    /// <summary>The recipe for a CLI name ("kilo", "kilo-code", "claude", "claude-code", "claude-agent-acp", "agy", "antigravity"), or null.</summary>
     public static CliInstallRecipe? TryGet(string cli) =>
         ByCli.GetValueOrDefault(DefaultAdapters.NormalizeApp(cli));
+
+    /// <summary>
+    /// CB-2205: whether the recipe's pinned version is newer than the installed one ("kilo 7.8.40", "0.118.0" or a full
+    /// path's --version line). An unknown installed version is never treated as outdated.
+    /// </summary>
+    public static bool IsNewerPinned(string? installed, string? pinned) =>
+        ParseVersion(installed) is { } current && ParseVersion(pinned) is { } target && target > current;
+
+    /// <summary>CB-2205: adds the recipe's pinned version and whether the installed one is older (the Install button becomes Upgrade).</summary>
+    public static CliStatus WithPin(CliStatus status)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        if (TryGet(status.Name) is not { Version: { Length: > 0 } pinned }) return status;
+        return status with { PinnedVersion = pinned, UpgradeAvailable = status.Available && IsNewerPinned(status.Version, pinned) };
+    }
+
+    private static Version? ParseVersion(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var text = value.Trim();
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (!char.IsDigit(text[i])) continue;
+            var j = i;
+            while (j < text.Length && (char.IsDigit(text[j]) || text[j] == '.')) j++;
+            var token = text[i..j].TrimEnd('.');
+            if (token.Contains('.', StringComparison.Ordinal) && Version.TryParse(token, out var parsed)) return parsed;
+            i = j - 1;
+        }
+
+        return null;
+    }
 
     /// <summary>The command that installs the CLI, as a process spec.</summary>
     public static ProcessSpec InstallSpec(CliInstallRecipe recipe)
@@ -115,6 +153,25 @@ public static class CliInstallCatalog
             "brew" => new("brew", ["--version"], null, new Dictionary<string, string>(StringComparer.Ordinal), null),
             _ => null,
         };
+    }
+
+    /// <summary>CB-2205: an npm recipe that needs a newer Node than the default npm prerequisite requires.</summary>
+    public static ProcessSpec? NodeVersionSpec(CliInstallRecipe recipe)
+    {
+        ArgumentNullException.ThrowIfNull(recipe);
+        return recipe.MinNodeMajor is null
+            ? null
+            : new("node", ["--version"], null, new Dictionary<string, string>(StringComparer.Ordinal), null);
+    }
+
+    /// <summary>CB-2205: the major version from <c>node --version</c> ("v22.12.0" → 22), or null when unreadable.</summary>
+    public static int? NodeMajor(string? versionLine)
+    {
+        if (string.IsNullOrWhiteSpace(versionLine)) return null;
+        var text = versionLine.Trim().TrimStart('v', 'V');
+        var digits = 0;
+        while (digits < text.Length && char.IsDigit(text[digits])) digits++;
+        return digits > 0 && int.TryParse(text.AsSpan(0, digits), out var major) ? major : null;
     }
 
     private static ProcessSpec ScriptSpec(CliInstallRecipe recipe)
@@ -189,16 +246,22 @@ public static class CliInstallCatalog
         arg.Contains(' ') || arg.Contains('|') ? "\"" + arg.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"" : arg;
 
     /// <summary>
-    /// Where the installer puts the binary, most likely first, plus whatever PATH/detection already finds. A script and a
-    /// winget install have known folders; npm's global folder is read from <c>npm prefix -g</c> (on Windows the commands
-    /// sit in the prefix itself, elsewhere in <c>prefix/bin</c>).
+    /// CB-2205: where the installer puts the binary, most likely first, with the place it came from (no PATH lookup). A
+    /// script and a winget install have known folders; npm's global folder is read from <c>npm prefix -g</c> (on Windows
+    /// the commands sit in the prefix itself, elsewhere in <c>prefix/bin</c>).
     /// </summary>
-    public static async Task<IReadOnlyList<string>> LocationsAsync(CliInstallRecipe recipe, IProcessRunner runner,
+    public static async Task<IReadOnlyList<CliInstall>> RecipeLocationsAsync(CliInstallRecipe recipe, IProcessRunner runner,
         CancellationToken ct = default, string? userProfile = null)
     {
         ArgumentNullException.ThrowIfNull(recipe);
         ArgumentNullException.ThrowIfNull(runner);
-        var paths = new List<string>();
+        var found = new List<CliInstall>();
+        void Add(string path, string source)
+        {
+            if (!string.IsNullOrWhiteSpace(path) && !found.Any(i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase)))
+                found.Add(new CliInstall(path, source));
+        }
+
         var exe = OperatingSystem.IsWindows() ? ".exe" : "";
         var profile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         switch (recipe.Kind)
@@ -209,39 +272,52 @@ public static class CliInstallCatalog
                 {
                     if (OperatingSystem.IsWindows())
                     {
-                        paths.Add(Path.Combine(prefix, recipe.Command + ".cmd"));
-                        paths.Add(Path.Combine(prefix, recipe.Command + ".exe"));
+                        Add(Path.Combine(prefix, recipe.Command + ".cmd"), "npm global");
+                        Add(Path.Combine(prefix, recipe.Command + ".exe"), "npm global");
                     }
                     else
                     {
-                        paths.Add(Path.Combine(prefix, "bin", recipe.Command));
+                        Add(Path.Combine(prefix, "bin", recipe.Command), "npm global");
                     }
                 }
 
                 break;
             case CliInstallKind.Script:
-                paths.Add(Path.Combine(profile, ".local", "bin", recipe.Command + exe));
+                Add(Path.Combine(profile, ".local", "bin", recipe.Command + exe), "~/.local/bin");
                 if (recipe.Cli == "goose")
                 {
                     // The Git Bash/MSYS2 install on Windows defaults to %USERPROFILE%\goose.
-                    paths.Add(Path.Combine(profile, "goose", recipe.Command + exe));
+                    Add(Path.Combine(profile, "goose", recipe.Command + exe), "Git Bash goose");
                 }
 
                 break;
             case CliInstallKind.Winget when OperatingSystem.IsWindows():
-                paths.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "Microsoft", "WinGet", "Links", recipe.Command + ".exe"));
+                Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Microsoft", "WinGet", "Links", recipe.Command + ".exe"), "winget links");
                 break;
             case CliInstallKind.Winget:
                 // macOS/Linux: the official installer's folder.
-                paths.Add(Path.Combine(profile, ".local", "bin", recipe.Command));
+                Add(Path.Combine(profile, ".local", "bin", recipe.Command), "~/.local/bin");
                 break;
             case CliInstallKind.Homebrew:
-                paths.Add(Path.Combine("/opt/homebrew/bin", recipe.Command));
-                paths.Add(Path.Combine("/usr/local/bin", recipe.Command));
+                Add(Path.Combine("/opt/homebrew/bin", recipe.Command), "Homebrew");
+                Add(Path.Combine("/usr/local/bin", recipe.Command), "Homebrew");
                 break;
         }
 
+        return found;
+    }
+
+    /// <summary>
+    /// Where the installer puts the binary, most likely first, plus whatever PATH already finds. Used after an install
+    /// to locate and save the binary; the self-check reads <see cref="RecipeLocationsAsync"/> and PATH itself.
+    /// </summary>
+    public static async Task<IReadOnlyList<string>> LocationsAsync(CliInstallRecipe recipe, IProcessRunner runner,
+        CancellationToken ct = default, string? userProfile = null)
+    {
+        ArgumentNullException.ThrowIfNull(recipe);
+        ArgumentNullException.ThrowIfNull(runner);
+        var paths = (await RecipeLocationsAsync(recipe, runner, ct, userProfile).ConfigureAwait(false)).Select(i => i.Path).ToList();
         if (CommandResolver.TryFind(recipe.Command) is { } found) paths.Add(found);
         return paths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
@@ -283,6 +359,11 @@ public static class CliInstallCatalog
                 // already gone
             }
 
+            return (-1, lines);
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            // The program is not installed (a missing npm or Node): the caller reports the prerequisite.
             return (-1, lines);
         }
         finally

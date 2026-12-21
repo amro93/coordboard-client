@@ -53,10 +53,15 @@ install_deps() {
     say "Installing the .NET 11 SDK in ~/.dotnet (hosts dot.net, builds.dotnet.microsoft.com)"
     curl -sSfL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 11.0 --install-dir "$HOME/.dotnet" >/dev/null
   fi
-  command -v node >/dev/null && command -v npm >/dev/null || die "Node.js and npm are needed to build the local page (Claude Code cloud sessions have them)."
+  command -v node >/dev/null && command -v npm >/dev/null || die "Node.js 22+ and npm are needed to install the Claude Code ACP adapter and build the local page (Claude Code cloud sessions have them)."
+  local node_major
+  node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+  if ! command -v claude-agent-acp >/dev/null && [ "${node_major:-0}" -lt 22 ]; then
+    die "Node.js 22+ is needed to install the Claude Code ACP adapter (@agentclientprotocol/claude-agent-acp@0.118.1); found $(node --version 2>/dev/null || echo none)."
+  fi
   if ! command -v claude-agent-acp >/dev/null; then
-    say "Installing the Claude Code ACP adapter (@zed-industries/claude-agent-acp)"
-    npm install -g --silent @zed-industries/claude-agent-acp >/dev/null
+    say "Installing the Claude Code ACP adapter (@agentclientprotocol/claude-agent-acp@0.118.1)"
+    npm install -g --silent @agentclientprotocol/claude-agent-acp@0.118.1 >/dev/null
   fi
   command -v claude >/dev/null || say "Claude Code (claude) is not on PATH: the client can't wake a Claude Code agent until it is."
 }

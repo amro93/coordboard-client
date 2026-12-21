@@ -60,6 +60,11 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
         <span className={cli.available ? "text-status-ok-text" : "text-status-stuck-text"}>
           {cli.available ? t("build.found") : t("build.missing")}
         </span>
+        {cli.upgradeAvailable && cli.pinnedVersion && (
+          <span className="text-xs text-status-waiting-text" data-testid={`cli-pinned-${cli.name}`}>
+            {t("build.pinnedVersion", { version: cli.pinnedVersion })}
+          </span>
+        )}
         {cli.source && <span className="text-xs text-muted-foreground">{t("build.source", { source: cli.source })}</span>}
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
@@ -79,15 +84,18 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
             {t("build.clear")}
           </Button>
         )}
-        {!cli.available && (
+        {(!cli.available || cli.upgradeAvailable) && (
           <Button
             onClick={() => {
-              if (window.confirm(t("build.installConfirm", { cli: cli.name }))) installMutation.mutate();
+              const confirmText = cli.upgradeAvailable
+                ? t("build.upgradeConfirm", { cli: cli.name, version: cli.pinnedVersion ?? "" })
+                : t("build.installConfirm", { cli: cli.name });
+              if (window.confirm(confirmText)) installMutation.mutate();
             }}
             disabled={installMutation.isPending}
-            data-testid={`cli-install-${cli.name}`}
+            data-testid={cli.upgradeAvailable ? `cli-upgrade-${cli.name}` : `cli-install-${cli.name}`}
           >
-            {installMutation.isPending ? t("build.installing") : t("build.install")}
+            {installMutation.isPending ? t("build.installing") : cli.upgradeAvailable ? t("build.upgrade") : t("build.install")}
           </Button>
         )}
       </div>

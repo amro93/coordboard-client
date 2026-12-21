@@ -61,7 +61,9 @@ public static class CliCommand
                 return 0;
 
             case "status":
-                foreach (var status in await registry.CheckAllAsync().ConfigureAwait(false))
+                var statuses = (await registry.CheckAllAsync().ConfigureAwait(false))
+                    .Concat(await registry.CheckRecipesAsync().ConfigureAwait(false));
+                foreach (var status in statuses)
                 {
                     output.WriteLine($"{status.Name}: {(status.Available ? "found" : "missing")} {status.Path ?? "-"} {status.Version ?? ""} ({(status.Source ?? "detected")})");
                 }
