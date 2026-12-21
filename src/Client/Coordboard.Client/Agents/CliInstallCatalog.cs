@@ -1,3 +1,4 @@
+using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Config;
 
 namespace Coordboard.Client.Agents;
@@ -58,6 +59,10 @@ public static class CliInstallCatalog
         new("claude-code", "anthropic", "claude", "Claude Code", CliInstallKind.Script, null, "2.1.332", null,
             "the official installer (Windows https://claude.ai/install.ps1, macOS/Linux https://claude.ai/install.sh), pinned to 2.1.332",
             ["claude"], WindowsScript: ClaudeInstallerUrl, UnixScript: ClaudeInstallerUrlUnix),
+        // docs/dev/cli-versions.md: the Claude ACP adapter 0.118.1, npm @agentclientprotocol/claude-agent-acp (needs npm).
+        new(AcpRegistry.ClaudeAdapter, "anthropic", AcpRegistry.ClaudeAdapter, "Claude ACP adapter", CliInstallKind.Npm,
+            "@agentclientprotocol/claude-agent-acp", "0.118.1", "npm",
+            "npm install -g @agentclientprotocol/claude-agent-acp@0.118.1", ["claude"]),
         // docs/dev/cli-versions.md: Kilo Code 7.8.40, npm @kilocode/cli (needs Node.js 18+).
         new("kilo-code", "kilo", "kilo", "Kilo Code", CliInstallKind.Npm, "@kilocode/cli", "7.8.40", "npm",
             "npm install -g @kilocode/cli@7.8.40", ["kilo"]),
@@ -83,9 +88,41 @@ public static class CliInstallCatalog
 
     public static IReadOnlyList<CliInstallRecipe> All => Recipes;
 
-    /// <summary>The recipe for a CLI name ("kilo", "kilo-code", "claude", "claude-code", "agy", "antigravity"), or null.</summary>
+    /// <summary>The recipe for a CLI name ("kilo", "kilo-code", "claude", "claude-code", "claude-agent-acp", "agy", "antigravity"), or null.</summary>
     public static CliInstallRecipe? TryGet(string cli) =>
         ByCli.GetValueOrDefault(DefaultAdapters.NormalizeApp(cli));
+
+    /// <summary>
+    /// CB-2205: whether the recipe's pinned version is newer than the installed one ("kilo 7.8.40", "0.118.0" or a full
+    /// path's --version line). An unknown installed version is never treated as outdated.
+    /// </summary>
+    public static bool IsNewerPinned(string? installed, string? pinned) =>
+        ParseVersion(installed) is { } current && ParseVersion(pinned) is { } target && target > current;
+
+    /// <summary>CB-2205: adds the recipe's pinned version and whether the installed one is older (the Install button becomes Upgrade).</summary>
+    public static CliStatus WithPin(CliStatus status)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        if (TryGet(status.Name) is not { Version: { Length: > 0 } pinned }) return status;
+        return status with { PinnedVersion = pinned, UpgradeAvailable = status.Available && IsNewerPinned(status.Version, pinned) };
+    }
+
+    private static Version? ParseVersion(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var text = value.Trim();
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (!char.IsDigit(text[i])) continue;
+            var j = i;
+            while (j < text.Length && (char.IsDigit(text[j]) || text[j] == '.')) j++;
+            var token = text[i..j].TrimEnd('.');
+            if (token.Contains('.', StringComparison.Ordinal) && Version.TryParse(token, out var parsed)) return parsed;
+            i = j - 1;
+        }
+
+        return null;
+    }
 
     /// <summary>The command that installs the CLI, as a process spec.</summary>
     public static ProcessSpec InstallSpec(CliInstallRecipe recipe)

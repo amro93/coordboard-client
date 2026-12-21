@@ -56,7 +56,9 @@ public sealed record CliStatus(
     string? Version,
     string? Reason,
     string? Source = null,
-    IReadOnlyList<CliCandidate>? Candidates = null);
+    IReadOnlyList<CliCandidate>? Candidates = null,
+    string? PinnedVersion = null,
+    bool UpgradeAvailable = false);
 
 /// <summary>Vendor-neutral contract for supervised spawn-per-turn agent CLIs (CB-501, sop-v2/05).</summary>
 public interface IAgentCli
@@ -1303,28 +1305,46 @@ internal static partial class AgentCliClassifier
 public sealed class AgentCliRegistry
 {
     private readonly Dictionary<string, IAgentCli> _clis;
+    private readonly Dictionary<string, CliInstallRecipe> _recipes;
     private readonly IProcessRunner _runner;
     private readonly Func<string, string?> _find;
     private readonly Func<string, string?>? _configuredPath;
     private readonly Func<IAgentCli, CancellationToken, Task<IReadOnlyList<CliInstall>>> _installs;
     private readonly TimeSpan _checkTimeout;
     private readonly ConcurrentDictionary<string, CliStatus> _statuses = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CliStatus> _recipeStatuses = new(StringComparer.OrdinalIgnoreCase);
 
     public AgentCliRegistry(IEnumerable<IAgentCli> clis, IProcessRunner? runner = null, Func<string, string?>? find = null, TimeSpan? checkTimeout = null, Func<string, string?>? configuredPath = null,
         Func<IAgentCli, CancellationToken, Task<IReadOnlyList<CliInstall>>>? installs = null)
     {
         _configuredPath = configuredPath;
         _clis = clis.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
+        // CB-2205: an installable CLI with no run adapter yet (the Claude ACP adapter) is checked from its recipe.
+        _recipes = CliInstallCatalog.All
+            .Where(r => !_clis.ContainsKey(DefaultAdapters.NormalizeApp(r.Cli)))
+            .ToDictionary(r => DefaultAdapters.NormalizeApp(r.Cli), StringComparer.OrdinalIgnoreCase);
         _runner = runner ?? new SystemProcessRunner();
         _find = find ?? CommandResolver.TryFind;
         _installs = installs ?? ((cli, ct) => CliDetection.FindAsync(cli, _runner, ct));
         _checkTimeout = checkTimeout ?? TimeSpan.FromSeconds(10);
         // CB-655 MUST: every start/lookup resolves through CommandResolver, so seed the setting here (a run must use
-        // the same path the status shows, not the bare name on PATH).
+        // the same path the status shows, not the bare name on PATH). CB-2205: recipe commands too (the ACP adapter).
         foreach (var cli in _clis.Values) CommandResolver.SetConfigured(cli.Command, _configuredPath?.Invoke(cli.Name));
+        foreach (var recipe in CliInstallCatalog.All)
+        {
+            if (!_clis.Values.Any(c => string.Equals(c.Command, recipe.Command, StringComparison.OrdinalIgnoreCase)))
+                CommandResolver.SetConfigured(recipe.Command, _configuredPath?.Invoke(recipe.Cli));
+        }
     }
 
     public IReadOnlyList<CliStatus> Statuses => _statuses.Values.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>CB-2205: cached statuses of installable recipes with no run adapter yet (the Claude ACP adapter).</summary>
+    public IReadOnlyList<CliStatus> RecipeStatuses => _recipeStatuses.Values.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>CB-2205: every CLI status — run adapters and adapterless recipes (for the local page and the device report).</summary>
+    public IReadOnlyList<CliStatus> AllStatuses =>
+        [.. _statuses.Values.Concat(_recipeStatuses.Values).OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase)];
 
     public IAgentCli? Get(string name) => _clis.GetValueOrDefault(DefaultAdapters.NormalizeApp(name));
 
@@ -1333,6 +1353,7 @@ public sealed class AgentCliRegistry
 
     private readonly object _checkGate = new();
     private Task<IReadOnlyList<CliStatus>>? _check;
+    private Task<IReadOnlyList<CliStatus>>? _recipeCheck;
 
     /// <summary>
     /// CB-557: the machine's self-check, run once whoever asks first (every project's worker asks; one check runs). A
@@ -1355,10 +1376,34 @@ public sealed class AgentCliRegistry
     {
         foreach (var cli in _clis.Values)
         {
-            _statuses[cli.Name] = await CheckOneAsync(cli, ct).ConfigureAwait(false);
+            _statuses[cli.Name] = CliInstallCatalog.WithPin(await CheckOneAsync(cli, ct).ConfigureAwait(false));
         }
 
         return Statuses;
+    }
+
+    /// <summary>CB-2205: the adapterless recipes' self-check, run once in the background (like the agents' check).</summary>
+    public Task<IReadOnlyList<CliStatus>> EnsureRecipesCheckedAsync(CancellationToken ct = default)
+    {
+        lock (_checkGate)
+        {
+            if (_recipeCheck is null || _recipeCheck.IsFaulted || _recipeCheck.IsCanceled)
+            {
+                _recipeCheck = Task.Run(() => CheckRecipesAsync(ct), CancellationToken.None);
+            }
+
+            return _recipeCheck;
+        }
+    }
+
+    public async Task<IReadOnlyList<CliStatus>> CheckRecipesAsync(CancellationToken ct = default)
+    {
+        foreach (var recipe in _recipes.Values)
+        {
+            _recipeStatuses[recipe.Cli] = CliInstallCatalog.WithPin(await CheckRecipeAsync(recipe, ct).ConfigureAwait(false));
+        }
+
+        return RecipeStatuses;
     }
 
     private async Task<CliStatus> CheckOneAsync(IAgentCli cli, CancellationToken ct)
@@ -1414,6 +1459,47 @@ public sealed class AgentCliRegistry
             Reason: null, Source: usedSource, Candidates: used);
     }
 
+    /// <summary>CB-2205: an installable recipe with no run adapter yet (the Claude ACP adapter): its saved path or PATH.</summary>
+    private async Task<CliStatus> CheckRecipeAsync(CliInstallRecipe recipe, CancellationToken ct)
+    {
+        var paths = new List<(string Path, string Source)>();
+        void Add(string? path, string source)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            if (!paths.Any(p => string.Equals(p.Path, path, StringComparison.OrdinalIgnoreCase))) paths.Add((path, source));
+        }
+
+        var configured = _configuredPath?.Invoke(recipe.Cli);
+        Add(configured, "setting");
+        Add(_find(recipe.Command), "PATH");
+        var checkedCandidates = new List<CliCandidate>();
+        var checkedStatuses = new List<CliStatus>();
+        foreach (var (path, source) in paths)
+        {
+            var status = await CheckPathAsync(recipe.Cli, recipe.Provider, null, path, source, ct).ConfigureAwait(false);
+            checkedStatuses.Add(status);
+            checkedCandidates.Add(new CliCandidate(path, source, status.Version, status.Available, false));
+        }
+
+        var chosen = checkedCandidates.FirstOrDefault(c => c.Runs && c.Source == "setting")
+            ?? checkedCandidates.FirstOrDefault(c => c.Runs && c.Source == "PATH")
+            ?? checkedCandidates.Where(c => c.Runs).OrderByDescending(c => VersionRank(c.Version)).FirstOrDefault();
+        if (chosen is null)
+        {
+            CommandResolver.SetConfigured(recipe.Command, null);
+            if (checkedStatuses.Count == 1) return checkedStatuses[0] with { Candidates = checkedCandidates };
+            return new CliStatus(recipe.Cli, recipe.Provider, Available: false, Path: null, Version: null,
+                Reason: $"{recipe.Command} not found; looked at setting, PATH",
+                Source: configured is { Length: > 0 } ? "setting" : null, Candidates: checkedCandidates);
+        }
+
+        CommandResolver.SetConfigured(recipe.Command, chosen.Path);
+        var used = checkedCandidates.Select(c => c with { InUse = string.Equals(c.Path, chosen.Path, StringComparison.OrdinalIgnoreCase) }).ToList();
+        var usedSource = chosen.Source is "setting" or "PATH" ? chosen.Source : $"detected at {chosen.Source}";
+        return new CliStatus(recipe.Cli, recipe.Provider, Available: true, Path: chosen.Path, Version: chosen.Version,
+            Reason: null, Source: usedSource, Candidates: used);
+    }
+
     private static int VersionRank(string? version)
     {
         if (version is null) return 0;
@@ -1424,7 +1510,7 @@ public sealed class AgentCliRegistry
     public async Task<CliStatus> CheckAsync(string name, string path, CancellationToken ct = default)
     {
         var cli = Get(name) ?? throw new InvalidOperationException($"unknown agent CLI {name}");
-        var status = await CheckPathAsync(cli, path, "setting", ct).ConfigureAwait(false);
+        var status = CliInstallCatalog.WithPin(await CheckPathAsync(cli, path, "setting", ct).ConfigureAwait(false));
         _statuses[cli.Name] = status;
         return status;
     }
@@ -1432,11 +1518,15 @@ public sealed class AgentCliRegistry
     /// <summary>CB-655: a path change invalidates the cached self-check, so the next status uses it.</summary>
     public void Invalidate()
     {
-        lock (_checkGate) { _check = null; }
+        lock (_checkGate) { _check = null; _recipeCheck = null; }
         _statuses.Clear();
+        _recipeStatuses.Clear();
     }
 
-    private async Task<CliStatus> CheckPathAsync(IAgentCli cli, string path, string source, CancellationToken ct)
+    private Task<CliStatus> CheckPathAsync(IAgentCli cli, string path, string source, CancellationToken ct) =>
+        CheckPathAsync(cli.Name, cli.Provider, cli.ClassifyStderr, path, source, ct);
+
+    private async Task<CliStatus> CheckPathAsync(string name, string provider, Func<string, CliFailureKind>? classify, string path, string source, CancellationToken ct)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(_checkTimeout);
@@ -1456,15 +1546,15 @@ public sealed class AgentCliRegistry
             var code = await proc.Exit.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
             if (code != 0)
             {
-                return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: firstLine, Reason: $"--version exited {code}", Source: source);
+                return new CliStatus(name, provider, Available: false, Path: path, Version: firstLine, Reason: $"--version exited {code}", Source: source);
             }
 
-            if (cli.ClassifyStderr(firstLine ?? "") == CliFailureKind.Auth)
+            if (classify?.Invoke(firstLine ?? "") == CliFailureKind.Auth)
             {
-                return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: firstLine, Reason: "signed out", Source: source);
+                return new CliStatus(name, provider, Available: false, Path: path, Version: firstLine, Reason: "signed out", Source: source);
             }
 
-            return new CliStatus(cli.Name, cli.Provider, Available: true, Path: path, Version: firstLine, Reason: null, Source: source);
+            return new CliStatus(name, provider, Available: true, Path: path, Version: firstLine, Reason: null, Source: source);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -1481,11 +1571,11 @@ public sealed class AgentCliRegistry
                 // Best effort kill and wait on a timed-out --version check.
             }
 
-            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: null, Reason: "--version timed out", Source: source);
+            return new CliStatus(name, provider, Available: false, Path: path, Version: null, Reason: "--version timed out", Source: source);
         }
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
         {
-            return new CliStatus(cli.Name, cli.Provider, Available: false, Path: path, Version: null, Reason: e.Message, Source: source);
+            return new CliStatus(name, provider, Available: false, Path: path, Version: null, Reason: e.Message, Source: source);
         }
         finally
         {

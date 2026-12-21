@@ -55,8 +55,8 @@ install_deps() {
   fi
   command -v node >/dev/null && command -v npm >/dev/null || die "Node.js and npm are needed to build the local page (Claude Code cloud sessions have them)."
   if ! command -v claude-agent-acp >/dev/null; then
-    say "Installing the Claude Code ACP adapter (@zed-industries/claude-agent-acp)"
-    npm install -g --silent @zed-industries/claude-agent-acp >/dev/null
+    say "Installing the Claude Code ACP adapter (@agentclientprotocol/claude-agent-acp@0.118.1)"
+    npm install -g --silent @agentclientprotocol/claude-agent-acp@0.118.1 >/dev/null
   fi
   command -v claude >/dev/null || say "Claude Code (claude) is not on PATH: the client can't wake a Claude Code agent until it is."
 }

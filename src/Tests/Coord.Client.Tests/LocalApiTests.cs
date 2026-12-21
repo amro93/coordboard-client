@@ -464,6 +464,21 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task State_lists_the_claude_acp_adapter_recipe_with_its_pin_and_install_flow()
+    {
+        var res = await _client.SendAsync(Req(HttpMethod.Get, "/api/local/state"));
+
+        res.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var json = await res.Content.ReadFromJsonAsync<JsonElement>();
+        var adapter = json.GetProperty("clis").EnumerateArray()
+            .Single(c => c.GetProperty("name").GetString() == "claude-agent-acp");
+        adapter.GetProperty("available").GetBoolean().ShouldBeFalse();
+        adapter.GetProperty("provider").GetString().ShouldBe("anthropic");
+        adapter.GetProperty("pinnedVersion").GetString().ShouldBe("0.118.1");
+        adapter.GetProperty("upgradeAvailable").GetBoolean().ShouldBeFalse();
+    }
+
+    [Fact]
     public async Task Installing_a_missing_cli_asks_the_board_and_installs_nothing_when_refused()
     {
         // CB-656: the console's Install button asks the PO through the board's approval request; a refusal installs nothing.

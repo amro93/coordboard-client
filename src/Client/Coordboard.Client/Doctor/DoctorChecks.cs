@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Coordboard.Client.Agents.Acp;
+using Coordboard.Client.Config;
 
 namespace Coordboard.Client.Doctor;
 
@@ -102,6 +104,7 @@ public static class DoctorChecks
         new Check("fallback-failed", FallbackFailed),
         new Check("mixed-installs", MixedInstalls),
         new Check("adapter-missing", AdapterMissing),
+        new Check("acp-adapter", AcpAdapterMissing),
         new Check("work-folder", WorkFolders),
         new Check("kilo-board-tools", KiloBoardTools),
         new Check("app-sessions", AppSessions),
@@ -686,6 +689,46 @@ public static class DoctorChecks
                 $"adapter '{app}' command '{command}' was not found on PATH or at that path",
                 "Install the app, or set the adapter's command in client.json (or mark the agent attachedOnly if you start it yourself).",
                 FixKinds.Manual, "CB-337");
+        }
+    }
+
+    /// <summary>
+    /// CB-2205: a Claude Code agent whose ACP check uses claude-agent-acp, when the adapter is not installed. Its live
+    /// console and ACP wakes fall back to MCP-only until the adapter is installed (the doctor and Devices pages offer the
+    /// same PO-approved install as the other CLIs).
+    /// </summary>
+    public static IEnumerable<DoctorFinding> AcpAdapterMissing(DoctorContext c)
+    {
+        foreach (var a in c.Agents.Where(a => !a.Retired))
+        {
+            c.Config.Agents.TryGetValue(a.Handle, out var local);
+            var configuredApp = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App;
+            if (!string.Equals(DefaultAdapters.NormalizeApp(configuredApp ?? ""), "claude-code", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var acpLine = local?.Acp;
+            if (!string.IsNullOrWhiteSpace(acpLine) && acpLine.Trim().Equals(AcpRegistry.None, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var command = !string.IsNullOrWhiteSpace(acpLine)
+                ? AcpAgentCommand.Parse(acpLine)
+                : AcpRegistry.For("claude-code", null).Command;
+            if (command is null || !AcpRegistry.IsClaudeAdapter(command.Executable) || c.ResolveCommand(command.Executable) is not null)
+            {
+                continue;
+            }
+
+            yield return new($"acp-adapter-missing:{a.Handle}", "acp-adapter", a.Handle, Severities.Medium,
+                "Claude ACP adapter not installed",
+                $"{a.Handle} runs Claude Code and its ACP command '{command.Executable}' was not found on PATH or at a saved path; "
+                + "the live console and ACP wakes fall back to MCP-only",
+                $"Install the Claude ACP adapter from this page or Devices and builds (Install), or run "
+                + $"`coordboard-client cli install {AcpRegistry.ClaudeAdapter}`; the board asks for the PO's approval first.",
+                FixKinds.Manual, "CB-2205", InstallCli: AcpRegistry.ClaudeAdapter);
         }
     }
 }

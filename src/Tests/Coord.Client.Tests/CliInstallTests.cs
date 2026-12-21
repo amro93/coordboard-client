@@ -1,4 +1,5 @@
 using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Config;
 using Microsoft.Extensions.Time.Testing;
 using Shouldly;
@@ -33,7 +34,7 @@ public sealed class CliInstallTests
         result.Outcome.ShouldBe(CliInstallService.Installed);
         result.Path.ShouldBe(runner.InstalledPath);
         config.Current.AgentClis["kilo-code"].Path.ShouldBe(runner.InstalledPath);
-        (await registry.CheckAllAsync()).Single().Available.ShouldBeTrue();
+        (await registry.CheckAllAsync()).Single(s => s.Name == "kilo-code").Available.ShouldBeTrue();
         runner.Specs.Any(s => s.Args.Contains("@kilocode/cli@7.8.40")).ShouldBeTrue();
         approval.Seen.ShouldNotBeNull();
         approval.Seen!.Cli.ShouldBe("kilo-code");
@@ -245,6 +246,148 @@ public sealed class CliInstallTests
         locations.ShouldContain(Path.Combine("/home/someone", "goose", OperatingSystem.IsWindows() ? "goose.exe" : "goose"));
     }
 
+    [Fact]
+    public async Task Claude_acp_adapter_is_an_npm_recipe_pinned_to_its_current_release()
+    {
+        var adapter = CliInstallCatalog.TryGet("claude-agent-acp")!;
+        adapter.Cli.ShouldBe(AcpRegistry.ClaudeAdapter);
+        adapter.Command.ShouldBe("claude-agent-acp");
+        adapter.DisplayName.ShouldBe("Claude ACP adapter");
+        adapter.Kind.ShouldBe(CliInstallKind.Npm);
+        adapter.Package.ShouldBe("@agentclientprotocol/claude-agent-acp");
+        adapter.Version.ShouldBe("0.118.1");
+        adapter.Prerequisite.ShouldBe("npm");
+        var spec = CliInstallCatalog.InstallSpec(adapter);
+        spec.FileName.ShouldBe("npm");
+        spec.Args.ShouldBe(["install", "-g", "@agentclientprotocol/claude-agent-acp@0.118.1"]);
+        CliInstallCatalog.PrerequisiteSpec(adapter)!.FileName.ShouldBe("npm");
+        CliInstallCatalog.InstallerText(adapter).ShouldBe("npm install -g @agentclientprotocol/claude-agent-acp@0.118.1");
+
+        using var temp = new TempDir();
+        var runner = new AdapterRunner(temp);
+        var locations = await CliInstallCatalog.LocationsAsync(adapter, runner, userProfile: "/home/someone");
+        locations.ShouldContain(Path.Combine(temp.Path, OperatingSystem.IsWindows() ? "claude-agent-acp.cmd" : "bin/claude-agent-acp"));
+    }
+
+    [Fact]
+    public async Task A_recipe_with_no_run_adapter_is_reported_with_its_version_and_pin_or_missing()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var config = NewConfig(temp);
+        var runner = new AdapterRunner(temp) { Version = "0.118.1" };
+        var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner,
+            find: name => name == AcpRegistry.ClaudeAdapter ? runner.InstalledPath : null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+
+        var present = (await registry.CheckRecipesAsync()).Single(s => s.Name == "claude-agent-acp");
+        present.Available.ShouldBeTrue();
+        present.Version.ShouldBe("0.118.1");
+        present.PinnedVersion.ShouldBe("0.118.1");
+        present.UpgradeAvailable.ShouldBeFalse();
+
+        var missingRegistry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]), configuredPath: _ => null);
+        var missing = (await missingRegistry.CheckRecipesAsync()).Single(s => s.Name == "claude-agent-acp");
+        missing.Available.ShouldBeFalse();
+        missing.PinnedVersion.ShouldBe("0.118.1");
+        missing.Reason.ShouldNotBeNull();
+        missing.Reason.ShouldContain("claude-agent-acp not found");
+    }
+
+    [Fact]
+    public async Task An_older_pinned_adapter_is_upgraded_through_the_same_approval_and_reports_the_new_version()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var config = NewConfig(temp);
+        var runner = new AdapterRunner(temp) { Version = "0.118.0" };
+        Directory.CreateDirectory(Path.GetDirectoryName(runner.InstalledPath)!);
+        File.WriteAllText(runner.InstalledPath, "");
+        config.Update(c => c.AgentClis["claude-agent-acp"] = new AgentCliPath { Path = runner.InstalledPath });
+        var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+        var before = (await registry.CheckRecipesAsync()).Single(s => s.Name == "claude-agent-acp");
+        before.Available.ShouldBeTrue();
+        before.Version.ShouldBe("0.118.0");
+        before.PinnedVersion.ShouldBe("0.118.1");
+        before.UpgradeAvailable.ShouldBeTrue();
+
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(config, registry, runner), runner, approval,
+            AgentStateStore.InMemory(), config, new FakeTimeProvider(HostHarness.Start));
+
+        var result = await service.InstallAsync("claude-agent-acp");
+
+        result.Outcome.ShouldBe(CliInstallService.Installed);
+        result.Detail.ShouldContain("upgraded from 0.118.0");
+        result.Version.ShouldBe("0.118.1");
+        approval.Calls.ShouldBe(1);
+        approval.Seen!.Cli.ShouldBe("claude-agent-acp");
+        runner.Specs.Any(s => s.FileName == "npm" && s.Args.Contains("@agentclientprotocol/claude-agent-acp@0.118.1")).ShouldBeTrue();
+        config.Current.AgentClis["claude-agent-acp"].Path.ShouldBe(runner.InstalledPath);
+        var after = (await registry.CheckRecipesAsync()).Single(s => s.Name == "claude-agent-acp");
+        after.Version.ShouldBe("0.118.1");
+        after.UpgradeAvailable.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task A_missing_npm_for_the_adapter_names_the_prerequisite_and_installs_nothing()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var config = NewConfig(temp);
+        var runner = new AdapterRunner(temp) { NpmAvailable = false };
+        var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]), configuredPath: _ => null);
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(config, registry, runner), runner, approval,
+            AgentStateStore.InMemory(), config, new FakeTimeProvider(HostHarness.Start));
+
+        var result = await service.InstallAsync("claude-agent-acp");
+
+        result.Outcome.ShouldBe(CliInstallService.MissingPrerequisite);
+        result.Detail.ShouldContain("npm");
+        result.Detail.ShouldContain("Node.js");
+        result.Detail.ShouldContain("Claude ACP adapter");
+        approval.Calls.ShouldBe(0);
+        runner.Specs.Any(s => s.Args.Contains("install")).ShouldBeFalse();
+        config.Current.AgentClis.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Installing_the_adapter_rediscovers_ACP_for_the_homed_claude_agent_without_a_restart()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        using var h = new HostHarness(c => c.Agents["claude-main"] = new AgentLocalConfig { App = "claude-code", WorkDir = temp.Path });
+        h.AddAgent("claude-main", app: "claude-code");
+        var runner = new AdapterRunner(temp);
+        var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            configuredPath: name => h.Config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+        var acp = new FakeAcpClient();
+        var discovery = new AcpDiscovery(acp, h.Api, h.DeviceTokens, h.Config, h.Clock, h.Log);
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(h.Config, registry, runner), runner, approval,
+            AgentStateStore.InMemory(), h.Config, h.Clock, host: h.Host, acpDiscovery: discovery);
+
+        var result = await service.InstallAsync("claude-agent-acp");
+
+        result.Outcome.ShouldBe(CliInstallService.Installed);
+        result.Path.ShouldBe(runner.InstalledPath);
+        h.Config.Current.AgentClis["claude-agent-acp"].Path.ShouldBe(runner.InstalledPath);
+        acp.Opened.ShouldHaveSingleItem().Executable.ShouldBe("claude-agent-acp");
+        var (handle, report) = h.Api.Acps.ShouldHaveSingleItem();
+        handle.ShouldBe("claude-main");
+        report.Supported.ShouldBeTrue();
+        report.Protocol.ShouldBe(1);
+        report.Agent.ShouldBe("claude-agent-acp/0.118.1");
+        report.Reason.ShouldBeNull();
+    }
+
     private static ConfigStore NewConfig(TempDir temp)
     {
         var config = new ConfigStore(Path.Combine(temp.Path, "client.json"));
@@ -347,6 +490,99 @@ public sealed class CliInstallTests
 
             return p;
         }
+    }
+
+    /// <summary>npm's commands and the Claude ACP adapter binary, without touching the machine.</summary>
+    private sealed class AdapterRunner(TempDir temp) : IProcessRunner
+    {
+        public bool NpmAvailable { get; set; } = true;
+
+        public string Version { get; set; } = "0.118.0";
+
+        public string InstalledPath { get; } = OperatingSystem.IsWindows()
+            ? Path.Combine(temp.Path, "claude-agent-acp.cmd")
+            : Path.Combine(temp.Path, "bin", "claude-agent-acp");
+
+        public List<ProcessSpec> Specs { get; } = [];
+
+        public IAgentProcess Start(ProcessSpec spec)
+        {
+            lock (Specs) Specs.Add(spec);
+            var p = new FakeProcess(spec);
+            var isNpm = string.Equals(spec.FileName, "npm", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(spec.FileName, "npm.cmd", StringComparison.OrdinalIgnoreCase);
+            if (isNpm)
+            {
+                if (spec.Args.SequenceEqual(["--version"]))
+                {
+                    if (NpmAvailable)
+                    {
+                        p.Emit("10.8.0");
+                        p.ExitWith(0);
+                    }
+                    else
+                    {
+                        p.ExitWith(1);
+                    }
+                }
+                else if (spec.Args.SequenceEqual(["prefix", "-g"]))
+                {
+                    p.Emit(temp.Path);
+                    p.ExitWith(0);
+                }
+                else if (spec.Args.FirstOrDefault() == "install")
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(InstalledPath)!);
+                    File.WriteAllText(InstalledPath, "");
+                    Version = "0.118.1";
+                    p.Emit($"added the package (binary at {InstalledPath})");
+                    p.ExitWith(0);
+                }
+                else
+                {
+                    p.ExitWith(2);
+                }
+            }
+            else
+            {
+                p.Emit(Version);
+                p.ExitWith(0);
+            }
+
+            return p;
+        }
+    }
+
+    private sealed class FakeAcpClient : IAcpSessionClient
+    {
+        public List<AcpAgentCommand> Opened { get; } = [];
+
+        public Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default,
+            IReadOnlyList<AcpMcpServer>? mcpServers = null, Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null,
+            string? mode = null, string? resumeSessionId = null)
+        {
+            Opened.Add(agent);
+            return Task.FromResult(new AcpOpenResult(new FakeAcpSession(), null));
+        }
+
+        public Task<AcpDelivery> DeliverAsync(AcpAgentCommand agent, string folder, string text, CancellationToken ct = default) =>
+            throw new InvalidOperationException("discovery never prompts");
+    }
+
+    private sealed class FakeAcpSession : IAcpSession
+    {
+        public string SessionId => "s-1";
+
+        public string? Agent => "claude-agent-acp/0.118.1";
+
+        public IReadOnlyList<string> AuthMethods => [];
+
+        public Task<AcpDelivery> PromptAsync(string text, CancellationToken ct = default, TimeSpan? timeout = null) =>
+            throw new InvalidOperationException("discovery never prompts");
+
+        public Task CancelAsync(CancellationToken ct = default) => Task.CompletedTask;
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class TempDir : IDisposable

@@ -33,7 +33,9 @@ public sealed record DoctorFinding(
     string Evidence,
     string Fix,
     string FixKind,
-    string? Card = null);
+    string? Card = null,
+    // CB-2205: the CLI whose install action fixes this finding (the same PO-approved flow as the Devices page).
+    string? InstallCli = null);
 
 public sealed record DoctorReport(DateTimeOffset At, int Processes, IReadOnlyList<DoctorFinding> Findings)
 {

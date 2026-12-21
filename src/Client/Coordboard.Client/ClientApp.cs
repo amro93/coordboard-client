@@ -163,7 +163,6 @@ public static class ClientApp
         s.AddSingleton<Agents.Acp.AcpOptions>();
         s.AddSingleton<Agents.Acp.IAcpTransportFactory, Agents.Acp.StdioAcpTransportFactory>();
         s.AddSingleton<Agents.Acp.IAcpSessionClient, Agents.Acp.AcpSessionClient>();
-        s.AddSingleton<Agents.Acp.AcpDiscovery>(); // CB-1202: which agents speak ACP v1, told to the board
         s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
             find: o.CliFind, installs: o.CliInstalls,
             configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null));
@@ -233,6 +232,7 @@ public static class ClientApp
         s.TryAddSingleton<AcpOptions>();
         s.TryAddSingleton<IAcpTransportFactory, StdioAcpTransportFactory>();
         s.TryAddSingleton<IAcpSessionClient, AcpSessionClient>();
+        s.AddSingleton<Agents.Acp.AcpDiscovery>(); // CB-1202/CB-2205: which agents speak ACP v1, told to the board (per project)
         s.AddSingleton<AgentHost>();
         // CB-2080: attaching the console to the agent's live Kilo session (kilo serve), no second agent process.
         s.TryAddSingleton<IKiloServeAttach>(sp => new KiloServeAttach(sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<ICredentialStore>(),

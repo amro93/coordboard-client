@@ -517,7 +517,10 @@
   "build.candidateFailed": "did not run",
   "build.install": "Install",
   "build.installing": "Installing…",
-  "build.installConfirm": "Install {{cli}}? It asks the PO for approval on the board and installs only after Approve. You will sign in yourself afterwards."
+  "build.installConfirm": "Install {{cli}}? It asks the PO for approval on the board and installs only after Approve. You will sign in yourself afterwards.",
+  "build.upgrade": "Upgrade",
+  "build.upgradeConfirm": "Upgrade {{cli}} to {{version}}? It asks the PO for approval on the board and upgrades only after Approve.",
+  "build.pinnedVersion": "pinned {{version}}"
 ,
   "nav.alerts": "Alerts",
   "nav.dashboards": "Dashboards",

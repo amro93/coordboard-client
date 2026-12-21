@@ -122,7 +122,7 @@ deploy/cloud-session/coordboard-cloud.sh status                  # daemon, versi
 ```
 
 - **`up`** installs what is missing (`libsecret-tools`, `gnome-keyring`, `dbus`, the .NET 11 SDK in `~/.dotnet`, the
-  `@zed-industries/claude-agent-acp` adapter), pulls this repository (when it is a clean `main`), builds the local page and
+  `@agentclientprotocol/claude-agent-acp` adapter), pulls this repository (when it is a clean `main`), builds the local page and
   the client and installs it as a dotnet tool. It then starts the client in its own keyring session under a **restart
   daemon** (`~/.local/bin/keep-coordboard-client.sh`, restarts it 10 s after any exit) and adds **startup triggers**
   (`~/.bashrc`, `~/.profile` and a Claude Code `SessionStart` hook) that start the daemon whenever the container comes

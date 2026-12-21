@@ -130,6 +130,7 @@ public sealed class ClientWorker(
         if (clis is not null)
         {
             _ = clis.EnsureCheckedAsync(stoppingToken);
+            _ = clis.EnsureRecipesCheckedAsync(stoppingToken); // CB-2205: adapterless recipes (Claude ACP adapter)
         }
 
         // CB-371: the doctor every minute and on triggers; its findings and fixes go to the board (agent.health).

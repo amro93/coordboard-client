@@ -33,7 +33,7 @@ public sealed class CliPathTests
         var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, _ => @"C:\path\claude.exe",
             configuredPath: _ => @"C:\set\claude.exe");
 
-        var status = (await registry.CheckAllAsync()).Single();
+        var status = (await registry.CheckAllAsync()).Single(s => s.Name == "claude-code");
 
         status.Available.ShouldBeTrue();
         status.Path.ShouldBe(@"C:\set\claude.exe");
@@ -61,7 +61,7 @@ public sealed class CliPathTests
         var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, _ => @"C:\path\claude.exe",
             configuredPath: _ => @"C:\set\claude.exe");
 
-        var status = (await registry.CheckAllAsync()).Single();
+        var status = (await registry.CheckAllAsync()).Single(s => s.Name == "claude-code");
         status.Path.ShouldBe(@"C:\path\claude.exe");
         status.Source.ShouldBe("PATH");
     }
@@ -87,11 +87,11 @@ public sealed class CliPathTests
         await service.SetAsync("claude-code", exe);
 
         config.Current.AgentClis["claude-code"].Path.ShouldBe(exe);
-        (await registry.CheckAllAsync()).Single().Source.ShouldBe("setting");
+        (await registry.CheckAllAsync()).Single(s => s.Name == "claude-code").Source.ShouldBe("setting");
 
         service.Clear("claude-code");
         config.Current.AgentClis.ContainsKey("claude-code").ShouldBeFalse();
-        (await registry.CheckAllAsync()).Single().Source.ShouldBe("PATH");
+        (await registry.CheckAllAsync()).Single(s => s.Name == "claude-code").Source.ShouldBe("PATH");
     }
 
     [Fact]
