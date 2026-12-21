@@ -1,0 +1,99 @@
+name: Python client
+
+# CB-875: the Python client skeleton (coordboard-client in python/) is checked with ruff, mypy --strict and pytest,
+# built as a wheel that `uvx coordboard-client` can run without .NET, and built as a single-file binary on Windows,
+# macOS and Linux, each verifying `coordboard-client --version`.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "python/**"
+      - ".github/workflows/python.yml"
+  pull_request:
+    paths:
+      - "python/**"
+      - ".github/workflows/python.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Python checks and uvx
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v10
+
+      - name: Sync
+        run: uv sync --frozen --python 3.12
+
+      - name: Lint and format
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Types
+        run: uv run mypy
+
+      - name: Tests
+        run: uv run pytest
+
+      - name: Build the wheel and sdist
+        run: uv build
+
+      - name: One command with no .NET SDK (uvx from the built wheel)
+        run: |
+          uvx --python 3.12 --from dist/coordboard_client-*.whl coordboard-client --version
+          uvx --python 3.12 --from dist/coordboard_client-*.whl coordboard-client --help > /dev/null
+
+  binary:
+    name: Single-file binary (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v10
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Build the single-file binary and check --version
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run pyinstaller --noconfirm --clean --onefile --name coordboard-client --paths src packaging/entry.py
+          exe=dist/coordboard-client
+          if [ -f "$exe.exe" ]; then exe="$exe.exe"; fi
+          test -f "$exe"
+          version="$("$exe" --version)"
+          echo "binary --version: $version"
+          test -n "$version"
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: coordboard-client-python-${{ matrix.os }}
+          path: python/dist/coordboard-client*
+          if-no-files-found: error
+          retention-days: 7

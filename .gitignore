@@ -4,3 +4,14 @@ node_modules/
 *.user
 .vs/
 artifacts/
+
+# Python client (CB-875)
+.venv/
+__pycache__/
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+python/build/
+python/dist/
+python/*.spec
