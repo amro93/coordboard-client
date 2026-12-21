@@ -114,7 +114,8 @@ public sealed partial class AgentReportBuilder
             // CB-1310: a gate starting or ending in the agent's folder is a change the board hears of at once.
             // CB-1764: so is taking, losing or moving up the gate queue (the board shows its position and ETA).
             var gated = GateFor(gate, a.Handle) is not null ? "g" : TicketFor(queue, a.Handle) is { } t ? $"q{t.Position}" : "-";
-            parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}");
+            var permission = _host.Console?.PendingPermissionSummary(a.Handle) ?? "-";
+            parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}:{permission}");
         }
 
         return string.Join('|', parts);
@@ -186,6 +187,12 @@ public sealed partial class AgentReportBuilder
         {
             status = "waiting";
             reason = $"queued for a gate: {ticket.Text}";
+        }
+        // CB-2177: an ACP permission request is an idle/working reason the board shows, not a silent wait.
+        if (_host.Console?.PendingPermissionSummary(a.Handle) is { } pendingPermission)
+        {
+            status = "waiting";
+            reason = $"waiting for approval: {pendingPermission} — approve or deny it on the board";
         }
 
         var since = Since(a.Handle, status, reason, now);

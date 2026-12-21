@@ -122,28 +122,31 @@ public sealed class AcpWakeTests
     [InlineData("{\"behavior\":\"allow\",\"updatedInput\":{}}", true)]
     [InlineData("{\"behavior\":\"deny\",\"message\":\"refused by the PO\"}", false)]
     [InlineData("approval_request: ok", false)]
-    public async Task A_permission_request_in_a_wake_turn_asks_the_boards_approval_request_as_the_agent(string answer, bool allowed)
+    public async Task A_permission_request_in_a_wake_turn_asks_the_boards_acp_permission_tool_as_the_agent(string answer, bool allowed)
     {
         var acp = new FakeAcp();
         using var h = Make(acp);
-        h.Api.ToolAnswer = (tool, _) => tool == "approval_request" ? answer : $"{tool}: ok";
+        h.Api.ToolAnswer = (tool, _) => tool == "acp_permission_request" ? answer : $"{tool}: ok";
         var wake = await h.Host.WakeAsync(Handle, "test");
         var run = await wake.Run!;
 
-        var result = await acp.Permissions!(new AcpPermissionRequest("Edit", "Edit README.md", """{"toolCallId":"t1","kind":"edit"}"""), CancellationToken.None);
+        var result = await acp.Permissions!(new AcpPermissionRequest("Edit", "Edit README.md", """{"toolCallId":"t1","kind":"edit","content":"secret"}"""), CancellationToken.None);
 
         result.ShouldBe(allowed);
         h.AgentTokens.TokenCalls.ShouldContain((Handle, run.SessionId));
         h.AgentTokens.TokenCalls.ShouldNotContain(c => c.SessionId == Guid.Empty);
-        var approvalBearer = BearerFor(h, "approval_request");
+        var approvalBearer = BearerFor(h, "acp_permission_request");
         approvalBearer.ShouldStartWith($"agent-jwt-{Handle}-");
         approvalBearer.ShouldNotStartWith("cbl_");
         (string Tool, object Args) call;
-        lock (h.Api.ToolCalls) call = h.Api.ToolCalls.Single(c => c.Tool == "approval_request");
+        lock (h.Api.ToolCalls) call = h.Api.ToolCalls.Single(c => c.Tool == "acp_permission_request");
         var args = JsonSerializer.SerializeToElement(call.Args);
         args.GetProperty("tool_name").GetString().ShouldBe("Edit");
-        args.GetProperty("kind").GetString().ShouldBe("tool");
-        args.GetProperty("input").GetProperty("kind").GetString().ShouldBe("edit");
+        args.GetProperty("title").GetString().ShouldBe("Edit README.md");
+        args.GetProperty("tool_kind").GetString().ShouldBe("edit");
+        args.GetProperty("risk").GetString().ShouldBe("medium");
+        args.TryGetProperty("allow_session", out _).ShouldBeFalse("a wake turn has no console session to scope Allow for session to");
+        args.GetProperty("input_preview").GetString()!.ShouldContain("\"kind\": \"edit\"");
     }
 
     [Fact]
