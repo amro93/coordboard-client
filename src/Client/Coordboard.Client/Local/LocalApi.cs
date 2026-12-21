@@ -297,7 +297,7 @@ public static class LocalApi
             Results.Json(await InboxesSnapshotAsync(host, server, deviceTokens, config, ct), Json));
 
         // CB-418: the same snapshot pushed to an open page (a new one every 5 s), so the Inboxes page never polls.
-        api.MapGet("/inboxes/stream", async (HttpContext ctx, AgentHost host, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, IHostApplicationLifetime lifetime) =>
+        api.MapGet("/inboxes/stream", async (HttpContext ctx, AgentHost host, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, PushListener push, IHostApplicationLifetime lifetime) =>
         {
             ctx.Response.Headers.ContentType = "text/event-stream";
             ctx.Response.Headers.CacheControl = "no-cache";
@@ -312,7 +312,20 @@ public static class LocalApi
                     var snapshot = await InboxesSnapshotAsync(host, server, deviceTokens, config, ct);
                     await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(snapshot, Json)}\n\n", ct);
                     await ctx.Response.Body.FlushAsync(ct);
-                    await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                    // CB-2179: a message push (including the agent's own self-posted console prompt) refreshes the
+                    // snapshot at once instead of waiting for the 5 s cadence; the cadence stays when no push comes.
+                    var changed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void OnInboxChanged() => changed.TrySetResult(true);
+                    push.InboxChanged += OnInboxChanged;
+                    try
+                    {
+                        await Task.WhenAny(changed.Task, Task.Delay(TimeSpan.FromSeconds(5), ct));
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    finally
+                    {
+                        push.InboxChanged -= OnInboxChanged;
+                    }
                 }
             }
             catch (OperationCanceledException)

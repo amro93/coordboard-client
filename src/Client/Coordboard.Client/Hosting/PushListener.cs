@@ -44,6 +44,12 @@ public sealed class PushListener(
     /// <summary>Raised when the server says the device is revoked (the worker then stops everything).</summary>
     public event Action? DeviceRevoked;
 
+    /// <summary>
+    /// CB-2179: a message event for a homed agent arrived (its own self-posted console prompt included): the local
+    /// inboxes stream refreshes its snapshot now instead of waiting for its 5 s cadence. No wake for a self push.
+    /// </summary>
+    public event Action? InboxChanged;
+
     /// <summary>CB-371: the stream dropped (closed, failed, or refused with 401/403): the doctor runs soon.</summary>
     public event Action<string>? Dropped;
 
@@ -337,6 +343,17 @@ public sealed class PushListener(
                 if (e.ParticipantId is { } pid)
                 {
                     var agent = host.FindByParticipant(pid);
+                    if (agent is not null)
+                    {
+                        InboxChanged?.Invoke();
+                    }
+
+                    if (e.IsSelf)
+                    {
+                        log.Write(LogKinds.Push, agent?.Handle, $"{e.Event} (self; not waking)");
+                        break;
+                    }
+
                     log.Write(LogKinds.Push, agent?.Handle, $"{e.Event}{(e.Kind is { } k ? $" ({k})" : "")}");
                     await host.WakeByParticipantAsync(pid, $"push {e.Event}", ct);
                 }
