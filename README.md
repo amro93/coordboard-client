@@ -30,11 +30,19 @@ ID and notarized by Apple start with the first signed release (its release notes
 refuses an older unsigned zip, run `xattr -dr com.apple.quarantine <folder>` once after unpacking and run the command
 again without `sudo`.
 
+## Python client (in progress)
+
+The Python port lives in [`python/`](python/) (CB-872). It is a skeleton today (CB-875): the .NET client above remains
+the shipped one until the port passes the parity suite and the cut-over happens (CB-888). The stack decision is
+[ADR 0005](https://github.com/amro93/coordboard/blob/main/docs/dev/adr/0005-python-client.md) on the coordboard repo.
+See [`python/README.md`](python/README.md) for the uv commands, checks and single-file build.
+
 ## Build
 
 Requires the .NET 11 SDK and Node.js. [Build](.github/workflows/build.yml) builds every push, and publishes a release for
 each version tag (`git tag v1.2.3 && git push origin v1.2.3`). [Tests](.github/workflows/tests.yml) runs the client's
-test suite (`src/Tests/Coord.Client.Tests`) on every push and pull request.
+test suite (`src/Tests/Coord.Client.Tests`) on every push and pull request. [Python client](.github/workflows/python.yml)
+runs ruff, mypy, pytest, the wheel via `uvx` and the single-file binary on Windows, macOS and Linux.
 
 ```bash
 cd clients/local && npm ci && npm run build   # the local page, built into the client's wwwroot
@@ -150,6 +158,7 @@ machine that stays up (systemd: see the board's client guide).
 | `clients/local` | the local page (React, Vite) |
 | `deploy/skills` | the board-connect skill the client installs into agent apps |
 | `deploy/launchers` | the `coordboard` / `cb` launchers copied into release zips |
+| `python` | the Python client port (skeleton, CB-875) |
 
 ## License
 
