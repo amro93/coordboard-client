@@ -1,7 +1,9 @@
 using Coordboard.Client;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
 using Coordboard.Client.Local;
+using Coordboard.Client.Server;
 using Coordboard.Client.Security;
 
 // CB-2086: the update helper starts the new build with its output going to client-serve.log and asks for timestamps,
@@ -230,9 +232,10 @@ if (command is "connect" or "enroll")
 {
     var server = Option(rest, "--server");
     var project = Option(rest, "--project");
-    if (server is null || project is null)
+    var add = rest.Contains("--add");
+    if (server is null || (project is null && (add || command is "enroll")))
     {
-        Console.Error.WriteLine($"{command} needs --server URL and --project KEY.");
+        Console.Error.WriteLine($"{command} needs --server URL{(command is "enroll" || add ? " and --project KEY" : "")}.");
         return 2;
     }
 
@@ -242,17 +245,16 @@ if (command is "connect" or "enroll")
         return 2;
     }
 
-    // CB-1568: refuse a malformed project key before the browser sign-in, not with a 403 after it.
-    if (Coordboard.Client.Setup.ProjectKey.Problem(project) is { } keyProblem)
+    // CB-1568: refuse a malformed project key before the sign-in, not with a 403 after it.
+    if (project is not null && Coordboard.Client.Setup.ProjectKey.Problem(project) is { } keyProblem)
     {
         Console.Error.WriteLine(keyProblem);
         return 2;
     }
 
-    project = Coordboard.Client.Setup.ProjectKey.Normalize(project);
+    if (project is not null) project = Coordboard.Client.Setup.ProjectKey.Normalize(project);
     var current = store.Current;
-    var add = rest.Contains("--add");
-    var sameProject = string.Equals(current.Project, project, StringComparison.OrdinalIgnoreCase);
+    var sameProject = project is not null && string.Equals(current.Project, project, StringComparison.OrdinalIgnoreCase);
     if (add && !sameProject && current.Projects.Any(p => string.Equals(p.Project, project, StringComparison.OrdinalIgnoreCase)))
     {
         Console.WriteLine($"This client already serves {project}.");
@@ -260,7 +262,7 @@ if (command is "connect" or "enroll")
     else if (add && current.IsConfigured && !sameProject)
     {
         // CB-342: one more project in the same client (its own enrolment), the others keep running.
-        if (Coordboard.Client.Local.ProjectsApi.Add(store, server, project, Option(rest, "--tenant"), Option(rest, "--name")) is { } refused)
+        if (Coordboard.Client.Local.ProjectsApi.Add(store, server, project!, Option(rest, "--tenant"), Option(rest, "--name")) is { } refused)
         {
             Console.Error.WriteLine(refused);
             return 2;
@@ -268,7 +270,7 @@ if (command is "connect" or "enroll")
 
         Console.WriteLine($"{project} added: this client now serves {string.Join(", ", new[] { current.Project! }.Concat(store.Current.Projects.Select(p => p.Project!)))}.");
     }
-    else if (current.IsConfigured && !sameProject)
+    else if (current.IsConfigured && project is not null && !sameProject)
     {
         // CB-342: connecting another project never replaces the one this client serves.
         Console.Error.WriteLine($"This client already serves project {current.Project}. To serve {project} too, from the same client:");
@@ -280,13 +282,13 @@ if (command is "connect" or "enroll")
         store.Update(c =>
         {
             c.Server = server.TrimEnd('/');
-            c.Project = project;
+            if (project is not null) c.Project = project;
             c.Tenant = Option(rest, "--tenant") ?? c.Tenant;
             c.DeviceName = Option(rest, "--name") ?? c.DeviceName;
         });
     }
 
-    signInProject = project;
+    signInProject = project ?? (store.Current.IsConfigured ? store.Current.Project : null);
     autoSignIn = true;
 }
 else if (command is not ("serve" or "setup"))
@@ -363,13 +365,64 @@ app.Lifetime.ApplicationStarted.Register(() =>
     {
         _ = Task.Run(async () =>
         {
-            // CB-342: the sign-in of the project just connected (the first one, or one added with --add).
-            var services = signInProject is not null && !string.Equals(signInProject, store.Current.Project, StringComparison.OrdinalIgnoreCase)
-                ? app.Services.GetRequiredService<Coordboard.Client.Hosting.Enrolments>().ServicesOf(signInProject) ?? app.Services
-                : app.Services;
-            var url = await services.GetRequiredService<SignInService>().BeginAsync(CancellationToken.None);
-            app.Services.GetRequiredService<IBrowserLauncher>().Open(url);
-            Console.WriteLine("Sign in in the browser window that just opened. After the sign-in the local page asks for your agent app and repository folder.");
+            // CB-2168 / CB-2137: device authorization like a TV app: print a URL and short code, wait for approval in
+            // any browser, then enrol this device and home the agent the board just created (no manual agent creation).
+            try
+            {
+                var services = signInProject is not null && !string.Equals(signInProject, store.Current.Project, StringComparison.OrdinalIgnoreCase)
+                    ? app.Services.GetRequiredService<Coordboard.Client.Hosting.Enrolments>().ServicesOf(signInProject) ?? app.Services
+                    : app.Services;
+                var signIn = services.GetRequiredService<SignInService>();
+                var prompt = await signIn.BeginDeviceAsync(signInProject, store.Current.DeviceName, CancellationToken.None);
+                Console.WriteLine("Open this URL in any browser on any device to approve this computer:");
+                Console.WriteLine($"  {prompt.VerificationUri}");
+                Console.WriteLine($"Enter this code: {prompt.UserCode}");
+                if (!string.IsNullOrWhiteSpace(prompt.VerificationUriComplete))
+                {
+                    Console.WriteLine($"Or open this link: {prompt.VerificationUriComplete}");
+                }
+
+                Console.WriteLine("Waiting for the board approval...");
+                var result = await signIn.WaitDeviceAsync(prompt, m => Console.WriteLine($"  {m}"), CancellationToken.None);
+                var cfg = services.GetRequiredService<ConfigStore>();
+                var project = result.Project ?? signInProject ?? cfg.Current.Project
+                    ?? throw new InvalidOperationException("The board approval did not link a project to this computer.");
+                if (cfg.EnrolmentKey is null && !string.Equals(cfg.Current.Project, project, StringComparison.OrdinalIgnoreCase))
+                {
+                    cfg.Update(c => c.Project = project);
+                }
+
+                var device = services.GetRequiredService<DeviceService>();
+                var log = services.GetRequiredService<ActivityLog>();
+                if (cfg.Current.DeviceId is null || device.Status is DeviceStatuses.NotEnrolled or DeviceStatuses.SignedOut or DeviceStatuses.NotConfigured)
+                {
+                    await device.EnrollAsync(CancellationToken.None);
+                }
+
+                if (result.Agent is { Length: > 0 } agent)
+                {
+                    if (cfg.Current.DeviceId is not { } deviceId)
+                    {
+                        throw new InvalidOperationException("The board did not return a device id for this computer.");
+                    }
+
+                    var api = services.GetRequiredService<IServerApi>();
+                    var access = await signIn.GetAccessTokenAsync(CancellationToken.None);
+                    await api.CallToolAsync(access, project, "agent_save", new { handle = agent, home_device = deviceId.ToString() }, CancellationToken.None);
+                    log.Write(LogKinds.Info, agent, "linked by device sign-in; homed on this device");
+                    Console.WriteLine($"Connected: project {project}, agent {agent} created by the board and linked to this computer.");
+                }
+                else
+                {
+                    Console.WriteLine($"Signed in to project {project}; no agent was linked (the approving account has no project access).");
+                }
+
+                services.GetRequiredService<ClientWorker>().Kick();
+            }
+            catch (Exception e) when (e is DeviceSignInException or InvalidOperationException or ServerApiException or HttpRequestException or IOException)
+            {
+                Console.Error.WriteLine($"Device sign-in failed: {e.Message}");
+            }
         });
     }
 });

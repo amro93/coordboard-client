@@ -11,6 +11,10 @@ public interface IServerApi
 
     Task<OidcTokenResponse> RequestTokenAsync(Uri tokenEndpoint, IReadOnlyDictionary<string, string> form, CancellationToken ct);
 
+    /// <summary>CB-2168: starts an RFC 8628 device authorization (POST /connect/device).</summary>
+    Task<DeviceAuthorizationResponse> RequestDeviceAuthorizationAsync(Uri endpoint, IReadOnlyDictionary<string, string> form, CancellationToken ct) =>
+        throw new NotSupportedException("This server API implementation does not support device authorization.");
+
     // §2 enrolment
     Task<EnrollResponse> EnrollDeviceAsync(string userToken, string project, EnrollRequest request, CancellationToken ct);
 
