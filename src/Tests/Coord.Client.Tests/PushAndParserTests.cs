@@ -64,14 +64,17 @@ public sealed class PushListenerTests
     }
 
     [Fact]
-    public async Task A_self_flagged_message_push_does_not_wake_the_agent()
+    public async Task A_self_flagged_message_push_does_not_wake_the_agent_but_refreshes_local_inboxes()
     {
         using var h = new HostHarness();
         var pid = h.AddAgent();
         var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
+        var refreshed = 0;
+        push.InboxChanged += () => refreshed++;
         await push.DispatchAsync(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}","self":true}""")), default);
         await Task.Delay(100);
         h.Runner.Started.Count.ShouldBe(0);
+        refreshed.ShouldBe(1);
     }
 
     [Fact]
