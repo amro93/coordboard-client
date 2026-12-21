@@ -92,8 +92,8 @@ public sealed class ConsoleSessionManager(
 
     private sealed record QueuedPrompt(string Text, string? By);
 
-    /// <summary>CB-1716: a permission request waiting for the watcher's answer: its session-scope key and risk.</summary>
-    private sealed record PendingPermission(string Key, string Risk, string Tool, string? Kind, TaskCompletionSource<string> Answer);
+    /// <summary>CB-1716: a permission request waiting for the board's answer: its session-scope key, risk and title.</summary>
+    private sealed record PendingPermission(string Key, string Risk, string Tool, string? Title, string? Kind, TaskCompletionSource<string> Answer);
 
     private sealed class OpenConsole(string handle, Guid sessionId, ConsoleSessionManager owner, long startSequence)
     {
@@ -173,6 +173,20 @@ public sealed class ConsoleSessionManager(
         var open = Find(handle);
         if (open is null) return false;
         lock (open.Gate) return !open.Closed;
+    }
+
+    /// <summary>CB-2177: the permission this console waits on (for the agent's idle reason), or null.</summary>
+    public string? PendingPermissionSummary(string handle)
+    {
+        var open = Find(handle);
+        if (open is null) return null;
+        lock (open.Gate)
+        {
+            if (open.Closed || open.Pending.Count == 0) return null;
+            var pending = open.Pending.Values.First();
+            var what = string.IsNullOrWhiteSpace(pending.Title) ? pending.Tool : pending.Title;
+            return $"{what} ({pending.Risk} risk)";
+        }
     }
 
     public async Task<ConsoleOutcome> OpenAsync(string handle, Guid sessionId, CancellationToken ct = default)
@@ -1226,9 +1240,10 @@ public sealed class ConsoleSessionManager(
     }
 
     /// <summary>
-    /// CB-1716: who answers an agent's permission request. A tool kind allowed for this session runs at once; while someone
-    /// watches the console the request goes to the page (permission.requested) and waits up to <see cref="PermissionTimeout"/>
-    /// (then it is denied); with nobody watching it goes to the board approval (slice 1, unchanged).
+    /// CB-1716/CB-2177: who answers an agent's permission request. A tool kind allowed for this session runs at once;
+    /// otherwise the request is uploaded as permission.requested (the board turns it into its own approval row, popup,
+    /// Waiting for you and push) and waits up to <see cref="PermissionTimeout"/> (then it is denied). The board answers it
+    /// from the console page or the approval popup through the same console.permission command.
     /// </summary>
     private async Task<bool> DecidePermissionAsync(string handle, OpenConsole open, AcpPermissionRequest request, CancellationToken ct)
     {
@@ -1244,21 +1259,8 @@ public sealed class ConsoleSessionManager(
             return true;
         }
 
-        int watching;
-        try
-        {
-            var deviceToken = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
-            watching = (await _api.GetConsoleWatchersAsync(deviceToken, _config.Current.Project ?? "", handle, ct).ConfigureAwait(false)).Count;
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            watching = 0;
-        }
-
-        if (watching == 0) return await AskBoardPermissionAsync(handle, open.SessionId, request, ct).ConfigureAwait(false);
-
         var id = Guid.NewGuid();
-        var pending = new PendingPermission(key, risk, tool, kind, new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously));
+        var pending = new PendingPermission(key, risk, tool, request.Title, kind, new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously));
         lock (open.Gate)
         {
             if (open.Closed) return false;
@@ -1345,45 +1347,6 @@ public sealed class ConsoleSessionManager(
         catch (JsonException)
         {
             return (null, null);
-        }
-    }
-
-    private async Task<bool> AskBoardPermissionAsync(string handle, Guid sessionId, AcpPermissionRequest request, CancellationToken ct)
-    {
-        JsonNode? input = null;
-        if (request.InputJson is { } json)
-        {
-            try { input = JsonNode.Parse(json); }
-            catch (JsonException) { input = JsonValue.Create(json); }
-        }
-
-        try
-        {
-            var token = await agentTokens.GetAsync(handle, sessionId, ct).ConfigureAwait(false);
-            var answer = await _api.CallToolAsync(token, _config.Current.Project ?? "", "approval_request",
-                new { tool_name = request.ToolName ?? request.Title ?? "tool", input, kind = "tool" }, ct).ConfigureAwait(false);
-            return AllowedBy(answer);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            _log.Write(LogKinds.Error, handle, $"console permission request failed: {e.Message}");
-            return false;
-        }
-    }
-
-    private static bool AllowedBy(string? answer)
-    {
-        if (string.IsNullOrWhiteSpace(answer)) return false;
-        try
-        {
-            using var doc = JsonDocument.Parse(answer);
-            return doc.RootElement.ValueKind == JsonValueKind.Object
-                && doc.RootElement.TryGetProperty("behavior", out var b) && b.ValueKind == JsonValueKind.String
-                && b.GetString() == "allow";
-        }
-        catch (JsonException)
-        {
-            return false;
         }
     }
 

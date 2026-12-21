@@ -2245,30 +2245,40 @@ var readOnly = a.Card?.PlanRequired ?? false;
     }
 
     /// <summary>
-    /// CB-1204: an ACP wake turn's permission request goes to the board's approval_request as the agent, the same policy a
-    /// headless Claude Code run gets through its permission-prompt tool (SOP 05, CB-358): the board allows, asks the PO or
-    /// refuses. Anything but an explicit allow is a rejection.
+    /// CB-1204/CB-2177: an ACP wake turn's permission request goes to the board as an ACP permission approval (popup,
+    /// Waiting for you, risk, expiry, audit, five-minute wait and default deny). It sends only the masked preview the
+    /// console page would show, never the raw tool input; anything but an explicit allow is a rejection.
     /// </summary>
     private async Task<bool> AskBoardPermissionAsync(string handle, global::Coordboard.Client.Agents.Acp.AcpPermissionRequest request, CancellationToken ct)
     {
-        System.Text.Json.Nodes.JsonNode? input = null;
+        string? toolKind = null;
         if (request.InputJson is { } json)
         {
             try
             {
-                input = System.Text.Json.Nodes.JsonNode.Parse(json);
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String)
+                    toolKind = k.GetString();
             }
-            catch (System.Text.Json.JsonException)
+            catch (JsonException)
             {
-                input = System.Text.Json.Nodes.JsonValue.Create(json);
+                // no kind: the board treats an unknown tool kind as high risk
             }
         }
 
+        var tool = request.ToolName ?? request.Title ?? "tool";
+        var risk = ConsoleSessionManager.PermissionRisk(toolKind);
         var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
-        var answer = await _api.CallToolAsync(token, _config.Current.Project!, "approval_request",
-            new { tool_name = request.ToolName ?? request.Title ?? "tool", input, kind = "tool" }, ct).ConfigureAwait(false);
+        var answer = await _api.CallToolAsync(token, _config.Current.Project!, "acp_permission_request", new
+        {
+            tool_name = tool,
+            input_preview = ConsoleSessionManager.PermissionPreview(request.InputJson),
+            tool_kind = toolKind,
+            title = request.Title,
+            risk,
+        }, ct).ConfigureAwait(false);
         var allowed = AllowedBy(answer);
-        _log.Write(LogKinds.Run, handle, $"ACP permission for {request.ToolName ?? request.Title ?? "a tool"}: {(allowed ? "allowed" : "refused")} by the board");
+        _log.Write(LogKinds.Run, handle, $"ACP permission for {tool}: {(allowed ? "allowed" : "refused")} by the board");
         return allowed;
     }
 

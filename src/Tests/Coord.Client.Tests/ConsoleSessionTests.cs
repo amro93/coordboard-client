@@ -30,6 +30,15 @@ public sealed class ConsoleSessionTests
         return (h, manager, acp);
     }
 
+    private sealed class NoBranchProbe : IWorkspaceProbe
+    {
+        public WorkspaceFacts Probe(string dir) => new(true, null, "abc1234");
+        public bool HasCommit(string dir, string hash) => false;
+        public (string Branch, string Ref, string Head)? Trunk(string dir) => null;
+        public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
+        public string? Branch(string dir) => null;
+    }
+
     private static List<ConsoleEventUpload> Uploaded(FakeServerApi api)
     {
         lock (api.ConsoleUploads)
@@ -724,17 +733,57 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
-    public async Task CB1716_with_nobody_watching_the_request_still_goes_to_the_board_approval()
+    public async Task CB2177_with_nobody_watching_the_request_still_uploads_to_the_board_approval_and_reports_waiting()
     {
         var (h, manager, acp) = Make();
         using var host = h;
-        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        var session = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, session)).Status.ShouldBe("done");
         await HostHarness.Eventually(() => acp.Permissions is not null);
-        h.Api.ToolAnswer = (tool, _) => tool == "approval_request" ? "{\"behavior\":\"allow\"}" : "ok";
 
-        (await acp.Permissions!(new AcpPermissionRequest("Edit", "Edit", Req("edit", "Edit")), CancellationToken.None)).ShouldBeTrue();
-        h.Api.ToolCalls.ShouldContain(c => c.Tool == "approval_request");
-        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "permission.requested");
+        var answer = acp.Permissions!(new AcpPermissionRequest("Edit", "Edit README.md", Req("edit", "Edit", new { file = "README.md" })), CancellationToken.None);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "permission.requested"));
+        var asked = Uploaded(h.Api).Single(e => e.Kind == "permission.requested");
+        asked.Data.GetProperty("risk").GetString().ShouldBe("medium");
+        asked.Data.GetProperty("allowSession").GetBoolean().ShouldBeTrue();
+        asked.Data.GetProperty("title").GetString().ShouldBe("Edit README.md");
+        h.Api.ToolCalls.ShouldNotContain(c => c.Tool == "approval_request" || c.Tool == "acp_permission_request",
+            "the live console request reaches the board as an event, not a second tool approval");
+
+        manager.PendingPermissionSummary(Handle).ShouldBe("Edit README.md (medium risk)");
+        answer.IsCompleted.ShouldBeFalse("it waits for the board approval command");
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(asked), "allow_once", "alice")).Status.ShouldBe("done");
+        (await answer).ShouldBeTrue();
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "permission.answered"));
+        manager.PendingPermissionSummary(Handle).ShouldBeNull();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB2177_pending_permission_reports_waiting_with_its_tool_and_risk_until_answered()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var session = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, session)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Permissions is not null);
+
+        var answer = acp.Permissions!(new AcpPermissionRequest("Bash", "Run tests", Req("execute", "Bash")), CancellationToken.None);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "permission.requested"));
+        var asked = Uploaded(h.Api).Last(e => e.Kind == "permission.requested");
+
+        var reports = new AgentReportBuilder(h.Host, h.Config, new NoBranchProbe(), h.Clock);
+        var report = reports.Build(h.Host.Find(Handle)!);
+        report.Status.ShouldBe("waiting");
+        report.StatusReason.ShouldBe("waiting for approval: Run tests (high risk) — approve or deny it on the board");
+        var stuck = reports.StatusSignature();
+
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(asked), "allow_once", "alice")).Status.ShouldBe("done");
+        (await answer).ShouldBeTrue();
+        reports.StatusSignature().ShouldNotBe(stuck);
+        var after = reports.Build(h.Host.Find(Handle)!);
+        after.Status.ShouldNotBe("waiting");
+        (after.StatusReason ?? "").ShouldNotContain("waiting for approval");
         await manager.CloseAsync(Handle, "test");
     }
 
