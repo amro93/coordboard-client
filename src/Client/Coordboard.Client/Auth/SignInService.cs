@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Coordboard.Client.Config;
 using Coordboard.Client.Security;
 using Coordboard.Client.Server;
@@ -24,17 +25,20 @@ public sealed class SignInService : IDisposable
     private readonly ConfigStore _config;
     private readonly ICredentialStore _store;
     private readonly TimeProvider _clock;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly RefreshingToken _access;
     private readonly ConcurrentDictionary<string, (string Verifier, DateTimeOffset Created)> _pending = new(StringComparer.Ordinal);
     private OidcDiscovery? _discovery;
     private Uri? _discoveredFor;
 
-    public SignInService(IServerApi api, ConfigStore config, ICredentialStore store, TimeProvider clock)
+    public SignInService(IServerApi api, ConfigStore config, ICredentialStore store, TimeProvider clock,
+        Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
         _api = api;
         _config = config;
         _store = store;
         _clock = clock;
+        _delay = delay ?? ((wait, ct) => Task.Delay(wait, clock, ct));
         _access = new RefreshingToken(clock, RefreshAsync);
     }
 
@@ -121,6 +125,93 @@ public sealed class SignInService : IDisposable
         SignedOutReason = null;
     }
 
+    // ---- CB-2168 / CB-2137: RFC 8628 device authorization for a headless/remote machine -------------------------
+
+    /// <summary>Starts a device authorization: the board answers a URL and a short code the person approves in any browser.</summary>
+    public async Task<DeviceSignInPrompt> BeginDeviceAsync(string? project, string? deviceName, CancellationToken ct)
+    {
+        if (!string.IsNullOrWhiteSpace(project) && Setup.ProjectKey.Problem(project) is { } keyProblem)
+            throw new InvalidOperationException(keyProblem);
+        var discovery = await DiscoverAsync(ct);
+        if (discovery.DeviceAuthorizationEndpoint is not { } deviceEndpoint)
+            throw new InvalidOperationException("This board does not offer device sign-in (no device_authorization_endpoint in OIDC discovery). Update the board or sign in in the browser.");
+        var form = new Dictionary<string, string>
+        {
+            ["client_id"] = ClientId,
+            ["scope"] = Scopes,
+        };
+        if (!string.IsNullOrWhiteSpace(project)) form["project"] = project.Trim();
+        if (!string.IsNullOrWhiteSpace(_config.Current.Tenant)) form["tenant"] = _config.Current.Tenant.Trim();
+        if (!string.IsNullOrWhiteSpace(deviceName)) form["device_name"] = deviceName.Trim();
+        var answer = await _api.RequestDeviceAuthorizationAsync(deviceEndpoint, form, ct);
+        var now = _clock.GetUtcNow();
+        return new DeviceSignInPrompt(answer.DeviceCode, answer.UserCode, answer.VerificationUri, answer.VerificationUriComplete,
+            now.AddSeconds(Math.Max(1, answer.ExpiresIn)), Math.Max(0, answer.Interval));
+    }
+
+    /// <summary>Polls the token endpoint until approved, obeying interval and slow_down; stores the refresh token and returns the linked claims.</summary>
+    public async Task<DeviceSignInResult> WaitDeviceAsync(DeviceSignInPrompt prompt, Action<string>? notice, CancellationToken ct)
+    {
+        var discovery = await DiscoverAsync(ct);
+        var interval = prompt.IntervalSeconds;
+        while (_clock.GetUtcNow() < prompt.ExpiresAt)
+        {
+            try
+            {
+                var tokens = await _api.RequestTokenAsync(discovery.TokenEndpoint, new Dictionary<string, string>
+                {
+                    ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code",
+                    ["client_id"] = ClientId,
+                    ["device_code"] = prompt.DeviceCode,
+                }, ct);
+                await StoreAsync(tokens, ct);
+                SignedOutReason = null;
+                var (project, agent) = ReadDeviceLinkClaims(tokens.AccessToken);
+                return new DeviceSignInResult(project, agent);
+            }
+            catch (ServerApiException e) when (e.ErrorCode == "authorization_pending")
+            {
+                if (interval > 0) await _delay(TimeSpan.FromSeconds(interval), ct);
+            }
+            catch (ServerApiException e) when (e.ErrorCode == "slow_down")
+            {
+                interval += 5;
+                notice?.Invoke($"The board asked to poll slower; waiting {interval} s.");
+                if (interval > 0) await _delay(TimeSpan.FromSeconds(interval), ct);
+            }
+            catch (ServerApiException e) when (e.ErrorCode is "access_denied" or "expired_token" or "invalid_grant" or "invalid_token")
+            {
+                var message = e.ErrorCode switch
+                {
+                    "access_denied" => "The sign-in was denied in the browser (access_denied). Run connect again for a new code.",
+                    "expired_token" => "The code expired before it was approved (expired_token). Run connect again for a new code.",
+                    _ => $"The code is no longer valid ({e.ErrorCode}). Run connect again for a new code.",
+                };
+                throw new DeviceSignInException(e.ErrorCode, message);
+            }
+        }
+
+        throw new DeviceSignInException("expired_token", "The code expired before it was approved (expired_token). Run connect again for a new code.");
+    }
+
+    private static (string? Project, string? Agent) ReadDeviceLinkClaims(string accessToken)
+    {
+        try
+        {
+            var parts = accessToken.Split('.');
+            if (parts.Length < 2) return (null, null);
+            var payload = parts[1].Replace('-', '+').Replace('_', '/');
+            payload += (payload.Length % 4) switch { 2 => "==", 3 => "=", _ => "" };
+            using var doc = JsonDocument.Parse(Convert.FromBase64String(payload));
+            string? Get(string name) => doc.RootElement.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+            return (Get("project"), Get("agent"));
+        }
+        catch (Exception e) when (e is FormatException or JsonException)
+        {
+            return (null, null);
+        }
+    }
+
     public async Task<bool> IsSignedInAsync(CancellationToken ct) =>
         _config.Current.ServerUri is { } server && await _store.GetAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), ct) is not null;
 
@@ -200,3 +291,16 @@ public sealed class SignInService : IDisposable
 }
 
 public sealed class NotSignedInException() : Exception("Not signed in. Use Sign in in the local client UI.");
+
+/// <summary>CB-2168: the device code and URL the person approves in any browser (RFC 8628).</summary>
+public sealed record DeviceSignInPrompt(string DeviceCode, string UserCode, string VerificationUri, string? VerificationUriComplete,
+    DateTimeOffset ExpiresAt, int IntervalSeconds);
+
+/// <summary>The project and new agent the approval linked to this device (access-token claims).</summary>
+public sealed record DeviceSignInResult(string? Project, string? Agent);
+
+/// <summary>CB-2168: a terminal device sign-in error (exact RFC code plus a plain message).</summary>
+public sealed class DeviceSignInException(string errorCode, string message) : Exception(message)
+{
+    public string ErrorCode { get; } = errorCode;
+}

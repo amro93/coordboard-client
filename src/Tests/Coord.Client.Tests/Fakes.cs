@@ -197,8 +197,22 @@ public sealed class FakeServerApi : IServerApi
         card is null ? null : new CurrentCard(card, $"Card {card}", "In progress", $"Status prompt for {card}"),
         false);
 
+    public Uri? DiscoveryDeviceEndpoint { get; set; } = new("https://board.test/connect/device");
+
     public Task<OidcDiscovery> DiscoverAsync(CancellationToken ct) => Task.FromResult(new OidcDiscovery(
-        new Uri("https://board.test/connect/authorize"), new Uri("https://board.test/connect/token"), null));
+        new Uri("https://board.test/connect/authorize"), new Uri("https://board.test/connect/token"), null, DiscoveryDeviceEndpoint));
+
+    /// <summary>CB-2168: what POST /connect/device answers.</summary>
+    public Func<DeviceAuthorizationResponse>? DeviceAuthorizationResponder { get; set; }
+
+    public List<(Uri Endpoint, IReadOnlyDictionary<string, string> Form)> DeviceAuthorizationRequests { get; } = [];
+
+    public Task<DeviceAuthorizationResponse> RequestDeviceAuthorizationAsync(Uri endpoint, IReadOnlyDictionary<string, string> form, CancellationToken ct)
+    {
+        DeviceAuthorizationRequests.Add((endpoint, new Dictionary<string, string>(form)));
+        return Task.FromResult(DeviceAuthorizationResponder?.Invoke() ?? new DeviceAuthorizationResponse(
+            "dev-code-1", "123456789012", "https://board.test/connect/verify", "https://board.test/connect/verify?user_code=123456789012", 600, 5));
+    }
 
     public Task<OidcTokenResponse> RequestTokenAsync(Uri tokenEndpoint, IReadOnlyDictionary<string, string> form, CancellationToken ct)
     {
