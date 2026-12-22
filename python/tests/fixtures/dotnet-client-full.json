@@ -1,0 +1,140 @@
+{
+  "server": "https://board.example.com",
+  "tenant": "root",
+  "project": "BIM",
+  "deviceId": "0191a2b3-c4d5-7e6f-8a9b-0c1d2e3f4a5b",
+  "deviceName": "B\u00FCro \u003CPC\u003E \u0026 \u0022Amt\u0022 \u002B \u0027x\u0027 \u0060y\u0060 \uD83D\uDE00 \u007F\u2028\t/\\",
+  "fingerprint": "ab12",
+  "port": 7799,
+  "boardWebUrl": "https://web.example.com",
+  "contextLimitTokens": 1,
+  "maxRunMinutes": 2,
+  "idleTimeoutSeconds": 3,
+  "batchSize": 4,
+  "adapters": {
+    "claude-code": {
+      "command": "claude",
+      "freshArgs": [
+        "-p",
+        "{prompt}"
+      ],
+      "resumeArgs": [
+        "-r"
+      ],
+      "modelArgs": [
+        "--model",
+        "{model}"
+      ],
+      "readOnlyArgs": [
+        "--ro"
+      ],
+      "promptVia": "arg",
+      "parser": "codex-json",
+      "resumeAfterStop": false,
+      "canCompact": true,
+      "contextLimitTokens": 0,
+      "limitDetection": "off",
+      "limitPatterns": [
+        "^error:.*quota"
+      ],
+      "sessionLogs": [
+        "{home}/*.log"
+      ],
+      "env": {
+        "Zed": "1",
+        "a_B": ""
+      }
+    }
+  },
+  "agents": {
+    "Kilo-Dev": {
+      "workDir": "D:\\Repos\\x",
+      "app": "kilo-code",
+      "autoClaim": true,
+      "supervised": true,
+      "attachedOnly": true,
+      "allowRestart": true,
+      "restartHandAttached": false,
+      "kiloSessionPort": 4096,
+      "kiloAutoApprove": false,
+      "acp": "kilo acp",
+      "acpEnv": {
+        "K": "v"
+      },
+      "acpMode": "approve",
+      "isAttachedOnly": true
+    },
+    "plain": {
+      "autoClaim": false,
+      "supervised": false,
+      "attachedOnly": false,
+      "allowRestart": false,
+      "restartHandAttached": true,
+      "kiloAutoApprove": true,
+      "isAttachedOnly": false
+    },
+    "attached": {
+      "app": "Attached-Session",
+      "autoClaim": false,
+      "supervised": false,
+      "attachedOnly": false,
+      "allowRestart": false,
+      "restartHandAttached": true,
+      "kiloAutoApprove": true,
+      "isAttachedOnly": true
+    }
+  },
+  "agentWorkRoots": [
+    "D:\\Repos"
+  ],
+  "allowedRunFlags": [
+    "--model"
+  ],
+  "agentClis": {
+    "claude-code": {
+      "path": "/usr/bin/claude"
+    },
+    "kilo-code": {}
+  },
+  "runSlots": {
+    "claude-code": 3
+  },
+  "maxConcurrentTasks": 2,
+  "worktreesRoot": "/wt",
+  "heartbeatEveryMinutes": 5,
+  "maxHeartbeatFailures": 1,
+  "kiloAutoStartMinutes": 6,
+  "mergeWorker": {
+    "enabled": true,
+    "workDir": "/repo",
+    "credentialHandle": "gh-main",
+    "pollSeconds": 31
+  },
+  "projects": [
+    {
+      "server": "https://Board.example.com/",
+      "tenant": "Acme",
+      "project": "cb",
+      "deviceId": "0191a2b3-c4d5-7e6f-8a9b-0c1d2e3f4a5c",
+      "deviceName": "Other",
+      "fingerprint": "cd34",
+      "agents": {
+        "kilo-dev": {
+          "workDir": "/w",
+          "autoClaim": false,
+          "supervised": false,
+          "attachedOnly": false,
+          "allowRestart": false,
+          "restartHandAttached": true,
+          "kiloAutoApprove": true,
+          "isAttachedOnly": false
+        }
+      }
+    },
+    {
+      "server": "http://localhost:8080",
+      "project": "XY",
+      "agents": {}
+    }
+  ]
+}
