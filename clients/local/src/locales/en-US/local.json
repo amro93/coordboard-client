@@ -141,6 +141,8 @@
   "settings.boardWebUrl": "Board web address",
   "settings.boardWebUrlHint": "The board web app (e.g. https://board.example.com), where the alert runbooks are read. Leave it empty to show each runbook section without a link.",
   "settings.retargetWarning": "Changing the server or project re-enrols this device: its agents stop and the key is replaced.",
+  "settings.autoInstallClaudeAcp": "Install the Claude ACP adapter automatically",
+  "settings.autoInstallClaudeAcpHint": "When a Claude Code agent on this computer lacks the adapter, the client installs its pinned version, with a private Node.js if it needs one. Off: use the Install button, which asks the PO.",
   "settings.port": "Local port",
   "settings.portHint": "The port this client listens on at 127.0.0.1 (1024-65535).",
   "settings.portRestart": "Restart the client to listen on the new port. Its sign-in link and the page address change with the port.",

@@ -130,6 +130,8 @@ export type Settings = {
   kiloAutoStartMinutes?: number | null;
   /** The local port (1024-65535); a change applies after the client restarts. */
   port?: number | null;
+  /** CB-2286: install the Claude ACP adapter (and a private Node.js when needed) without a click or an approval. */
+  autoInstallClaudeAcp?: boolean | null;
 };
 
 export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "stop" | "kill" | "interrupt" | "send-message";

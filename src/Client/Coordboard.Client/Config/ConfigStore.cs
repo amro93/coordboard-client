@@ -124,6 +124,8 @@ public sealed class ConfigStore : IDisposable
         machine.BatchSize = view.BatchSize;
         machine.Adapters = view.Adapters;
         machine.RunSlots = view.RunSlots;
+        machine.AgentClis = view.AgentClis; // CB-2286: a CLI installed through another project's client keeps its saved path
+        machine.AutoInstallClaudeAcp = view.AutoInstallClaudeAcp;
     }
 
     /// <summary>Follows hand edits of the file while the client runs.</summary>

@@ -13,8 +13,8 @@ public sealed record CliInstallResult(string Cli, string Outcome, string Detail,
 }
 
 /// <summary>
-/// CB-656: installs one missing agent CLI the way the board asks: a prerequisite is checked first (the client never installs
-/// Node.js itself), the PO approves on the board, the pinned package (or the vendor's official script when it has no
+/// CB-656: installs one missing agent CLI the way the board asks: a prerequisite is checked first (an install the person asks
+/// for never installs Node.js; only the automatic Claude ACP adapter install brings a private copy, CB-2286), the PO approves on the board, the pinned package (or the vendor's official script when it has no
 /// package) runs, then <c>--version</c>, the installed path is saved through CB-655, the status is refreshed and the user is
 /// told how to sign in (signing in stays the user's: the tool never handles credentials). Every step is in the console Audit
 /// log and, when online, on the board.
@@ -133,6 +133,8 @@ public sealed class CliInstallService(
             return new(name, Failed, detail, Output: tail);
         }
 
+        // CB-2286: npm upgraded the global package; the client's own older copy must not stay the saved path.
+        if (upgrade && IsOwnCopy(present!.Path)) paths.Clear(name);
         var (status, savedPath) = await LocateAndSaveAsync(recipe, ct).ConfigureAwait(false);
         clis.Invalidate();
         var refreshed = await CurrentAsync(name, ct).ConfigureAwait(false);
@@ -151,6 +153,120 @@ public sealed class CliInstallService(
         Record(name, "install", installed + TailText(tail), true, who);
         await RediscoverAcpAsync(name, ct).ConfigureAwait(false);
         return new(name, Installed, installed, path, version, SignIn(recipe, refreshed), tail);
+    }
+
+    /// <summary>
+    /// CB-2286: installs the pinned Claude ACP adapter into the client's own data folder, for the automatic install: no
+    /// approval (the PO's standing one, this recipe only), no admin rights, no change to the person's global npm packages. With
+    /// npm and Node.js 22+ present those run it; otherwise the private Node.js is installed first and the adapter starts with
+    /// it. npm works in a staging folder that is moved into place last. The caller checks that a session opens and records it.
+    /// </summary>
+    internal async Task<CliInstallResult> InstallAdapterCopyAsync(string dataFolder, PrivateNodeRuntime nodes, CancellationToken ct)
+    {
+        var recipe = CliInstallCatalog.TryGet(AcpRegistry.ClaudeAdapter)!;
+        PrivateNode? node = null;
+        if (!await HasNodeAsync(recipe, ct).ConfigureAwait(false))
+        {
+            try
+            {
+                node = await nodes.EnsureAsync(Path.Combine(dataFolder, "runtime"), ct).ConfigureAwait(false);
+            }
+            catch (PrivateNodeException e)
+            {
+                return new(recipe.Cli, Failed, $"{recipe.DisplayName} needs Node.js {recipe.MinNodeMajor}+: {e.Message}");
+            }
+        }
+
+        var root = Path.Combine(dataFolder, recipe.Cli);
+        var target = Path.Combine(root, recipe.Version!);
+        var staging = Path.Combine(root, ".staging-" + Guid.NewGuid().ToString("N"));
+        IReadOnlyList<string> tail = [];
+        try
+        {
+            if (Directory.Exists(root))
+            {
+                // Left-overs and older versions go; the copy in use stays until the install after this one.
+                var inUse = paths.Get(recipe.Cli);
+                foreach (var old in Directory.EnumerateDirectories(root).Where(d => d != target && inUse?.StartsWith(d + Path.DirectorySeparatorChar, StringComparison.Ordinal) != true))
+                    DeleteFolder(old);
+            }
+
+            Directory.CreateDirectory(staging);
+            var (exit, output) = await CliInstallCatalog.RunAsync(runner, CliInstallCatalog.PrivateInstallSpec(recipe, staging, node), InstallTimeout, ct)
+                .ConfigureAwait(false);
+            tail = Tail(output);
+            if (exit != 0) return new(recipe.Cli, Failed, $"npm exited {exit}; nothing was installed." + TailText(tail), Output: tail);
+            CliInstallCatalog.WriteLauncher(recipe, staging, target, node);
+            Swap(staging, target);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return new(recipe.Cli, Failed, $"{recipe.DisplayName} could not be installed in {root}: {e.Message}", Output: tail);
+        }
+        finally
+        {
+            DeleteFolder(staging);
+        }
+
+        var path = CliInstallCatalog.PrivateCommandPath(recipe, target, node);
+        var status = await SaveAsync(recipe.Cli, path, ct).ConfigureAwait(false);
+        if (status is null) return new(recipe.Cli, Failed, $"{recipe.DisplayName} was installed at {path} but does not run --version; its path was not saved." + TailText(tail), Output: tail);
+        var with = node is null ? "" : $" with a private Node.js {node.Version}";
+        return new(recipe.Cli, Installed, $"{recipe.DisplayName} {status.Version ?? recipe.Version} installed at {path}{with}.", path, status.Version, Output: tail);
+    }
+
+    /// <summary>CB-2286: an automatic install or repair in the console Audit log and on the board, marked automatic.</summary>
+    internal void RecordAutomatic(string action, string result, bool ok) =>
+        Record(AcpRegistry.ClaudeAdapter, action, "Automatic: " + result, ok, ConsoleAudit.Automatic);
+
+    /// <summary>Whether the person's own npm and Node.js can install and run the recipe.</summary>
+    private async Task<bool> HasNodeAsync(CliInstallRecipe recipe, CancellationToken ct)
+    {
+        var (npmExit, _) = await CliInstallCatalog.RunAsync(runner, CliInstallCatalog.PrerequisiteSpec(recipe)!, PrerequisiteTimeout, ct).ConfigureAwait(false);
+        if (npmExit != 0) return false;
+        var (nodeExit, lines) = await CliInstallCatalog.RunAsync(runner, CliInstallCatalog.NodeVersionSpec(recipe)!, PrerequisiteTimeout, ct).ConfigureAwait(false);
+        return nodeExit == 0 && CliInstallCatalog.NodeMajor(lines.FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))) >= recipe.MinNodeMajor;
+    }
+
+    /// <summary>CB-2286: whether the path is the copy <see cref="InstallAdapterCopyAsync"/> made in this client's data folder.</summary>
+    internal bool IsOwnCopy(string? path) =>
+        path is not null && config.Path is { } file
+        && path.StartsWith(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(file))!, AcpRegistry.ClaudeAdapter) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Puts the new folder in place; when that fails the old one is put back, so a saved path never dangles.</summary>
+    private static void Swap(string staging, string target)
+    {
+        if (!Directory.Exists(target))
+        {
+            Directory.Move(staging, target);
+            return;
+        }
+
+        var old = target + ".old-" + Guid.NewGuid().ToString("N");
+        Directory.Move(target, old);
+        try
+        {
+            Directory.Move(staging, target);
+        }
+        catch
+        {
+            Directory.Move(old, target);
+            throw;
+        }
+
+        DeleteFolder(old);
+    }
+
+    private static void DeleteFolder(string folder)
+    {
+        try
+        {
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Still in use (an adapter that runs from it on Windows): the next install removes it.
+        }
     }
 
     /// <summary>CB-2205: after installing the Claude ACP adapter, re-run ACP discovery for the agents (no client restart).</summary>

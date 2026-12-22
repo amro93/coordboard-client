@@ -306,6 +306,22 @@ public static class CommandResolver
         else Configured[command] = path.Trim();
     }
 
+    private const string InstalledClaudeKey = "claude-agent-acp:uses-installed-claude";
+
+    /// <summary>
+    /// CB-2286: the Claude ACP adapter has no Claude binary of its own, so it is started with the installed Claude Code CLI
+    /// (<c>agentClis.claude-agent-acp.useInstalledClaude</c>). Kept here so it is isolated with the paths.
+    /// </summary>
+    public static bool UsesInstalledClaude
+    {
+        get => Configured.ContainsKey(InstalledClaudeKey);
+        set
+        {
+            if (value) Configured[InstalledClaudeKey] = "";
+            else Configured.TryRemove(InstalledClaudeKey, out _);
+        }
+    }
+
     public static string Resolve(string command) => TryFind(command) ?? command;
 
     /// <summary>The full path of the command, or null when it is not installed.</summary>

@@ -142,6 +142,57 @@ public static class CliInstallCatalog
         };
     }
 
+    /// <summary>
+    /// CB-2286: npm installing the recipe under <paramref name="prefix"/> instead of the person's global folder. Its platform
+    /// packages are always included (an <c>omit=optional</c> in the person's npmrc leaves the adapter without its Claude
+    /// binary). With <paramref name="node"/> that private Node.js runs its own npm.
+    /// </summary>
+    internal static ProcessSpec PrivateInstallSpec(CliInstallRecipe recipe, string prefix, PrivateNode? node)
+    {
+        List<string> args = [.. InstallArgs(recipe), "--prefix", prefix, "--include=optional", "--no-audit", "--no-fund"];
+        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (node is null) return new("npm", args, prefix, env, null);
+        // Only this npm process sees the private Node.js first (a package's install script calls "node").
+        env["PATH"] = Path.GetDirectoryName(node.NodePath) + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
+        return new(node.NodePath, [node.NpmCliPath, .. args], prefix, env, null);
+    }
+
+    /// <summary>CB-2286: the command of a recipe installed under <paramref name="prefix"/>: npm's own shim, or the launcher that uses the private Node.js.</summary>
+    internal static string PrivateCommandPath(CliInstallRecipe recipe, string prefix, PrivateNode? node)
+    {
+        var file = recipe.Command + (OperatingSystem.IsWindows() ? ".cmd" : "");
+        return node is not null ? Path.Combine(prefix, "launch", file)
+            : OperatingSystem.IsWindows() ? Path.Combine(prefix, file)
+            : Path.Combine(prefix, "bin", file);
+    }
+
+    /// <summary>
+    /// CB-2286: npm's shim starts whatever "node" is on PATH, so with a private Node.js a launcher names that copy. It is
+    /// written in <paramref name="staging"/> for its final place <paramref name="target"/>.
+    /// </summary>
+    internal static void WriteLauncher(CliInstallRecipe recipe, string staging, string target, PrivateNode? node)
+    {
+        if (node is null) return;
+        var launcher = PrivateCommandPath(recipe, staging, node);
+        var modules = OperatingSystem.IsWindows() ? "node_modules" : Path.Combine("lib", "node_modules");
+        var script = Path.Combine([modules, .. recipe.Package!.Split('/'), "dist", "index.js"]);
+        if (!File.Exists(Path.Combine(staging, script))) throw new IOException($"the package has no {script}");
+        Directory.CreateDirectory(Path.GetDirectoryName(launcher)!);
+        if (OperatingSystem.IsWindows())
+        {
+            // Relative to the launcher: cmd reads the file in the OEM code page, so a user name in it could break.
+            var home = Path.GetDirectoryName(PrivateCommandPath(recipe, target, node))!;
+            string FromHere(string path) => "\"%~dp0" + Path.GetRelativePath(home, path) + "\"";
+            File.WriteAllText(launcher, $"@echo off\r\n{FromHere(node.NodePath)} {FromHere(Path.Combine(target, script))} %*\r\n");
+            return;
+        }
+
+        static string Quoted(string path) => "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+        File.WriteAllText(launcher, $"#!/bin/sh\nexec {Quoted(node.NodePath)} {Quoted(Path.Combine(target, script))} \"$@\"\n");
+        File.SetUnixFileMode(launcher, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+    }
+
     /// <summary>The package manager the install needs, checked before anything is asked or run (winget only on Windows).</summary>
     public static ProcessSpec? PrerequisiteSpec(CliInstallRecipe recipe)
     {
@@ -360,6 +411,11 @@ public static class CliInstallCatalog
             }
 
             return (-1, lines);
+        }
+        catch (OperationCanceledException)
+        {
+            proc?.Kill(); // CB-2286: the client is stopping: an installer never goes on without it
+            throw;
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
         {

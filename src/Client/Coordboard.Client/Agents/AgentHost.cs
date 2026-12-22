@@ -2216,6 +2216,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
+        command = global::Coordboard.Client.Agents.Acp.AcpRegistry.WithClaudeExecutable(command); // CB-2286: a repaired adapter works for wakes too
         var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
         var mode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         var opened = await acp.OpenAsync(command, workDir, CancellationToken.None, [board],

@@ -60,6 +60,16 @@ function SettingsFields({ initial, onDone, onSaved }: { initial: Settings; onDon
         <Field label={t("settings.boardWebUrl")} value={form.boardWebUrl ?? ""} onChange={set("boardWebUrl")} type="url" />
         <Field label={t("settings.port")} value={String(form.port ?? "")} onChange={set("port")} type="number" />
       </div>
+      <label className="flex items-start gap-2 text-xs">
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={form.autoInstallClaudeAcp ?? true}
+          onChange={(e) => setForm((f) => ({ ...f, autoInstallClaudeAcp: e.target.checked }))}
+        />
+        {t("settings.autoInstallClaudeAcp")}
+      </label>
+      <p className="text-xs text-muted-foreground">{t("settings.autoInstallClaudeAcpHint")}</p>
       <p className="text-xs text-muted-foreground">{t("settings.portHint")}</p>
       {portChanged && (
         <p className="text-xs text-status-waiting-text" data-testid="settings-port-restart" role="status">

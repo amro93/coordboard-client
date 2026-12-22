@@ -18,7 +18,8 @@ public sealed class DoctorService(
     Hosting.ClientMetrics? metrics = null,
     AntigravityHomesSource? antigravity = null,
     Hosting.HandAttachedRestarter? handAttached = null,
-    AgentFolders? folders = null)
+    AgentFolders? folders = null,
+    ClaudeAcpInstallState? acpInstall = null)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -44,7 +45,8 @@ public sealed class DoctorService(
                 snapshot,
                 CommandResolver.TryFind,
                 ReadFile,
-                (antigravity ?? AntigravityHomesSource.Real).Homes());
+                (antigravity ?? AntigravityHomesSource.Real).Homes(),
+                acpInstall?.LastFailure);
             var findings = Checks
                 .SelectMany(check => Safe(check, context))
                 // CB-542: an unreadable process list is a finding, not a silently healthy report.

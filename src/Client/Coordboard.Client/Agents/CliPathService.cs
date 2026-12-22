@@ -38,6 +38,7 @@ public sealed class CliPathService(ConfigStore config, AgentCliRegistry clis, IP
         var status = await CheckAsync(name, path, ct).ConfigureAwait(false);
         if (!status.Available) throw new InvalidOperationException(status.Reason ?? "the path did not run --version");
         config.Update(c => c.AgentClis[name] = new AgentCliPath { Path = status.Path });
+        if (name == Acp.AcpRegistry.ClaudeAdapter) CommandResolver.UsesInstalledClaude = false; // CB-2286: another adapter is tried as it is
         // CB-655 MUST: runs and lookups resolve through CommandResolver; keep it on the saved path.
         if (CommandOf(name) is { } command) CommandResolver.SetConfigured(command, status.Path);
         clis.Invalidate();
@@ -48,6 +49,7 @@ public sealed class CliPathService(ConfigStore config, AgentCliRegistry clis, IP
     {
         var name = DefaultAdapters.NormalizeApp(cli);
         config.Update(c => c.AgentClis.Remove(name));
+        if (name == Acp.AcpRegistry.ClaudeAdapter) CommandResolver.UsesInstalledClaude = false;
         if (CommandOf(name) is { } command) CommandResolver.SetConfigured(command, null);
         clis.Invalidate();
     }

@@ -25,6 +25,9 @@ public static class ConsoleAudit
     /// <summary>The person at the console: the console is reached only from this machine, by its signed-in OS user.</summary>
     public static string Person => $"{Environment.UserName} (console)";
 
+    /// <summary>CB-2286: nobody asked: the client did it by itself.</summary>
+    public const string Automatic = "automatic (client)";
+
     /// <summary>The same person through the <c>coordboard-client</c> command line (the CLI secret, not the console cookie).</summary>
     public static string CliPerson => $"{Environment.UserName} (cli)";
 
