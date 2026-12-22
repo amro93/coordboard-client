@@ -268,6 +268,9 @@ public sealed class AgentState(string handle)
     /// <summary>CB-727: the board's run-settings version this client applied (reported back, so the board shows it).</summary>
     public int AppliedSettingsVersion { get; set; }
 
+    /// <summary>CB-2018: the board's auto compact setting: off never starts a fresh session because the context got long.</summary>
+    public bool AutoCompact { get; set; } = true;
+
     public IReadOnlyList<string> Roles { get; set; } = [];
 
     public bool ServerPaused { get; set; }

@@ -45,7 +45,8 @@ public sealed record AgentInfo(
     string? RunArgs = null,
     int SettingsVersion = 0,
     int AppliedSettingsVersion = 0,
-    string? Conversation = null); // CB-754: compact (default) or fresh: how a Kilo agent's conversation is kept
+    string? Conversation = null, // CB-754: compact (default) or fresh: how a Kilo agent's conversation is kept
+    bool? AutoCompact = null); // CB-2018: false: never compact or replace a conversation because of its size (null: an older board, on)
 
 /// <summary>
 /// ClaimCard (CB-63): the board also claims the next card for a free agent with the task_claim rules. Supervised (CB-494):

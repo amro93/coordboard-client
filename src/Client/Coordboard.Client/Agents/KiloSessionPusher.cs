@@ -94,6 +94,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public Task Task = Task.CompletedTask;
         public string? CompactedSession; // CB-754: the conversation the watch compacted after an overflow, and when
         public DateTimeOffset CompactedAt;
+        public string? FullSession; // CB-2018: the full conversation last reported with auto compact off, and when
+        public DateTimeOffset FullAt;
     }
 
     /// <summary>CB-2017: the same note is shown once in this time, so repeated pushes don't fill the window.</summary>
@@ -124,6 +126,34 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
 
     /// <summary>CB-754: whether the agent keeps one conversation and compacts it (the default).</summary>
     public bool Compacts(string handle) => !_fresh.TryGetValue(handle, out var fresh) || !fresh;
+
+    /// <summary>CB-2018: the agents whose conversation is never compacted or replaced because of its size.</summary>
+    private readonly ConcurrentDictionary<string, bool> _autoCompactOff = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// CB-2018: the board's auto compact setting for the agent. Off: no budget and no compaction or fresh conversation on an
+    /// overflow, which is only reported; the agent app compacts by itself. A fresh conversation per card (the "fresh"
+    /// setting) still starts, because a finished card asks for it, not the size.
+    /// </summary>
+    public void SetAutoCompact(string handle, bool on)
+    {
+        if (AutoCompacts(handle) == on) return;
+        if (on)
+        {
+            _autoCompactOff.TryRemove(handle, out _);
+        }
+        else
+        {
+            _autoCompactOff[handle] = true;
+        }
+
+        log.Write(LogKinds.Info, handle, on
+            ? "kilo session: auto compact on (set on the board)"
+            : "kilo session: auto compact off: a long conversation is left to Kilo, a full one is reported (set on the board)");
+    }
+
+    /// <summary>CB-2018: whether the client acts on the size of the agent's conversation (the default).</summary>
+    public bool AutoCompacts(string handle) => !_autoCompactOff.ContainsKey(handle);
 
     /// <summary>The last push error for an agent (null after a push that worked), shown on the Connected client page.</summary>
     public string? LastError(string handle) => _loops.TryGetValue(handle, out var l) ? l.LastError : null;
@@ -279,7 +309,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         Func<string, string?, CancellationToken, Task>? reportContextRestart = null,
         Func<CancellationToken, Task<bool>>? isActive = null,
         Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit = null,
-        Func<string, string?, CancellationToken, Task>? reportCompacted = null)
+        Func<string, string?, CancellationToken, Task>? reportCompacted = null,
+        Func<string, string?, CancellationToken, Task>? reportContextFull = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         var run = _watches.GetOrAdd(target.Handle, _ => new WatchRun());
@@ -293,7 +324,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             run.Cts?.Dispose();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(_watchStop.Token);
             run.Cts = cts;
-            run.Task = Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, isActive, reportLimit, reportCompacted, run, cts), CancellationToken.None);
+            run.Task = Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, isActive, reportLimit, reportCompacted, reportContextFull, run, cts), CancellationToken.None);
             // The previous loop removes its entry when it ends; a watcher restarted from that run puts it back.
             _watches[target.Handle] = run;
         }
@@ -303,7 +334,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         Func<string, string, CancellationToken, Task> reportError,
         Func<string, string?, CancellationToken, Task>? reportContextRestart, Func<CancellationToken, Task<bool>>? isActive,
         Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit, Func<string, string?, CancellationToken, Task>? reportCompacted,
-        WatchRun run, CancellationTokenSource cts)
+        Func<string, string?, CancellationToken, Task>? reportContextFull, WatchRun run, CancellationTokenSource cts)
     {
         var stop = cts.Token;
         string? lastFailure = null;
@@ -372,6 +403,23 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                         if (IsContextOverflow(error))
                         {
                             var reason = $"the conversation reached the model's input limit ({Short(error)})";
+                            // CB-2018: auto compact off: the conversation stays as it is and nothing is prompted. The board is
+                            // told, once per grace period: every push into a full conversation fails the same way.
+                            if (!AutoCompacts(t.Handle))
+                            {
+                                if (run.FullSession == session.Id && clock.GetUtcNow() - run.FullAt < CompactGrace) continue;
+                                run.FullSession = session.Id;
+                                run.FullAt = clock.GetUtcNow();
+                                log.Write(LogKinds.Error, t.Handle, $"kilo session: {reason}; auto compact is off, so conversation {session.Id} was not compacted or replaced");
+                                await ToastAsync(http, t, "This conversation is full and auto compact is off: compact it here or start a fresh one", stop).ConfigureAwait(false);
+                                if (reportContextFull is { } full)
+                                {
+                                    await full(reason, card, stop).ConfigureAwait(false);
+                                }
+
+                                continue;
+                            }
+
                             // CB-754: compact mode compacts the same conversation and resumes it, once: an overflow again
                             // soon after that compaction (or a compaction that fails) starts a fresh conversation as before.
                             var again = run.CompactedSession == session.Id && clock.GetUtcNow() - run.CompactedAt < CompactGrace;
@@ -720,8 +768,9 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         // replacing it. A conversation the push compacted is not compacted again until a turn has grown it (no loop); a
         // compaction that fails falls back to a fresh conversation, as fresh mode does.
         var compact = Compacts(t.Handle);
+        // CB-2018: with auto compact off the size is no reason; only a finished card in fresh mode is.
         var justCompacted = loop.Compacted is { } c && c.Session == current.Id && current.ContextTokens <= c.Tokens;
-        if (ResetReason(current, compact ? null : finishedCard, justCompacted ? 0 : push.ContextBudgetTokens) is { } reason)
+        if (ResetReason(current, compact ? null : finishedCard, justCompacted || !AutoCompacts(t.Handle) ? 0 : push.ContextBudgetTokens) is { } reason)
         {
             string? done = null;
             if (compact && await CompactAsync(t, current, ct).ConfigureAwait(false) is { } compacted)

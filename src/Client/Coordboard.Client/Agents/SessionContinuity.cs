@@ -57,7 +57,7 @@ public static class SessionContinuity
             return (true, why);
         }
 
-        var limit = ContextLimit(config, app);
+        var limit = a.AutoCompact ? ContextLimit(config, app) : 0; // CB-2018: off: the app deals with its own context
         if (limit > 0 && a.LastContextTokens > limit)
         {
             return (true, $"context {a.LastContextTokens} > {limit} tokens");
