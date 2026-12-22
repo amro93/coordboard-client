@@ -34,7 +34,8 @@ TOP_LEVEL_COMMANDS: tuple[str, ...] = (
 
 HELP_TEXT = """\
 coordboard (cb, coordboard-client)     run the client (MCP proxy, agent host, local UI on 127.0.0.1:7788)
-coordboard-client --version            print the client's version and exit (same as -v)
+coordboard-client --version            print the client's version and exit (same as -v and version);
+                                       an unknown option prints an error and starts nothing
 coordboard-client help                 show this help
 coordboard-client aliases [--dir DIR] [--force]
                                        write the coordboard and cb launchers next to the client exe (or in
@@ -121,7 +122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = list(sys.argv[1:] if argv is None else argv)
 
-    if len(args) == 1 and args[0] in ("--version", "-v"):
+    if len(args) == 1 and args[0] in ("--version", "-v", "version"):
         print(client_version())
         return 0
 

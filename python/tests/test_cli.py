@@ -36,14 +36,28 @@ EXPECTED_TOP_LEVEL_COMMANDS = {
 }
 
 
-def test_version_flag_prints_version(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["--version"]) == 0
-    assert capsys.readouterr().out.strip() == client_version()
+@pytest.mark.parametrize("spelling", ["--version", "-v", "version"])
+def test_every_version_spelling_prints_version(spelling: str, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([spelling]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"{client_version()}\n"
+    assert captured.err == ""
 
 
-def test_short_version_flag_prints_version(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["-v"]) == 0
-    assert capsys.readouterr().out.strip() == client_version()
+def test_version_with_more_arguments_is_refused(capsys: pytest.CaptureFixture[str]) -> None:
+    # As the .NET client: only the bare word is a version request.
+    assert main(["version", "extra"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Unknown command 'version'" in captured.err
+
+
+def test_help_names_every_version_spelling() -> None:
+    # The same entry as the .NET client's help (CB-2294).
+    assert (
+        "coordboard-client --version            print the client's version and exit (same as -v and version);\n"
+        "                                       an unknown option prints an error and starts nothing\n"
+    ) in HELP_TEXT
 
 
 def test_version_starts_with_package_version() -> None:
