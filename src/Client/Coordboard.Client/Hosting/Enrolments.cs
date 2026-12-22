@@ -128,6 +128,7 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         Share<SupervisorMetrics>(s);
         Share<WorktreeManager>(s);
         Share<AgentCliRegistry>(s); // CB-557: one CLI registry and self-check per machine
+        Share<ClaudeAcpInstallState>(s); // CB-2286: one automatic adapter install per machine
         Share<IOutputParserRegistry>(s);
         Share<IAgentAppCatalog>(s);
         Share<AgentStateStore>(s);

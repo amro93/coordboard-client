@@ -53,16 +53,18 @@ public static class AcpRegistry
         return name.Equals(ClaudeAdapter, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>CB-1745: the client environment's CLAUDE_CODE_EXECUTABLE when it points at an existing Claude Code CLI.</summary>
+    /// <summary>CB-1745: the client environment's CLAUDE_CODE_EXECUTABLE when it points at an existing Claude Code CLI; else the
+    /// installed CLI when the adapter was repaired to use it (CB-2286, found again each time, so a CLI update is followed).</summary>
     public static string? ClaudeExecutable()
     {
         var path = Environment.GetEnvironmentVariable(ClaudeExecutableVariable)?.Trim().Trim('"');
-        return !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? path : null;
+        if (!string.IsNullOrWhiteSpace(path) && File.Exists(path)) return path;
+        return CommandResolver.UsesInstalledClaude ? CommandResolver.TryFind("claude") : null;
     }
 
     /// <summary>CB-1745: claude-agent-acp launches the CLI named in CLAUDE_CODE_EXECUTABLE; pass it when the CLI is installed
     /// outside PATH. An explicit acpEnv value (the agent's client.json) wins.</summary>
-    private static AcpAgentCommand WithClaudeExecutable(AcpAgentCommand command)
+    internal static AcpAgentCommand WithClaudeExecutable(AcpAgentCommand command)
     {
         if (!Path.GetFileNameWithoutExtension(command.Executable.Replace('\\', '/')).Equals("claude-agent-acp", StringComparison.OrdinalIgnoreCase))
             return command;
@@ -112,8 +114,19 @@ public sealed class AcpDiscovery(IAcpSessionClient acp, IServerApi api, IDeviceT
     {
         var local = config.Current.Agents.GetValueOrDefault(handle);
         var (command, why) = AcpRegistry.For(local?.App ?? app, local?.Acp, local?.AcpEnv);
-        if (command is null) return AcpCheck.McpOnly(why!);
-        var folder = !string.IsNullOrWhiteSpace(local?.WorkDir) && Directory.Exists(local.WorkDir) ? local.WorkDir : Path.GetTempPath();
+        return command is null ? AcpCheck.McpOnly(why!) : await CheckCommandAsync(command, local?.WorkDir, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>CB-2286: the last result for the agent, or null when none is known.</summary>
+    internal AcpCheck? Last(string handle) => _state.GetValueOrDefault(handle)?.Result;
+
+    /// <summary>CB-2286: the agent's adapter changed: the next loop checks it again.</summary>
+    internal void Forget(string handle) => _state.TryRemove(handle, out _);
+
+    /// <summary>The live handshake (initialize and session/new, no prompt) with one ACP command.</summary>
+    internal async Task<AcpCheck> CheckCommandAsync(AcpAgentCommand command, string? workDir, CancellationToken ct)
+    {
+        var folder = !string.IsNullOrWhiteSpace(workDir) && Directory.Exists(workDir) ? workDir : Path.GetTempPath();
         AcpOpenResult opened;
         try
         {

@@ -69,6 +69,12 @@ public sealed class ClientConfig
     public Dictionary<string, AgentCliPath> AgentClis { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// CB-2286: install the Claude ACP adapter (and a private Node.js when it needs one) by itself when a Claude Code agent
+    /// here lacks it (<c>autoInstallClaudeAcp</c>, on by default). Off: the Install button and the PO's approval. Machine-level.
+    /// </summary>
+    public bool AutoInstallClaudeAcp { get; set; } = true;
+
+    /// <summary>
     /// CB-342: the machine's run slots per agent app (<c>claude-code</c>: 3), shared by every project this client serves.
     /// An app not listed has no cap. Belongs to the machine, so it is read from the top level of client.json.
     /// </summary>
@@ -259,6 +265,9 @@ public sealed class AgentCliPath
 {
     /// <summary>The executable to run; null or empty means PATH/detection.</summary>
     public string? Path { get; set; }
+
+    /// <summary>CB-2286 (Claude ACP adapter only): start it with the installed Claude Code CLI, because it has no Claude binary of its own.</summary>
+    public bool? UseInstalledClaude { get; set; }
 }
 
 public sealed class AgentLocalConfig

@@ -694,8 +694,8 @@ public static class DoctorChecks
 
     /// <summary>
     /// CB-2205: a Claude Code agent whose ACP check uses claude-agent-acp, when the adapter is not installed. Its live
-    /// console and ACP wakes fall back to MCP-only until the adapter is installed (the doctor and Devices pages offer the
-    /// same PO-approved install as the other CLIs).
+    /// console and ACP wakes fall back to MCP-only until the adapter is installed. CB-2286: the client installs it by itself
+    /// (unless <c>autoInstallClaudeAcp</c> is off), so the finding names why that failed; the Install button stays.
     /// </summary>
     public static IEnumerable<DoctorFinding> AcpAdapterMissing(DoctorContext c)
     {
@@ -722,10 +722,13 @@ public static class DoctorChecks
                 continue;
             }
 
+            var automatic = !c.Config.AutoInstallClaudeAcp ? "; automatic install is off on this device"
+                : c.AcpInstallFailure is { } failure ? $"; the automatic install failed: {failure.Reason} It is tried again at {failure.NextAttemptAt:yyyy-MM-dd HH:mm} UTC"
+                : "; the client installs it automatically";
             yield return new($"acp-adapter-missing:{a.Handle}", "acp-adapter", a.Handle, Severities.Medium,
                 "Claude ACP adapter not installed",
                 $"{a.Handle} runs Claude Code and its ACP command '{command.Executable}' was not found on PATH or at a saved path; "
-                + "the live console and ACP wakes fall back to MCP-only",
+                + "the live console and ACP wakes fall back to MCP-only" + automatic,
                 $"Install the Claude ACP adapter from this page or Devices and builds (Install), or run "
                 + $"`coordboard-client cli install {AcpRegistry.ClaudeAdapter}`; the board asks for the PO's approval first.",
                 FixKinds.Manual, "CB-2205", InstallCli: AcpRegistry.ClaudeAdapter);

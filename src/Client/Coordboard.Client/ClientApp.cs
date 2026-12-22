@@ -163,9 +163,14 @@ public static class ClientApp
         s.AddSingleton<Agents.Acp.AcpOptions>();
         s.AddSingleton<Agents.Acp.IAcpTransportFactory, Agents.Acp.StdioAcpTransportFactory>();
         s.AddSingleton<Agents.Acp.IAcpSessionClient, Agents.Acp.AcpSessionClient>();
-        s.AddSingleton<AgentCliRegistry>(sp => new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
-            find: o.CliFind, installs: o.CliInstalls,
-            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null));
+        s.AddSingleton<AgentCliRegistry>(sp =>
+        {
+            CommandResolver.UsesInstalledClaude = config.Current.AgentClis.GetValueOrDefault(AcpRegistry.ClaudeAdapter)?.UseInstalledClaude == true; // CB-2286
+            return new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
+                find: o.CliFind, installs: o.CliInstalls,
+                configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+        });
+        s.AddSingleton(sp => ClaudeAcpInstallState.For(config, sp.GetRequiredService<TimeProvider>())); // CB-2286
         AddProjectServices(s, config);
         s.AddSingleton<Enrolments>();
         // CB-583: reports console actions to the board without blocking the console (offline drops them; the local log keeps them).
@@ -252,6 +257,9 @@ public static class ClientApp
         s.AddSingleton<CliPathService>();
         s.AddSingleton<IInstallApproval, BoardInstallApproval>();
         s.AddSingleton<CliInstallService>();
+        // CB-2286: the Claude ACP adapter (and the Node.js it needs) without a click or an approval.
+        s.AddSingleton(sp => new PrivateNodeRuntime(sp.GetRequiredService<HttpClient>(), sp.GetRequiredService<IProcessRunner>()));
+        s.AddSingleton<ClaudeAcpAutoInstall>();
         s.AddSingleton<AgentWaiter>(); // CB-428
         s.AddSingleton<LiveSessions>(); // CB-417: the console's Live sessions page
         s.AddSingleton<KiloSessionPusher>(sp => new KiloSessionPusher(sp.GetRequiredService<ICredentialStore>(), sp.GetRequiredService<ActivityLog>(),

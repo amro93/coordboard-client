@@ -29,7 +29,8 @@ public sealed class ClientWorker(
     KiloSessionManager? kiloManager = null,
     HandAttachedRestarter? handAttached = null,
     Agents.Acp.IAcpSessionClient? acp = null,
-    Agents.Acp.AcpDiscovery? acpDiscovery = null) : BackgroundService
+    Agents.Acp.AcpDiscovery? acpDiscovery = null,
+    ClaudeAcpAutoInstall? claudeAcp = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -47,6 +48,7 @@ public sealed class ClientWorker(
         try
         {
             await discovery.ReportAsync(agents, force: false, ct).ConfigureAwait(false);
+            if (claudeAcp is not null) await claudeAcp.EnsureAsync(ct).ConfigureAwait(false); // CB-2286
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

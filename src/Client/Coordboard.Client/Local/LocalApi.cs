@@ -9,7 +9,8 @@ using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Local;
 
-public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes, string? BoardWebUrl, int? KiloAutoStartMinutes = null, int? Port = null);
+public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes, string? BoardWebUrl, int? KiloAutoStartMinutes = null, int? Port = null,
+    bool? AutoInstallClaudeAcp = null);
 
 /// <summary>CB-418: one homed agent's board receipts for the console's Inboxes page.</summary>
 public sealed record InboxAgentDto(string Handle, IReadOnlyList<ReceiptStateDto> Receipts, string? Error);
@@ -777,7 +778,7 @@ public static class LocalApi
         api.MapGet("/settings", (ConfigStore config) =>
         {
             var c = config.Current;
-            return Results.Json(new SettingsDto(c.Server, c.Tenant, c.Project, c.DeviceName, c.ContextLimitTokens, c.MaxRunMinutes, c.BoardWebUrl, c.KiloAutoStartMinutes, c.Port), Json);
+            return Results.Json(new SettingsDto(c.Server, c.Tenant, c.Project, c.DeviceName, c.ContextLimitTokens, c.MaxRunMinutes, c.BoardWebUrl, c.KiloAutoStartMinutes, c.Port, c.AutoInstallClaudeAcp), Json);
         });
 
         api.MapPut("/settings", async (SettingsDto dto, ConfigStore config, DeviceService device, AgentHost host, CancellationToken ct) =>
@@ -842,6 +843,11 @@ public static class LocalApi
                 if (dto.KiloAutoStartMinutes is >= 0)
                 {
                     c.KiloAutoStartMinutes = dto.KiloAutoStartMinutes.Value;
+                }
+
+                if (dto.AutoInstallClaudeAcp is { } autoInstall)
+                {
+                    c.AutoInstallClaudeAcp = autoInstall;
                 }
 
                 if (dto.Port is { } newPort)

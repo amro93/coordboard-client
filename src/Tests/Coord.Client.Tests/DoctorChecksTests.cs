@@ -105,6 +105,20 @@ public sealed class DoctorChecksTests
     }
 
     [Fact]
+    public void AcpAdapterMissing_names_why_the_automatic_install_failed_or_that_it_is_off()
+    {
+        var cfg = new ClientConfig();
+        cfg.Agents["claude-main"] = new AgentLocalConfig { App = "claude-code" };
+        var context = new DoctorContext(Now, cfg, null, ["claude-main"], [new AgentState("claude-main")], [], "ok", "ok", SystemSnapshot.Empty, _ => null, _ => null,
+            AcpInstallFailure: new ClaudeAcpInstallState.Failure("pin", 1, "the archive has the wrong SHA-256.", Now.AddMinutes(15)));
+
+        DoctorChecks.AcpAdapterMissing(context).ShouldHaveSingleItem().Evidence.ShouldContain("the automatic install failed: the archive has the wrong SHA-256.");
+
+        cfg.AutoInstallClaudeAcp = false;
+        DoctorChecks.AcpAdapterMissing(context).ShouldHaveSingleItem().Evidence.ShouldContain("automatic install is off on this device");
+    }
+
+    [Fact]
     public void WorkFolders_flags_plain_and_missing_folders_but_accepts_git_repositories_and_worktrees()
     {
         var root = Directory.CreateTempSubdirectory("cb-work-folders-");

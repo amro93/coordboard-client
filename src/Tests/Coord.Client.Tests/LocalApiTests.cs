@@ -530,6 +530,30 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public void The_client_wires_the_automatic_claude_adapter_install()
+    {
+        _app.Services.GetRequiredService<Coordboard.Client.Agents.ClaudeAcpAutoInstall>().ShouldNotBeNull();
+        var worker = _app.Services.GetRequiredService<Coordboard.Client.Hosting.ClientWorker>();
+        typeof(Coordboard.Client.Hosting.ClientWorker).GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .ShouldContain(f => f.GetValue(worker) is Coordboard.Client.Agents.ClaudeAcpAutoInstall, "the worker's loop runs it");
+    }
+
+    [Fact]
+    public async Task Settings_turn_the_automatic_claude_adapter_install_off_and_an_older_page_leaves_it_alone()
+    {
+        var get = await _client.SendAsync(Req(HttpMethod.Get, "/api/local/settings"));
+        (await get.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("autoInstallClaudeAcp").GetBoolean().ShouldBeTrue();
+        var put = Req(HttpMethod.Put, "/api/local/settings");
+        put.Content = JsonContent.Create(new { server = _config.Current.Server, tenant = _config.Current.Tenant, project = _config.Current.Project, autoInstallClaudeAcp = false });
+
+        (await _client.SendAsync(put)).StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        _config.Current.AutoInstallClaudeAcp.ShouldBeFalse();
+
+        (await PutSettingsAsync(7788)).StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        _config.Current.AutoInstallClaudeAcp.ShouldBeFalse();
+    }
+
+    [Fact]
     public async Task Settings_refuse_a_port_outside_1024_to_65535_or_not_a_number()
     {
         foreach (var bad in new[] { 0, 1023, 65536, 70000 })
