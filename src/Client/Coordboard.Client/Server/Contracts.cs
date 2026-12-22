@@ -4,7 +4,12 @@ namespace Coordboard.Client.Server;
 
 // DTOs of docs/dev/CLIENT-API.md. JSON is camelCase (System.Text.Json web defaults).
 
-public sealed record OidcDiscovery(Uri AuthorizationEndpoint, Uri TokenEndpoint, Uri? EndSessionEndpoint);
+public sealed record OidcDiscovery(Uri AuthorizationEndpoint, Uri TokenEndpoint, Uri? EndSessionEndpoint,
+    Uri? DeviceAuthorizationEndpoint = null);
+
+/// <summary>CB-2168 / CB-2137: the device authorization answer (RFC 8628).</summary>
+public sealed record DeviceAuthorizationResponse(string DeviceCode, string UserCode, string VerificationUri,
+    string? VerificationUriComplete, int ExpiresIn, int Interval);
 
 public sealed record OidcTokenResponse(string AccessToken, int ExpiresIn, string? RefreshToken, string? IdToken);
 
@@ -322,9 +327,12 @@ public static class RunResults
 }
 
 /// <summary>The server refused the call (status code + problem text).</summary>
-public sealed class ServerApiException(int status, string message) : Exception(message)
+public sealed class ServerApiException(int status, string message, string? errorCode = null) : Exception(message)
 {
     public int Status { get; } = status;
+
+    /// <summary>CB-2168: the OAuth/OIDC <c>error</c> code from the JSON answer (e.g. authorization_pending, slow_down).</summary>
+    public string? ErrorCode { get; } = errorCode;
 
     public bool IsUnauthorized => Status is 401;
 

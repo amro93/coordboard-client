@@ -34,7 +34,23 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         return new OidcDiscovery(
             new Uri(doc.GetProperty("authorization_endpoint").GetString()!),
             new Uri(doc.GetProperty("token_endpoint").GetString()!),
-            doc.TryGetProperty("end_session_endpoint", out var e) && e.GetString() is { } s ? new Uri(s) : null);
+            doc.TryGetProperty("end_session_endpoint", out var e) && e.GetString() is { } s ? new Uri(s) : null,
+            doc.TryGetProperty("device_authorization_endpoint", out var d) && d.GetString() is { } ds ? new Uri(ds) : null);
+    }
+
+    public async Task<DeviceAuthorizationResponse> RequestDeviceAuthorizationAsync(Uri endpoint, IReadOnlyDictionary<string, string> form, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new FormUrlEncodedContent(form) };
+        AddTenant(req);
+        using var resp = await SendAsync(req, ct);
+        var doc = await resp.Content.ReadFromJsonAsync<JsonElement>(Json, ct);
+        return new DeviceAuthorizationResponse(
+            doc.GetProperty("device_code").GetString()!,
+            doc.GetProperty("user_code").GetString()!,
+            doc.GetProperty("verification_uri").GetString()!,
+            doc.TryGetProperty("verification_uri_complete", out var c) ? c.GetString() : null,
+            doc.TryGetProperty("expires_in", out var exp) ? exp.GetInt32() : 600,
+            doc.TryGetProperty("interval", out var iv) ? iv.GetInt32() : 5);
     }
 
     public async Task<OidcTokenResponse> RequestTokenAsync(Uri tokenEndpoint, IReadOnlyDictionary<string, string> form, CancellationToken ct)
@@ -524,15 +540,17 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     private static async Task<HttpResponseMessage> FailAsync(HttpRequestMessage req, HttpResponseMessage resp, CancellationToken ct)
     {
         string detail;
+        string? errorCode = null;
         try
         {
             detail = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(detail);
+            if (doc.RootElement.TryGetProperty("error", out var er) && er.ValueKind == JsonValueKind.String)
+                errorCode = er.GetString();
             detail = doc.RootElement.TryGetProperty("detail", out var d) ? d.GetString() ?? detail
                 : doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() ?? detail
                 : doc.RootElement.TryGetProperty("error_description", out var ed) ? ed.GetString() ?? detail
-                : doc.RootElement.TryGetProperty("error", out var er) && er.ValueKind == JsonValueKind.String ? er.GetString() ?? detail
-                : detail;
+                : errorCode ?? detail;
         }
         catch (JsonException)
         {
@@ -542,8 +560,8 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         var status = (int)resp.StatusCode;
         resp.Dispose();
         if (ServerApiException.IsBrowserOnly(status, detail))
-            throw new ServerApiException(status, ServerApiException.BrowserOnlyMessage);
-        throw new ServerApiException(status, $"{req.Method} {req.RequestUri?.AbsolutePath} → {status}: {Truncate(detail, 300)}");
+            throw new ServerApiException(status, ServerApiException.BrowserOnlyMessage, errorCode);
+        throw new ServerApiException(status, $"{req.Method} {req.RequestUri?.AbsolutePath} → {status}: {Truncate(detail, 300)}", errorCode);
     }
 
     private static string Esc(string s) => Uri.EscapeDataString(s);
