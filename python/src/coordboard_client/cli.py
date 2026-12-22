@@ -1,10 +1,12 @@
-"""Command-line entry point for the Python client skeleton."""
+"""Command-line entry point for the Python client."""
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections.abc import Sequence
 
+from coordboard_client.connect import connect, remove
 from coordboard_client.version import client_version
 
 TOP_LEVEL_COMMANDS: tuple[str, ...] = (
@@ -137,6 +139,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if command in ("help", "--help", "-h"):
         print(HELP_TEXT, end="")
         return 0
+
+    if command in ("connect", "enroll", "remove"):
+        rest = args[1:]
+        try:
+            return asyncio.run(remove(rest) if command == "remove" else connect(command, rest))
+        except KeyboardInterrupt:
+            return 130
 
     if command in TOP_LEVEL_COMMANDS:
         print(
