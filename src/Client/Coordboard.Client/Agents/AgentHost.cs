@@ -522,7 +522,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                     c => CardInProgressAsync(handle, c),
                     budget,
                     (reason, card, c) => ReportContextRestartAsync(handle, reason, card, c),
-                    (text, card, c) => ReportCompactedAsync(handle, text, card, c)), CancellationToken.None);
+                    (text, card, c) => ReportCompactedAsync(handle, text, card, c),
+                    c => OpenMessagesAsync(handle, c)), CancellationToken.None);
                 WatchKiloSession(kilo);
                 return new WakeResult(WakeOutcome.Pushed);
             }
@@ -2136,6 +2137,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
         // every push would end the agent's sessions.
         var peek = await _api.ClaimAsync(token, project, handle, new ClaimRequest(Guid.NewGuid(), 0), ct).ConfigureAwait(false);
         return peek.UnreadFingerprint is { } f && f != EmptyFingerprint ? WakePeek.From(peek) : null;
+    }
+
+    /// <summary>CB-2017: the agent's open messages, for the note in its Kilo window. A read: it marks nothing as delivered.</summary>
+    private async Task<IReadOnlyList<ReceiptStateDto>> OpenMessagesAsync(string handle, CancellationToken ct)
+    {
+        var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+        return await _api.GetReceiptsAsync(token, _config.Current.Project!, handle, openOnly: true, ct).ConfigureAwait(false);
     }
 
     /// <summary>CB-644: the card the agent has in progress right now, or null.</summary>

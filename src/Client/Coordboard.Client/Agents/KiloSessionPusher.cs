@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Security;
+using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Agents;
 
@@ -26,12 +27,14 @@ public sealed record KiloSessionTarget(string Handle, int Port, string? WorkDir,
 /// <param name="ContextBudgetTokens">A conversation at or past this many context tokens is replaced (0 = never).</param>
 /// <param name="ReportContextRestart">Tells the board a conversation was replaced because it was full.</param>
 /// <param name="ReportCompacted">CB-754: tells the board a conversation was compacted (the text says from what size).</param>
+/// <param name="OpenMessages">CB-2017: the agent's open messages, named in the window's note only (never in the prompt).</param>
 public sealed record KiloPushContext(
     Func<CancellationToken, Task<WakePeek?>> OpenWork,
     Func<CancellationToken, Task<string?>>? CardInProgress = null,
     long ContextBudgetTokens = 0,
     Func<string, string?, CancellationToken, Task>? ReportContextRestart = null,
-    Func<string, string?, CancellationToken, Task>? ReportCompacted = null);
+    Func<string, string?, CancellationToken, Task>? ReportCompacted = null,
+    Func<CancellationToken, Task<IReadOnlyList<ReceiptStateDto>>>? OpenMessages = null);
 
 /// <summary>CB-675: the conversation the pusher prompts, with the context tokens Kilo reports for it.</summary>
 /// <param name="Id">The Kilo session id.</param>
@@ -79,6 +82,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public (string Provider, string Model)? Requested; // CB-727: a model set on the board, named on the next prompt
         public IReadOnlyList<string>? Models; // CB-727: the models the session's configured providers offer
         public (string Session, long Tokens)? Compacted; // CB-754: what the push compacted, until the next turn grows it
+        public readonly Dictionary<string, DateTimeOffset> Toasted = new(StringComparer.Ordinal); // CB-2017: notes shown lately (used by the one running loop)
         public Task Task = Task.CompletedTask;
     }
 
@@ -91,6 +95,9 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         public string? CompactedSession; // CB-754: the conversation the watch compacted after an overflow, and when
         public DateTimeOffset CompactedAt;
     }
+
+    /// <summary>CB-2017: the same note is shown once in this time, so repeated pushes don't fill the window.</summary>
+    public TimeSpan ToastRepeatWindow { get; init; } = TimeSpan.FromMinutes(2);
 
     /// <summary>CB-754: how each agent keeps its conversation; an agent the board has not named compacts (the default).</summary>
     private readonly ConcurrentDictionary<string, bool> _fresh = new(StringComparer.Ordinal);
@@ -697,6 +704,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         // so the turn starts in a fresh context instead of hitting the model's input limit later.
         var session = current.Id;
         var startedFresh = false;
+        string? windowNote = null; // CB-2017: the window shows one note at a time: the push's note repeats this one
         var cardKnown = push.CardInProgress is not null;
         var card = cardKnown ? await push.CardInProgress!(ct).ConfigureAwait(false) : null;
         // CB-675 (review r1): "the card is finished" is a transition, not "no card right now". An agent that never had
@@ -722,7 +730,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                 var after = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
                 loop.Compacted = (current.Id, after is not null && after.Id == current.Id ? after.ContextTokens : current.ContextTokens);
                 log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; conversation {current.Id} compacted ({compacted})");
-                await ToastAsync(http, t, $"Compacted this conversation ({compacted})", ct).ConfigureAwait(false);
+                windowNote = $"Compacted this conversation ({compacted})";
+                await ToastAsync(http, t, windowNote, ct).ConfigureAwait(false);
                 if (push.ReportCompacted is { } report)
                 {
                     await report(compacted, card ?? finishedCard, ct).ConfigureAwait(false);
@@ -734,8 +743,13 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
                 var why = compact ? $"could not compact {t.Handle}'s conversation ({reason})" : reason;
                 session = fresh;
                 startedFresh = true;
-                await FollowAsync(http, t, fresh, FreshBanner(card ?? finishedCard,
-                    compact ? "the previous one could not be compacted" : finishedCard is not null && card is null ? "the previous one finished its card" : "the previous one was full"), ct).ConfigureAwait(false);
+                var banner = FreshBanner(card ?? finishedCard,
+                    compact ? "the previous one could not be compacted" : finishedCard is not null && card is null ? "the previous one finished its card" : "the previous one was full");
+                if (await FollowAsync(http, t, fresh, banner, ct).ConfigureAwait(false))
+                {
+                    windowNote = banner;
+                }
+
                 log.Write(LogKinds.Wake, t.Handle, $"kilo session: {why}; fresh conversation {fresh} started");
                 if (push.ReportContextRestart is { } report)
                 {
@@ -761,6 +775,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         object body = pinned is { } m
             ? new { parts = new[] { new { type = "text", text } }, model = new { providerID = m.Provider, modelID = m.Model } }
             : new { parts = new[] { new { type = "text", text } } };
+        // CB-2017: read before the prompt: the turn it starts settles messages, and the note names what came in.
+        var toast = await PushToastAsync(loop, t, push, peek, ct).ConfigureAwait(false);
         using var res = await http.PostAsJsonAsync($"/session/{Uri.EscapeDataString(session)}/prompt_async", body, Json, ct).ConfigureAwait(false);
         Ensure(res, t);
         loop.Model = pinned is { } started
@@ -781,6 +797,51 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
         loop.LastError = null;
         loop.LastPushedAt = clock.GetUtcNow();
         log.Write(LogKinds.Wake, t.Handle, $"kilo session push: prompt posted to {session}");
+        if (toast is { } note)
+        {
+            foreach (var key in note.Keys)
+            {
+                loop.Toasted[key] = clock.GetUtcNow();
+            }
+
+            await ToastAsync(http, t, windowNote is null ? note.Toast.Text : $"{windowNote}. {note.Toast.Text}", ct, note.Toast.Warning).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// CB-2017: the window's note for a push, with the keys that mark it as shown; null when the window showed all of it
+    /// within <see cref="ToastRepeatWindow"/>. Messages that can't be read only make the note plainer: the prompt is the
+    /// delivery.
+    /// </summary>
+    private async Task<(PushToast Toast, IReadOnlyList<string> Keys)?> PushToastAsync(Loop loop, KiloSessionTarget t, KiloPushContext push, WakePeek peek, CancellationToken ct)
+    {
+        var now = clock.GetUtcNow();
+        foreach (var old in loop.Toasted.Where(e => now - e.Value >= ToastRepeatWindow).Select(e => e.Key).ToList())
+        {
+            loop.Toasted.Remove(old);
+        }
+
+        IReadOnlyList<ReceiptStateDto> open = [];
+        if (push.OpenMessages is { } read && PushToast.Halted(peek) is null)
+        {
+            try
+            {
+                open = await read(ct).ConfigureAwait(false);
+            }
+            catch (Exception e) when (!ct.IsCancellationRequested)
+            {
+                log.Write(LogKinds.Wake, t.Handle, $"kilo session: the window note names no message: {e.Message}");
+            }
+        }
+
+        if (open.Count > 0)
+        {
+            var fresh = PushToast.Fresh(open, loop.Toasted.ContainsKey);
+            return fresh.Count == 0 ? null : (PushToast.Of(peek, fresh), fresh.Select(PushToast.KeyOf).ToList());
+        }
+
+        var plain = PushToast.Of(peek);
+        return loop.Toasted.ContainsKey(plain.Text) ? null : (plain, [plain.Text]);
     }
 
     /// <summary>
@@ -1116,12 +1177,12 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     }
 
     /// <summary>CB-753: a one-line note in the attached Kilo window; best effort (a window that is not there is fine).</summary>
-    private async Task ToastAsync(HttpClient http, KiloSessionTarget t, string message, CancellationToken ct)
+    private async Task ToastAsync(HttpClient http, KiloSessionTarget t, string message, CancellationToken ct, bool warning = false)
     {
         try
         {
             using var res = await http.PostAsJsonAsync("/tui/show-toast",
-                new { title = "coordboard", message, variant = "info", duration = 10_000 }, Json, ct).ConfigureAwait(false);
+                new { title = "coordboard", message, variant = warning ? "warning" : "info", duration = 10_000 }, Json, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is HttpRequestException || (e is TaskCanceledException && !ct.IsCancellationRequested))
         {

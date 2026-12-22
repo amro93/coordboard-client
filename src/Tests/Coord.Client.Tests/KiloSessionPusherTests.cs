@@ -630,7 +630,9 @@ public sealed class KiloSessionPusherTests
         reason.ShouldNotBeNull().ShouldContain("CB-123");
         // CB-753: the window follows the fresh conversation once, with its banner.
         kilo.Selected.ShouldHaveSingleItem().ShouldContain("\"sessionID\":\"ses_new\"");
-        kilo.Toasts.ShouldHaveSingleItem().ShouldContain("Started a fresh conversation for CB-123 (the previous one finished its card)");
+        // CB-2017: the first push had its own note; the later ones say the same, so only the banner follows it.
+        kilo.Toasts.Count.ShouldBe(2);
+        kilo.Toasts.Last().ShouldContain("Started a fresh conversation for CB-123 (the previous one finished its card)");
     }
 
     [Fact]
@@ -794,7 +796,8 @@ public sealed class KiloSessionPusherTests
         compacted.ShouldHaveSingleItem().ShouldBe("compacted at 610k tokens with alibaba-2/glm-5.3");
         restarted.ShouldBeEmpty();
         kilo.Selected.ShouldBeEmpty(); // CB-753: the same conversation: the window stays, with a note
-        kilo.Toasts.ShouldHaveSingleItem().ShouldContain("Compacted this conversation");
+        kilo.Toasts.Count.ShouldBe(2); // CB-2017: the compaction, then the push's own note, which keeps it readable
+        kilo.Toasts.ShouldAllBe(x => x.Contains("Compacted this conversation", StringComparison.Ordinal));
 
         // The next push into the same (now small) conversation does not compact again.
         await pusher.NotifyAsync(Target, push with { OpenWork = Open("fp-2") });
