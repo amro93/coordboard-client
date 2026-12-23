@@ -663,6 +663,18 @@ public sealed class FakeServerApi : IServerApi
 
     private int _acpReportCalls;
 
+    /// <summary>CB-2364: the apps told to the board, in order; a non-null <see cref="SetAppFailure"/> is thrown instead.</summary>
+    public List<(string Handle, string App)> AppsSet { get; } = [];
+
+    public Exception? SetAppFailure { get; set; }
+
+    public Task<bool> SetAgentAppAsync(string deviceToken, string project, string handle, string app, CancellationToken ct)
+    {
+        if (SetAppFailure is { } failure) return Task.FromException<bool>(failure);
+        AppsSet.Add((handle, app));
+        return Task.FromResult(true);
+    }
+
     public Task ReportAcpAsync(string deviceToken, string project, string handle, AcpReport report, CancellationToken ct)
     {
         var n = Interlocked.Increment(ref _acpReportCalls);

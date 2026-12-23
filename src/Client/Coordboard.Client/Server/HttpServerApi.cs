@@ -192,6 +192,12 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task ReportAcpAsync(string deviceToken, string project, string handle, AcpReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/acp", deviceToken, report, ct);
 
+    public async Task<bool> SetAgentAppAsync(string deviceToken, string project, string handle, string app, CancellationToken ct)
+    {
+        var answer = await PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/app", deviceToken, new { app }, ct);
+        return answer is { ValueKind: JsonValueKind.Object } o && o.TryGetProperty("changed", out var changed) && changed.ValueKind == JsonValueKind.True;
+    }
+
     public Task<ConsoleUploadAnswer> UploadConsoleEventsAsync(string deviceToken, string project, string handle, Guid sessionId,
         ConsoleUploadRequest request, CancellationToken ct) =>
         PostAsync<ConsoleUploadAnswer>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/console/{sessionId}/events", deviceToken, request, ct);

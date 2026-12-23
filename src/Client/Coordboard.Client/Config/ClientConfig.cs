@@ -275,6 +275,12 @@ public sealed class AgentLocalConfig
     public string? WorkDir { get; set; }
     public string? App { get; set; }
 
+    /// <summary>
+    /// CB-2364: set by a device sign-in until the agent has its app: the app the person named, or "any" for the first one
+    /// found on this computer (<see cref="Setup.SignInAgentApp"/>). Null: nothing to wait for.
+    /// </summary>
+    public string? PendingApp { get; set; }
+
     /// <summary>CB-63 (SOP 12): true: a wake of a free agent also claims its next card. Off by default (CB-543, PO 2026-12-01): the agent claims for itself with task_claim.</summary>
     public bool AutoClaim { get; set; }
 
