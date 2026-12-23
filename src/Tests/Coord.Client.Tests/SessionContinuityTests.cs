@@ -62,6 +62,37 @@ public sealed class SessionContinuityTests
     }
 
     [Fact]
+    public async Task The_boards_auto_compact_setting_decides_whether_a_long_context_starts_fresh()
+    {
+        // CB-2018: the agents list names it; a board that does not (an older one) keeps today's behaviour.
+        using var h = new HostHarness(c => c.ContextLimitTokens = 150_000);
+        var id = h.AddAgent();
+        void Board(bool? autoCompact) => h.Host.SyncAgents([new AgentInfo(id, Agent, Agent, "fake", "opus", ["web"], false, false, null, AutoCompact: autoCompact)]);
+        Board(false);
+        var first = await h.RunOnceAsync(0, TimeSpan.FromMinutes(20), Agent, BigContext);
+
+        var second = await h.RunOnceAsync(0, TimeSpan.FromMinutes(20), Agent, BigContext);
+        second.FreshSession.ShouldBeFalse();
+        second.SessionId.ShouldBe(first.SessionId);
+
+        Board(null);
+        (await h.RunOnceAsync(0, TimeSpan.FromMinutes(1))).FreshSession.ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Auto_compact_off_never_starts_fresh_because_of_size_but_still_when_asked()
+    {
+        // CB-2018: also over an adapter's own limit.
+        var cfg = new ClientConfig { ContextLimitTokens = 150_000 };
+        var a = new AgentState("kilo-dev") { SessionId = Guid.NewGuid(), CliSessionId = "ses_1", LastContextTokens = 900_000 };
+        SessionContinuity.Decide(cfg, "kilo", a).Fresh.ShouldBeTrue();
+        a.AutoCompact = false;
+        SessionContinuity.Decide(cfg, "kilo", a).ShouldBe((false, null));
+        a.ForceFresh = true;
+        SessionContinuity.Decide(cfg, "kilo", a).Fresh.ShouldBeTrue();
+    }
+
+    [Fact]
     public void Claude_Code_compacts_by_default_and_the_other_apps_use_the_client_limit()
     {
         var cfg = new ClientConfig { ContextLimitTokens = 150_000 };

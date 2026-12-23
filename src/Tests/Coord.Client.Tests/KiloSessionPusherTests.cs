@@ -856,6 +856,78 @@ public sealed class KiloSessionPusherTests
         restarted.ShouldBeNull();
     }
 
+    [Theory]
+    [InlineData("compact")]
+    [InlineData("fresh")]
+    public async Task Auto_compact_off_neither_compacts_nor_replaces_a_conversation_past_the_budget(string mode)
+    {
+        var (pusher, kilo, _) = Make();
+        pusher.SetConversation(Target.Handle, mode);
+        pusher.SetAutoCompact(Target.Handle, false);
+        kilo.ListProvider = "alibaba-2";
+        kilo.ListModel = "glm-5.3";
+        kilo.InputTokens = 610_000;
+        kilo.TokensAfterSummary = 40_000;
+        var push = new KiloPushContext(Open("fp-1"), _ => Task.FromResult<string?>("CB-9"), 500_000);
+
+        await pusher.NotifyAsync(Target, push);
+
+        kilo.Summaries.ShouldBeEmpty();
+        kilo.Created.ShouldBe(0);
+        kilo.PromptSessions.ShouldBe(["ses_1"]);
+
+        // Switched on again, the next push acts on the size as before.
+        pusher.SetAutoCompact(Target.Handle, true);
+        await pusher.NotifyAsync(Target, push with { OpenWork = Open("fp-2") });
+        (kilo.Summaries.Count + kilo.Created).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Auto_compact_off_keeps_the_fresh_conversation_per_card()
+    {
+        var (pusher, kilo, _) = Make();
+        pusher.SetConversation(Target.Handle, "fresh");
+        pusher.SetAutoCompact(Target.Handle, false);
+        kilo.InputTokens = 20_000;
+        string? card = "CB-9";
+        var push = new KiloPushContext(Open("fp-1"), _ => Task.FromResult<string?>(card), 500_000);
+        await pusher.NotifyAsync(Target, push);
+        kilo.Created.ShouldBe(0);
+
+        card = null;
+        await pusher.NotifyAsync(Target, push with { OpenWork = Open("fp-2") });
+        kilo.Created.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Auto_compact_off_reports_an_overflow_once_and_changes_nothing()
+    {
+        var (pusher, kilo, _) = Make([TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10)]);
+        pusher.SetAutoCompact(Target.Handle, false);
+        kilo.ListProvider = "alibaba-2";
+        kilo.ListModel = "glm-5.3";
+        kilo.InputTokens = 900_000;
+        // Two failed turns in the same conversation: a second push that hits the limit again is not reported again.
+        kilo.Event = "data: {\"type\":\"session.error\",\"properties\":{\"error\":{\"message\":\"Range of input length should be [1, 1048576]\"}}}\n\n"
+                     + "data: {\"type\":\"session.error\",\"properties\":{\"error\":{\"message\":\"prompt is too long: 1048999 tokens > 1048576 maximum\"}}}\n\n";
+        var full = new ConcurrentQueue<string>();
+        var other = new ConcurrentQueue<string>();
+
+        pusher.Watch(Target, _ => Task.FromResult<string?>("CB-123"), (_, e, _) => { other.Enqueue(e); return Task.CompletedTask; },
+            (r, _, _) => { other.Enqueue(r); return Task.CompletedTask; },
+            reportCompacted: (text, _, _) => { other.Enqueue(text); return Task.CompletedTask; },
+            reportContextFull: (reason, card, _) => { full.Enqueue($"{card}: {reason}"); return Task.CompletedTask; });
+        for (var i = 0; i < 100 && full.IsEmpty; i++) await Task.Delay(20);
+        await Task.Delay(150);
+
+        full.ShouldHaveSingleItem().ShouldStartWith("CB-123: the conversation reached the model's input limit");
+        other.ShouldBeEmpty();
+        kilo.Summaries.ShouldBeEmpty();
+        kilo.Created.ShouldBe(0);
+        kilo.Prompts.ShouldBeEmpty();
+        kilo.Toasts.ShouldHaveSingleItem().ShouldContain("auto compact is off");
+    }
+
     [Fact]
     public async Task Without_a_known_model_compaction_is_not_tried_and_a_fresh_conversation_starts()
     {

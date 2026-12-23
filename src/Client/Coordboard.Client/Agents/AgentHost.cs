@@ -275,10 +275,12 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 a.LimitUntil = info.LimitUntil;
                 a.RunCommand = info.RunCommand;
                 a.RunArgs = info.RunArgs;
+                a.AutoCompact = info.AutoCompact ?? true;
             }
 
             // CB-754: compact (one conversation, compacted when long) or fresh (one per card), as the board says.
             SessionPusher?.SetConversation(info.Handle, info.Conversation);
+            SessionPusher?.SetAutoCompact(info.Handle, info.AutoCompact ?? true);
 
             // CB-727: run settings changed on the board since this device last applied them: apply them now.
             int appliedHere;
@@ -2083,7 +2085,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             (reason, card, c) => ReportContextRestartAsync(kilo.Handle, reason, card, c),
             _ => Task.FromResult(WatchActive(kilo.Handle)),
             (card, error, until, c) => ReportSessionLimitAsync(kilo.Handle, kilo.WorkDir, card, error, until, c),
-            (text, card, c) => ReportCompactedAsync(kilo.Handle, text, card, c));
+            (text, card, c) => ReportCompactedAsync(kilo.Handle, text, card, c),
+            (reason, card, c) => ReportContextFullAsync(kilo.Handle, reason, card, c));
 
     /// <summary>
     /// CB-767: the agent's own app session (a Kilo session) hit the provider's usage limit. Like a headless run's limit:
@@ -2356,6 +2359,22 @@ var readOnly = a.Card?.PlanRequired ?? false;
         catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.Write(LogKinds.Error, handle, $"report context restart failed: {e.Message}");
+        }
+    }
+
+    /// <summary>CB-2018: tell the board a conversation is full and, with auto compact off, was left as it is.</summary>
+    private async Task ReportContextFullAsync(string handle, string reason, string? card, CancellationToken ct)
+    {
+        try
+        {
+            var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
+            var text = reason.Length <= 200 ? reason : reason[..200];
+            await _api.CallToolAsync(token, _config.Current.Project!, "board_status",
+                new { text = $"context full{(card is null ? "" : $" on {card}")}: {text}; auto compact is off, so nothing was changed: compact the conversation in the agent app or start a fresh one" }, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"report full context failed: {e.Message}");
         }
     }
 
