@@ -257,6 +257,65 @@ public sealed class DeviceStatusTests
     }
 
     [Fact]
+    public async Task An_idle_client_keeps_sending_its_own_heartbeat_between_loops_also_after_a_lost_one()
+    {
+        // CB-2361: the board shows a client offline after 30 s without a word from it; the main loop runs only every 30 s.
+        ClientWorker.BeatEvery.ShouldBeLessThan(TimeSpan.FromSeconds(15), "one lost beat must not show the client offline");
+        using var h = WorkerHarness.Create(new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() },
+            beat: TimeSpan.FromMilliseconds(30));
+        h.Api.SupervisorHeartbeat = (_, _, _, _) => throw new HttpRequestException("no route to host");
+        await h.Worker.StartAsync(default);
+        try
+        {
+            await HostHarness.Eventually(() => h.Api.SupervisorHeartbeats >= 2);
+            h.Api.SupervisorHeartbeat = null;
+            var lost = h.Api.SupervisorHeartbeats;
+            await HostHarness.Eventually(() => h.Api.SupervisorHeartbeats >= lost + 3);
+            h.Api.SupervisorRegisters.ShouldBe(1);
+        }
+        finally
+        {
+            await h.Worker.StopAsync(default);
+        }
+
+        h.Api.SupervisorUnregisters.ShouldBe([h.Supervisor.InstanceId]);
+        lock (h.Api.SupervisorCalls) h.Api.SupervisorCalls[^1].ShouldBe("unregister"); // CB-1294: no heartbeat after it
+    }
+
+    [Fact]
+    public async Task A_client_that_does_not_hold_the_device_sends_no_heartbeat()
+    {
+        using var h = WorkerHarness.Create(new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() },
+            beat: TimeSpan.FromMilliseconds(20));
+        h.Api.SupervisorRegister = (_, _, _, _) => throw new ServerApiException(409, "another live supervisor instance already holds device");
+        await h.Worker.StartAsync(default);
+        await HostHarness.Eventually(() => h.Api.SupervisorRegisters >= 1);
+        await Task.Delay(TimeSpan.FromMilliseconds(300));
+        await h.Worker.StopAsync(default);
+
+        h.Api.SupervisorHeartbeats.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task A_heartbeat_the_board_refuses_as_taken_over_registers_again_without_waiting_for_the_next_loop()
+    {
+        using var h = WorkerHarness.Create(new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() },
+            beat: TimeSpan.FromMilliseconds(30));
+        h.Api.SupervisorHeartbeat = (_, _, _, _) =>
+            throw new ServerApiException(409, "supervisor instance is no longer the active owner of device");
+        await h.Worker.StartAsync(default);
+        try
+        {
+            // The beat wakes the main loop, whose own heartbeat meets the 409 and stops the agents.
+            await HostHarness.Eventually(() => h.Host.Log.Snapshot().Any(e => e.Message.Contains("supervisor taken over", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            await h.Worker.StopAsync(default);
+        }
+    }
+
+    [Fact]
     public async Task A_supervisor_conflict_keeps_the_worker_running_and_retries()
     {
         using var h = WorkerHarness.Create(new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
@@ -346,7 +405,7 @@ public sealed class DeviceStatusTests
         private readonly SignInService _signIn;
         private readonly DeviceTokenSource _tokens;
 
-        private WorkerHarness(ClientConfig config)
+        private WorkerHarness(ClientConfig config, TimeSpan? beat = null)
         {
             Host = new HostHarness(c =>
             {
@@ -366,7 +425,10 @@ public sealed class DeviceStatusTests
             var trunk = new TrunkVerifier(Api, _tokens, Host.Config, probe, Host.Log);
             var builder = new AgentReportBuilder(Host.Host, Host.Config, probe, Clock);
             var reports = new ClientReporter(Api, _tokens, Host.Config, builder, Clock, Host.Log);
-            Worker = new ClientWorker(Device, Push, Host.Host, Api, _tokens, Host.Config, Host.Log, workspaces, trunk, reports, supervisor: Supervisor);
+            Worker = new ClientWorker(Device, Push, Host.Host, Api, _tokens, Host.Config, Host.Log, workspaces, trunk, reports, supervisor: Supervisor)
+            {
+                BeatInterval = beat ?? ClientWorker.BeatEvery,
+            };
         }
 
         public HostHarness Host { get; }
@@ -380,9 +442,9 @@ public sealed class DeviceStatusTests
         /// <summary>The stream of the current push connection (a new one per connect).</summary>
         public Channel<PushEvent> PushChannel { get; private set; } = Channel.CreateUnbounded<PushEvent>();
 
-        public static WorkerHarness Create(ClientConfig config)
+        public static WorkerHarness Create(ClientConfig config, TimeSpan? beat = null)
         {
-            var h = new WorkerHarness(config);
+            var h = new WorkerHarness(config, beat);
             using var key = DeviceKeys.Generate();
             h._keys.SaveAsync(CredentialKeys.DeviceKey(config.ServerUri!, config.Project!), key).GetAwaiter().GetResult();
             h._store.SetStringAsync(CredentialKeys.RefreshToken(config.ServerUri!), "refresh").GetAwaiter().GetResult();

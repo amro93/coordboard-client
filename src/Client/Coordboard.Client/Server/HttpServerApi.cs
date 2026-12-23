@@ -133,7 +133,8 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     {
         // CB-352: resume from the last sequence the client applied; absent = a new client starts at the board's head.
         // CB-30: digest=1 asks for a long gap coalesced to the latest state (this client accepts the gaps it announces).
-        var query = lastSeq is { } seq ? $"?lastSeq={seq}&digest=1" : "?digest=1";
+        // CB-2361: beat=1 says this client sends its own heartbeats (ClientWorker), so an open stream alone is no sign of life.
+        var query = lastSeq is { } seq ? $"?lastSeq={seq}&digest=1&beat=1" : "?digest=1&beat=1";
         using var req = Request(HttpMethod.Get, $"/api/v1/coord/projects/{Esc(project)}/push{query}", deviceToken);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
         using var resp = await PushHeadersAsync(req, ct);
@@ -367,7 +368,7 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public async Task<PushPollResult> PollEventsAsync(string deviceToken, string project, long after, int waitSeconds, CancellationToken ct)
     {
         var body = await GetAsync<JsonElement>(
-            $"/api/v1/coord/projects/{Esc(project)}/events?after={after}&wait={waitSeconds}&digest=1", deviceToken, ct);
+            $"/api/v1/coord/projects/{Esc(project)}/events?after={after}&wait={waitSeconds}&digest=1&beat=1", deviceToken, ct);
         var events = new List<PushEvent>();
         if (body.TryGetProperty("events", out var list) && list.ValueKind == JsonValueKind.Array)
         {

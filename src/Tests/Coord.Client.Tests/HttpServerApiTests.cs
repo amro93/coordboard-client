@@ -51,6 +51,31 @@ public sealed class HttpServerApiTests
         new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
         TimeSpan.FromMilliseconds(10));
 
+    private sealed class Recorder(string body) : HttpMessageHandler
+    {
+        public List<string> Asked { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Asked.Add(request.RequestUri!.PathAndQuery);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+        }
+    }
+
+    [Fact]
+    public async Task The_stream_and_the_poll_say_that_the_client_sends_its_own_heartbeats()
+    {
+        // CB-2361: without beat=1 the board takes the open connection for a living client, also when the client is frozen.
+        var stream = new Recorder("event: ready\ndata: {}\n\n");
+        await foreach (var _ in Api(stream).PushAsync("device-token", "BIM", null, CancellationToken.None)) { }
+        await foreach (var _ in Api(stream).PushAsync("device-token", "BIM", 7, CancellationToken.None)) { }
+        stream.Asked.ShouldBe(["/api/v1/coord/projects/BIM/push?digest=1&beat=1", "/api/v1/coord/projects/BIM/push?lastSeq=7&digest=1&beat=1"]);
+
+        var poll = new Recorder("""{"head":7,"resync":false,"events":[]}""");
+        await Api(poll).PollEventsAsync("device-token", "BIM", 7, 30, CancellationToken.None);
+        poll.Asked.ShouldBe(["/api/v1/coord/projects/BIM/events?after=7&wait=30&digest=1&beat=1"]);
+    }
+
     [Fact]
     public async Task A_5xx_is_retried_five_times_and_a_later_success_is_returned()
     {
