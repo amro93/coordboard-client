@@ -149,35 +149,60 @@ public sealed class SignInService : IDisposable
             now.AddSeconds(Math.Max(1, answer.ExpiresIn)), Math.Max(0, answer.Interval));
     }
 
-    /// <summary>Polls the token endpoint until approved, obeying interval and slow_down; stores the refresh token and returns the linked claims.</summary>
+    /// <summary>CB-2374: the longest pause between two tries while the board can't be reached.</summary>
+    private static readonly TimeSpan MaxOutagePause = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Polls the token endpoint until approved, obeying interval and slow_down; stores the refresh token and returns the
+    /// linked claims. CB-2374: a board that can't be reached (a deploy restarts it) does not end the wait: the code is
+    /// still valid, so the client tries again with a growing pause until the code expires.
+    /// </summary>
     public async Task<DeviceSignInResult> WaitDeviceAsync(DeviceSignInPrompt prompt, Action<string>? notice, CancellationToken ct)
     {
         var discovery = await DiscoverAsync(ct);
         var interval = prompt.IntervalSeconds;
+        TimeSpan? outagePause = null; // null while the board answers
         while (_clock.GetUtcNow() < prompt.ExpiresAt)
         {
+            OidcTokenResponse tokens;
             try
             {
-                var tokens = await _api.RequestTokenAsync(discovery.TokenEndpoint, new Dictionary<string, string>
+                tokens = await _api.RequestTokenAsync(discovery.TokenEndpoint, new Dictionary<string, string>
                 {
                     ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code",
                     ["client_id"] = ClientId,
                     ["device_code"] = prompt.DeviceCode,
                 }, ct);
-                await StoreAsync(tokens, ct);
-                SignedOutReason = null;
-                var (project, agent) = ReadDeviceLinkClaims(tokens.AccessToken);
-                return new DeviceSignInResult(project, agent);
+            }
+            catch (Exception e) when (!ct.IsCancellationRequested && IsOutage(e))
+            {
+                if (outagePause is null)
+                {
+                    notice?.Invoke("The board can't be reached right now; the client keeps trying until the code expires.");
+                }
+
+                // Never shorter than the interval the board asked for.
+                var shortest = TimeSpan.FromSeconds(Math.Max(1, interval));
+                var longest = shortest > MaxOutagePause ? shortest : MaxOutagePause;
+                var pause = outagePause is { } last ? last * 2 : shortest;
+                outagePause = pause < longest ? pause : longest;
+                var left = prompt.ExpiresAt - _clock.GetUtcNow();
+                if (left > TimeSpan.Zero) await _delay(outagePause.Value < left ? outagePause.Value : left, ct);
+                continue;
             }
             catch (ServerApiException e) when (e.ErrorCode == "authorization_pending")
             {
+                outagePause = null;
                 if (interval > 0) await _delay(TimeSpan.FromSeconds(interval), ct);
+                continue;
             }
             catch (ServerApiException e) when (e.ErrorCode == "slow_down")
             {
+                outagePause = null;
                 interval += 5;
                 notice?.Invoke($"The board asked to poll slower; waiting {interval} s.");
                 if (interval > 0) await _delay(TimeSpan.FromSeconds(interval), ct);
+                continue;
             }
             catch (ServerApiException e) when (e.ErrorCode is "access_denied" or "expired_token" or "invalid_grant" or "invalid_token")
             {
@@ -189,10 +214,23 @@ public sealed class SignInService : IDisposable
                 };
                 throw new DeviceSignInException(e.ErrorCode, message);
             }
+
+            await StoreAsync(tokens, ct);
+            SignedOutReason = null;
+            var (project, agent) = ReadDeviceLinkClaims(tokens.AccessToken);
+            return new DeviceSignInResult(project, agent);
         }
 
         throw new DeviceSignInException("expired_token", "The code expired before it was approved (expired_token). Run connect again for a new code.");
     }
+
+    /// <summary>CB-2374: no answer from the board itself: no connection, a timeout, or a 5xx (from it or a proxy in front).</summary>
+    private static bool IsOutage(Exception e) => e switch
+    {
+        ServerApiException s => s.Status is 408 or >= 500,
+        HttpRequestException or TimeoutException or OperationCanceledException => true,
+        _ => false,
+    };
 
     private static (string? Project, string? Agent) ReadDeviceLinkClaims(string accessToken)
     {
