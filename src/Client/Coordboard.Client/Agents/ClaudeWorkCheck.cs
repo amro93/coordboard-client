@@ -1,0 +1,279 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Coordboard.Client.Config;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>What a tool call of a run touches, as far as "can this agent work" is concerned (CB-2497).</summary>
+public enum WorkToolKind
+{
+    /// <summary>Any other tool or command.</summary>
+    Other,
+
+    /// <summary>Edits or creates a file.</summary>
+    Edit,
+
+    /// <summary><c>git add</c> or <c>git commit</c>.</summary>
+    GitCommit,
+}
+
+/// <summary>A tool call whose outcome says something about the agent's permissions: refused for a missing rule, or done.</summary>
+public sealed record WorkToolOutcome(WorkToolKind Kind, string Tool, string? Target, bool Refused);
+
+/// <summary>
+/// CB-2497: whether a Claude Code agent that the client starts may do its work (edit and create files), for the board's
+/// report. It reads the permission rules the way Claude Code combines them (the run folder's <c>.claude/settings.json</c> and
+/// <c>settings.local.json</c> and the user's own settings; deny, then ask, then allow) and remembers a refusal during a run
+/// until the rules change or the same kind of call goes through. It only reads: no rule is written or widened here.
+/// </summary>
+public sealed partial class ClaudeWorkCheck
+{
+    /// <summary>The longest reason the board stores.</summary>
+    public const int MaxReason = 300;
+
+    private static readonly string[] EditTools = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+    private static readonly string[] FreeModes = ["acceptEdits", "bypassPermissions", "auto"];
+
+    private readonly string _configDir;
+    private readonly ConcurrentDictionary<string, AgentFacts> _agents = new(StringComparer.Ordinal);
+
+    /// <param name="userProfile">The user's home folder (tests replace it).</param>
+    public ClaudeWorkCheck(string? userProfile = null) =>
+        _configDir = userProfile is null && Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") is { Length: > 0 } dir
+            ? dir
+            : Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+
+    private sealed class AgentFacts
+    {
+        public string? RunFolder;
+        public string? Rules; // the rules as last read
+        public (string Reason, WorkToolKind Kind, string? Rules)? Refusal;
+    }
+
+    /// <summary>A run starts in <paramref name="folder"/> (a card's own worktree, or the agent's work folder).</summary>
+    public void RunStarts(string handle, string? folder)
+    {
+        var a = _agents.GetOrAdd(handle, _ => new AgentFacts());
+        lock (a) a.RunFolder = string.IsNullOrWhiteSpace(folder) ? null : folder;
+    }
+
+    /// <summary>
+    /// A tool call of the agent's run was refused, or went through. Returns true when a refusal takes the agent off work: a
+    /// file inside the run folder, <c>git add</c> or <c>git commit</c>. Any other refusal changes nothing.
+    /// </summary>
+    public bool Saw(string handle, string? folder, WorkToolOutcome outcome)
+    {
+        ArgumentNullException.ThrowIfNull(outcome);
+        if (outcome.Kind == WorkToolKind.Other) return false;
+        var a = _agents.GetOrAdd(handle, _ => new AgentFacts());
+        lock (a)
+        {
+            if (!outcome.Refused)
+            {
+                // It got through after all (another wording of the same command): the agent can do this.
+                if (a.Refusal?.Kind == outcome.Kind) a.Refusal = null;
+                return false;
+            }
+
+            if (outcome.Kind == WorkToolKind.Edit && !IsOwnWork(outcome.Target, folder)) return false;
+            a.Refusal = (Cut("Claude Code refused " + Describe(outcome) + ", because no rule allows it"), outcome.Kind, a.Rules);
+            return true;
+        }
+    }
+
+    /// <summary>The refused call in words, secrets masked.</summary>
+    public static string Describe(WorkToolOutcome outcome)
+    {
+        ArgumentNullException.ThrowIfNull(outcome);
+        return ReportRedactor.Redact(outcome.Target) is { } target ? $"{outcome.Tool} ({Shorten(target, 200)})" : outcome.Tool;
+    }
+
+    /// <summary>
+    /// Whether the agent may work now, and if not why (the end of the sentence "It can't work yet: ..."). Null: not known (no
+    /// work folder). <paramref name="args"/> are the arguments of its configured command, <paramref name="acpMode"/> its ACP
+    /// mode: both can allow edits without a rule.
+    /// </summary>
+    public (bool? CanWork, string? Reason) Check(string handle, string? workDir, IReadOnlyList<string> args, string? acpMode = null)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        var a = _agents.GetOrAdd(handle, _ => new AgentFacts());
+        lock (a)
+        {
+            var folder = a.RunFolder is { } run && Directory.Exists(run) ? run : workDir;
+            if (string.IsNullOrWhiteSpace(folder)) return (null, null);
+            var files = Files(folder).Select(f => (f.Name, f.Level, Text: Read(f.Path))).ToList();
+            a.Rules = string.Join('\n', files.Select(f => $"{f.Name}:{f.Text.Text ?? f.Text.Error}")) + '\n' + string.Join(' ', args) + acpMode;
+            if (a.Refusal is { } r)
+            {
+                if (r.Rules is null) a.Refusal = r with { Rules = a.Rules }; // refused before the rules were first read
+                else if (r.Rules != a.Rules) a.Refusal = null; // the rules changed: try again
+            }
+
+            return Rules(files, folder, args, acpMode) is { } why ? (false, Cut(why)) : a.Refusal is { } refused ? (false, refused.Reason) : (true, null);
+        }
+    }
+
+    private enum Level
+    {
+        User,
+        Project,
+        Local,
+    }
+
+    private IEnumerable<(string Name, Level Level, string Path)> Files(string folder) =>
+    [
+        ("the user's Claude settings.json", Level.User, Path.Combine(_configDir, "settings.json")),
+        (".claude/settings.json", Level.Project, Path.Combine(folder, ".claude", "settings.json")),
+        (".claude/settings.local.json", Level.Local, Path.Combine(folder, ".claude", "settings.local.json")),
+    ];
+
+    private static (string? Text, string? Error) Read(string path)
+    {
+        try
+        {
+            return (File.Exists(path) ? File.ReadAllText(path) : "", null);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return (null, "no access");
+        }
+    }
+
+    /// <summary>Why the rules don't let the agent edit and create files, or null when they do.</summary>
+    private static string? Rules(IEnumerable<(string Name, Level Level, (string? Text, string? Error) Text)> files, string folder, IReadOnlyList<string> args, string? acpMode)
+    {
+        var allow = Values(args, "--allowedTools", "--allowed-tools").SelectMany(SplitTools).ToList();
+        var deny = Values(args, "--disallowedTools", "--disallowed-tools").SelectMany(SplitTools).Select(r => (Rule: r, File: "its command")).ToList();
+        var ask = new List<(string Rule, string File)>();
+        string? mode = null;
+        foreach (var (name, level, text) in files)
+        {
+            if (text.Error is not null) return $"{name} can't be read ({text.Error})";
+            if (string.IsNullOrWhiteSpace(text.Text)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(text.Text);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) return $"{name} can't be read (not a JSON object)";
+                if (!doc.RootElement.TryGetProperty("permissions", out var p) || p.ValueKind != JsonValueKind.Object) continue;
+                allow.AddRange(List(p, "allow"));
+                deny.AddRange(List(p, "deny").Select(r => (r, name)));
+                ask.AddRange(List(p, "ask").Select(r => (r, name)));
+                // The later file wins. A project can't give itself the two widest modes: Claude Code ignores them there.
+                if (p.TryGetProperty("defaultMode", out var m) && m.ValueKind == JsonValueKind.String && m.GetString() is { Length: > 0 } value
+                    && (level == Level.User || value is not ("bypassPermissions" or "auto")))
+                    mode = value;
+            }
+            catch (JsonException)
+            {
+                return $"{name} can't be read (not valid JSON)";
+            }
+        }
+
+        mode = args.Contains("--dangerously-skip-permissions") ? "bypassPermissions" : Values(args, "--permission-mode").LastOrDefault() ?? mode;
+        if (deny.Find(r => CoversAll(r.Rule, "Edit") || CoversAll(r.Rule, "Write")) is { Rule: not null } denied)
+            return $"a deny rule ({denied.Rule}) in {denied.File} forbids changing files";
+        if (mode == "plan") return "its permission mode is plan, which doesn't change files";
+        if (FreeModes.Contains(mode, StringComparer.Ordinal) || FreeModes.Contains(acpMode, StringComparer.Ordinal)) return null;
+        if (ask.Find(r => CoversAll(r.Rule, "Edit") || CoversAll(r.Rule, "Write")) is { Rule: not null } asked)
+            return $"a rule ({asked.Rule}) in {asked.File} asks a person before every change";
+        // An Edit rule covers every tool that changes files, so creating too. A rule for some folders counts: a refusal elsewhere shows.
+        if (allow.Exists(r => Allows(r, "Edit", folder))) return null;
+        return allow.Exists(r => Allows(r, "Write", folder))
+            ? "Claude Code may create files but not edit them (no allow rule for Edit)"
+            : "Claude Code may not edit or create files (no allow rule for Edit)";
+    }
+
+    private static bool CoversAll(string rule, string tool) =>
+        rule == tool || (Specifier(rule, tool) is { } s && s is "*" or "**" or "/**" or "./**" or "**/*");
+
+    private static bool Allows(string rule, string tool, string folder)
+    {
+        if (CoversAll(rule, tool)) return true;
+        if (Specifier(rule, tool) is not { Length: > 0 } s) return false;
+        if (s.StartsWith("~/", StringComparison.Ordinal))
+            return Under(folder, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Fixed(s[2..])));
+        // "//" starts at the root of the file system; a single "/" at the run folder.
+        return !s.StartsWith("//", StringComparison.Ordinal) || Under(folder, Fixed(s[1..]));
+    }
+
+    private static string? Specifier(string rule, string tool) =>
+        rule.StartsWith(tool + "(", StringComparison.Ordinal) && rule.EndsWith(')') ? rule[(tool.Length + 1)..^1].Trim() : null;
+
+    /// <summary>The part of a path rule before its first wildcard.</summary>
+    private static string Fixed(string pattern)
+    {
+        var star = pattern.IndexOf('*', StringComparison.Ordinal);
+        return (star < 0 ? pattern : pattern[..star]).TrimEnd('/');
+    }
+
+    /// <summary>One of the two folders holds the other (<c>D:\x</c> and <c>/d/x</c> are the same).</summary>
+    private static bool Under(string folder, string root)
+    {
+        string a = Portable(folder), b = Portable(root);
+        return b.Length == 0 || a == b || a.StartsWith(b + "/", StringComparison.OrdinalIgnoreCase) || b.StartsWith(a + "/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string Portable(string path)
+    {
+        var p = path.Replace('\\', '/').TrimEnd('/');
+        return p.Length > 1 && p[1] == ':' ? "/" + char.ToLowerInvariant(p[0]) + p[2..] : p;
+    }
+
+    /// <summary>A file in the run folder, except the settings folders Claude Code always protects: only those are the agent's work.</summary>
+    private static bool IsOwnWork(string? target, string? folder)
+    {
+        if (string.IsNullOrWhiteSpace(target) || string.IsNullOrWhiteSpace(folder)) return false;
+        string file = Portable(target), root = Portable(folder);
+        var absolute = file.StartsWith('/');
+        if (absolute && !file.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase)) return false;
+        var inside = absolute ? file[(root.Length + 1)..] : file;
+        return !inside.StartsWith("../", StringComparison.Ordinal) && !inside.StartsWith(".claude/", StringComparison.Ordinal) && !inside.StartsWith(".git/", StringComparison.Ordinal);
+    }
+
+    private static IEnumerable<string> List(JsonElement permissions, string name) =>
+        permissions.TryGetProperty(name, out var l) && l.ValueKind == JsonValueKind.Array
+            ? l.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!.Trim()).ToList()
+            : [];
+
+    private static IEnumerable<string> Values(IReadOnlyList<string> args, params string[] names)
+    {
+        for (var i = 0; i < args.Count; i++)
+        {
+            if (names.Contains(args[i], StringComparer.Ordinal) && i + 1 < args.Count) yield return args[i + 1];
+            else if (names.FirstOrDefault(n => args[i].StartsWith(n + "=", StringComparison.Ordinal)) is { } n) yield return args[i][(n.Length + 1)..];
+        }
+    }
+
+    /// <summary>"Edit Bash(git add:*),Write": rules separated by spaces or commas, but not inside their brackets.</summary>
+    private static IEnumerable<string> SplitTools(string value) => ToolRule().Matches(value).Select(m => m.Value);
+
+    /// <summary>What a tool call is, by its name and command.</summary>
+    public static WorkToolKind KindOf(string tool, string? target) =>
+        EditTools.Contains(tool, StringComparer.Ordinal) ? WorkToolKind.Edit
+        : tool is "Bash" or "PowerShell" && target is not null && GitWrite().IsMatch(target) ? WorkToolKind.GitCommit
+        : WorkToolKind.Other;
+
+    /// <summary>
+    /// Claude Code's words for a call that no rule allows and nobody was asked about. A deny rule ("... has been denied") and
+    /// a person's or the board's answer read differently, and don't count.
+    /// </summary>
+    public static bool IsMissingRule(string? message)
+    {
+        var m = message?.TrimStart() ?? "";
+        if (m.StartsWith("Error: ", StringComparison.Ordinal)) m = m[7..];
+        return (m.StartsWith("Claude requested permissions", StringComparison.OrdinalIgnoreCase) && m.Contains("haven't granted", StringComparison.OrdinalIgnoreCase))
+            || m.StartsWith("This command requires approval", StringComparison.OrdinalIgnoreCase)
+            || (m.StartsWith("This Bash command ", StringComparison.OrdinalIgnoreCase) && m.Contains("requires approval", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string Cut(string s) => Shorten(s, MaxReason);
+
+    private static string Shorten(string s, int max) => s.Length <= max ? s : s[..(max - 1)] + "…";
+
+    [GeneratedRegex(@"(?:^|[;&|(\n]\s*)git(?:\s+-[Cc]\s+(?:""[^""]*""|\S+)|\s+--?[\w-]+(?:=\S+)?)*\s+(?:add|commit)\b")]
+    private static partial Regex GitWrite();
+
+    [GeneratedRegex(@"[^\s,(]+(?:\([^)]*\))?")]
+    private static partial Regex ToolRule();
+}

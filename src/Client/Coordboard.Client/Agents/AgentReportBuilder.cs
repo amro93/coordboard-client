@@ -115,7 +115,9 @@ public sealed partial class AgentReportBuilder
             // CB-1764: so is taking, losing or moving up the gate queue (the board shows its position and ETA).
             var gated = GateFor(gate, a.Handle) is not null ? "g" : TicketFor(queue, a.Handle) is { } t ? $"q{t.Position}" : "-";
             var permission = _host.Console?.PendingPermissionSummary(a.Handle) ?? "-";
-            parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}:{permission}");
+            // CB-2497: changed rules, or a refusal during a run, reach the board at the next pulse.
+            var (canWork, whyNot) = CanWork(a);
+            parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}:{permission}:{(canWork == false ? whyNot : canWork is null ? "-" : "w")}");
         }
 
         return string.Join('|', parts);
@@ -291,6 +293,7 @@ public sealed partial class AgentReportBuilder
             }
         }
 
+        var (canWork, whyNot) = CanWork(a);
         string? transcript = null, open = null;
         if (appKey == "claude-code" && session is { } sid)
         {
@@ -300,7 +303,17 @@ public sealed partial class AgentReportBuilder
         }
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
-            null, null, null, null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove);
+            null, null, null, null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot);
+    }
+
+    /// <summary>CB-2497: may the agent change files? Only for a Claude Code agent the client starts itself; else not known.</summary>
+    private (bool? CanWork, string? Reason) CanWork(AgentState a)
+    {
+        var cfg = _config.Current;
+        var local = cfg.Agents.GetValueOrDefault(a.Handle);
+        var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App ?? "generic";
+        if (DefaultAdapters.NormalizeApp(app) != "claude-code") return (null, null);
+        return _host.ClaudeWork.Check(a.Handle, local?.WorkDir, DefaultAdapters.Resolve(cfg, app).FreshArgs, local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app));
     }
 
     /// <summary>CB-1310: the running gate when it runs in the agent's work folder (or below it), else null.</summary>
