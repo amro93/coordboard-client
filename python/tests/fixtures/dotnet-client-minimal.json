@@ -1,0 +1,24 @@
+{
+  "server": "https://board.example.com",
+  "project": "BIM",
+  "port": 7788,
+  "contextLimitTokens": 150000,
+  "maxRunMinutes": 60,
+  "idleTimeoutSeconds": 1200,
+  "batchSize": 5,
+  "adapters": {},
+  "agents": {},
+  "agentWorkRoots": [],
+  "allowedRunFlags": [],
+  "agentClis": {},
+  "runSlots": {},
+  "maxConcurrentTasks": 0,
+  "heartbeatEveryMinutes": 4,
+  "maxHeartbeatFailures": 2,
+  "kiloAutoStartMinutes": 0,
+  "mergeWorker": {
+    "enabled": false,
+    "pollSeconds": 30
+  },
+  "projects": []
+}
