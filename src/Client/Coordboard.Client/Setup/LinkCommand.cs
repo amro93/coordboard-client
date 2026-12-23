@@ -34,14 +34,16 @@ public static class LinkCommand
         {
             await Console.Error.WriteLineAsync($"Warning: AppData/config ({configPath}) is inside a packaged app's private LocalCache; other apps may not see it. Pass --config pointing to a shared path.").ConfigureAwait(false);
         }
+        HttpClient? http = null;
         try
         {
+            Func<Task<(string? Line, string? Error)>>? applyApp = null; // CB-2364: tells the board the app, once the folder is linked
             // CB-342: "PROJECT/handle" links an agent of another project this client serves (its own device and secrets).
             var address = AgentAddress.Parse(handle);
             var projectConfig = address.StoreIn(config);
             if (projectConfig.Current.IsConfigured && projectConfig.Current.DeviceId is { } deviceId && projectConfig.Current.Project is { } project)
             {
-                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
                 var api = new HttpServerApi(http, projectConfig);
                 var creds = CredentialStoreFactory.CreateForCurrentOs();
                 using var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
@@ -53,6 +55,8 @@ public static class LinkCommand
                     Console.Error.WriteLine(error);
                     return 2;
                 }
+
+                applyApp = () => SetAppAsync(api, token, project, projectConfig, address.Handle, normalizedApp, ct);
             }
 
             // CB-1304: the stdio server attaches with takeover, so a link in the trunk made every session opened there take
@@ -92,6 +96,13 @@ public static class LinkCommand
                 Console.WriteLine($"  wrote {f}");
             }
 
+            if (applyApp is not null)
+            {
+                var (line, problem) = await applyApp().ConfigureAwait(false);
+                if (line is not null) Console.WriteLine($"  {line}");
+                if (problem is not null) await Console.Error.WriteLineAsync($"  {problem}").ConfigureAwait(false);
+            }
+
             if (recorded)
             {
                 Console.WriteLine($"  recorded {folder} as {linkedHandle}'s work folder on this device (agents.{linkedHandle}.workDir)");
@@ -115,6 +126,31 @@ public static class LinkCommand
         {
             Console.Error.WriteLine(e.Message);
             return 2;
+        }
+        finally
+        {
+            http?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// CB-2364: makes the linked app the agent's app, on the board and then in client.json, also when it had another one. When
+    /// the board does not take it, client.json keeps what it has (the two must not disagree) and the person is told.
+    /// </summary>
+    public static async Task<(string? Line, string? Error)> SetAppAsync(
+        IServerApi api, string deviceToken, string project, ConfigStore config, string handle, string app, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(api);
+        ArgumentNullException.ThrowIfNull(config);
+        try
+        {
+            var changed = await api.SetAgentAppAsync(deviceToken, project, handle, app, ct).ConfigureAwait(false);
+            SignInAgentApp.Record(config, handle, app);
+            return (changed ? $"{handle}'s app is now {app} on the board" : null, null);
+        }
+        catch (Exception e) when (e is ServerApiException or HttpRequestException || (e is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            return (null, $"The board did not change {handle}'s app to {app}: {e.Message} Change it on the agent's page if it is not {app}.");
         }
     }
 
@@ -270,7 +306,7 @@ public static class LinkCommand
 
         var agents = await api.GetAgentsAsync(deviceToken, project, deviceId, ct).ConfigureAwait(false);
         var boardApp = agents.FirstOrDefault(a => string.Equals(a.Handle, handle, StringComparison.OrdinalIgnoreCase))?.App;
-        if (string.IsNullOrWhiteSpace(boardApp) || DefaultAdapters.NormalizeApp(boardApp) == "antigravity")
+        if (SignInAgentApp.IsUnset(boardApp) || DefaultAdapters.NormalizeApp(boardApp) == "antigravity")
         {
             return null;
         }

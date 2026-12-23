@@ -30,7 +30,8 @@ public sealed class ClientWorker(
     HandAttachedRestarter? handAttached = null,
     Agents.Acp.IAcpSessionClient? acp = null,
     Agents.Acp.AcpDiscovery? acpDiscovery = null,
-    ClaudeAcpAutoInstall? claudeAcp = null) : BackgroundService
+    ClaudeAcpAutoInstall? claudeAcp = null,
+    Setup.SignInAgentApp? signInApp = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _kick = new(0, 1);
@@ -263,6 +264,7 @@ public sealed class ClientWorker(
         host.SettingsChanged ??= Kick; // CB-727: a run-settings change on the board is applied at once
         var agents = await api.GetAgentsAsync(token, cfg.Project!, cfg.DeviceId!.Value, ct);
         var added = host.SyncAgents(agents);
+        if (signInApp is not null) await signInApp.EnsureAsync(agents, ct); // CB-2364: an agent app installed after the sign-in
         host.SubscribeKiloSessions(); // CB-693: re-subscribe after a client restart, before any new push
         foreach (var handle in added)
         {

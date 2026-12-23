@@ -100,7 +100,9 @@ second project; name its agents `KEY/handle`. The wizard takes `--port`, `--serv
 CLI secret are per port, so the sign-in link changes when the port does; HTTP-form MCP settings written by the web
 setup embed the old port, the stdio form written by `link` does not.
 
-**Agent apps.**
+**Agent apps.** The agent a sign-in creates gets the app you name with `connect --app`, else the first one found on the
+computer, in this order: Claude Code, Gemini CLI, Codex, Kilo Code, Antigravity, OpenCode, Goose. With none installed yet,
+the running client sets it once one is there. `link <handle> --app X` changes the agent's app on the board too.
 
 | App | `link --app` | Settings |
 |---|---|---|

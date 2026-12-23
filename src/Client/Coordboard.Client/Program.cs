@@ -121,10 +121,12 @@ switch (command)
                                                    sign-in, CLI detection for all six apps with an optional install,
                                                    agent app/folder/handle, launchers, doctor check, summary with the
                                                    local page link; --yes takes the defaults without asking
-            coordboard-client connect --server URL --project KEY [--tenant T] [--name "Office PC"]
+            coordboard-client connect --server URL --project KEY [--tenant T] [--name "Office PC"] [--app APP]
                                                    set server/project, sign in in the browser (SSO), enrol this device
                                                    (a project admin's device is approved at once), then choose the agent
-                                                   app and the repository folder in the local page that opens
+                                                   app and the repository folder in the local page that opens.
+                                                   The new agent gets the app you name with --app, else the first
+                                                   agent app found on this computer (it says which)
             coordboard-client connect --add --server URL --project KEY [--tenant T]
                                                    serve one more project from this client (its own device, sign-in,
                                                    agents and tokens; run slots and usage pauses are shared per machine)
@@ -140,7 +142,8 @@ switch (command)
                                                    and records the folder as the agent's work folder here when it has
                                                    none (--force replaces a different one). Run it in the
                                                    agent's own worktree: a repository's main checkout is refused
-                                                   when it has worktrees (--force links it anyway)
+                                                   when it has worktrees (--force links it anyway). The app
+                                                   also becomes the agent's app on the board
             coordboard-client mcp <handle>         the stdio MCP server those settings start (attaches through the client)
             coordboard-client wait <handle> [--project KEY] [--seconds N | --follow]
                                                    wait until the board has new work for an attached agent, print the
@@ -228,6 +231,7 @@ if (!portOption.Ok)
 
 var autoSignIn = false;
 string? signInProject = null;
+string? signInApp = null; // CB-2364: connect --app
 if (command is "connect" or "enroll")
 {
     var server = Option(rest, "--server");
@@ -242,6 +246,14 @@ if (command is "connect" or "enroll")
     if (!Uri.TryCreate(server, UriKind.Absolute, out var serverUri) || serverUri.Scheme is not ("http" or "https"))
     {
         Console.Error.WriteLine("--server must be the board's http(s) address, e.g. https://board.example.com.");
+        return 2;
+    }
+
+    // CB-2364: an unknown app is refused before the sign-in too.
+    signInApp = Option(rest, "--app");
+    if (rest.Contains("--app") && (signInApp is null || Coordboard.Client.Setup.AgentApps.Find(signInApp) is null))
+    {
+        Console.Error.WriteLine($"--app must be one of: {string.Join(", ", Coordboard.Client.Agents.AgentAppCatalog.Default.All.Select(a => a.LinkArgument))}.");
         return 2;
     }
 
@@ -411,6 +423,10 @@ app.Lifetime.ApplicationStarted.Register(() =>
                     await api.CallToolAsync(access, project, "agent_save", new { handle = agent, home_device = deviceId.ToString() }, CancellationToken.None);
                     log.Write(LogKinds.Info, agent, "linked by device sign-in; homed on this device");
                     Console.WriteLine($"Connected: project {project}, agent {agent} created by the board and linked to this computer.");
+                    foreach (var line in await services.GetRequiredService<Coordboard.Client.Setup.SignInAgentApp>().ChooseAsync(agent, signInApp, CancellationToken.None))
+                    {
+                        Console.WriteLine(line);
+                    }
                 }
                 else
                 {

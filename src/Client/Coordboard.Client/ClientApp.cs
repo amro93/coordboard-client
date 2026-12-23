@@ -284,6 +284,7 @@ public static class ClientApp
             kiloPorts: sp.GetRequiredService<KiloPortProbe>(), // CB-1739: a dead Kilo port is a stopped session
             apps: sp.GetRequiredService<IAgentAppCatalog>()));
         s.AddSingleton<ClientReporter>();
+        s.AddSingleton<Setup.SignInAgentApp>(); // CB-2364
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
         // CB-725: a second project's services have no restarter (one per client); its Restart client is refused.

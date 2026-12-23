@@ -87,6 +87,10 @@ public interface IServerApi
     /// <summary>CB-1202: POST /agents/{handle}/acp: whether the agent speaks ACP v1 (an older board ignores it: no-op here).</summary>
     Task ReportAcpAsync(string deviceToken, string project, string handle, AcpReport report, CancellationToken ct) => Task.CompletedTask;
 
+    /// <summary>CB-2364: POST /agents/{handle}/app: the app the agent runs on this, its home device. True when it changed.</summary>
+    Task<bool> SetAgentAppAsync(string deviceToken, string project, string handle, string app, CancellationToken ct) =>
+        throw new NotSupportedException();
+
     /// <summary>CB-1713: POST /agents/{handle}/console/{sessionId}/events: uploads a numbered batch of console events.</summary>
     Task<ConsoleUploadAnswer> UploadConsoleEventsAsync(string deviceToken, string project, string handle, Guid sessionId,
         ConsoleUploadRequest request, CancellationToken ct) =>
