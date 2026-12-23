@@ -21,6 +21,14 @@ public static class SessionContinuity
             ? Math.Max(0, limit)
             : CanCompact(config, app) ? 0 : config.ContextLimitTokens;
 
+    /// <summary>
+    /// CB-2293: the size past which an app that compacts itself is started fresh anyway. Only for an app whose adapter sets
+    /// no limit and which compacts (the limit is then 0): its compaction is trusted up to twice the project limit. Past that
+    /// it has not compacted (a claude-code agent over ACP re-read about 865K per call). 0 = no backstop.
+    /// </summary>
+    public static int CompactingBackstop(ClientConfig config, string app) =>
+        DefaultAdapters.Resolve(config, app).ContextLimitTokens is null && CanCompact(config, app) ? 2 * config.ContextLimitTokens : 0;
+
     /// <summary>Why the session cannot be resumed, or null when it can.</summary>
     public static string? CannotResume(ClientConfig config, string app, string? cliSessionId)
     {
@@ -61,6 +69,12 @@ public static class SessionContinuity
         if (limit > 0 && a.LastContextTokens > limit)
         {
             return (true, $"context {a.LastContextTokens} > {limit} tokens");
+        }
+
+        var backstop = a.AutoCompact ? CompactingBackstop(config, app) : 0; // CB-2293
+        if (backstop > 0 && a.LastContextTokens > backstop)
+        {
+            return (true, $"context {a.LastContextTokens} > {backstop} tokens: the app did not compact");
         }
 
         return (false, null);

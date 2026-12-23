@@ -46,6 +46,26 @@ public sealed class SessionContinuityTests
     }
 
     [Fact]
+    public async Task An_app_that_compacts_itself_starts_fresh_once_it_is_past_twice_the_limit()
+    {
+        // CB-2293: a compacting app that does not compact (about 305K per call, the limit 150K) must not run on for good.
+        const string HugeContext =
+            """{"type":"assistant","message":{"usage":{"input_tokens":2000,"cache_read_input_tokens":300000,"cache_creation_input_tokens":3000,"output_tokens":800}}}""";
+        using var h = new HostHarness(c =>
+        {
+            c.ContextLimitTokens = 150_000;
+            c.Adapters["fake"].CanCompact = true;
+        });
+        h.AddAgent();
+        var first = await h.RunOnceAsync(0, TimeSpan.FromMinutes(20), Agent, HugeContext);
+        first.ContextTokens.ShouldBe(305_800);
+
+        var second = await h.RunOnceAsync(0, TimeSpan.FromMinutes(1));
+        second.FreshSession.ShouldBeTrue();
+        h.Api.Sessions[^1].Session.HandoverNote!.ShouldContain("the app did not compact");
+    }
+
+    [Fact]
     public async Task An_adapter_limit_applies_to_an_app_that_compacts()
     {
         using var h = new HostHarness(c =>
