@@ -186,6 +186,66 @@ public sealed class AcpSessionClientTests
         JsonSerializer.Serialize(events[3].Data).ShouldContain("step");
     }
 
+    private static async Task<List<(string Kind, string Data)>> ConsoleEventsAsync(params string[] updates)
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.UpdatesOnPrompt);
+        agent.PromptUpdates = updates;
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session!;
+        var events = new List<(string, string)>();
+        session.UpdateReceived += ev => { lock (events) events.Add((ev.Kind, JsonSerializer.Serialize(ev.Data))); };
+        var result = await session.PromptAsync("work");
+        result.Ok.ShouldBeTrue(result.Detail);
+        lock (events) return [.. events];
+    }
+
+    [Fact]
+    public async Task CB2223_usage_reaches_the_console_with_the_context_window_and_the_cost()
+    {
+        var events = await ConsoleEventsAsync(
+            """{"sessionUpdate":"usage_update","used":45000,"size":100000,"cost":{"amount":1.25,"currency":"USD"}}""");
+
+        events.ShouldBe([("usage", """{"used":45000,"size":100000,"cost":{"amount":1.25,"currency":"USD"}}""")]);
+    }
+
+    [Theory]
+    [InlineData("""{"sessionUpdate":"usage_update","used":45000,"size":100000}""", """{"used":45000,"size":100000}""")]
+    [InlineData("""{"sessionUpdate":"usage_update","used":45000}""", """{"used":45000}""")]
+    [InlineData("""{"sessionUpdate":"usage_update","used":45000,"size":100000,"cost":{}}""", """{"used":45000,"size":100000}""")]
+    [InlineData("""{"sessionUpdate":"usage_update","used":45000,"size":100000,"cost":{"amount":1.25}}""", """{"used":45000,"size":100000}""")]
+    [InlineData("""{"sessionUpdate":"usage_update","used":45000,"size":100000,"cost":{"currency":"USD"}}""", """{"used":45000,"size":100000}""")]
+    [InlineData("""{"sessionUpdate":"usage_update"}""", null)]
+    public async Task CB2223_usage_the_agent_did_not_report_is_left_out_never_a_zero(string update, string? data)
+    {
+        var events = await ConsoleEventsAsync(update);
+
+        events.ShouldBe(data is null ? [] : [("usage", data)]);
+    }
+
+    [Fact]
+    public async Task CB2223_the_same_usage_again_adds_no_event()
+    {
+        // The board keeps 2,000 events a session; an agent may repeat its usage after every chunk.
+        const string First = """{"sessionUpdate":"usage_update","used":10,"size":100}""";
+        const string Second = """{"sessionUpdate":"usage_update","used":20,"size":100}""";
+
+        var events = await ConsoleEventsAsync(First, First, Second, Second, First);
+
+        events.Select(e => e.Data).ShouldBe(["""{"used":10,"size":100}""", """{"used":20,"size":100}""", """{"used":10,"size":100}"""]);
+    }
+
+    [Fact]
+    public async Task CB2223_the_session_title_reaches_the_console_and_an_empty_one_is_ignored()
+    {
+        var events = await ConsoleEventsAsync(
+            """{"sessionUpdate":"session_info_update","title":" Fix the console meter "}""",
+            """{"sessionUpdate":"session_info_update"}""",
+            """{"sessionUpdate":"session_info_update","title":null}""",
+            """{"sessionUpdate":"session_info_update","title":"  "}""");
+
+        events.ShouldBe([("session_info", """{"title":"Fix the console meter"}""")]);
+    }
+
     [Fact]
     public async Task A_requested_mode_is_sent_after_session_new()
     {
@@ -638,6 +698,9 @@ public sealed class AcpSessionClientTests
         {
         }
 
+        /// <summary>CB-2223: the session/update payloads UpdatesOnPrompt sends instead of its usual four.</summary>
+        public string[]? PromptUpdates { get; set; }
+
         public Task<bool> ConnectAsync(CancellationToken ct = default) => Task.FromResult(true);
 
         public Task<bool> DisconnectAsync() => Task.FromResult(true);
@@ -710,6 +773,10 @@ public sealed class AcpSessionClientTests
                         case Mode.PermissionOnPrompt:
                             _pendingPromptId = id;
                             Raw("""{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"Edit README.md","kind":"edit"},"options":[{"optionId":"a1","name":"Allow","kind":"allow_once"},{"optionId":"r1","name":"Reject","kind":"reject_once"}]}}""");
+                            break;
+                        case Mode.UpdatesOnPrompt when PromptUpdates is { } updates:
+                            foreach (var update in updates) Notify(update);
+                            Reply(id, """{"stopReason":"end_turn"}""");
                             break;
                         case Mode.UpdatesOnPrompt:
                             Notify("""{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hel"}}""");

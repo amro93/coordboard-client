@@ -29,7 +29,7 @@ public sealed record AcpPermissionRequest(string? ToolName, string? Title, strin
 
 /// <summary>
 /// CB-1713: one normalized ACP session/update for the console stream. <paramref name="Kind"/> is assistant_message_chunk,
-/// thought_chunk, tool_call, plan or config_options; <paramref name="Data"/> is the JSON-shaped payload stored and shown.
+/// thought_chunk, tool_call, plan, config_options, modes, usage or session_info; <paramref name="Data"/> is the JSON-shaped payload stored and shown.
 /// </summary>
 public sealed record AcpSessionUpdateEvent(string Kind, object Data);
 
