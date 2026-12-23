@@ -156,6 +156,52 @@ public sealed class VisibleConsoleTests
         psi.ArgumentList.ShouldBe(["serve"]);
     }
 
+    [Theory]
+    [InlineData("gnome-terminal", new[] { "--title=kilo-1", "--working-directory=/home/me/repo", "--" })]
+    [InlineData("konsole", new[] { "--title", "kilo-1", "--workdir", "/home/me/repo", "-e" })]
+    [InlineData("xfce4-terminal", new[] { "--title=kilo-1", "--working-directory", "/home/me/repo", "-x" })]
+    [InlineData("kitty", new[] { "--title", "kilo-1", "--directory", "/home/me/repo" })]
+    [InlineData("alacritty", new[] { "--title", "kilo-1", "--working-directory", "/home/me/repo", "-e" })]
+    [InlineData("foot", new[] { "--title=kilo-1", "--working-directory=/home/me/repo" })]
+    [InlineData("xterm", new[] { "-T", "kilo-1", "-e" })]
+    public void Linux_names_the_window_after_the_handle_where_the_terminal_has_a_title_option(string terminal, string[] prefix)
+    {
+        var launch = VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, X11, Installed(terminal), "kilo-1");
+
+        launch.Args.ShouldBe([.. prefix, "/usr/local/bin/claude", .. Claude]);
+    }
+
+    [Fact]
+    public void Linux_terminals_without_a_title_option_keep_the_app_title()
+    {
+        // CB-2008: x-terminal-emulator and wezterm have no title flag here; the window keeps the title the app sets.
+        VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, X11, Installed("x-terminal-emulator"), "kilo-1")
+            .Args.ShouldBe(["-e", "/usr/local/bin/claude", .. Claude]);
+        VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, Env(("DISPLAY", ":0"), ("TERMINAL", "wezterm")),
+            Installed("wezterm"), "kilo-1")
+            .Args.ShouldBe(["start", "--cwd", Dir, "--", "/usr/local/bin/claude", .. Claude]);
+    }
+
+    [Fact]
+    public void MacOS_sets_the_custom_title_of_the_new_terminal_window()
+    {
+        var launch = VisibleConsole.For(ConsoleHost.MacOS, "/opt/homebrew/bin/claude", [], "/Users/me/repo", Env(), Installed(), "kilo-1");
+
+        launch.Args.ShouldContain("set custom title of front window to \"kilo-1\"");
+        launch.Args[^1].ShouldBe("end tell");
+    }
+
+    [Fact]
+    public void Windows_titled_start_runs_the_app_through_cmd_start_so_the_console_takes_the_title()
+    {
+        var psi = VisibleConsole.WindowsTitledStart("kilo-1", @"C:\bin\claude.cmd", ["--resume", "abc"], @"C:\repo",
+            @"C:\Windows\System32\cmd.exe");
+
+        psi.FileName.ShouldBe(@"C:\Windows\System32\cmd.exe");
+        psi.Arguments.ShouldBe("/d /c start \"kilo-1\" /D \"C:\\repo\" \"C:\\bin\\claude.cmd\" --resume abc");
+        psi.UseShellExecute.ShouldBeFalse();
+    }
+
     [Fact]
     public void Windows_keeps_its_own_console_start()
     {

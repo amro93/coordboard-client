@@ -53,6 +53,12 @@ public interface IAppProcesses
     int StartVisible(string fileName, IReadOnlyList<string> args, string workDir);
 
     /// <summary>
+    /// CB-2008: as the three-argument StartVisible, with the window named <paramref name="title"/>
+    /// (the agent's handle). The default leaves the title out, so existing implementations keep working.
+    /// </summary>
+    int StartVisible(string fileName, IReadOnlyList<string> args, string workDir, string? title) => StartVisible(fileName, args, workDir);
+
+    /// <summary>
     /// Starts a GUI app (Antigravity) that needs no terminal: on Windows like <see cref="StartVisible"/>, elsewhere as a
     /// plain detached process, never inside a terminal emulator (CB-1256).
     /// </summary>
@@ -154,16 +160,22 @@ public sealed class AppProcesses : IAppProcesses
         }
     }
 
-    public int StartVisible(string fileName, IReadOnlyList<string> args, string workDir)
+    public int StartVisible(string fileName, IReadOnlyList<string> args, string workDir) =>
+        StartVisible(fileName, args, workDir, null);
+
+    public int StartVisible(string fileName, IReadOnlyList<string> args, string workDir, string? title)
     {
         if (_host == ConsoleHost.Windows)
         {
-            return StartDetached(fileName, args, workDir);
+            // CB-2008: named after the agent when a title is given (cmd's start), else the plain console start.
+            return string.IsNullOrEmpty(title)
+                ? StartDetached(fileName, args, workDir)
+                : _start(VisibleConsole.WindowsTitledStart(title, fileName, args, workDir, _env("ComSpec") ?? "cmd.exe"));
         }
 
         // CB-1256: elsewhere a plain child has no terminal (Claude Code then drops to print mode and exits): start the app
         // inside the system's terminal, or refuse with the reason (no desktop session, no terminal) before starting anything.
-        var launch = VisibleConsole.For(_host, fileName, args, workDir, _env, _find);
+        var launch = VisibleConsole.For(_host, fileName, args, workDir, _env, _find, title);
         var psi = new ProcessStartInfo(launch.FileName) { UseShellExecute = false, WorkingDirectory = launch.WorkDir, InheritedHandles = [] };
         foreach (var a in launch.Args)
         {
@@ -413,7 +425,7 @@ public sealed class AppRestarter(
         int newPid;
         try
         {
-            newPid = processes.StartVisible(exe, args, t.WorkDir);
+            newPid = processes.StartVisible(exe, args, t.WorkDir, handle);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {

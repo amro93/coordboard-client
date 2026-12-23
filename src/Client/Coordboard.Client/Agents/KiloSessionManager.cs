@@ -178,6 +178,8 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                     wtPsi.ArgumentList.Add("new-tab");
                     wtPsi.ArgumentList.Add("--title");
                     wtPsi.ArgumentList.Add(handle);
+                    // CB-2008: keep the handle as the tab's name; the app inside (Kilo, Claude Code) must not overwrite it.
+                    wtPsi.ArgumentList.Add("--suppressApplicationTitle");
                     wtPsi.ArgumentList.Add("-d");
                     wtPsi.ArgumentList.Add(workDir);
                     wtPsi.ArgumentList.Add(clientExe);
@@ -185,17 +187,12 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                     return _start(wtPsi);
                 }
 
-                var winPsi = new ProcessStartInfo(clientExe, AppProcesses.JoinArgs(attachArgs))
-                {
-                    UseShellExecute = true,
-                    WorkingDirectory = workDir,
-                    WindowStyle = ProcessWindowStyle.Normal,
-                };
-                return _start(winPsi);
+                // CB-2008: a plain console named after the handle (cmd's start), not a nameless shell-execute window.
+                return _start(VisibleConsole.WindowsTitledStart(handle, clientExe, attachArgs, workDir, _env("ComSpec") ?? "cmd.exe"));
             }
 
             // CB-1582: on Linux/macOS a plain child has no TTY so Kilo's TUI opens no window; reuse VisibleConsole (CB-1256).
-            var launch = VisibleConsole.For(_host, clientExe, attachArgs, workDir, _env, _find);
+            var launch = VisibleConsole.For(_host, clientExe, attachArgs, workDir, _env, _find, handle);
             var psi = new ProcessStartInfo(launch.FileName) { UseShellExecute = false, WorkingDirectory = launch.WorkDir, InheritedHandles = [] };
             foreach (var a in launch.Args) psi.ArgumentList.Add(a);
             return _start(psi);
@@ -213,12 +210,12 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
         ProcessStartInfo kiloPsi;
         if (_host == ConsoleHost.Windows)
         {
-            kiloPsi = new ProcessStartInfo(kiloExe) { WorkingDirectory = workDir, UseShellExecute = false, InheritedHandles = [] };
-            foreach (var a in kiloArgs) kiloPsi.ArgumentList.Add(a);
+            // CB-2008: named after the handle, like the attach window above.
+            kiloPsi = VisibleConsole.WindowsTitledStart(handle, kiloExe, kiloArgs, workDir, _env("ComSpec") ?? "cmd.exe");
         }
         else
         {
-            var launch = VisibleConsole.For(_host, kiloExe, kiloArgs, workDir, _env, _find);
+            var launch = VisibleConsole.For(_host, kiloExe, kiloArgs, workDir, _env, _find, handle);
             kiloPsi = new ProcessStartInfo(launch.FileName) { WorkingDirectory = launch.WorkDir, UseShellExecute = false, InheritedHandles = [] };
             foreach (var a in launch.Args) kiloPsi.ArgumentList.Add(a);
         }

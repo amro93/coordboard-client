@@ -68,7 +68,7 @@ public sealed class KiloSessionWindowTests
         var xfcePsi = started.ShouldHaveSingleItem();
         xfcePsi.FileName.ShouldBe("/usr/bin/xfce4-terminal");
         xfcePsi.ArgumentList.ShouldBe([
-            "--working-directory", WorkDir, "-x", ClientExe, "kilo-session", "kilo-1", "--attach", "47800", "--session", "ses_1",
+            "--title=kilo-1", "--working-directory", WorkDir, "-x", ClientExe, "kilo-session", "kilo-1", "--attach", "47800", "--session", "ses_1",
         ]);
 
         started.Clear();
@@ -83,7 +83,7 @@ public sealed class KiloSessionWindowTests
 
         var kittyPsi = started.ShouldHaveSingleItem();
         kittyPsi.FileName.ShouldBe("/usr/bin/kitty");
-        kittyPsi.ArgumentList.ShouldBe(["--directory", WorkDir, ClientExe, "kilo-session", "kilo-1", "--attach", "47800"]);
+        kittyPsi.ArgumentList.ShouldBe(["--title", "kilo-1", "--directory", WorkDir, ClientExe, "kilo-session", "kilo-1", "--attach", "47800"]);
     }
 
     [Fact]
@@ -104,7 +104,7 @@ public sealed class KiloSessionWindowTests
         psi.WorkingDirectory.ShouldBe(WorkDir);
         psi.UseShellExecute.ShouldBeFalse();
         psi.ArgumentList.ShouldBe([
-            "--working-directory", WorkDir, "-x", KiloExe, "attach", "http://127.0.0.1:47800", "--dir", WorkDir, "--session", "ses_9",
+            "--title=kilo-1", "--working-directory", WorkDir, "-x", KiloExe, "attach", "http://127.0.0.1:47800", "--dir", WorkDir, "--session", "ses_9",
         ]);
         psi.Environment["KILO_SERVER_PASSWORD"].ShouldBe("secret-pw");
         psi.Environment["KILO_SERVER_USERNAME"].ShouldBe("kilo");
@@ -175,7 +175,7 @@ public sealed class KiloSessionWindowTests
         var wtPsi = started.ShouldHaveSingleItem();
         wtPsi.FileName.ShouldBe(@"C:\Windows\wt.exe");
         wtPsi.ArgumentList.ShouldBe([
-            "-w", "coordboard", "new-tab", "--title", "kilo-1", "-d", @"D:\Repos\cb",
+            "-w", "coordboard", "new-tab", "--title", "kilo-1", "--suppressApplicationTitle", "-d", @"D:\Repos\cb",
             @"C:\client\coordboard-client.exe", "kilo-session", "kilo-1", "--attach", "47800", "--session", "ses_1",
         ]);
 
@@ -189,10 +189,12 @@ public sealed class KiloSessionWindowTests
 
         withoutWt.StartAttachTab("kilo-1", 47800, @"D:\Repos\cb", "ses_1", @"C:\client\coordboard-client.exe", @"C:\tools\kilo.exe", "pw").ShouldBe(4107);
 
+        // CB-2008: without wt the console window is started through cmd's start, named after the handle.
         var shellPsi = started.ShouldHaveSingleItem();
-        shellPsi.FileName.ShouldBe(@"C:\client\coordboard-client.exe");
-        shellPsi.UseShellExecute.ShouldBeTrue();
-        shellPsi.WindowStyle.ShouldBe(ProcessWindowStyle.Normal);
+        shellPsi.FileName.ShouldBe("cmd.exe");
+        shellPsi.UseShellExecute.ShouldBeFalse();
+        shellPsi.Arguments.ShouldStartWith("/d /c start \"kilo-1\" /D \"D:\\Repos\\cb\" \"C:\\client\\coordboard-client.exe\" ");
+        shellPsi.Arguments.ShouldContain("kilo-session kilo-1 --attach 47800 --session ses_1");
     }
 
     private sealed class UnavailableConsoleLauncher : IKiloProcessLauncher
