@@ -304,9 +304,32 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                     current = Modes?.Current,
                     available = Modes?.Available.Select(m => new { id = m.Id, name = m.Name, description = m.Description }).ToList() ?? [],
                 }),
+                UsageUpdate u => UsageEvent(u),
+                SessionInfoUpdate { Title: { } title } when !string.IsNullOrWhiteSpace(title) => new("session_info", new { title = title.Trim() }),
                 _ => null,
             };
             if (mapped is not null) sink(mapped);
+        }
+
+        private (ulong Used, ulong Size, double Amount, string? Currency)? _lastUsage;
+
+        /// <summary>
+        /// CB-2223: <c>usage</c> with used, size (the context window) and cost. SalmonEgg reads a field the agent left out as 0
+        /// or "", so those are omitted, never sent as a zero. Null when nothing is reported, or nothing changed since the last
+        /// one: agents repeat it often, and the board keeps a limited number of events per session.
+        /// </summary>
+        private AcpSessionUpdateEvent? UsageEvent(UsageUpdate u)
+        {
+            var hasCost = u.Cost is { Amount: > 0 } && !string.IsNullOrWhiteSpace(u.Cost.Currency);
+            var usage = (u.Used, u.Size, Amount: hasCost ? u.Cost!.Amount : 0, Currency: hasCost ? u.Cost!.Currency.Trim() : null);
+            if (_lastUsage == usage) return null;
+            _lastUsage = usage;
+
+            var data = new Dictionary<string, object>();
+            if (usage.Used > 0) data["used"] = usage.Used;
+            if (usage.Size > 0) data["size"] = usage.Size;
+            if (usage.Currency is not null) data["cost"] = new { amount = usage.Amount, currency = usage.Currency };
+            return data.Count > 0 ? new("usage", data) : null;
         }
 
         private static string? TextOf(ContentBlock? block) => block is TextContentBlock t ? t.Text : null;
