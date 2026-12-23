@@ -34,6 +34,16 @@ public sealed class ClientWorker(
     Setup.SignInAgentApp? signInApp = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// CB-2361: how often the client tells the board that it is alive. The board shows a device offline after 30 s without
+    /// a word from its client, so one lost beat does not show.
+    /// </summary>
+    public static readonly TimeSpan BeatEvery = TimeSpan.FromSeconds(10);
+
+    /// <summary>CB-2361: a shorter beat for tests.</summary>
+    internal TimeSpan BeatInterval { get; init; } = BeatEvery;
+
     private readonly SemaphoreSlim _kick = new(0, 1);
     private readonly Agents.OpenWorkCheck _openWork = new(api, log, TimeProvider.System); // CB-894
     private CancellationTokenSource? _pushCts;
@@ -142,6 +152,7 @@ public sealed class ClientWorker(
             handAttached.HealthAlert += msg => watchdog.Trigger(msg);
         }
 
+        var beatTask = BeatAsync(stoppingToken);
         var doctorTask = watchdog is null ? Task.CompletedTask : Task.Run(() => watchdog.RunAsync(stoppingToken), stoppingToken);
 
         while (!stoppingToken.IsCancellationRequested)
@@ -169,12 +180,50 @@ public sealed class ClientWorker(
             }
         }
 
+        await beatTask; // CB-1294: no heartbeat may land after StopAsync's unregister
         await StopPushAsync();
         try
         {
             await doctorTask;
         }
         catch (OperationCanceledException)
+        {
+            // stopping
+        }
+    }
+
+    /// <summary>
+    /// CB-2361: the client's own sign of life, apart from the main loop (which can take longer than the board's 30 s window).
+    /// The push stream says beat=1, so the board no longer takes its open connection for a living client. It only runs while
+    /// this instance holds the device; registering, the drain flag and a lost device stay with <see cref="TickAsync"/>.
+    /// </summary>
+    private async Task BeatAsync(CancellationToken ct)
+    {
+        if (supervisor is null) return;
+        using var timer = new PeriodicTimer(BeatInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                if (!_registered || config.Current is not { Project: { } project, DeviceId: { } deviceId }) continue;
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(BeatEvery); // a call the board never answers must not hold up the next beat
+                try
+                {
+                    var token = await deviceTokens.GetAsync(limit.Token);
+                    await api.HeartbeatSupervisorAsync(token, project, deviceId, supervisor.InstanceId, limit.Token);
+                }
+                catch (Server.ServerApiException ex) when (ex.IsConflict)
+                {
+                    Kick(); // another instance took the device: the main loop stops the agents now, not at its next turn
+                }
+                catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    // One lost beat: the next one follows in 10 s, and the push stream reports a lost board.
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // stopping
         }
