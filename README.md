@@ -25,10 +25,12 @@ coordboard-client aliases --dir DIR       # write them into DIR (--force replace
 
 The .NET runtime is included; `SHA256SUMS.txt` lists each zip's checksum.
 
-On macOS, never run the client or `connect` with `sudo`: it runs as your own user. macOS zips signed with a Developer
-ID and notarized by Apple start with the first signed release (its release notes say so); until then, or if macOS
-refuses an older unsigned zip, run `xattr -dr com.apple.quarantine <folder>` once after unpacking and run the command
-again without `sudo`.
+### macOS
+
+Never run the client or `connect` with `sudo`: it runs as your own user.
+
+The release notes say when a release's macOS zips are not signed and notarized by Apple. If macOS refuses to open such a
+client, run `xattr -dr com.apple.quarantine <folder>` once on the unpacked folder and start it again without `sudo`.
 
 ## Python client (in progress)
 
@@ -54,9 +56,12 @@ dotnet test src/Tests/Coord.Client.Tests      # the client's test suite
 ## Release checklist (macOS)
 
 When the Apple secrets below are configured, the `Build` workflow signs and notarizes the macOS zips with a Developer
-ID Application certificate. A `v*` tag fails the macOS build when the secrets are missing instead of publishing
-unsigned zips; branch and pull-request builds without the secrets still produce unsigned artifacts. Until the
-secrets are configured, no `v*` tag can be published (Windows and Linux too, because the release needs the checklist).
+ID Application certificate. `deploy/release/apple-signing-state.sh` decides:
+
+- **All required secrets set:** the zips are signed, and a release is published only after the checklist below passes.
+- **None set:** the zips are unsigned. A `v*` tag still publishes the release, its notes say that the macOS zips are
+  unsigned, and the checklist only checks that both zips start.
+- **Only some set:** a `v*` tag fails and nothing is published. Branch and pull-request builds are unsigned.
 
 Repository secrets needed for a signed release:
 
@@ -69,7 +74,7 @@ Repository secrets needed for a signed release:
 | `APPLE_TEAM_ID` | Apple Developer team id |
 | `APPLE_SIGNING_IDENTITY` | optional; when empty the workflow finds `Developer ID Application` in the imported certificate |
 
-Before a GitHub Release is created, the **Release checklist** workflow job downloads the `osx-x64` and `osx-arm64`
+Before a signed GitHub Release is created, the **Release checklist** workflow job downloads the `osx-x64` and `osx-arm64`
 artifacts and verifies, for each:
 
 - `codesign --verify --deep --strict` and the `Authority=Developer ID Application` signer;

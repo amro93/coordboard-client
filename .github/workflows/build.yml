@@ -10,7 +10,8 @@ name: Build
 # When the Apple signing secrets are set, macOS release builds (CB-1567) are signed with a Developer ID Application
 # certificate and notarized by Apple. The zipped app carries the stapled ticket and a small `coordboard-client`
 # wrapper keeps the documented command. The release checklist job verifies codesign, the notarization staple and
-# spctl before any GitHub Release is created.
+# spctl before any GitHub Release is created. Without any of those secrets a release still goes out, with unsigned macOS
+# zips and a line about it at the top of the release notes; with only some of them a release tag fails (CB-2360).
 
 on:
   push:
@@ -74,27 +75,7 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "file=coordboard-client-${v}-${{ matrix.rid }}.zip" >> "$GITHUB_OUTPUT"
 
-      - name: Require Apple signing secrets on release tags
-        if: ${{ matrix.macos && startsWith(github.ref, 'refs/tags/v') }}
-        shell: bash
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          set -euo pipefail
-          missing=0
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
-            if [ -z "$(printenv "$name" || true)" ]; then
-              echo "::error::$name secret is not set in amro93/coordboard-client: refusing to publish an unsigned macOS release"
-              missing=1
-            fi
-          done
-          exit "$missing"
-
-      - name: Detect Apple signing secrets
+      - name: Apple signing state
         id: apple
         if: ${{ matrix.macos }}
         shell: bash
@@ -106,14 +87,8 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          signed=false
-          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
-            signed=true
-          fi
-          echo "signed=$signed" >> "$GITHUB_OUTPUT"
-          if [ "$signed" = "false" ]; then
-            echo "Apple signing secrets are not configured: the macOS zips in this build are unsigned."
-          fi
+          state="$(bash deploy/release/apple-signing-state.sh)"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
 
       # The local page is served from the client's wwwroot; it is built, not committed.
       - name: Build the local page
@@ -128,7 +103,7 @@ jobs:
           test -f "$RUNNER_TEMP/publish/wwwroot/index.html"
 
       - name: Import Developer ID certificate (macOS)
-        if: ${{ matrix.macos && steps.apple.outputs.signed == 'true' }}
+        if: ${{ matrix.macos && steps.apple.outputs.state == 'signed' }}
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -160,7 +135,7 @@ jobs:
           echo "MACOS_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
 
       - name: Sign, notarize and staple the macOS app
-        if: ${{ matrix.macos && steps.apple.outputs.signed == 'true' }}
+        if: ${{ matrix.macos && steps.apple.outputs.state == 'signed' }}
         shell: bash
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -277,8 +252,12 @@ jobs:
     needs: build
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: macos-latest
+    outputs:
+      state: ${{ steps.apple.outputs.state }}
     steps:
-      - name: Detect Apple signing secrets
+      - uses: actions/checkout@v4
+
+      - name: Apple signing state
         id: apple
         shell: bash
         env:
@@ -289,11 +268,8 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          configured=true
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
-            if [ -z "$(printenv "$name" || true)" ]; then configured=false; fi
-          done
-          echo "configured=$configured" >> "$GITHUB_OUTPUT"
+          state="$(bash deploy/release/apple-signing-state.sh)"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v4
         with:
@@ -305,18 +281,25 @@ jobs:
           name: coordboard-client-osx-arm64
           path: dist/osx-arm64
 
-      - name: Release checklist - verify Developer ID signature, stapled notarization and spctl
+      - name: Unsigned macOS zips start
+        if: ${{ steps.apple.outputs.state == 'unsigned' }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ steps.apple.outputs.configured }}" != "true" ]; then
-            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-              echo "::error::release tag has no Apple signing secrets: cannot verify macOS codesign and notarization"
-              exit 1
-            fi
-            echo "Apple signing secrets are not configured: this branch/PR build is unsigned; skipping the macOS release checklist."
-            exit 0
-          fi
+          for rid in osx-x64 osx-arm64; do
+            dir="$RUNNER_TEMP/check-$rid"
+            mkdir -p "$dir"
+            unzip -q dist/$rid/*.zip -d "$dir"
+            "$dir/coordboard-client" --version
+            "$dir/cb" help >/dev/null
+            echo "$rid: unsigned; the client and the cb launcher run"
+          done
+
+      - name: Release checklist - verify Developer ID signature, stapled notarization and spctl
+        if: ${{ steps.apple.outputs.state == 'signed' }}
+        shell: bash
+        run: |
+          set -euo pipefail
           for rid in osx-x64 osx-arm64; do
             dir="$RUNNER_TEMP/check-$rid"
             mkdir -p "$dir"
@@ -358,6 +341,17 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
+          MACOS_SIGNING: ${{ needs.verify-macos.outputs.state }}
         run: |
+          # GitHub puts these notes above the generated ones.
+          notes=()
+          case "$MACOS_SIGNING" in
+            signed) ;;
+            unsigned)
+              guide="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#macos"
+              notes=(--notes "**macOS:** the \`osx-x64\` and \`osx-arm64\` zips in this release are not signed or notarized by Apple. If macOS refuses to open the client, see [how to start it on macOS]($guide).")
+              ;;
+            *) echo "::error::unknown macOS signing state '$MACOS_SIGNING'"; exit 1 ;;
+          esac
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --title "coordboard-client $GITHUB_REF_NAME" --generate-notes
+            --title "coordboard-client $GITHUB_REF_NAME" --generate-notes "${notes[@]}"
