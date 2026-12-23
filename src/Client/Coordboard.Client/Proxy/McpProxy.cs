@@ -574,7 +574,7 @@ public sealed class McpProxy(
 
         var target = new Uri(server, $"/mcp?project={Uri.EscapeDataString(binding.Project)}");
         using var upstreamCts = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime.Token);
-        upstreamCts.CancelAfter(TimeSpan.FromMinutes(10));
+        upstreamCts.CancelAfter(Agents.BoardCallLimits.Proxy);
         var upstreamCt = upstreamCts.Token;
 
         HttpResponseMessage? response = null;

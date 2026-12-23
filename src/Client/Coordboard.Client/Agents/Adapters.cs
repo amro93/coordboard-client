@@ -200,6 +200,13 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         }
 
         var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        // CB-2375: an approval_request is answered after up to the project's Approval wait; Claude Code gave up after 60 s.
+        // A value in client.json (adapters.claude-code.env) wins.
+        if (string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
+        {
+            env[BoardCallLimits.ClaudeVariable] = BoardCallLimits.ClaudeToolTimeout(Environment.GetEnvironmentVariable(BoardCallLimits.ClaudeVariable));
+        }
+
         foreach (var (k, v) in template.Env)
         {
             env[k] = Fill(v, values);

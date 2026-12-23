@@ -51,7 +51,7 @@ public static class McpStdioCommand
         if (RunToken(Config.AgentAddress.Parse(handle).Handle, Environment.GetEnvironmentVariable) is { } run)
         {
             await log.WriteLineAsync($"{handle}: inside a client-started run, board tools through {run.Url}").ConfigureAwait(false);
-            using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            using var proxy = new HttpClient { Timeout = Agents.BoardCallLimits.Bridge };
             try
             {
                 await PumpAsync(proxy, run.Url, run.Token, input, output, log, ct).ConfigureAwait(false);
@@ -90,7 +90,7 @@ public static class McpStdioCommand
         {
             var missing = $"client.json not found at {Path.GetFullPath(explicitConfig)}";
             await log.WriteLineAsync($"{handle}: {missing}").ConfigureAwait(false);
-            using var missingProxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            using var missingProxy = new HttpClient { Timeout = Agents.BoardCallLimits.Bridge };
             await PumpAsync(missingProxy, (_, _) => Task.FromResult<(string, string)?>(null), input, output, log, ct, () => missing, port).ConfigureAwait(false);
             return 2;
         }
@@ -118,7 +118,7 @@ public static class McpStdioCommand
         var exit = 0;
         try
         {
-            using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            using var proxy = new HttpClient { Timeout = Agents.BoardCallLimits.Bridge };
             await PumpAsync(proxy, attacher.ConnectionAsync, input, output, log, ct, () => attacher.LastReason, port, () => attacher.RefusedForGood).ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or OperationCanceledException)
@@ -146,7 +146,7 @@ public static class McpStdioCommand
         var exit = 0;
         try
         {
-            using var proxy = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            using var proxy = new HttpClient { Timeout = Agents.BoardCallLimits.Bridge };
             var pump = PumpAsync(proxy, attacher.ConnectionAsync, gate.Forwarded, writer, log, ct, () => attacher.LastReason, port, () => attacher.RefusedForGood);
             await gate.RunAsync(input, ct).ConfigureAwait(false);
             await pump.ConfigureAwait(false);
