@@ -122,9 +122,6 @@ public sealed class ConsoleSessionManager(
 
     private sealed record QueuedPrompt(string Text, string? By);
 
-    /// <summary>CB-2672: the reason the page shows on a queued prompt that Stop dropped before it ran.</summary>
-    private const string StopDroppedReason = "Stop was pressed before it ran";
-
     /// <summary>CB-1716: a permission request waiting for the board's answer: its session-scope key, risk and title.</summary>
     private sealed record PendingPermission(string Key, string Risk, string Tool, string? Title, string? Kind, TaskCompletionSource<string> Answer);
 
@@ -446,22 +443,17 @@ public sealed class ConsoleSessionManager(
         var open = Find(handle);
         if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
         CancellationTokenSource? turn;
-        List<QueuedPrompt> dropped;
+        int removed;
         lock (open.Gate)
         {
             if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
-            dropped = open.Queue.ToList();
+            removed = open.Queue.Count;
             open.Queue.Clear();
             open.QueueReason = null;
             turn = open.TurnCts;
         }
 
-        // CB-2672: a prompt Stop drops is lost, not cancelled by the person: the page keeps its bubble, marks it Lost with
-        // the reason and offers Send again (prompt.lost, as on session close).
-        foreach (var q in dropped)
-        {
-            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, reason = StopDroppedReason });
-        }
+        if (removed > 0) open.Uploader.Enqueue("prompt.cancelled", new { count = removed });
         if (turn is not null)
         {
             await CancelTurnAsync(turn).ConfigureAwait(false);
@@ -480,17 +472,7 @@ public sealed class ConsoleSessionManager(
             return new ConsoleOutcome("done", "the running turn was stopped");
         }
 
-        // CB-2672: no console turn is running, but the agent may have a run that started before the console was opened
-        // (a wake, or a run from the board). Stop ends it the same way Stop & take over does (CB-2309), recorded as
-        // stopped by a person. A session started by hand in a terminal is never ended from the console.
-        var outcome = await _host.TakeOverRunAsync(handle, "stopped by a person from the console", ct).ConfigureAwait(false);
-        return outcome switch
-        {
-            RunTakeover.Stopped => new ConsoleOutcome("done", "the agent's run was stopped"),
-            RunTakeover.Stopping => new ConsoleOutcome("done", "the agent's run was told to stop"),
-            RunTakeover.AttachedByHand => new ConsoleOutcome("refused", "a session started by hand is attached to this agent: end it where it was started"),
-            _ => new ConsoleOutcome("done", "no turn was running"),
-        };
+        return new ConsoleOutcome("done", "no turn was running");
     }
 
     /// <summary>
