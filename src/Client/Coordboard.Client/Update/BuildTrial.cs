@@ -67,7 +67,7 @@ public static class BuildTrial
             }
             catch (OperationCanceledException)
             {
-                End(process);
+                await EndAsync(process).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 return $"it did not answer within {timeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture)} seconds";
             }
@@ -90,11 +90,17 @@ public static class BuildTrial
         }
     }
 
-    private static void End(Process process)
+    /// <summary>Ends the build and waits until it is gone: Windows keeps its files locked that long, and its folder is removed next.</summary>
+    private static async Task EndAsync(Process process)
     {
         try
         {
             process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // it does not go away: removing its folder may fail, and that is logged
         }
         catch (Exception e) when (e is InvalidOperationException or Win32Exception or AggregateException)
         {
@@ -102,10 +108,13 @@ public static class BuildTrial
         }
     }
 
-    /// <summary>One short line, without the build's folder: the reason goes to the board, and a home folder names its owner.</summary>
+    /// <summary>One short line, without the build's folder and the home folder: the reason goes to the board, and a home folder names its owner.</summary>
     private static string OneLine(string text, string folder)
     {
-        var line = string.Join(' ', text.Replace(folder, "<new build>", StringComparison.OrdinalIgnoreCase).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        text = text.Replace(folder, "<new build>", StringComparison.OrdinalIgnoreCase);
+        var home = Path.TrimEndingDirectorySeparator(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        if (home.Length > 3) text = text.Replace(home, "~", StringComparison.OrdinalIgnoreCase); // not "/" or "C:\"
+        var line = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         return line.Length <= MaxSaid ? line : line[..MaxSaid] + "...";
     }
 }

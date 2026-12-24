@@ -554,9 +554,11 @@ public sealed class ClientUpdateTests : IDisposable
         var api = new FakeServerApi();
         var file = Path.Combine(Path.GetDirectoryName(_pointer)!, "client.json");
         var config = new ConfigStore(file, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
-        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var clock = new CountingClock();
         using var reporter = new ClientUpdateReporter(api, new FakeDeviceTokens(), config, clock);
         await reporter.StartAsync(TestContext.Current.CancellationToken);
+        for (var i = 0; i < 500 && clock.Timers == 0; i++) await Task.Delay(10, TestContext.Current.CancellationToken);
+        clock.Timers.ShouldBeGreaterThan(0, "the first look is over, with nothing to report, and the reporter waits for the next one");
 
         var launcher = new FakeLauncher { Trial = (_, _, _) => Task.FromResult<string?>("it did not say its version") };
         await Updater(new FakeFeed(Zip((ClientBuilds.ExeName, "new build"))), launcher).UpdateAsync(TestContext.Current.CancellationToken);
@@ -577,9 +579,24 @@ public sealed class ClientUpdateTests : IDisposable
         await reporter.StopAsync(CancellationToken.None);
     }
 
+    /// <summary>Counts the waits started on it.</summary>
+    private sealed class CountingClock : Microsoft.Extensions.Time.Testing.FakeTimeProvider
+    {
+        private int _timers;
+        public int Timers => Volatile.Read(ref _timers);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            Interlocked.Increment(ref _timers);
+            return timer;
+        }
+    }
+
     [Theory]
     [InlineData("good", null)]
     [InlineData("crash", "it ended with exit code 131 (no runtime in <new build>)")]
+    [InlineData("home", "it ended with exit code 150 (.NET location: ~")]
     [InlineData("other", "it answered with version 10.0.0+ccccccc, not ")]
     [InlineData("silent", "it did not say its version")]
     [InlineData("hang", "it did not answer within 2 seconds")]
@@ -618,6 +635,8 @@ public sealed class ClientUpdateTests : IDisposable
             ("good", false) => $"[ \"$1\" = --version ] && [ \"${ClientBuilds.NoTrampolineVariable}\" = 1 ] && echo '{Next}'",
             ("crash", true) => "echo no runtime in %CD% 1>&2\r\nexit /b 131",
             ("crash", false) => "echo no runtime in $(pwd) >&2; exit 131",
+            ("home", true) => "echo .NET location: %USERPROFILE%\\.dotnet 1>&2\r\nexit /b 150",
+            ("home", false) => "echo .NET location: $HOME/.dotnet >&2; exit 150",
             ("other", _) => "echo 10.0.0+ccccccc",
             ("hang", true) => "ping -n 60 127.0.0.1 >nul",
             ("hang", false) => "sleep 60",
