@@ -699,6 +699,9 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>CB-2525: when set, every console upload fails with it (the board is away, or refuses).</summary>
     public Exception? ConsoleUploadFault { get; set; }
 
+    /// <summary>CB-2525: when set, only the uploads it picks fail with <see cref="ConsoleUploadFault"/>.</summary>
+    public Func<ConsoleUploadRequest, bool>? ConsoleUploadFaultWhen { get; set; }
+
     /// <summary>CB-2525: uploads that failed with <see cref="ConsoleUploadFault"/>.</summary>
     public int FailedConsoleUploads => Volatile.Read(ref _failedConsoleUploads);
 
@@ -707,7 +710,7 @@ public sealed class FakeServerApi : IServerApi
     public Task<ConsoleUploadAnswer> UploadConsoleEventsAsync(string deviceToken, string project, string handle, Guid sessionId,
         ConsoleUploadRequest request, CancellationToken ct)
     {
-        if (ConsoleUploadFault is { } fault)
+        if (ConsoleUploadFault is { } fault && ConsoleUploadFaultWhen?.Invoke(request) != false)
         {
             Interlocked.Increment(ref _failedConsoleUploads);
             return Task.FromException<ConsoleUploadAnswer>(fault);

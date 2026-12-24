@@ -1107,6 +1107,45 @@ public sealed class ConsoleSessionTests
         await died.StopAsync(CancellationToken.None);
     }
 
+    [Fact]
+    public async Task CB2525_the_start_never_sends_the_end_of_a_new_turn_ahead_of_that_turn()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var (h1, died, _) = Client(file, waitForCancel: true);
+        using var host1 = h1;
+        await died.OpenAsync(Handle, id);
+        await died.PromptAsync(Handle, id, "a long one", "po");
+        await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "turn.started"));
+
+        // Both senders fail once and wait at the gate, until the new turn has ended too.
+        var (h2, back, _) = Client(file);
+        using var host2 = h2;
+        using var gate = new ManualResetEventSlim();
+        back.UploadRetryDelay = _ =>
+        {
+            gate.Wait(TimeSpan.FromSeconds(30));
+            return TimeSpan.FromMilliseconds(200);
+        };
+        h2.Api.ConsoleUploadFault = Away;
+        await back.StartAsync(TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => h2.Api.FailedConsoleUploads > 0);
+        (await back.PromptAsync(Handle, id, "are you there?", "po")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count == 2);
+
+        // From here on only the console's own events of the new turn are held back.
+        h2.Api.ConsoleUploadFaultWhen = r => r.Events.Any(e => e.Kind is "session.reconnected" or "turn.started");
+        gate.Set();
+        await HostHarness.Eventually(() => Uploaded(h2.Api).Any(e => e.Kind == "session.lost"));
+        Uploaded(h2.Api).ShouldNotContain(e => e.Kind == "turn.ended");
+
+        h2.Api.ConsoleUploadFault = null;
+        await HostHarness.Eventually(() => Uploaded(h2.Api).Any(e => e.Kind == "turn.ended"));
+        await HostHarness.Eventually(() => LeftIn(file).Count == 0);
+        await back.StopAsync(CancellationToken.None);
+        await died.StopAsync(CancellationToken.None);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

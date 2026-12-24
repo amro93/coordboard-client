@@ -689,7 +689,9 @@ public sealed class ConsoleSessionManager(
         foreach (var (handle, sessionId) in _memory.Unfinished())
         {
             LoseOpenTurn(handle, sessionId);
-            _ = Task.Run(() => DeliverEndsAsync(handle, sessionId), CancellationToken.None);
+            // Taken now: the end of a turn that starts from here on is the uploader's, behind that turn's own start.
+            var left = _memory.UnsentOf(handle, sessionId).Select(e => e.Sequence).ToHashSet();
+            _ = Task.Run(() => DeliverEndsAsync(handle, sessionId, left), CancellationToken.None);
         }
 
         _loop = Task.Run(LoopAsync, CancellationToken.None);
@@ -739,11 +741,11 @@ public sealed class ConsoleSessionManager(
     /// CB-2525: sends the end events a former run of the client left behind, until the board has accepted them, the console is
     /// replaced or the client stops. A console continued meanwhile sends them too: the board counts a number once.
     /// </summary>
-    private async Task DeliverEndsAsync(string handle, Guid sessionId)
+    private async Task DeliverEndsAsync(string handle, Guid sessionId, HashSet<long> left)
     {
         try
         {
-            for (var attempt = 0; _memory.UnsentOf(handle, sessionId) is { Count: > 0 } ends; attempt++)
+            for (var attempt = 0; _memory.UnsentOf(handle, sessionId).Where(e => left.Contains(e.Sequence)).ToList() is { Count: > 0 } ends; attempt++)
             {
                 try
                 {
