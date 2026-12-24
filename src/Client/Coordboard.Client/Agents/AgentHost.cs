@@ -1766,7 +1766,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     if (sent) a.ToldFingerprint = open.Fingerprint;
                 }
 
-                _log.Write(LogKinds.Wake, a.Handle, sent
+                if (sent) _log.Write(LogKinds.Wake, a.Handle, sent
                     ? $"{open.Count} open item(s) handed to the waiting run; its background command goes on"
                     : $"{open.Count} open item(s) not handed to the waiting run: it takes no more input. It reads them when its background command ends");
             }

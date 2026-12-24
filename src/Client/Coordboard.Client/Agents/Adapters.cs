@@ -493,7 +493,7 @@ public static partial class OutputParsers
             var promptStillWaits = !usage.PromptAnswered
                 && root.TryGetProperty("origin", out var origin) && Str(origin, "kind") == "task-notification"
                 && root.TryGetProperty("num_turns", out var turns) && turns.ValueKind == JsonValueKind.Number && turns.TryGetInt32(out var count) && count == 0;
-            if (!promptStillWaits)
+            if (!promptStillWaits || usage is not null)
             {
                 usage.PromptAnswered = true;
                 usage.Activity = usage.Activity with { TurnEnded = true };
