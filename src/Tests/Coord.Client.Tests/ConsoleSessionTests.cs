@@ -1265,6 +1265,43 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public void Probe_an_end_saved_while_somebody_reads_the_file_is_on_disk_afterwards()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var memory = new ConsoleSessionMemory(file);
+        memory.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            memory.EndQueued(Handle, id, new ConsoleEventUpload(2, "turn.ended", System.Text.Json.JsonSerializer.SerializeToElement(new { ok = true })));
+        }
+
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Probe_how_many_of_300_saved_ends_are_lost_while_the_file_is_polled()
+    {
+        var lost = 0;
+        for (var i = 0; i < 300; i++)
+        {
+            var file = MemoryFile();
+            var id = Guid.NewGuid();
+            var memory = new ConsoleSessionMemory(file);
+            memory.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+            using var stop = new CancellationTokenSource();
+            var reader = Task.Run(() => { while (!stop.IsCancellationRequested) _ = new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count; });
+            await Task.Delay(2);
+            memory.EndQueued(Handle, id, new ConsoleEventUpload(2, "turn.ended", System.Text.Json.JsonSerializer.SerializeToElement(new { ok = true })));
+            await stop.CancelAsync();
+            await reader;
+            if (new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count != 1) lost++;
+        }
+
+        lost.ShouldBe(0);
+    }
+
+    [Fact]
     public async Task CB2525_a_turn_that_still_runs_after_a_connection_loss_is_not_reported_lost()
     {
         var file = MemoryFile();
