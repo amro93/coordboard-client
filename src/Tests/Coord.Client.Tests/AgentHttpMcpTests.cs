@@ -108,6 +108,15 @@ public sealed class AgentHttpMcpTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Review_a_call_through_the_MCP_proxy_carries_the_tenant()
+    {
+        _app.Services.GetRequiredService<ConfigStore>().Update(c => c.Tenant = "acme");
+        (await _client.SendAsync(PostMcp(Handle, """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""", _secret))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        _board.Calls.ShouldNotBeEmpty();
+        _board.Calls.ShouldAllBe(c => c.Request.Headers.GetValues("tenant").Single() == "acme");
+    }
+
+    [Fact]
     public async Task Requires_the_per_agent_local_secret()
     {
         (await _client.SendAsync(PostMcp(Handle, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""")))
