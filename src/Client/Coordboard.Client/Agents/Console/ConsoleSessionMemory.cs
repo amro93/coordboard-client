@@ -29,11 +29,12 @@ public sealed class ConsoleSessionMemory
     private bool _dirty;
     private bool _unreadable;
 
-    /// <summary>Tries for a busy file: about 15 times over 300 ms, under the lock.</summary>
-    private const int FlushAttempts = 15;
-    private const int FileAttempts = 15;
-    private const int FlushPause = 20;
-    private const int FilePause = 20;
+    /// <summary>
+    /// A busy file is tried this many times, <see cref="Pause"/> ms apart. One call (read or write, under the lock) waits at most
+    /// about 0.3 s for it, and a write only after a read that worked.
+    /// </summary>
+    private const int Attempts = 15;
+    private const int Pause = 20;
 
     public ConsoleSessionMemory(string? path) => _path = path;
 
@@ -63,7 +64,7 @@ public sealed class ConsoleSessionMemory
     {
         lock (_gate)
         {
-            return Load().GetValueOrDefault(handle) is { } r && now - r.SavedAt <= MaxAge ? r : null;
+            return Synced().GetValueOrDefault(handle) is { } r && now - r.SavedAt <= MaxAge ? r : null;
         }
     }
 
@@ -157,7 +158,7 @@ public sealed class ConsoleSessionMemory
     {
         lock (_gate)
         {
-            return [.. Load().Where(kv => kv.Value.TurnOpen || kv.Value.Unsent is { Count: > 0 }).Select(kv => (kv.Key, kv.Value.ConsoleSessionId))];
+            return [.. Synced().Where(kv => kv.Value.TurnOpen || kv.Value.Unsent is { Count: > 0 }).Select(kv => (kv.Key, kv.Value.ConsoleSessionId))];
         }
     }
 
@@ -166,7 +167,7 @@ public sealed class ConsoleSessionMemory
     {
         lock (_gate)
         {
-            return Load().GetValueOrDefault(handle) is { } known && known.ConsoleSessionId == consoleSessionId ? known.Unsent ?? [] : [];
+            return Synced().GetValueOrDefault(handle) is { } known && known.ConsoleSessionId == consoleSessionId ? known.Unsent ?? [] : [];
         }
     }
 
@@ -184,18 +185,16 @@ public sealed class ConsoleSessionMemory
     }
 
     /// <summary>
-    /// The memory as it is, read from the file when it has not been read yet, or again after a read that failed. A file that
-    /// is busy (another program reads or scans it) is tried again for a moment, and a file that still cannot be read is not
-    /// taken for an empty memory for good: the next call reads it again, and nothing is written over it until it can be read.
-    /// Changes not yet on disk are written first (<see cref="TryFlush"/>).
+    /// The memory, read from the file when it has not been read yet, or again after a read that failed. A file that is busy
+    /// (another program reads or scans it) is tried again for a moment. A file that still cannot be read is not taken for an
+    /// empty memory for good: the next call reads it again, and nothing is written over it until it can be read. What Save and
+    /// TurnStarted changed meanwhile is kept and merged into what the file then holds (<see cref="Merge"/>). EndQueued,
+    /// Delivered and LoseOpenTurn change nothing for a console that is not known yet, and Forget cannot remove an entry
+    /// that is only in the file; a client always starts a turn before it ends one, so that does not arise.
     /// </summary>
     private Dictionary<string, RememberedConsole> Load()
     {
-        if (_entries is not null && !_unreadable)
-        {
-            if (_dirty) TryFlush(_entries);
-            return _entries;
-        }
+        if (_entries is not null && !_unreadable) return _entries;
 
         var pending = _entries;
         var entries = new Dictionary<string, RememberedConsole>(StringComparer.OrdinalIgnoreCase);
@@ -224,20 +223,51 @@ public sealed class ConsoleSessionMemory
 
         if (_unreadable)
         {
-            // Changes made meanwhile are kept in memory and written once the file can be read again.
+            // Only changes made while the file was unreadable: they are written once it can be read again.
             _entries = pending ?? entries;
             return _entries;
         }
 
         if (pending is not null)
         {
-            foreach (var (handle, console) in pending) entries[handle] = console;
+            foreach (var (handle, mine) in pending)
+            {
+                entries[handle] = entries.TryGetValue(handle, out var stored) ? Merge(stored, mine) : mine;
+            }
+
             _dirty = true;
         }
 
         _entries = entries;
-        if (_dirty) TryFlush(_entries);
         return _entries;
+    }
+
+    /// <summary>
+    /// The memory as <see cref="Load"/> gives it, with a change still waiting for the file written first. Read-only calls use
+    /// this, so a change that could not be written is written by the next read as well, not only by the next write.
+    /// </summary>
+    private Dictionary<string, RememberedConsole> Synced()
+    {
+        var entries = Load();
+        if (_dirty) TryFlush(entries);
+        return entries;
+    }
+
+    /// <summary>
+    /// A console that changed while the file was unreadable, and the same console as the file holds it: the unsent ends of both
+    /// (by sequence number), the later number, and the open turn as the changed console has it. Another console's entry is
+    /// simply the changed one.
+    /// </summary>
+    private static RememberedConsole Merge(RememberedConsole stored, RememberedConsole mine)
+    {
+        if (stored.ConsoleSessionId != mine.ConsoleSessionId) return mine;
+        var unsent = (stored.Unsent ?? Array.Empty<ConsoleEventUpload>()).Concat(mine.Unsent ?? Array.Empty<ConsoleEventUpload>())
+            .GroupBy(e => e.Sequence).Select(g => g.First()).OrderBy(e => e.Sequence).ToList();
+        return mine with
+        {
+            Unsent = unsent.Count > 0 ? unsent : null,
+            LastSequence = Math.Max(stored.LastSequence, mine.LastSequence),
+        };
     }
 
     private static string ReadFile(string path)
@@ -248,9 +278,9 @@ public sealed class ConsoleSessionMemory
             {
                 return File.ReadAllText(path);
             }
-            catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && attempt < FileAttempts)
+            catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && attempt < Attempts)
             {
-                System.Threading.Thread.Sleep(FilePause);
+                System.Threading.Thread.Sleep(Pause);
             }
         }
     }
@@ -288,8 +318,8 @@ public sealed class ConsoleSessionMemory
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
-                if (attempt >= FlushAttempts) return;
-                System.Threading.Thread.Sleep(FlushPause);
+                if (attempt >= Attempts) return;
+                System.Threading.Thread.Sleep(Pause);
             }
         }
     }

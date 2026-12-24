@@ -1322,6 +1322,70 @@ public sealed class ConsoleSessionTests
         reader.Get(Handle, DateTimeOffset.UtcNow).ShouldNotBeNull().ConsoleSessionId.ShouldBe(id);
     }
 
+    /// <summary>CB-2796: after a busy file, a read alone writes the end that was held back: nothing changes after a turn's end.</summary>
+    [Fact]
+    public void CB2796_an_end_held_back_by_a_busy_file_is_written_by_a_read_alone()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var memory = new ConsoleSessionMemory(file);
+        memory.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            memory.EndQueued(Handle, id, TurnEnd(2));
+        }
+
+        memory.UnsentOf(Handle, id).Count.ShouldBe(1);
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count.ShouldBe(1);
+    }
+
+    /// <summary>CB-2796: a console changed while the file was unreadable keeps the ends the file already holds for it.</summary>
+    [Fact]
+    public void CB2796_a_console_changed_while_the_file_was_unreadable_keeps_the_end_the_file_holds()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var first = new ConsoleSessionMemory(file);
+        first.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        first.EndQueued(Handle, id, TurnEnd(2));
+
+        var later = new ConsoleSessionMemory(file);
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            later.TurnStarted(Handle, new RememberedConsole(id, 3, null, DateTimeOffset.UtcNow, TurnOpen: true));
+        }
+
+        later.UnsentOf(Handle, id).Select(e => e.Sequence).ShouldBe([2L]);
+        var reread = new ConsoleSessionMemory(file).Get(Handle, DateTimeOffset.UtcNow).ShouldNotBeNull();
+        reread.LastSequence.ShouldBe(3);
+        reread.TurnOpen.ShouldBeTrue();
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Select(e => e.Sequence).ShouldBe([2L]);
+    }
+
+    /// <summary>CB-2796: an entry another agent writes while the file was unreadable is kept, beside the merged console.</summary>
+    [Fact]
+    public void CB2796_an_entry_another_agent_writes_meanwhile_is_kept_beside_the_merged_console()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var first = new ConsoleSessionMemory(file);
+        first.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        first.EndQueued(Handle, id, TurnEnd(2));
+
+        var later = new ConsoleSessionMemory(file);
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            later.TurnStarted(Handle, new RememberedConsole(id, 3, null, DateTimeOffset.UtcNow, TurnOpen: true));
+        }
+
+        new ConsoleSessionMemory(file).TurnStarted("other-agent", new RememberedConsole(Guid.NewGuid(), 1, null, DateTimeOffset.UtcNow));
+
+        later.UnsentOf(Handle, id).Count.ShouldBe(1);
+        var reread = new ConsoleSessionMemory(file);
+        reread.Get("other-agent", DateTimeOffset.UtcNow).ShouldNotBeNull();
+        reread.UnsentOf(Handle, id).Select(e => e.Sequence).ShouldBe([2L]);
+    }
+
     [Fact]
     public async Task CB2525_a_turn_that_still_runs_after_a_connection_loss_is_not_reported_lost()
     {
