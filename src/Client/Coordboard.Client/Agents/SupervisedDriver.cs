@@ -103,7 +103,11 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
 
     private int _leaseLoopsStarted;
     // CB-515: a run interrupted for a still-pending urgent message twice; the third time it continues instead of looping.
-    private readonly ConcurrentDictionary<string, int> _urgentInterrupts = new(StringComparer.Ordinal);
+    // CB-1969: per agent, for the card it is on, so it grows with the agents and not with the cards. It must outlive the run:
+    // the interrupt ends the run, and only the count over the runs stops the third one.
+    private readonly ConcurrentDictionary<string, (string Card, int Times)> _urgentInterrupts = new(StringComparer.Ordinal);
+
+    internal int InterruptsKept => _urgentInterrupts.Count;
 
     /// <summary>
     /// CB-594: how many heartbeat loops have registered their first delay. A test must wait for it before advancing the
@@ -357,7 +361,8 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
                     // and the next turn's claim carries the message. A delivery is not a nudge.
                     if (lease.Urgent && interrupt is not null)
                     {
-                        var times = _urgentInterrupts.AddOrUpdate(card.Key, 1, (_, n) => n + 1);
+                        var times = _urgentInterrupts.AddOrUpdate(handle, (card.Key, 1),
+                            (_, last) => string.Equals(last.Card, card.Key, StringComparison.Ordinal) ? (card.Key, last.Times + 1) : (card.Key, 1)).Times;
                         if (times > 2)
                         {
                             // CB-515 review: a deliverable message the claim still has not delivered must not interrupt
@@ -372,7 +377,7 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
                         return;
                     }
 
-                    if (!lease.Urgent) _urgentInterrupts.TryRemove(card.Key, out _);
+                    if (!lease.Urgent) _urgentInterrupts.TryRemove(handle, out _);
                 }
                 catch (ServerApiException e) when (e.Status == 409)
                 {

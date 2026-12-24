@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using Coordboard.Client.Connection;
 
 namespace Coordboard.Client.Proxy;
 
@@ -210,7 +211,8 @@ public sealed class McpSession : IDisposable
     }
 }
 
-public sealed class McpSessionStore
+/// <summary>The MCP sessions by run and by id. CB-1969: a run that has ended gets none (<see cref="SessionEndedException"/>).</summary>
+public sealed class McpSessionStore(ISessionRegistry? sessions = null)
 {
     private readonly ConcurrentDictionary<Guid, McpSession> _byRunId = new();
     private readonly ConcurrentDictionary<(string Handle, string SessionId), McpSession> _bySessionId = new();
@@ -222,6 +224,7 @@ public sealed class McpSessionStore
             return existing;
         }
 
+        RefuseEnded(runId);
         var sid = string.IsNullOrWhiteSpace(requestedSessionId) ? Guid.NewGuid().ToString("N") : requestedSessionId;
         var session = new McpSession(runId, handle, sid);
         if (_byRunId.TryAdd(runId, session))
@@ -241,11 +244,22 @@ public sealed class McpSessionStore
     /// </summary>
     public McpSession StartNew(Guid runId, string handle)
     {
+        RefuseEnded(runId);
         End(runId);
         var session = new McpSession(runId, handle, Guid.NewGuid().ToString("N"));
         _byRunId[runId] = session;
         _bySessionId[(handle, session.SessionId)] = session;
         return session;
+    }
+
+    internal int Count => Math.Max(_byRunId.Count, _bySessionId.Count);
+
+    private void RefuseEnded(Guid runId)
+    {
+        if (sessions?.HasEnded(runId) == true)
+        {
+            throw new SessionEndedException(runId);
+        }
     }
 
     public McpSession? FindBySessionId(string handle, string sessionId) =>

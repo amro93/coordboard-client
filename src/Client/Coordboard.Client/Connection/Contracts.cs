@@ -78,6 +78,10 @@ public interface ICredentialVault
 
 public enum SessionKind
 {
+    /// <summary>A run the client started, which talks to the board through the local proxy.</summary>
+    Run,
+
+    /// <summary>A session an app holds over the client's HTTP MCP endpoint.</summary>
     McpProxy,
     Attach,
     SupervisedClaim,
@@ -95,7 +99,11 @@ public sealed record SessionEntry(Guid RunId, SessionKind Kind, string Project, 
 /// </summary>
 public interface ISessionRegistry
 {
+    /// <summary>Adds the run, or replaces its entry of the same kind. Refused (<see cref="SessionEndedException"/>) once the run has ended.</summary>
     SessionEntry Register(SessionEntry entry, Func<CancellationToken, ValueTask>? onEnd = null);
+
+    /// <summary>The run has ended: nothing may be started or kept for it any more.</summary>
+    bool HasEnded(Guid runId);
 
     bool TryGet(Guid runId, out SessionEntry? entry);
 

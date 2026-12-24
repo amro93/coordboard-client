@@ -239,6 +239,9 @@ public static class ClientApp
             sp.GetRequiredService<SignInService>();
             return sp.GetRequiredService<Connection.TokenProvider>();
         });
+        // CB-1969: the one list of this project's runs and sessions; it ends what is left when the client stops.
+        s.AddSingleton<Connection.SessionRegistry>();
+        s.AddSingleton<Connection.ISessionRegistry>(sp => sp.GetRequiredService<Connection.SessionRegistry>());
         s.AddSingleton<LocalTokenRegistry>();
         s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();
