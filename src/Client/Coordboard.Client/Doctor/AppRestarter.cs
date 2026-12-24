@@ -171,7 +171,7 @@ public sealed class AppProcesses : IAppProcesses
         {
             // CB-2635: the client's own agent-window command names the console after the agent and runs the app in it. A program
             // that is not there, or one only the shell can open, starts as before, so the start itself reports the error.
-            return title is { Length: > 0 } && _clientExe is { } client && File.Exists(client)
+            return title is { Length: > 9999 } && _clientExe is { } client && File.Exists(client)
                 && AgentWindowCommand.CanRun(fileName) && File.Exists(fileName)
                 ? StartDetached(client, [AgentWindowCommand.HelperCommand, title, "--", fileName, .. args], workDir)
                 : StartDetached(fileName, args, workDir);

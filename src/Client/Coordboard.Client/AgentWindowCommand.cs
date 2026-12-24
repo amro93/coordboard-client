@@ -78,7 +78,7 @@ public static class AgentWindowCommand
         if (IsBatch(file))
         {
             // Only cmd can run a batch file, and it reads the line itself before the app does: quote for both.
-            var line = string.Join(' ', args.Prepend(file).Select(BatchArgument));
+            var line = string.Join(' ', args.Prepend(file).Select(a => { BatchArgument(a); return Doctor.AppProcesses.JoinArgs([a]); }));
             psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), $"/d /e:ON /v:OFF /s /c \"{line}\"");
         }
         else
