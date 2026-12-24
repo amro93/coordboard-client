@@ -1459,6 +1459,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 run.Error = usage.LimitHit ? "usage limit reached" : $"exit code {run.ExitCode}";
             }
 
+            // CB-2483: the app is not signed in: say so in our own words, the app's may name an account. A run the client
+            // stopped says nothing about the sign-in.
+            if (stopResult is null)
+            {
+                a.SignedOutReason = usage.SignedOut && run.Result == RunResults.Error ? SignInFailure.Reason(app) : null;
+                run.Error = a.SignedOutReason ?? run.Error;
+            }
+
             duration = end - run.StartedAt;
             // CB-1261: a run without the board's tools always backs off, however long it took to say so.
             fastFailure = run.Result is RunResults.Error or RunResults.Loop && (duration < FastFailure || usage.BoardToolsMissing is not null) && !usage.LimitHit;
@@ -3547,6 +3555,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 _ when a.LimitUntil > now => ("at limit", $"until {a.LimitUntil:u}"),
                 { Running: true } => ("working", a.Card?.Key),
                 _ when a.StuckReason is not null => ("stuck", a.StuckReason),
+                { Retired: false, SignedOutReason: { } signedOut } => (a.BackoffUntil > now ? "waiting" : "idle", signedOut), // CB-2483
                 _ when a.BackoffUntil > now => ("waiting", $"back-off until {a.BackoffUntil:HH:mm:ss}"),
                 { Retired: true } => ("idle", "retired"),
                 { WaitingForSessionSince: { } since } => ("no session", $"messages waiting since {since:HH:mm:ss}: attach a session"),

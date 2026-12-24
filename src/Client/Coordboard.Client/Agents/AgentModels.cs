@@ -382,6 +382,9 @@ public sealed class AgentState(string handle)
 
     public string? StuckReason { get; set; }
 
+    /// <summary>CB-2483: the last run failed because its app is not signed in here: what to do, for the report. The next run decides again.</summary>
+    public string? SignedOutReason { get; set; }
+
     public int BackoffLevel { get; set; }
 
     public DateTimeOffset? BackoffUntil { get; set; }

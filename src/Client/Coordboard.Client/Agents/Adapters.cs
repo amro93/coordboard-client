@@ -106,6 +106,9 @@ public sealed class RunUsage
     /// </summary>
     public string? BoardToolsMissing { get; set; }
 
+    /// <summary>CB-2483: the app's own error says it is not signed in on this computer (<see cref="SignInFailure"/>).</summary>
+    public bool SignedOut { get; set; }
+
     /// <summary>CB-2497: Claude Code's tool calls still without an outcome (id to tool and what it touches), newest 64.</summary>
     internal Dictionary<string, (string Tool, string? Target)> OpenToolCalls { get; } = new(StringComparer.Ordinal);
 
@@ -274,6 +277,12 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         if (!acp)
         {
             _parser.ParseLine(line, usage);
+        }
+
+        // CB-2483: whatever the limit settings say.
+        if (acp ? acpAgentError && SignInFailure.Is(usage.LastErrorMessage) : OutputParsers.SaysSignedOut(line, usage))
+        {
+            usage.SignedOut = true;
         }
 
         // JSON-speaking apps: only their error lines (and non-JSON stderr) can announce a usage limit,
@@ -1473,6 +1482,23 @@ public static partial class OutputParsers
         {
             return false;
         }
+    }
+
+    /// <summary>CB-2483: an error event of the app, or a plain line before the run used any tool, says the app is not signed in.</summary>
+    public static bool SaysSignedOut(string line, RunUsage usage)
+    {
+        ArgumentNullException.ThrowIfNull(usage);
+        if (!SignInFailure.Is(line) || !IsErrorOrPlainLine(line)) return false;
+        if (!TryParse(line, out var root)) return (usage.ToolCalls ?? 0) == 0;
+        // The message itself, not the rest of the event. Claude Code: result; Codex: message or error.message; Kilo: error.data.message.
+        var message = Str(root, "result") ?? Str(root, "message") ?? Str(root, "error");
+        if (message is null && root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+        {
+            message = Str(error, "message") ?? (error.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object ? Str(data, "message") : null);
+        }
+
+        // An app says this in a sentence; a long text is the agent's own last answer.
+        return message is { Length: <= 500 } && SignInFailure.Is(message);
     }
 
     public static bool IsErrorOrPlainLine(string line)
