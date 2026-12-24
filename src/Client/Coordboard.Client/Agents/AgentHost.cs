@@ -1758,14 +1758,17 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     continue;
                 }
 
+                bool sent;
                 lock (a.Gate)
                 {
-                    if (a.RunId != run || !a.Activity.Waits || a.StopResult is not null || a.ToldFingerprint == open.Fingerprint
-                        || a.Process?.TrySend(TemplateAdapter.ClaudeMessage(WakePrompt.Build(open))) != true) continue;
-                    a.ToldFingerprint = open.Fingerprint;
+                    if (a.RunId != run || !a.Activity.Waits || a.StopResult is not null || a.ToldFingerprint == open.Fingerprint) continue;
+                    sent = a.Process?.TrySend(TemplateAdapter.ClaudeMessage(WakePrompt.Build(open))) == true;
+                    if (sent) a.ToldFingerprint = open.Fingerprint;
                 }
 
-                _log.Write(LogKinds.Wake, a.Handle, $"{open.Count} open item(s) handed to the waiting run; its background command goes on");
+                _log.Write(LogKinds.Wake, a.Handle, sent
+                    ? $"{open.Count} open item(s) handed to the waiting run; its background command goes on"
+                    : $"{open.Count} open item(s) not handed to the waiting run: it takes no more input. It reads them when its background command ends");
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
