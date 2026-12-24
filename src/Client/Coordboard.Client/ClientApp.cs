@@ -227,8 +227,16 @@ public static class ClientApp
         s.AddSingleton<DeviceTokenSource>();
         s.AddSingleton<IDeviceTokenSource>(sp => sp.GetRequiredService<DeviceTokenSource>());
         s.AddSingleton<IAgentTokenSource, AgentTokenSource>();
-        s.AddSingleton<Connection.ITokenProvider>(sp => new Connection.TokenProvider(sp.GetRequiredService<IDeviceTokenSource>(),
-            sp.GetRequiredService<IAgentTokenSource>(), sp.GetRequiredService<SignInService>())); // CB-1958
+        // CB-1965: the one store of this project's tokens. The three sources say how each kind is fetched when they are made,
+        // so whoever asks for the store gets it with them.
+        s.AddSingleton<Connection.TokenProvider>();
+        s.AddSingleton<Connection.ITokenProvider>(sp =>
+        {
+            sp.GetRequiredService<IDeviceTokenSource>();
+            sp.GetRequiredService<IAgentTokenSource>();
+            sp.GetRequiredService<SignInService>();
+            return sp.GetRequiredService<Connection.TokenProvider>();
+        });
         s.AddSingleton<LocalTokenRegistry>();
         s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();

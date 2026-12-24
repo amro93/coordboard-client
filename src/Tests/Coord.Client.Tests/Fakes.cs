@@ -900,7 +900,7 @@ public sealed class FakeDeviceTokens : IDeviceTokenSource
     public void Invalidate() => Interlocked.Increment(ref Invalidations);
 }
 
-public sealed class FakeAgentTokens : IAgentTokenSource
+public sealed class FakeAgentTokens : IAgentTokenSource, Coordboard.Client.Connection.ITokenProvider
 {
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Project, string Handle, string CardKey), TaskToken> _taskTokens = new();
 
@@ -920,6 +920,17 @@ public sealed class FakeAgentTokens : IAgentTokenSource
 
     public void Revoke(string handle) => Revoked.Add(handle);
 
+    public System.Collections.Concurrent.ConcurrentQueue<(string Handle, Guid SessionId)> Ended { get; } = new();
+
+    public void EndSession(string handle, Guid sessionId) => Ended.Enqueue((handle, sessionId));
+
+    /// <summary>CB-1965: the proxy asks the token provider; these fakes answer for the agent's token.</summary>
+    async ValueTask<string> Coordboard.Client.Connection.ITokenProvider.GetAsync(Coordboard.Client.Connection.TokenKind kind,
+        Coordboard.Client.Connection.TokenScope scope, CancellationToken ct) => await GetAsync(scope.Handle!, scope.Session, ct);
+
+    void Coordboard.Client.Connection.ITokenProvider.Invalidate(Coordboard.Client.Connection.TokenKind kind,
+        Coordboard.Client.Connection.TokenScope scope, string? refused) => Invalidate(scope.Handle!, scope.Session);
+
     public Task<TaskToken> MintForTurnAsync(string handle, Guid sessionId, string cardKey, CancellationToken ct)
     {
         var t = new TaskToken($"task-jwt-{handle}-{cardKey}", 600, cardKey, 1);
@@ -931,7 +942,7 @@ public sealed class FakeAgentTokens : IAgentTokenSource
         _taskTokens.TryGetValue((project, handle, cardKey), out var seeded) ? seeded
         : _taskTokens.TryGetValue(("", handle, cardKey), out var minted) ? minted : null;
 
-    public void SeedTaskToken(string project, string handle, TaskToken token) =>
+    public void SeedTaskToken(string project, string handle, Guid sessionId, TaskToken token) =>
         _taskTokens[(project, handle, token.CardKey)] = token;
 }
 

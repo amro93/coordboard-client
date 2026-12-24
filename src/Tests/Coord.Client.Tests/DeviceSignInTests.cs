@@ -23,7 +23,7 @@ public sealed class DeviceSignInTests
     public async Task Begins_device_authorization_with_the_project_tenant_and_device_name_hints()
     {
         var api = new FakeServerApi();
-        using var signIn = new SignInService(api, Config("root"), new InMemoryCredentialStore(), new FakeTimeProvider(HostHarness.Start));
+        var signIn = new SignInService(api, Config("root"), new InMemoryCredentialStore(), new FakeTimeProvider(HostHarness.Start));
         var prompt = await signIn.BeginDeviceAsync("BIM", "muse-vm", default);
 
         prompt.UserCode.ShouldBe("123456789012");
@@ -56,7 +56,7 @@ public sealed class DeviceSignInTests
             var other => throw new InvalidOperationException(other.GetType().Name),
         };
         var store = new InMemoryCredentialStore();
-        using var signIn = new SignInService(api, Config(), store, new FakeTimeProvider(HostHarness.Start),
+        var signIn = new SignInService(api, Config(), store, new FakeTimeProvider(HostHarness.Start),
             (wait, _) => { waits.Add(wait); return Task.CompletedTask; });
 
         var prompt = await signIn.BeginDeviceAsync("BIM", "muse-vm", default);
@@ -84,7 +84,7 @@ public sealed class DeviceSignInTests
         {
             TokenResponder = _ => throw new ServerApiException(400, code, code),
         };
-        using var signIn = new SignInService(api, Config(), new InMemoryCredentialStore(), new FakeTimeProvider(HostHarness.Start),
+        var signIn = new SignInService(api, Config(), new InMemoryCredentialStore(), new FakeTimeProvider(HostHarness.Start),
             (_, _) => Task.CompletedTask);
         var prompt = await signIn.BeginDeviceAsync("BIM", "muse-vm", default);
         var error = await Should.ThrowAsync<DeviceSignInException>(() => signIn.WaitDeviceAsync(prompt, null, default));
@@ -97,7 +97,7 @@ public sealed class DeviceSignInTests
     public async Task A_board_without_device_authorization_says_so_before_polling()
     {
         var api = new FakeServerApi { DiscoveryDeviceEndpoint = null };
-        using var signIn = new SignInService(api, Config(), new InMemoryCredentialStore(), new FakeTimeProvider(HostHarness.Start));
+        var signIn = new SignInService(api, Config(), new InMemoryCredentialStore(), new FakeTimeProvider(HostHarness.Start));
         var error = await Should.ThrowAsync<InvalidOperationException>(() => signIn.BeginDeviceAsync("BIM", "muse-vm", default));
         error.Message.ShouldContain("does not offer device sign-in");
     }
@@ -258,7 +258,7 @@ public sealed class DeviceSignInTests
         }));
         var config = Config();
         var clock = new FakeTimeProvider(HostHarness.Start);
-        using var signIn = new SignInService(new HttpServerApi(http, config, retryBase: TimeSpan.FromMilliseconds(1)), config,
+        var signIn = new SignInService(new HttpServerApi(http, config, retryBase: TimeSpan.FromMilliseconds(1)), config,
             new InMemoryCredentialStore(), clock, (wait, _) => { clock.Advance(wait); return Task.CompletedTask; });
         var notices = new List<string>();
 
