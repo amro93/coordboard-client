@@ -1440,8 +1440,6 @@ var readOnly = a.Card?.PlanRequired ?? false;
             run.TokensIn = usage.TokensIn;
             run.TokensOut = usage.TokensOut;
             // CB-2624: Claude Code and ACP report the session's cost so far; the run, its note and the metrics get this run's part.
-            (usage.CostUsd, a.SessionCost) = SessionCost.OfRun(usage, run, a.SessionCost, a.Runs);
-            usage.CostIsSessionTotal = false;
             run.CostUsd = usage.CostUsd;
             run.TranscriptPath = usage.TranscriptPath;
             run.LoopDetected = stopResult == RunResults.Loop;
