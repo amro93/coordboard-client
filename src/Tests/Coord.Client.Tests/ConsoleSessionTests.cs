@@ -1165,8 +1165,6 @@ public sealed class ConsoleSessionTests
         await died.StopAsync(CancellationToken.None);
     }
 
-    // What HttpServerApi throws when the board does not answer in time (connect 15 s, a plain call 60 s).
-    private static readonly TaskCanceledException NoAnswer = new("the board did not answer in time", new TimeoutException());
 
     [Fact]
     public async Task ZzProbe_the_end_of_a_turn_outlasts_a_board_that_does_not_answer_in_time()
