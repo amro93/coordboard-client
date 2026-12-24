@@ -11,7 +11,7 @@ public sealed class HeadlessPermissionsTests
     private const string Handle = "claude-ze-4";
 
     /// <summary>The rules an agent with the approval holds: the builder's tools plus its own branch push.</summary>
-    private static readonly string[] Allow = [.. AgentApps.ClaudeAllowedTools, .. HeadlessPermissions.OwnBranchPush(Handle)];
+    private static readonly string[] Allow = [.. McpConfigWriter.ClaudeAllowedTools, .. HeadlessPermissions.OwnBranchPush(Handle)];
 
     [Fact]
     public void Merge_keeps_other_rules_and_adds_the_refusals()
@@ -63,7 +63,7 @@ public sealed class HeadlessPermissionsTests
         var folder = NewFolder();
         try
         {
-            HeadlessPermissions.Apply(folder, AgentApps.ClaudeAllowedTools, sponsorApproved: true, Handle).ShouldBe(HeadlessPermissionResult.Written);
+            HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, Handle).ShouldBe(HeadlessPermissionResult.Written);
             var path = Path.Combine(folder, ".claude", "settings.local.json");
             var written = JsonNode.Parse(File.ReadAllText(path))!;
             written["permissions"]!["allow"]!.AsArray().Select(n => n!.GetValue<string>()).ShouldContain($"Bash(git push origin agent/{Handle}-*)");

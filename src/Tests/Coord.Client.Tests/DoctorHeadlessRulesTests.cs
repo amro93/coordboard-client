@@ -14,7 +14,7 @@ public sealed class DoctorHeadlessRulesTests
         var ruled = NewFolder();
         try
         {
-            HeadlessPermissions.Apply(ruled, AgentApps.ClaudeAllowedTools, sponsorApproved: true, "claude-ruled").ShouldBe(HeadlessPermissionResult.Written);
+            HeadlessPermissions.Apply(ruled, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, "claude-ruled").ShouldBe(HeadlessPermissionResult.Written);
 
             var cfg = new ClientConfig();
             cfg.Agents["claude-bare"] = new AgentLocalConfig { App = "claude-code", WorkDir = bare };

@@ -111,7 +111,7 @@ public static class HeadlessPermissions
             var permissions = JsonNode.Parse(File.ReadAllText(path))?["permissions"];
             var allow = Strings(permissions?["allow"]);
             var deny = Strings(permissions?["deny"]);
-            return allow.Contains(AgentApps.ClaudeAllowedTools[0]) && DenyRules.All(deny.Contains);
+            return allow.Contains(McpConfigWriter.ClaudeAllowedTools[0]) && DenyRules.All(deny.Contains);
         }
         catch (JsonException)
         {
