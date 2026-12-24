@@ -90,7 +90,7 @@ public static class McpConfigWriter
     }
 
     /// <summary>Writes (or updates) the setting and returns its path relative to the folder.</summary>
-    public static string Write(AgentApp app, string folder, string localMcpUrl)
+    public static string Write(AgentApp app, string folder, string localMcpUrl, bool headlessPermissionsApproved = false)
     {
         if (SetupRefusal(app) is { } refusal && app.Key != "goose") throw new InvalidOperationException(refusal);
         if (app.Key == "goose")
@@ -118,6 +118,8 @@ public static class McpConfigWriter
             var local = System.IO.Path.Combine(folder, ".claude", "settings.local.json");
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(local)!);
             File.WriteAllText(local, ClaudeLocalSettings(File.Exists(local) ? File.ReadAllText(local) : null), new UTF8Encoding(false));
+            // CB-2304: the builder's tools and the git push deny, only after the device sponsor's approval; without it nothing is written.
+            HeadlessPermissions.Apply(folder, ClaudeAllowedTools, headlessPermissionsApproved);
         }
 
         return app.ConfigFile;
@@ -158,19 +160,7 @@ public static class McpConfigWriter
 
         AddMissing(enabled, [ServerName]);
 
-        if (root["permissions"] is not JsonObject permissions)
-        {
-            permissions = [];
-            root["permissions"] = permissions;
-        }
-
-        if (permissions["allow"] is not JsonArray allow)
-        {
-            allow = [];
-            permissions["allow"] = allow;
-        }
-
-        AddMissing(allow, ClaudeAllowedTools);
+        // CB-2304: the builder's tools (permissions) are not written here: HeadlessPermissions writes them after the sponsor's approval.
         return root.ToJsonString(Pretty) + "\n";
     }
 
