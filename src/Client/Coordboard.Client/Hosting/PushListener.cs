@@ -82,6 +82,14 @@ public sealed class PushListener(
     private DateTimeOffset? _pollUntil;
     private long _digestUntil;
 
+    // CB-2871: a wake runs in the background, so the listener keeps taking board events while an agent's start is held
+    // (a pause or a STOP must reach the start). The cursor saved to the state store never passes a wake still running:
+    // when the client ends during one, the board replays that event on the next connect.
+    private readonly object _cursorGate = new();
+    private readonly SortedSet<long> _wakesInFlight = new();
+    private string? _cursorProject;
+    private long _frontier; // the highest sequence applied in memory (ahead of the saved cursor while wakes run)
+
     /// <summary>CB-30: "stream" (SSE) or "long-poll" (after the stream kept being cut).</summary>
     public string Mode => _pollUntil is { } until && clock.GetUtcNow() < until ? "long-poll" : "stream";
 
@@ -304,7 +312,8 @@ public sealed class PushListener(
             return true;
         }
 
-        var applied = state?.LastSeq(project) ?? 0;
+        _cursorProject = project;
+        var applied = Math.Max(_frontier, state?.LastSeq(project) ?? 0);
         if (e.Seq is { } seq)
         {
             if (seq <= applied) return true; // already applied (a replay or a duplicate delivery)
@@ -329,11 +338,61 @@ public sealed class PushListener(
                 $"push event {e.Seq?.ToString(CultureInfo.InvariantCulture) ?? "?"} ({e.Event}{kind}) could not be handled and is skipped: {ex.Message}");
         }
 
-        if (e.Seq is { } reached) state?.SaveLastSeq(project, reached);
+        if (e.Seq is { } reached)
+        {
+            lock (_cursorGate)
+            {
+                _frontier = Math.Max(_frontier, reached);
+            }
+
+            SaveCursor(project);
+        }
+
         return true;
     }
 
-    public async Task DispatchAsync(PushEvent e, CancellationToken ct)
+    /// <summary>
+    /// CB-2871: saves the cursor up to the highest applied event, but not past a wake still running (its event stays
+    /// unsaved until the wake ends, so a client that ends during it gets the event replayed).
+    /// </summary>
+    private void SaveCursor(string project)
+    {
+        lock (_cursorGate)
+        {
+            var safe = _wakesInFlight.Count == 0 ? _frontier : _wakesInFlight.Min - 1;
+            if (safe > 0) state?.SaveLastSeq(project, safe);
+        }
+    }
+
+    /// <summary>CB-2871: the wake of a message event, run in the background; its event is released when the wake ends.</summary>
+    private async Task WakeInBackgroundAsync(Guid participantId, string reason, long? seq, CancellationToken ct)
+    {
+        try
+        {
+            await host.WakeByParticipantAsync(participantId, reason, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return; // the client is ending: the event stays unsaved, so the board replays it on the next connect
+        }
+        catch (Exception ex)
+        {
+            // Like CB-1880: a wake that fails is logged and its event is released, not retried.
+            log.Write(LogKinds.Error, null, $"push wake ({reason}) failed: {ex.Message}");
+        }
+
+        if (seq is { } s)
+        {
+            lock (_cursorGate)
+            {
+                _wakesInFlight.Remove(s);
+            }
+
+            if (_cursorProject is { } project) SaveCursor(project);
+        }
+    }
+
+    public Task DispatchAsync(PushEvent e, CancellationToken ct)
     {
         switch (e.Event)
         {
@@ -355,7 +414,15 @@ public sealed class PushListener(
                     }
 
                     log.Write(LogKinds.Push, agent?.Handle, $"{e.Event}{(e.Kind is { } k ? $" ({k})" : "")}");
-                    await host.WakeByParticipantAsync(pid, $"push {e.Event}", ct);
+                    if (e.Seq is { } wakeSeq)
+                    {
+                        lock (_cursorGate)
+                        {
+                            _wakesInFlight.Add(wakeSeq);
+                        }
+                    }
+
+                    _ = WakeInBackgroundAsync(pid, $"push {e.Event}", e.Seq, ct);
                 }
 
                 break;
@@ -377,5 +444,7 @@ public sealed class PushListener(
             default:
                 break;
         }
+
+        return Task.CompletedTask;
     }
 }

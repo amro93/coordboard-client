@@ -54,6 +54,82 @@ public sealed class PushListenerTests
     }
 
     [Fact]
+    public async Task CB2871_a_pause_during_a_held_claim_starts_no_run_and_the_listener_keeps_going()
+    {
+        // The claim of the wake is held (a start in progress). The board's pause must still reach the agent meanwhile.
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = _ => claim.Task;
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
+
+        await push.DispatchAsync(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}"}""")), default);
+        await HostHarness.Eventually(() => h.Api.ClaimCalls.Count == 1);
+
+        await push.DispatchAsync(new PushEvent("control", Json.Parse($$"""{"kind":"pause","participantId":"{{pid}}"}""")), default);
+        h.Log.Snapshot(e => e.Message.Contains("paused by the board", StringComparison.Ordinal)).ShouldHaveSingleItem();
+
+        claim.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 1));
+        await Task.Delay(200);
+        h.Runner.Started.ShouldBeEmpty("the board paused the agent during its start: no run begins");
+    }
+
+    [Fact]
+    public async Task CB2871_a_wake_still_running_keeps_the_saved_cursor_behind_its_event()
+    {
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        var state = AgentStateStore.InMemory();
+        var live = Channel.CreateUnbounded<PushEvent>();
+        h.Api.PushFactory = _ => live;
+        var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = _ => claim.Task;
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log, state: state);
+        using var cts = new CancellationTokenSource();
+        var loop = push.RunAsync(cts.Token);
+
+        await HostHarness.Eventually(() => h.Api.PushConnects == 1);
+        live.Writer.TryWrite(new PushEvent("ready", Json.Parse("""{"head":4}""")));
+        live.Writer.TryWrite(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}"}"""), 5));
+        await HostHarness.Eventually(() => h.Api.ClaimCalls.Count == 1);
+
+        // A later event is applied while the wake of 5 still runs: the saved cursor stays before 5.
+        live.Writer.TryWrite(new PushEvent("card", Json.Parse("""{"key":"BIM-1"}"""), 6));
+        await HostHarness.Eventually(() => h.Log.Snapshot(e => e.Message.StartsWith("card ", StringComparison.Ordinal)).Count == 1);
+        state.LastSeq("BIM").ShouldBe(4);
+
+        claim.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 1));
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1 && state.LastSeq("BIM") == 6);
+
+        await cts.CancelAsync();
+        await loop;
+    }
+
+    [Fact]
+    public async Task CB2871_the_client_ending_during_a_wake_leaves_its_event_for_the_board_to_replay()
+    {
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        var state = AgentStateStore.InMemory();
+        var live = Channel.CreateUnbounded<PushEvent>();
+        h.Api.PushFactory = _ => live;
+        var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = _ => claim.Task;
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log, state: state);
+        using var cts = new CancellationTokenSource();
+        var loop = push.RunAsync(cts.Token);
+
+        await HostHarness.Eventually(() => h.Api.PushConnects == 1);
+        live.Writer.TryWrite(new PushEvent("ready", Json.Parse("""{"head":4}""")));
+        live.Writer.TryWrite(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}"}"""), 5));
+        await HostHarness.Eventually(() => h.Api.ClaimCalls.Count == 1);
+
+        await cts.CancelAsync();
+        await loop;
+        state.LastSeq("BIM").ShouldBe(4); // the wake of 5 never ended: the next connect asks the board for 5 again
+    }
+
+    [Fact]
     public async Task An_agent_nudge_wakes_the_agent_for_that_participant()
     {
         using var h = new HostHarness();
