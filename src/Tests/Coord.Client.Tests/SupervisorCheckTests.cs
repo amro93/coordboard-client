@@ -334,6 +334,25 @@ public sealed class SupervisorCheckTests
         h.Api.Blocks.Single().Reason.ShouldStartWith(SupervisedDriver.NoProgress);
     }
 
+    [Fact]
+    public async Task A_silent_run_that_waits_for_its_background_command_is_not_stalled()
+    {
+        var (h, _) = Supervised(c => c.IdleTimeoutSeconds = 30);
+        using var harness = h;
+        var (wake, process) = await h.StartRunAsync(Handle);
+        process.Emit("""{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","description":"Queued gate run"}]}""");
+        process.Emit("""{"type":"result","subtype":"success","result":"waiting"}""");
+        await HostHarness.Eventually(() => h.Host.Find(Handle)!.Activity.Waits);
+
+        await AdvanceUntilAsync(h, wake.Run!, TimeSpan.FromSeconds(120));
+        process.Killed.ShouldBeFalse("it has only waited (CB-2351)");
+
+        process.Emit("""{"type":"assistant","message":{"content":[]}}""");
+        await HostHarness.Eventually(() => !h.Host.Find(Handle)!.Activity.Waits);
+        await AdvanceUntilAsync(h, wake.Run!, TimeSpan.FromSeconds(90));
+        (await wake.Run!).Result.ShouldBe(RunResults.Stalled, "a silent turn still is");
+    }
+
     /// <summary>CB-497: advance the fake clock a second at a time so the idle watchdog's delay is registered and fires.</summary>
     private static async Task AdvanceUntilAsync(HostHarness h, Task run, TimeSpan total)
     {

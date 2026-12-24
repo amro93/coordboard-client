@@ -19,7 +19,8 @@ public sealed record RunContext(
     bool IsSupervised = false,
     bool ReadOnly = false,
     string? CliSessionId = null,
-    string? TraceParent = null);
+    string? TraceParent = null,
+    int MaxRunMinutes = 0);
 
 /// <summary>A process to start. Secrets travel only in <see cref="Env"/>, never in files.</summary>
 public sealed record ProcessSpec(
@@ -27,7 +28,9 @@ public sealed record ProcessSpec(
     IReadOnlyList<string> Args,
     string? WorkDir,
     IReadOnlyDictionary<string, string> Env,
-    string? StdIn);
+    string? StdIn,
+    // CB-2351: the input stays open for more messages (JSON lines) until the client closes it.
+    bool TakesMessages = false);
 
 /// <summary>What the adapter read from the agent app's output during a run.</summary>
 public sealed class RunUsage
@@ -73,6 +76,10 @@ public sealed class RunUsage
     /// calls (then the supervisor's no-progress guard relies on the loop detector and the commits only).
     /// </summary>
     public int? ToolCalls { get; set; }
+
+    /// <summary>CB-2351: whether the turn has ended and what still runs in the background, for apps whose output says so.</summary>
+    public RunActivity Activity { get; set; } = RunActivity.None;
+
     public HashSet<string> FilesWritten { get; } = new(StringComparer.Ordinal);
     public List<string> CommandsRun { get; } = [];
     public List<string> Commits { get; } = [];
@@ -214,6 +221,7 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         if (string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
         {
             env[BoardCallLimits.ClaudeVariable] = BoardCallLimits.ClaudeToolTimeout(Environment.GetEnvironmentVariable(BoardCallLimits.ClaudeVariable));
+            env[BackgroundWork.ClaudeVariable] = BackgroundWork.ClaudeLimit(Environment.GetEnvironmentVariable(BackgroundWork.ClaudeVariable), ctx.MaxRunMinutes); // CB-2351
         }
 
         foreach (var (k, v) in template.Env)
@@ -233,8 +241,29 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         }
 
         var stdin = string.Equals(template.PromptVia, "stdin", StringComparison.OrdinalIgnoreCase) ? ctx.Prompt : null;
-        return new ProcessSpec(template.Command, args, ctx.WorkDir, env, stdin);
+        // CB-2351: a run that waits for a background command takes the board's messages meanwhile.
+        var takesMessages = stdin is not null && string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase) && CanStreamInput(args);
+        if (takesMessages)
+        {
+            args.AddRange(["--input-format", "stream-json"]);
+            stdin = ClaudeMessage(stdin!);
+        }
+
+        return new ProcessSpec(template.Command, args, ctx.WorkDir, env, stdin, takesMessages);
     }
+
+    /// <summary>CB-2351: Claude Code takes streamed input only in print mode with streamed output; a command line with its own input format is left alone.</summary>
+    private static bool CanStreamInput(List<string> args)
+    {
+        var output = args.IndexOf("--output-format");
+        return (args.Contains("-p") || args.Contains("--print"))
+            && ((output >= 0 && output + 1 < args.Count && args[output + 1] == "stream-json") || args.Contains("--output-format=stream-json"))
+            && !args.Exists(a => a.StartsWith("--input-format", StringComparison.Ordinal));
+    }
+
+    /// <summary>CB-2351: one user message as Claude Code's streamed input takes it (one JSON line).</summary>
+    public static string ClaudeMessage(string text) =>
+        JsonSerializer.Serialize(new { type = "user", message = new { role = "user", content = new[] { new { type = "text", text } } } }) + "\n";
 
     public bool CountsToolCalls => _parser.CountsToolCalls;
 
@@ -364,6 +393,12 @@ public static partial class OutputParsers
         if (type == "system" && Str(root, "subtype") == "init")
         {
             usage.BoardToolsMissing = ClaudeBoardToolsMissing(root);
+            usage.Activity = usage.Activity with { TurnEnded = false };
+        }
+        else if (type == "system" && Str(root, "subtype") == "background_tasks_changed"
+                 && root.TryGetProperty("tasks", out var tasks) && tasks.ValueKind == JsonValueKind.Array)
+        {
+            usage.Activity = usage.Activity with { Background = [.. tasks.EnumerateArray().Select(t => BackgroundWork.Name(t.ValueKind == JsonValueKind.Object ? Str(t, "description") : null))] };
         }
         else if (type == "system" && Str(root, "subtype") == "permission_denied")
         {
@@ -371,6 +406,7 @@ public static partial class OutputParsers
         }
         else if (type == "assistant" && root.TryGetProperty("message", out var msg))
         {
+            usage.Activity = usage.Activity with { TurnEnded = false };
             if (msg.TryGetProperty("usage", out var u))
             {
                 usage.ContextTokens = Num(u, "input_tokens") + Num(u, "cache_read_input_tokens") + Num(u, "cache_creation_input_tokens") + Num(u, "output_tokens");
@@ -440,6 +476,7 @@ public static partial class OutputParsers
         }
         else if (type == "result")
         {
+            usage.Activity = usage.Activity with { TurnEnded = true };
             if (root.TryGetProperty("usage", out var total))
             {
                 usage.TokensIn = Num(total, "input_tokens") + Num(total, "cache_read_input_tokens") + Num(total, "cache_creation_input_tokens");

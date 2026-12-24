@@ -787,6 +787,24 @@ public sealed class FakeProcess(ProcessSpec spec) : IAgentProcess
 
     public void Emit(string line) => _output.Writer.TryWrite(line);
 
+    /// <summary>CB-2351: whether this process takes more messages, those it got, and whether its input was closed.</summary>
+    public bool TakesMessages { get; set; }
+
+    public System.Collections.Concurrent.ConcurrentQueue<string> SentQueue { get; } = new();
+
+    public IReadOnlyList<string> Sent => [.. SentQueue];
+
+    public bool InputClosed { get; private set; }
+
+    public bool TrySend(string message)
+    {
+        if (!TakesMessages || InputClosed) return false;
+        SentQueue.Enqueue(message);
+        return true;
+    }
+
+    public void CloseInput() => InputClosed = true;
+
     public void ExitWith(int code)
     {
         _output.Writer.TryComplete();

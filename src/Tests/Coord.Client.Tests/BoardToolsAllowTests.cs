@@ -64,7 +64,7 @@ public sealed class BoardToolsAllowTests
 
         var fresh = adapter.Build(Ctx());
         TemplateAdapter.AllowsBoardTools(fresh.Args).ShouldBeTrue();
-        fresh.Args.TakeLast(2).ShouldBe(["--allowedTools", "mcp__coordboard"]);
+        fresh.Args.TakeLast(4).ShouldBe(["--allowedTools", "mcp__coordboard", "--input-format", "stream-json"]);
 
         var resume = adapter.Build(Ctx(fresh: false));
         TemplateAdapter.AllowsBoardTools(resume.Args).ShouldBeTrue();
