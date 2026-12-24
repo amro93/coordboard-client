@@ -16,12 +16,34 @@ public enum HeadlessPermissionResult
 
 /// <summary>
 /// CB-2304: the command rules a headless Claude Code agent needs. They are written only after the device sponsor's one
-/// approval; the merge keeps a person's own entries and never removes a deny rule. The git push deny stays in place.
+/// approval. A deny beats an allow in Claude Code, so the denies name only the refused pushes (main, HEAD, refspecs,
+/// force, delete) and the allow names the agent's own branches (agent/&lt;handle&gt;-*). The gate lock's run command is denied.
 /// </summary>
 public static class HeadlessPermissions
 {
-    /// <summary>Pushing is never allowed to an agent by the default list; a push is a person's decision.</summary>
-    public static readonly string[] DenyRules = ["Bash(git push:*)", "PowerShell(git push:*)"];
+    /// <summary>Shown on the board and in the doctor for an agent folder with no rules: it gets no cards.</summary>
+    public const string NoRulesReason = "can't run commands: no permissions set";
+
+    /// <summary>
+    /// The refused commands, in the form Claude Code matches (a tool and a glob over its command). A push to main, to
+    /// HEAD, with a refspec (a colon: a deletion or a named ref), forced or deleting is refused whatever else is allowed.
+    /// </summary>
+    public static readonly string[] DenyRules =
+    [
+        "Bash(git push* main*)", "PowerShell(git push* main*)",
+        "Bash(git push* HEAD*)", "PowerShell(git push* HEAD*)",
+        "Bash(git push*:*)", "PowerShell(git push*:*)",
+        "Bash(git push*--force*)", "PowerShell(git push*--force*)",
+        "Bash(git push* -f*)", "PowerShell(git push* -f*)",
+        "Bash(git push*--delete*)", "PowerShell(git push*--delete*)",
+        "Bash(bash ~/gate-lock-main.sh run*)", "PowerShell(bash ~/gate-lock-main.sh run*)",
+    ];
+
+    /// <summary>The agent may push its own branches only: agent/&lt;handle&gt;-*, nothing else.</summary>
+    public static IReadOnlyList<string> OwnBranchPush(string handle) =>
+    [
+        $"Bash(git push origin agent/{handle}-*)", $"PowerShell(git push origin agent/{handle}-*)",
+    ];
 
     /// <summary>
     /// The settings file with <paramref name="allow"/> and <paramref name="deny"/> added to permissions. Entries already
@@ -52,8 +74,10 @@ public static class HeadlessPermissions
 
     /// <summary>
     /// Writes the rules to <c>folder/.claude/settings.local.json</c> only when the sponsor approved; otherwise writes nothing.
+    /// The file is written beside the old one and then renamed over it, so a stop in the middle leaves the old file whole.
+    /// <paramref name="handle"/> names the agent whose own branches it may push; null adds no push.
     /// </summary>
-    public static HeadlessPermissionResult Apply(string folder, IEnumerable<string> allow, bool sponsorApproved)
+    public static HeadlessPermissionResult Apply(string folder, IEnumerable<string> allow, bool sponsorApproved, string? handle = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(folder);
         if (!sponsorApproved)
@@ -61,11 +85,55 @@ public static class HeadlessPermissions
             return HeadlessPermissionResult.Refused;
         }
 
+        var rules = handle is { Length: > 0 } h ? allow.Concat(OwnBranchPush(h)) : allow;
         var path = Path.Combine(folder, ".claude", "settings.local.json");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var existing = File.Exists(path) ? File.ReadAllText(path) : null;
-        File.WriteAllText(path, Merge(existing, allow, DenyRules), new UTF8Encoding(false));
+        var text = Merge(existing, rules, DenyRules);
+
+        var beside = path + ".new";
+        File.WriteAllText(beside, text, new UTF8Encoding(false));
+        File.Move(beside, path, overwrite: true);
         return HeadlessPermissionResult.Written;
+    }
+
+    /// <summary>True when the folder's settings hold the refusals and the builder's tools: the agent can run commands.</summary>
+    public static bool HasRules(string folder)
+    {
+        var path = Path.Combine(folder, ".claude", "settings.local.json");
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            var permissions = JsonNode.Parse(File.ReadAllText(path))?["permissions"];
+            var allow = Strings(permissions?["allow"]);
+            var deny = Strings(permissions?["deny"]);
+            return allow.Contains(AgentApps.ClaudeAllowedTools[0]) && DenyRules.All(deny.Contains);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static HashSet<string> Strings(JsonNode? node)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (node is JsonArray array)
+        {
+            foreach (var n in array)
+            {
+                if (n?.GetValueKind() == JsonValueKind.String)
+                {
+                    set.Add(n.GetValue<string>());
+                }
+            }
+        }
+
+        return set;
     }
 
     private static JsonArray List(JsonObject permissions, string name)

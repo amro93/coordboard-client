@@ -90,7 +90,7 @@ public static class McpConfigWriter
     }
 
     /// <summary>Writes (or updates) the setting and returns its path relative to the folder.</summary>
-    public static string Write(AgentApp app, string folder, string localMcpUrl, bool headlessPermissionsApproved = false)
+    public static string Write(AgentApp app, string folder, string localMcpUrl, bool headlessPermissionsApproved = false, string? handle = null)
     {
         if (SetupRefusal(app) is { } refusal && app.Key != "goose") throw new InvalidOperationException(refusal);
         if (app.Key == "goose")
@@ -119,7 +119,7 @@ public static class McpConfigWriter
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(local)!);
             File.WriteAllText(local, ClaudeLocalSettings(File.Exists(local) ? File.ReadAllText(local) : null), new UTF8Encoding(false));
             // CB-2304: the builder's tools and the git push deny, only after the device sponsor's approval; without it nothing is written.
-            HeadlessPermissions.Apply(folder, ClaudeAllowedTools, headlessPermissionsApproved);
+            HeadlessPermissions.Apply(folder, ClaudeAllowedTools, headlessPermissionsApproved, handle);
         }
 
         return app.ConfigFile;
@@ -129,11 +129,20 @@ public static class McpConfigWriter
     /// The tools a headless builder needs: the board's MCP tools, the file tools and git. Headless Claude Code cannot
     /// ask for permission, so without these every board call is refused and the agent ends its run doing nothing.
     /// </summary>
+    /// <summary>
+    /// CB-2304: git without push. A broad "git:*" would allow any push, and the push rule (own branch only) would not hold;
+    /// pushing is allowed for the agent's own branches through <see cref="HeadlessPermissions.OwnBranchPush"/> alone.
+    /// </summary>
+    private static readonly string[] GitSubcommands =
+        ["status", "add", "commit", "diff", "log", "show", "fetch", "switch", "checkout", "rebase", "merge"];
+
     public static readonly string[] ClaudeAllowedTools =
     [
         "mcp__" + ServerName, "Read", "Edit", "Write", "Glob", "Grep",
-        "Bash(git:*)", "Bash(mkdir:*)", "Bash(ls:*)",
-        "PowerShell(git:*)", "PowerShell(mkdir:*)", "PowerShell(New-Item:*)", "PowerShell(Get-ChildItem:*)",
+        .. GitSubcommands.Select(g => $"Bash(git {g}*)"),
+        .. GitSubcommands.Select(g => $"PowerShell(git {g}*)"),
+        "Bash(mkdir:*)", "Bash(ls:*)",
+        "PowerShell(mkdir:*)", "PowerShell(New-Item:*)", "PowerShell(Get-ChildItem:*)",
     ];
 
     /// <summary>
