@@ -84,7 +84,7 @@ public sealed class PushListenerTests
         var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
         h.Api.AsyncClaimFactory = _ => claim.Task;
         var actions = new StopActions(h.Host);
-        var commands = new BoardCommandRunner(h.Api, h.DeviceTokens, h.Config, actions, h.Log);
+        var commands = new BoardCommandRunner(h.Api, h.Config, actions, h.Log);
         var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log, commands: commands);
 
         await push.DispatchAsync(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}"}""")), default);
