@@ -272,6 +272,22 @@ public sealed class ClaudeWorkCheckTests : IDisposable
         Parse(Use("5", "git -C src commit -m x"), Result("5", "[main 1] x", false)).ShouldBe([new WorkToolOutcome(WorkToolKind.GitCommit, "Bash", "git -C src commit -m x", false)]);
     }
 
+    /// <summary>CB-2685: a refusal names the part it refused; only that part decides whether the agent can't work.</summary>
+    [Fact]
+    public void A_refusal_that_names_another_part_of_the_line_is_no_git_refusal()
+    {
+        const string Named = "This Bash command contains multiple operations. The following part requires approval: gh pr list -R amro93/coordboard-client";
+        Parse(Use("1", "git commit --dry-run; gh pr list -R amro93/coordboard-client"), Result("1", Named, true)).ShouldBeEmpty();
+        Parse(Use("2", "mkdir out && git commit -m x"), Result("2", "This Bash command contains multiple operations. The following part requires approval: mkdir out", true)).ShouldBeEmpty();
+        Parse(Use("3", "git commit --dry-run; gh pr list -R x"), Result("3", "This Bash command contains multiple operations. The following part requires approval: git commit --dry-run", true))
+            .ShouldBe([new WorkToolOutcome(WorkToolKind.GitCommit, "Bash", "git commit --dry-run; gh pr list -R x", true)]);
+        Parse(Use("4", "git commit -m x; date"), Result("4", "This Bash command contains multiple operations. The following part requires approval: date", true)).ShouldBeEmpty();
+        Parse(Use("5", "git add -A && date"), Result("5", "This Bash command contains multiple operations, and it requires approval", true))
+            .ShouldBe([new WorkToolOutcome(WorkToolKind.GitCommit, "Bash", "git add -A && date", true)]);
+        ClaudeWorkCheck.RefusedPart(Named).ShouldBe("gh pr list -R amro93/coordboard-client");
+        ClaudeWorkCheck.RefusedPart("This command requires approval").ShouldBeNull();
+    }
+
     // ---- the report
 
     private sealed class NoBranch : IWorkspaceProbe

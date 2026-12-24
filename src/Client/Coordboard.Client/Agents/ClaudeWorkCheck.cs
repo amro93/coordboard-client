@@ -299,6 +299,21 @@ public sealed partial class ClaudeWorkCheck
             || (m.StartsWith("This Bash command ", StringComparison.OrdinalIgnoreCase) && m.Contains("requires approval", StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>
+    /// CB-2685: the part of a refusal that Claude Code names ("... The following part requires approval: gh pr list -R x"), or
+    /// null when it names none. Only that part says what was refused; the rest of the command line was not refused.
+    /// </summary>
+    public static string? RefusedPart(string? message)
+    {
+        var m = message?.TrimStart() ?? "";
+        if (m.StartsWith("Error: ", StringComparison.Ordinal)) m = m[7..];
+        const string Marker = "requires approval:";
+        var at = m.IndexOf(Marker, StringComparison.OrdinalIgnoreCase);
+        if (at < 0) return null;
+        var part = m[(at + Marker.Length)..].Trim();
+        return part.Length > 0 ? part : null;
+    }
+
     private static string Cut(string s) => Shorten(s, MaxReason);
 
     private static string Shorten(string s, int max) => s.Length <= max ? s : s[..(max - 1)] + "…";
