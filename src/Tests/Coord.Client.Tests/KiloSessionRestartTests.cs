@@ -127,8 +127,6 @@ public sealed class KiloSessionRestartTests
         public void Dispose()
         {
             Worker.Dispose();
-            _tokens.Dispose();
-            _signIn.Dispose();
             Host.Dispose();
         }
     }

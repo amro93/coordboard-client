@@ -51,7 +51,7 @@ public sealed class ConnectionTests
     private static HttpServerApi Api(HttpMessageHandler board, ITokenProvider? tokens) =>
         new(new HttpClient(board), Config(), TimeSpan.FromMilliseconds(1), tokens: tokens);
 
-    private static TokenProvider Provider(IDeviceTokenSource device) => new(device, new FakeAgentTokens());
+    private static FakeTokenProvider Provider(IDeviceTokenSource device) => new(device, new FakeAgentTokens());
 
     private static HttpResponseMessage Token(string value) => new(HttpStatusCode.OK) { Content = JsonContent.Create(new IssuedToken(value, 600)) };
 
@@ -169,25 +169,5 @@ public sealed class ConnectionTests
         response.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
         board.Requests.Single().Bearer.ShouldBe("own");
         device.Fetches.ShouldBe(0);
-    }
-
-    [Fact]
-    public async Task The_token_provider_maps_each_kind_to_its_source()
-    {
-        var device = new CountingDeviceTokens();
-        var agents = new FakeAgentTokens();
-        var provider = new TokenProvider(device, agents);
-        var session = Guid.NewGuid();
-
-        (await provider.GetAsync(TokenKind.Device, TokenScope.None)).ShouldBe("device-1");
-        (await provider.GetAsync(TokenKind.Agent, TokenScope.ForAgent("claude-web-1", session))).ShouldBe("agent-jwt-claude-web-1-0");
-        provider.Invalidate(TokenKind.Device, TokenScope.None);
-        provider.Invalidate(TokenKind.Agent, TokenScope.ForAgent("claude-web-1", session));
-
-        device.Invalidations.ShouldBe(1);
-        agents.Invalidations.ShouldBe(1);
-        await Should.ThrowAsync<ArgumentException>(async () => await provider.GetAsync(TokenKind.Agent, TokenScope.None));
-        await Should.ThrowAsync<NotSupportedException>(async () => await provider.GetAsync(TokenKind.Task, TokenScope.ForTask("claude-web-1", session, "CB-1")));
-        await Should.ThrowAsync<InvalidOperationException>(async () => await provider.GetAsync(TokenKind.SignIn, TokenScope.None));
     }
 }

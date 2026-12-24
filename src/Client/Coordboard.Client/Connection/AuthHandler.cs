@@ -8,6 +8,8 @@ namespace Coordboard.Client.Connection;
 public readonly record struct BoardAuth(TokenKind Kind, TokenScope Scope)
 {
     public static readonly BoardAuth Device = new(TokenKind.Device, TokenScope.None);
+
+    public static BoardAuth Agent(string handle, Guid session) => new(TokenKind.Agent, TokenScope.ForAgent(handle, session));
 }
 
 /// <summary>
@@ -20,9 +22,13 @@ public readonly record struct BoardAuth(TokenKind Kind, TokenScope Scope)
 public static class BoardBearer
 {
     private const string Prefix = "cb-deferred:";
+    private const string AgentPrefix = Prefix + "agent:";
 
     /// <summary>Send this call with the project's device token, and let the connection handle a 401.</summary>
     public const string Device = Prefix + "device";
+
+    /// <summary>CB-1965: send this call with the agent's token for this session, and let the connection handle a 401.</summary>
+    public static string Agent(string handle, Guid session) => $"{AgentPrefix}{session:N}:{handle}";
 
     public static bool IsDeferred([NotNullWhen(true)] string? bearer) =>
         bearer is not null && bearer.StartsWith(Prefix, StringComparison.Ordinal);
@@ -38,6 +44,13 @@ public static class BoardBearer
         if (string.Equals(bearer, Device, StringComparison.Ordinal))
         {
             auth = BoardAuth.Device;
+            return true;
+        }
+
+        if (bearer.StartsWith(AgentPrefix, StringComparison.Ordinal)
+            && bearer[AgentPrefix.Length..].Split(':', 2) is [var session, { Length: > 0 } handle] && Guid.TryParseExact(session, "N", out var id))
+        {
+            auth = BoardAuth.Agent(handle, id);
             return true;
         }
 
@@ -69,7 +82,8 @@ public sealed class AuthHandler(ITokenProvider tokens) : DelegatingHandler
             await request.Content.LoadIntoBufferAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await tokens.GetAsync(auth.Kind, auth.Scope, cancellationToken).ConfigureAwait(false));
+        var token = await tokens.GetAsync(auth.Kind, auth.Scope, cancellationToken).ConfigureAwait(false);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Unauthorized)
         {
@@ -77,7 +91,7 @@ public sealed class AuthHandler(ITokenProvider tokens) : DelegatingHandler
         }
 
         response.Dispose();
-        tokens.Invalidate(auth.Kind, auth.Scope);
+        tokens.Invalidate(auth.Kind, auth.Scope, token);
         var fresh = await tokens.GetAsync(auth.Kind, auth.Scope, cancellationToken).ConfigureAwait(false);
         // A copy: a message cannot be sent twice through an HttpClient (the bridge's inner sender is one).
         var again = await RequestCopy.CloneAsync(request, cancellationToken).ConfigureAwait(false);

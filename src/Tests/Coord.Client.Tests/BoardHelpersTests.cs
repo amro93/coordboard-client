@@ -313,7 +313,7 @@ public sealed class BoardHelpersTests
 
         // Seed a 10-min token from /claim, then advance past expiry before the turn starts.
         var session = Guid.NewGuid();
-        source.SeedTaskToken("BIM", "claude-web-1", new TaskToken("expired-claim-jwt", 600, "CB-499", 1));
+        source.SeedTaskToken("BIM", "claude-web-1", session, new TaskToken("expired-claim-jwt", 600, "CB-499", 1));
         source.CurrentTaskToken("BIM", "claude-web-1", "CB-499").ShouldNotBeNull();
 
         clock.Advance(TimeSpan.FromMinutes(10));

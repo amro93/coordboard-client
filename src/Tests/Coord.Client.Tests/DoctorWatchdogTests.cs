@@ -130,8 +130,8 @@ public sealed class DoctorWatchdogTests
         using var h = new HostHarness();
         var store = new InMemoryCredentialStore();
         var keys = new DeviceKeys(store);
-        using var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
-        using var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
+        var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
+        var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
         var device = new DeviceService(h.Api, h.Config, signIn, keys, tokens, h.Clock, h.Log);
         var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
         var doctor = new DoctorService(h.Config, h.Host, device, push, new EmptyProbe(), h.Clock);
@@ -174,8 +174,8 @@ public sealed class DoctorWatchdogTests
         h.Host.IsOwnerAlive = (_, _) => false; // the session's process was killed
         var store = new InMemoryCredentialStore();
         var keys = new DeviceKeys(store);
-        using var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
-        using var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
+        var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
+        var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
         var device = new DeviceService(h.Api, h.Config, signIn, keys, tokens, h.Clock, h.Log);
         var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
         var doctor = new DoctorService(h.Config, h.Host, device, push, new SystemOnlyProbe(), h.Clock);
@@ -197,8 +197,8 @@ public sealed class DoctorWatchdogTests
         using var h = new HostHarness();
         var store = new InMemoryCredentialStore();
         var keys = new DeviceKeys(store);
-        using var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
-        using var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
+        var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
+        var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
         var device = new DeviceService(h.Api, h.Config, signIn, keys, tokens, h.Clock, h.Log);
         var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
         var doctor = new DoctorService(h.Config, h.Host, device, push, new EmptyProbe(), h.Clock);

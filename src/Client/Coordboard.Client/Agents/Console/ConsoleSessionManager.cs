@@ -1593,7 +1593,7 @@ public sealed class ConsoleSessionManager(
         }
 
         if (open.LocalToken is { } token) localTokens.Revoke(token);
-        if (open.LocalToken is not null) agentTokens.Invalidate(open.Handle, open.SessionId);
+        if (open.LocalToken is not null) agentTokens.EndSession(open.Handle, open.SessionId); // CB-1965
     }
 
     private sealed class ConsoleAgentProcess : IAgentProcess

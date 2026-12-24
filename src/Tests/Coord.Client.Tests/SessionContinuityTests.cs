@@ -100,6 +100,34 @@ public sealed class SessionContinuityTests
     }
 
     [Fact]
+    public async Task A_fresh_session_drops_the_board_tokens_of_the_one_before_so_100_runs_keep_as_many_as_one()
+    {
+        // CB-1965: before, every session's token was kept until the agent was revoked.
+        using var h = new HostHarness();
+        h.AddAgent();
+        var sessions = new List<Guid>();
+        for (var i = 0; i < 100; i++)
+        {
+            if (h.Host.Find(Agent) is { } a) a.ForceFresh = true;
+            sessions.Add((await h.RunOnceAsync(0, TimeSpan.FromMinutes(20))).SessionId);
+        }
+
+        sessions.Distinct().Count().ShouldBe(100);
+        h.AgentTokens.Ended.ShouldBe(sessions.Take(99).Select(s => (Agent, s)), "all but the last one, each once");
+    }
+
+    [Fact]
+    public async Task A_continued_session_keeps_its_board_tokens()
+    {
+        using var h = new HostHarness(c => c.Adapters["fake"].CanCompact = true);
+        h.AddAgent();
+        var first = await h.RunOnceAsync(0, TimeSpan.FromMinutes(20));
+        (await h.RunOnceAsync(0, TimeSpan.FromMinutes(20))).SessionId.ShouldBe(first.SessionId);
+
+        h.AgentTokens.Ended.ShouldBeEmpty();
+    }
+
+    [Fact]
     public void Auto_compact_off_never_starts_fresh_because_of_size_but_still_when_asked()
     {
         // CB-2018: also over an adapter's own limit.
