@@ -31,7 +31,7 @@ public static class VisibleConsole
     /// </summary>
     private static readonly (string Name, Func<string, string?, IReadOnlyList<string>> Prefix, bool AppMayRename)[] Terminals =
     [
-        // Debian/Ubuntu's choice of terminal, when it is none of the others (see Known): the Debian policy guarantees
+        // Debian/Ubuntu's choice of terminal, when it is none of the others (see <c>Behind</c>): the Debian policy guarantees
         // `-T title` and `-e command args...`.
         (SystemDefault, (_, title) => [.. Title(title, "-T"), "-e"], true),
         ("gnome-terminal", (dir, title) => [.. TitleEq(title, "--title"), $"--working-directory={dir}", "--"], true),
