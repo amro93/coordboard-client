@@ -1,5 +1,4 @@
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Coordboard.Client.Config;
 using Coordboard.Client.Setup;
 
@@ -122,18 +121,47 @@ public sealed class HeadlessPermissionsTests
     public void Pushes_to_another_agent_or_without_a_branch_are_refused_because_nothing_allows_them(string command) =>
         Permitted(command).ShouldBeFalse(command);
 
-    private static bool Permitted(string command)
+    private static bool Permitted(string command) =>
+        HeadlessPermissions.Permits(Allow, HeadlessPermissions.DenyRules, "Bash", command);
+
+    [Theory]
+    [InlineData("bash ~/gate-lock-main.sh wait claude-ze-4 CB-2304")]
+    [InlineData("bash ~/gate-lock-main.sh release")]
+    [InlineData("bash ~/gate-lock-main.sh status")]
+    public void The_gate_lock_wait_release_and_status_are_allowed(string command) =>
+        Permitted(command).ShouldBeTrue(command);
+
+    [Fact]
+    public void The_self_test_passes_one_edit_one_git_command_and_one_gate_call_after_the_approval()
     {
-        var deny = HeadlessPermissions.DenyRules;
-        return !deny.Any(r => Matches(r, command)) && Allow.Any(r => Matches(r, command));
+        var folder = NewFolder();
+        try
+        {
+            HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, Handle);
+
+            var results = HeadlessPermissions.SelfTest(folder);
+
+            results.Select(r => r.Name).ShouldBe(["edit", "git", "gate-lock"]);
+            results.All(r => r.Allowed).ShouldBeTrue();
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
     }
 
-    /// <summary>A Bash rule's glob over the command; PowerShell rules are checked the same way in their own tests.</summary>
-    private static bool Matches(string rule, string command)
+    [Fact]
+    public void The_self_test_fails_every_check_in_a_folder_without_rules()
     {
-        if (!rule.StartsWith("Bash(", StringComparison.Ordinal)) return false;
-        var pattern = rule["Bash(".Length..^1];
-        return Regex.IsMatch(command, "^" + Regex.Escape(pattern).Replace(@"\*", ".*") + "$");
+        var folder = NewFolder();
+        try
+        {
+            HeadlessPermissions.SelfTest(folder).All(r => !r.Allowed).ShouldBeTrue();
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
     }
 
     private static string NewFolder()

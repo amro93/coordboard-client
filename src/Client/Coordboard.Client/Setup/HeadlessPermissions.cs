@@ -1,8 +1,12 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Coordboard.Client.Setup;
+
+/// <summary>One self-test check: a tool call and whether the folder's rules let it through.</summary>
+public sealed record SelfTestResult(string Name, string Command, bool Allowed);
 
 /// <summary>What <see cref="HeadlessPermissions.Apply"/> did for one agent folder.</summary>
 public enum HeadlessPermissionResult
@@ -95,6 +99,62 @@ public static class HeadlessPermissions
         File.WriteAllText(beside, text, new UTF8Encoding(false));
         File.Move(beside, path, overwrite: true);
         return HeadlessPermissionResult.Written;
+    }
+
+    /// <summary>
+    /// Whether a rule set lets a tool call through: no deny matches it and an allow does. A rule is a tool name
+    /// ("Edit") or a tool with a glob over its command ("Bash(git status*)"), as Claude Code reads them.
+    /// </summary>
+    public static bool Permits(IEnumerable<string> allow, IEnumerable<string> deny, string tool, string command) =>
+        !deny.Any(r => Matches(r, tool, command)) && allow.Any(r => Matches(r, tool, command));
+
+    /// <summary>
+    /// CB-2304: the self-test after the rules are written. It asks the folder's own rules whether one edit, one git command
+    /// and one gate-lock call go through. It decides from the rules and does not start an agent: a real run is the device's own check.
+    /// </summary>
+    public static IReadOnlyList<SelfTestResult> SelfTest(string folder)
+    {
+        var path = Path.Combine(folder, ".claude", "settings.local.json");
+        var permissions = File.Exists(path) ? TryPermissions(File.ReadAllText(path)) : null;
+        var allow = Strings(permissions?["allow"]).ToList();
+        var deny = Strings(permissions?["deny"]).ToList();
+
+        return
+        [
+            new("edit", "Edit", Permits(allow, deny, "Edit", "")),
+            new("git", "git status", Permits(allow, deny, "Bash", "git status")),
+            new("gate-lock", "bash ~/gate-lock-main.sh status", Permits(allow, deny, "Bash", "bash ~/gate-lock-main.sh status")),
+        ];
+    }
+
+    private static JsonNode? TryPermissions(string text)
+    {
+        try
+        {
+            return JsonNode.Parse(text)?["permissions"];
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Whether a rule (a tool name, or a tool with a glob over its command) matches a tool call.</summary>
+    private static bool Matches(string rule, string tool, string command)
+    {
+        var open = rule.IndexOf('(', StringComparison.Ordinal);
+        if (open < 0)
+        {
+            return rule == tool;
+        }
+
+        if (rule[..open] != tool)
+        {
+            return false;
+        }
+
+        var pattern = rule[(open + 1)..^1];
+        return Regex.IsMatch(command, "^" + Regex.Escape(pattern).Replace(@"\*", ".*") + "$");
     }
 
     /// <summary>True when the folder's settings hold the refusals and the builder's tools: the agent can run commands.</summary>
