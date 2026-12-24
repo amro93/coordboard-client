@@ -108,7 +108,7 @@ public sealed class DeviceCallerAuthTests
         public HttpServerApi Api { get; }
 
         public HttpServerApi ApiWith(IDeviceTokenSource device) =>
-            new(new HttpClient(Board), H.Config, TimeSpan.FromMilliseconds(1), tokens: new TokenProvider(device, H.AgentTokens));
+            new(new HttpClient(Board), H.Config, TimeSpan.FromMilliseconds(1), tokens: new FakeTokenProvider(device, H.AgentTokens));
 
         public Guid DeviceId => H.Config.Current.DeviceId!.Value;
 

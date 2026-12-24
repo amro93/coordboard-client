@@ -946,6 +946,27 @@ public sealed class FakeAgentTokens : IAgentTokenSource, Coordboard.Client.Conne
         _taskTokens[(project, handle, token.CardKey)] = token;
 }
 
+/// <summary>CB-1965: a token provider over a test's own device source and the fake agent tokens (nothing is kept).</summary>
+public sealed class FakeTokenProvider(IDeviceTokenSource device, FakeAgentTokens? agents = null) : Coordboard.Client.Connection.ITokenProvider
+{
+    public async ValueTask<string> GetAsync(Coordboard.Client.Connection.TokenKind kind, Coordboard.Client.Connection.TokenScope scope, CancellationToken ct = default) =>
+        kind == Coordboard.Client.Connection.TokenKind.Device
+            ? await device.GetAsync(ct)
+            : await (agents ?? throw new InvalidOperationException("no agent tokens here")).GetAsync(scope.Handle!, scope.Session, ct);
+
+    public void Invalidate(Coordboard.Client.Connection.TokenKind kind, Coordboard.Client.Connection.TokenScope scope, string? refused = null)
+    {
+        if (kind == Coordboard.Client.Connection.TokenKind.Device)
+        {
+            device.Invalidate();
+        }
+        else
+        {
+            agents?.Invalidate(scope.Handle!, scope.Session);
+        }
+    }
+}
+
 /// <summary>Agent host wired to fakes: fake clock, fake server, fake agent processes.</summary>
 public sealed class HostHarness : IDisposable
 {
