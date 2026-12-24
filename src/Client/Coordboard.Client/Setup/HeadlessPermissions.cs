@@ -235,6 +235,16 @@ public static class HeadlessPermissions
         return Permits(allow, deny, "Edit", "") && Permits(allow, deny, "Bash", "git status");
     }
 
+    /// <summary>
+    /// True when the folder's rules allow an edit or a git status at all: a folder with only some rules is not "no rules".
+    /// (<see cref="HasRules"/> needs both.)
+    /// </summary>
+    public static bool HasAnyRules(string folder, string? claudeHome = null)
+    {
+        var (allow, deny) = RulesFor(folder, claudeHome);
+        return Permits(allow, deny, "Edit", "") || Permits(allow, deny, "Bash", "git status");
+    }
+
     /// <summary>The user's default Claude settings folder (~/.claude), where the user's own settings.json lives.</summary>
     public static string DefaultClaudeHome => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
 

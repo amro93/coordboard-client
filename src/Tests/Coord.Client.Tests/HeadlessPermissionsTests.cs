@@ -300,6 +300,25 @@ public sealed class HeadlessPermissionsTests
         }
     }
 
+    [Fact]
+    public void A_folder_with_only_an_edit_rule_has_some_rules_but_not_the_full_set()
+    {
+        var folder = NewFolder();
+        var home = NewFolder();
+        try
+        {
+            WriteSettings(folder, allow: ["Edit"], deny: []);
+            HeadlessPermissions.HasAnyRules(folder, home).ShouldBeTrue();
+            HeadlessPermissions.HasRules(folder, home).ShouldBeFalse("git status is not allowed");
+            HeadlessPermissions.HasAnyRules(NewFolder(), home).ShouldBeFalse("no rules at all");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+            Directory.Delete(home, recursive: true);
+        }
+    }
+
     private static bool Permitted(string command) =>
         HeadlessPermissions.Permits(Allow, HeadlessPermissions.DenyRules, "Bash", command);
 
