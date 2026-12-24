@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text;
 
 namespace Coordboard.Client.Doctor;
@@ -119,17 +118,6 @@ public static class VisibleConsole
         script.Add("-e");
         script.Add("end tell");
         return new ConsoleLaunch("osascript", script, workDir);
-    }
-
-    /// <summary>
-    /// CB-2008: on Windows without Windows Terminal, a console window of its own named <paramref name="title"/>. Through cmd's
-    /// <c>start</c>, whose first quoted word is the window title; the app inside may still set its own title later.
-    /// </summary>
-    public static ProcessStartInfo WindowsTitledStart(string title, string fileName, IReadOnlyList<string> args, string workDir, string comSpec)
-    {
-        var safeTitle = title.Replace("\"", string.Empty, StringComparison.Ordinal);
-        var command = $"/d /c start \"{safeTitle}\" /D \"{workDir}\" \"{fileName}\" {AppProcesses.JoinArgs(args)}";
-        return new ProcessStartInfo(comSpec) { Arguments = command, UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = workDir };
     }
 
     /// <summary>POSIX shell single quotes: <c>'</c> becomes <c>'\''</c>.</summary>

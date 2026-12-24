@@ -189,12 +189,11 @@ public sealed class KiloSessionWindowTests
 
         withoutWt.StartAttachTab("kilo-1", 47800, @"D:\Repos\cb", "ses_1", @"C:\client\coordboard-client.exe", @"C:\tools\kilo.exe", "pw").ShouldBe(4107);
 
-        // CB-2008: without wt the console window is started through cmd's start, named after the handle.
+        // CB-2008: without wt the window runs this client's kilo-session, which names its own console; the start is as before.
         var shellPsi = started.ShouldHaveSingleItem();
-        shellPsi.FileName.ShouldBe("cmd.exe");
-        shellPsi.UseShellExecute.ShouldBeFalse();
-        shellPsi.Arguments.ShouldStartWith("/d /c start \"kilo-1\" /D \"D:\\Repos\\cb\" \"C:\\client\\coordboard-client.exe\" ");
-        shellPsi.Arguments.ShouldContain("kilo-session kilo-1 --attach 47800 --session ses_1");
+        shellPsi.FileName.ShouldBe(@"C:\client\coordboard-client.exe");
+        shellPsi.UseShellExecute.ShouldBeTrue();
+        shellPsi.WindowStyle.ShouldBe(ProcessWindowStyle.Normal);
     }
 
     private sealed class UnavailableConsoleLauncher : IKiloProcessLauncher

@@ -192,17 +192,6 @@ public sealed class VisibleConsoleTests
     }
 
     [Fact]
-    public void Windows_titled_start_runs_the_app_through_cmd_start_so_the_console_takes_the_title()
-    {
-        var psi = VisibleConsole.WindowsTitledStart("kilo-1", @"C:\bin\claude.cmd", ["--resume", "abc"], @"C:\repo",
-            @"C:\Windows\System32\cmd.exe");
-
-        psi.FileName.ShouldBe(@"C:\Windows\System32\cmd.exe");
-        psi.Arguments.ShouldBe("/d /c start \"kilo-1\" /D \"C:\\repo\" \"C:\\bin\\claude.cmd\" --resume abc");
-        psi.UseShellExecute.ShouldBeFalse();
-    }
-
-    [Fact]
     public void Windows_keeps_its_own_console_start()
     {
         Should.Throw<ArgumentOutOfRangeException>(() => VisibleConsole.For(ConsoleHost.Windows, "claude", [], Dir, Env(), Installed()));

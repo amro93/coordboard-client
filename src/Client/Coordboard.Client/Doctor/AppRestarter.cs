@@ -167,10 +167,8 @@ public sealed class AppProcesses : IAppProcesses
     {
         if (_host == ConsoleHost.Windows)
         {
-            // CB-2008: named after the agent when a title is given (cmd's start), else the plain console start.
-            return string.IsNullOrEmpty(title)
-                ? StartDetached(fileName, args, workDir)
-                : _start(VisibleConsole.WindowsTitledStart(title, fileName, args, workDir, _env("ComSpec") ?? "cmd.exe"));
+            // CB-2008: the plain console start, as before; the window is not named here (its app would need a title hook).
+            return StartDetached(fileName, args, workDir);
         }
 
         // CB-1256: elsewhere a plain child has no terminal (Claude Code then drops to print mode and exits): start the app

@@ -187,8 +187,14 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                     return _start(wtPsi);
                 }
 
-                // CB-2008: a plain console named after the handle (cmd's start), not a nameless shell-execute window.
-                return _start(VisibleConsole.WindowsTitledStart(handle, clientExe, attachArgs, workDir, _env("ComSpec") ?? "cmd.exe"));
+                // CB-2008: no wt: the window runs this client's kilo-session, which names its own console after the handle.
+                var winPsi = new ProcessStartInfo(clientExe, AppProcesses.JoinArgs(attachArgs))
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = workDir,
+                    WindowStyle = ProcessWindowStyle.Normal,
+                };
+                return _start(winPsi);
             }
 
             // CB-1582: on Linux/macOS a plain child has no TTY so Kilo's TUI opens no window; reuse VisibleConsole (CB-1256).
@@ -210,8 +216,8 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
         ProcessStartInfo kiloPsi;
         if (_host == ConsoleHost.Windows)
         {
-            // CB-2008: named after the handle, like the attach window above.
-            kiloPsi = VisibleConsole.WindowsTitledStart(handle, kiloExe, kiloArgs, workDir, _env("ComSpec") ?? "cmd.exe");
+            kiloPsi = new ProcessStartInfo(kiloExe) { WorkingDirectory = workDir, UseShellExecute = false, InheritedHandles = [] };
+            foreach (var a in kiloArgs) kiloPsi.ArgumentList.Add(a);
         }
         else
         {
