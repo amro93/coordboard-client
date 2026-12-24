@@ -13,9 +13,10 @@ public static class LinkCommand
     /// <summary>
     /// Writes the app's MCP setting for the agent in the folder and records the folder (CB-1254). CB-1304: a repository's
     /// main checkout is refused for Claude Code and Kilo Code when it has worktrees (<see cref="TrunkCheck"/>); the
-    /// <c>git</c> argument is the git that check runs (tests pass a fake), the real git CLI by default.
+    /// <c>git</c> argument is the git that check runs (tests pass a fake), the real git CLI by default. CB-1638: an enrolled
+    /// device asks the board first; without an answer nothing is written, and the board's address is named.
     /// </summary>
-    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default, IGitCommands? git = null)
+    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default, IGitCommands? git = null, ICredentialStore? credentials = null)
     {
         var handle = args.FirstOrDefault(a => !a.StartsWith('-') && !IsValueOf(args, a));
         var app = Option(args, "--app");
@@ -45,7 +46,7 @@ public static class LinkCommand
             {
                 http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
                 var api = new HttpServerApi(http, projectConfig);
-                var creds = CredentialStoreFactory.CreateForCurrentOs();
+                var creds = credentials ?? CredentialStoreFactory.CreateForCurrentOs();
                 using var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
                 var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
                 var error = await CheckHomeAsync(api, token, project, deviceId, projectConfig.Current.DeviceName, address.Handle, ct).ConfigureAwait(false)
@@ -126,6 +127,15 @@ public static class LinkCommand
         {
             Console.Error.WriteLine(e.Message);
             return 2;
+        }
+        catch (Exception e) when (e is ServerApiException || LocalClientMessage.IsNoAnswer(e, ct))
+        {
+            // CB-1638: only the checks before the first write get here (telling the board the app reports its own problem).
+            var server = AgentAddress.Parse(handle).StoreIn(config).Current.Server;
+            Console.Error.WriteLine(e is ServerApiException
+                ? $"The board at {server} refused the check of {handle}: {e.Message} Nothing was linked or written."
+                : $"The board at {server} can't be reached: {(e is TaskCanceledException ? "no answer in time" : e.Message)}. Nothing was linked or written: check that the board runs and this computer is online, then run link again.");
+            return LocalClientMessage.ExitCode;
         }
         finally
         {

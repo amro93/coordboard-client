@@ -33,8 +33,8 @@ public static class RunCommand
         var cliSecret = await store.GetStringAsync(CredentialKeys.CliSecret(port));
         if (cliSecret is null)
         {
-            Console.Error.WriteLine($"coordboard-client is not running on port {port}. Start it first.");
-            return 3;
+            Console.Error.WriteLine(LocalClientMessage.NotRunning(port));
+            return LocalClientMessage.ExitCode;
         }
 
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
