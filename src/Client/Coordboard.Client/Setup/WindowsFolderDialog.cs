@@ -76,7 +76,7 @@ internal static class WindowsFolderDialog
     private static void CloseWindows(uint threadId)
     {
         if (threadId == 0) return;
-        _ = EnumThreadWindows(threadId, (window, _) =>
+        _ = EnumThreadWindows(threadId, (window, state) =>
         {
             _ = PostMessage(window, Close, 0, 0);
             return true;
