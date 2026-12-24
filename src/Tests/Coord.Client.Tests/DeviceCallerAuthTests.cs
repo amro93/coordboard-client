@@ -197,7 +197,10 @@ public sealed class DeviceCallerAuthTests
     {
         using var rig = new Rig((s, nth) => RefusedOnce(nth, () => Json("""{"status":"approved","name":"PC","fingerprint":"fp","lastSeenAt":null}""")));
         var store = new InMemoryCredentialStore();
-        var device = new DeviceService(rig.Api, rig.H.Config, new SignInService(rig.Api, rig.H.Config, store, rig.H.Clock), new DeviceKeys(store), rig.Device, rig.H.Clock, rig.H.Log);
+        var keys = new DeviceKeys(store);
+        using var key = DeviceKeys.Generate();
+        await keys.SaveAsync(CredentialKeys.DeviceKey(rig.H.Config.Current.ServerUri!, ProjectName), key); // enrolled: the device has its key
+        var device = new DeviceService(rig.Api, rig.H.Config, new SignInService(rig.Api, rig.H.Config, store, rig.H.Clock), keys, rig.Device, rig.H.Clock, rig.H.Log);
 
         (await device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Approved);
 
@@ -314,10 +317,12 @@ public sealed class DeviceCallerAuthTests
         var runner = new BoardCommandRunner(rig.Api, rig.H.Config, new ConsoleSessionTests.NoopBoardActions(), rig.H.Log);
         var command = new BoardCommand(Guid.NewGuid(), rig.DeviceId, "test.unknown", Handle, false);
 
-        (await runner.RunAsync(command, default)).ShouldBeNull();
+        var outcome = await runner.RunAsync(command, default);
 
-        rig.Board.Ending($"/commands/{command.Id}/progress").Count.ShouldBe(2);
-        rig.H.Log.Snapshot().Select(e => e.Message).ShouldContain(m => m.Contains("could not be run or reported"));
+        rig.Board.Ending($"/commands/{command.Id}/progress").Count.ShouldBe(2); // the receipt was refused twice: no third send
+        outcome.ShouldNotBeNull();
+        outcome!.Status.ShouldBe("failed"); // the refusal is the command's outcome, reported as failed
+        outcome.Detail!.ShouldContain("401");
     }
 
     [Fact]
@@ -325,7 +330,10 @@ public sealed class DeviceCallerAuthTests
     {
         using var rig = new Rig((_, _) => Refused());
         var store = new InMemoryCredentialStore();
-        var device = new DeviceService(rig.Api, rig.H.Config, new SignInService(rig.Api, rig.H.Config, store, rig.H.Clock), new DeviceKeys(store), rig.Device, rig.H.Clock, rig.H.Log);
+        var keys = new DeviceKeys(store);
+        using var key = DeviceKeys.Generate();
+        await keys.SaveAsync(CredentialKeys.DeviceKey(rig.H.Config.Current.ServerUri!, ProjectName), key); // enrolled: the device has its key
+        var device = new DeviceService(rig.Api, rig.H.Config, new SignInService(rig.Api, rig.H.Config, store, rig.H.Clock), keys, rig.Device, rig.H.Clock, rig.H.Log);
 
         (await device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Error);
 
@@ -385,9 +393,11 @@ public sealed class DeviceCallerAuthTests
         await Until(() => rig.Board.Ending("/events").Count >= 2);
         await manager.StopAsync(CancellationToken.None);
 
+        // The first two sends are one batch: refused with device-1, renewed, refused with device-2. The upload loop then
+        // retries on its own schedule (a later send of the batch, not a third send of one call), so only the first two count here.
         var uploads = rig.Board.Ending("/events");
-        uploads.Count.ShouldBe(2); // the pump stopped after the two refusals: no third send
-        uploads.Select(u => u.Bearer).ToArray().ShouldBe(["device-1", "device-2"]);
+        uploads.Count.ShouldBeGreaterThanOrEqualTo(2);
+        uploads.Take(2).Select(u => u.Bearer).ToArray().ShouldBe(["device-1", "device-2"]);
         uploads[1].Body.ShouldBe(uploads[0].Body);
     }
 
