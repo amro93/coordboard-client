@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Coordboard.Client.Config;
 using Coordboard.Client.Setup;
 
 namespace Coord.Client.Tests;
@@ -26,6 +27,13 @@ public sealed class HeadlessPermissionsTests
     {
         var once = HeadlessPermissions.Merge(null, ["Read"], HeadlessPermissions.DenyRules);
         HeadlessPermissions.Merge(once, ["Read"], HeadlessPermissions.DenyRules).ShouldBe(once);
+    }
+
+    [Fact]
+    public void The_approval_is_off_by_default_and_survives_a_copy_of_the_config()
+    {
+        new ClientConfig().HeadlessPermissionsApproved.ShouldBeFalse();
+        new ClientConfig { HeadlessPermissionsApproved = true }.Clone().HeadlessPermissionsApproved.ShouldBeTrue();
     }
 
     [Fact]
