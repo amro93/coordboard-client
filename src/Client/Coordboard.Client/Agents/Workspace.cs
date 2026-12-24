@@ -386,6 +386,9 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
                        $"If the branch is in another repository, write it as <repo>:{branch}. task_update was not sent.";
             }
 
+            // CB-2640: a commit the note names that is the branch's tip on origin is the one handed over; the other numbers in the
+            // note (a joint run's commit, an earlier round) don't refuse it. An older tip, with no named commit at the tip, still does.
+            if (hashes.Any(h => tip.StartsWith(h, StringComparison.OrdinalIgnoreCase))) continue;
             var stale = hashes.Where(h => probe.HasCommit(dir, h) && probe.Contains(dir, tip, h) == false).ToList();
             if (stale.Count > 0)
             {
