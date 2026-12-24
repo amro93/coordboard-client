@@ -47,7 +47,8 @@ public sealed class BoardConnection : IBoardConnection, IDisposable
         {
             InnerHandler = new TenantHandler(Tenant) { InnerHandler = primary },
         };
-        _http = new HttpClient(pipeline, disposeHandler: true);
+        // No overall timeout: push streams stay open (the same as the shared client before, CB-1101).
+        _http = new HttpClient(pipeline, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
     public string EnrolmentKey { get; }
