@@ -75,6 +75,47 @@ public sealed class PushListenerTests
     }
 
     [Fact]
+    public async Task CB2871_a_stop_during_a_held_claim_starts_no_run()
+    {
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = _ => claim.Task;
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
+
+        await push.DispatchAsync(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}"}""")), default);
+        await HostHarness.Eventually(() => h.Api.ClaimCalls.Count == 1);
+
+        h.Host.StopAgent("claude-web-1", kill: false).ShouldBeTrue();
+        claim.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 1));
+        await Task.Delay(200);
+        h.Runner.Started.ShouldBeEmpty("a STOP during the start cancels it: no run begins");
+    }
+
+    [Fact]
+    public async Task CB2871_an_event_for_a_second_agent_is_handled_while_the_first_claim_is_held()
+    {
+        using var h = new HostHarness();
+        var pid1 = h.AddAgent("claude-web-1");
+        var pid2 = h.AddAgent("claude-web-2");
+        var first = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        h.Api.AsyncClaimFactory = _ => Interlocked.Increment(ref calls) == 1
+            ? first.Task
+            : Task.FromResult(FakeServerApi.Batch("fp-2", "BIM-2", 2));
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
+
+        await push.DispatchAsync(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid1}}"}""")), default);
+        await HostHarness.Eventually(() => h.Api.ClaimCalls.Count == 1);
+
+        await push.DispatchAsync(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid2}}"}""")), default);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Api.ClaimCalls.Select(c => c.Handle).ShouldContain("claude-web-2");
+
+        first.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 1));
+    }
+
+    [Fact]
     public async Task CB2871_a_wake_still_running_keeps_the_saved_cursor_behind_its_event()
     {
         using var h = new HostHarness();
