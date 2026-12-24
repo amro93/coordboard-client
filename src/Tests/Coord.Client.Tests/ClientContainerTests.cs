@@ -29,7 +29,7 @@ public sealed class ClientContainerTests
             DeviceId = Guid.NewGuid(),
             Projects = [new EnrolmentConfig { Server = "https://board2.test", Tenant = "acme", Project = "CB2", DeviceId = Guid.NewGuid() }],
         }),
-        CredentialStore = new InMemoryCredentialStore(),
+        CredentialStore = CredentialVault.InMemory(),
         ServerApi = api,
         EnrolmentServerApi = _ => new FakeServerApi(),
         StateStore = AgentStateStore.InMemory(),
