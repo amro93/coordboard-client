@@ -73,6 +73,7 @@ public sealed class SessionCostTests : IDisposable
         using var store2 = NewStore();
         using var after = new HostHarness(store: store2);
         after.AddAgent();
+        after.Api.ClaimFactory = _ => FakeServerApi.Batch("new-work", "BIM-1", 9);
         var run = await RunAsync(after, 69.00m);
 
         run.FreshSession.ShouldBeFalse();
