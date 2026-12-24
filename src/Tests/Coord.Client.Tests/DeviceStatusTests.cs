@@ -338,7 +338,7 @@ public sealed class DeviceStatusTests
     /// <summary>A DeviceService (and, for the worker, its push and loop) over fakes, with a device key and sign-in.</summary>
     private sealed class StatusHarness
     {
-        private readonly InMemoryCredentialStore _store = new();
+        private readonly CredentialVault _store = CredentialVault.InMemory();
         private readonly DeviceKeys _keys;
         private readonly SignInService _signIn;
         private readonly DeviceTokenSource _tokens;
@@ -393,7 +393,7 @@ public sealed class DeviceStatusTests
     /// <summary>One enrolment's loop: its own server, device, push and worker (CB-342).</summary>
     private sealed class WorkerHarness : IDisposable
     {
-        private readonly InMemoryCredentialStore _store = new();
+        private readonly CredentialVault _store = CredentialVault.InMemory();
         private readonly DeviceKeys _keys;
         private readonly SignInService _signIn;
         private readonly DeviceTokenSource _tokens;

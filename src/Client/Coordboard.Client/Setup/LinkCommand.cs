@@ -16,7 +16,7 @@ public static class LinkCommand
     /// <c>git</c> argument is the git that check runs (tests pass a fake), the real git CLI by default. CB-1638: an enrolled
     /// device asks the board first; without an answer nothing is written, and the board's address is named.
     /// </summary>
-    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default, IGitCommands? git = null, ICredentialStore? credentials = null)
+    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default, IGitCommands? git = null, ICredentialVault? credentials = null)
     {
         var handle = args.FirstOrDefault(a => !a.StartsWith('-') && !IsValueOf(args, a));
         var app = Option(args, "--app");
@@ -46,7 +46,7 @@ public static class LinkCommand
             {
                 http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
                 var api = new HttpServerApi(http, projectConfig);
-                var creds = credentials ?? CredentialStoreFactory.CreateForCurrentOs();
+                var creds = credentials ?? CredentialVault.ForCurrentOs();
                 var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
                 var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
                 var error = await CheckHomeAsync(api, token, project, deviceId, projectConfig.Current.DeviceName, address.Handle, ct).ConfigureAwait(false)

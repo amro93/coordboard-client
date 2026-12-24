@@ -245,7 +245,7 @@ public sealed class AgentWaiterTests
         var app = ClientApp.Build([], new ClientOverrides
         {
             Config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
-            CredentialStore = new Coordboard.Client.Security.InMemoryCredentialStore(),
+            CredentialStore = Coordboard.Client.Security.CredentialVault.InMemory(),
             ServerApi = api,
             Clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(HostHarness.Start),
             ProcessRunner = new FakeProcessRunner(),

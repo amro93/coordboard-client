@@ -189,7 +189,7 @@ public sealed class TokenProviderTests
     public async Task The_three_sources_keep_their_tokens_in_the_one_store()
     {
         var api = new FakeServerApi();
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var config = Config();
         var keys = new DeviceKeys(store);
         using var key = DeviceKeys.Generate();

@@ -323,36 +323,37 @@ public sealed class CredentialStoreTests
     public async Task Device_key_round_trips_through_the_store_with_a_stable_fingerprint()
     {
         var store = new InMemoryCredentialStore();
-        var keys = new DeviceKeys(store);
+        var name = CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM");
+        var keys = new DeviceKeys(new CredentialVault(store));
         using var key = DeviceKeys.Generate();
-        await keys.SaveAsync("k", key);
-        using var loaded = await keys.LoadAsync("k");
+        await keys.SaveAsync(name, key);
+        using var loaded = await keys.LoadAsync(name);
 
         loaded.ShouldNotBeNull();
         DeviceKeys.Fingerprint(loaded).ShouldBe(DeviceKeys.Fingerprint(key));
         DeviceKeys.Fingerprint(key).Length.ShouldBe(64);
         Convert.FromBase64String(DeviceKeys.PublicKeySpki(key)).ShouldBe(key.ExportSubjectPublicKeyInfo());
         key.KeySize.ShouldBe(256);
-        store.Keys.ShouldBe(["k"]);
+        store.Keys.ShouldBe([name.Name]);
     }
 
     [Fact]
     public void Credential_names_are_per_server_and_project()
     {
         var s = new Uri("https://board.example.com");
-        CredentialKeys.DeviceKey(s, "BIM").ShouldBe("coordboard/board.example.com/BIM/device-key");
-        CredentialKeys.RefreshToken(s).ShouldBe("coordboard/board.example.com/refresh-token");
+        CredentialKeys.DeviceKey(s, "BIM").Name.ShouldBe("coordboard/board.example.com_BIM/device-key/-");
+        CredentialKeys.RefreshToken(s).Name.ShouldBe("coordboard/board.example.com/refresh-token/-");
     }
 
     [Fact]
     public async Task The_local_page_secret_survives_a_restart()
     {
-        var store = new InMemoryCredentialStore();
-        var first = await Coordboard.Client.Local.LocalAdmin.LoadOrCreateAsync(store);
-        var again = await Coordboard.Client.Local.LocalAdmin.LoadOrCreateAsync(store);
+        var store = CredentialVault.InMemory();
+        var first = await Coordboard.Client.Local.LocalAdmin.LoadOrCreateAsync(store, 7788);
+        var again = await Coordboard.Client.Local.LocalAdmin.LoadOrCreateAsync(store, 7788);
         again.Secret.ShouldBe(first.Secret);
         again.SignInLink(7788).ShouldBe(first.SignInLink(7788));
-        (await Coordboard.Client.Local.LocalAdmin.LoadOrCreateAsync(new InMemoryCredentialStore())).Secret.ShouldNotBe(first.Secret);
+        (await Coordboard.Client.Local.LocalAdmin.LoadOrCreateAsync(CredentialVault.InMemory(), 7788)).Secret.ShouldNotBe(first.Secret);
     }
 
     [Fact]

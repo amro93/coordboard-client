@@ -42,7 +42,7 @@ public sealed class SetupCommandTests : IDisposable
         if (OperatingSystem.IsWindows())
         {
             // A refused setup leaves the secret of the test's own port in the real key store.
-            CredentialStoreFactory.CreateForCurrentOs().DeleteAsync(CredentialKeys.CliSecret(_port)).GetAwaiter().GetResult();
+            CredentialVault.ForCurrentOs().DeleteAsync(CredentialKeys.CliSecret(_port)).GetAwaiter().GetResult();
         }
 
         Directory.Delete(_temp, recursive: true);

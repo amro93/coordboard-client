@@ -120,7 +120,7 @@ public sealed class SingleLogoutTests
     public async Task The_local_page_shows_signed_out_with_the_way_to_sign_in_again()
     {
         var api = new FakeServerApi();
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
         {
             await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(Server, "BIM"), key);
@@ -180,7 +180,7 @@ public sealed class SingleLogoutTests
         }
 
         public FakeServerApi Api { get; } = new();
-        public InMemoryCredentialStore Store { get; } = new();
+        public CredentialVault Store { get; } = CredentialVault.InMemory();
         public FakeTimeProvider Clock { get; } = new(HostHarness.Start);
         public ConfigStore Config { get; }
         public DeviceKeys Keys { get; }

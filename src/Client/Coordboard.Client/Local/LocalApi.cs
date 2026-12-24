@@ -214,7 +214,7 @@ public static class LocalApi
 
         var api = app.MapGroup("/api/local");
 
-        api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialStore store, AgentCliRegistry clis, CliPathService paths, CancellationToken ct) =>
+        api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialVault store, AgentCliRegistry clis, CliPathService paths, CancellationToken ct) =>
         {
             var cfg = config.Current;
             var signedIn = await signIn.IsSignedInAsync(ct);
@@ -239,7 +239,7 @@ public static class LocalApi
                     signInState = signedIn ? "Signed in" : signIn.SignedOutReason is not null ? SignInService.SignedOutText : "Not signed in",
                     signInNotice = signIn.SignedOutReason,
                     approvalUrl = device.ApprovalUrl(),
-                    credentialStore = store.Name,
+                    credentialStore = store.StoreName,
                     contextLimitTokens = cfg.ContextLimitTokens,
                     maxRunMinutes = cfg.MaxRunMinutes,
                 },
@@ -568,7 +568,7 @@ public static class LocalApi
         // CB-545: register (or end) the agent's live Kilo session: the port goes in client.json, a new server password in the
         // credential store; the password is returned once, to the CLI that starts kilo serve and kilo attach with it. Ending it
         // clears the port only, so an agent the client ran before is run by it again (AttachedOnly is never touched).
-        api.MapPost("/agents/{handle}/kilo-session", async (string handle, int port, AgentHost host, ConfigStore config, ICredentialStore store, KiloSessionManager manager, CancellationToken ct) =>
+        api.MapPost("/agents/{handle}/kilo-session", async (string handle, int port, AgentHost host, ConfigStore config, ICredentialVault store, KiloSessionManager manager, CancellationToken ct) =>
         {
             if (port is < 1024 or > 65535)
             {
@@ -623,7 +623,7 @@ public static class LocalApi
         })
             .Audited("kilo-session-start", c => c.HttpContext.GetRouteValue("handle")?.ToString());
 
-        api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialStore store, KiloSessionManager manager, CancellationToken ct) =>
+        api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialVault store, KiloSessionManager manager, CancellationToken ct) =>
         {
             manager.ReleaseDirectSession(handle);
             if (config.Current.Project is { } project)

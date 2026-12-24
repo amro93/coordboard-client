@@ -32,7 +32,7 @@ public sealed class HostConformanceTests : IAsyncLifetime
     private readonly FakeServerApi _api = new();
     private readonly FakeMcpBoard _board = new();
     private readonly FakeTimeProvider _clock = new(HostHarness.Start);
-    private readonly InMemoryCredentialStore _store = new();
+    private readonly CredentialVault _store = CredentialVault.InMemory();
     private readonly DaemonLink _link = new();
     private readonly List<IHostSession> _sessions = [];
     private WebApplication? _app;

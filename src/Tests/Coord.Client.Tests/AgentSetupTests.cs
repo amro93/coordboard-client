@@ -53,7 +53,7 @@ public sealed class AgentSetupTests : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         Directory.CreateDirectory(_temp);
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
         {
             await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);
@@ -322,7 +322,7 @@ public sealed class AgentSetupTests : IAsyncLifetime
     public async Task New_folder_setup_creates_initial_empty_commit_and_reports_repo_true()
     {
         var folder = Path.Combine(_temp, "real-git-init");
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
         {
             await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);

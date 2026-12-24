@@ -248,7 +248,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
 public sealed class KiloSessionManager(
     ConfigStore config,
     AgentHost host,
-    ICredentialStore credentials,
+    ICredentialVault credentials,
     IAppProcesses processes,
     KiloSessionPusher pusher,
     TimeProvider clock,
@@ -1138,17 +1138,8 @@ public sealed class KiloSessionManager(
         return string.Equals(name, "coordboard-client", StringComparison.OrdinalIgnoreCase) ? path : null;
     }
 
-    private HttpClient CreateKiloClient(int port, string password)
-    {
-        var http = handler is null
-            ? new HttpClient()
-            : new HttpClient(handler, disposeHandler: false);
-        http.BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}");
-        http.Timeout = TimeSpan.FromSeconds(5);
-        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-            "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"kilo:{password}")));
-        return http;
-    }
+    private HttpClient CreateKiloClient(int port, string password) =>
+        KiloHttp.Client(port, password, TimeSpan.FromSeconds(5), handler);
 
     private async Task<string?> LatestConversationAsync(int port, string password, string dir, CancellationToken ct)
     {

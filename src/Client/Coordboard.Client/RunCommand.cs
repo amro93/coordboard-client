@@ -29,7 +29,7 @@ public static class RunCommand
         // CB-342: "PROJECT/handle" runs an agent of another project this client serves.
         var address = AgentAddress.Parse(handle);
         var port = config.Current.Port;
-        var store = CredentialStoreFactory.CreateForCurrentOs();
+        var store = CredentialVault.ForCurrentOs();
         var cliSecret = await store.GetStringAsync(CredentialKeys.CliSecret(port));
         if (cliSecret is null)
         {

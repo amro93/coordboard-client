@@ -99,7 +99,7 @@ public sealed class StrayAppTests : IDisposable
         api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "kilo-dev-3", "Kilo 3", "kilo-code", null, ["dev"], false, false, null));
         api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "antigravity-dev", "Agy", "antigravity", null, ["dev"], false, false, null));
         api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "mystery", "Mystery", null, null, ["dev"], false, false, null));
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
         {
             await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);

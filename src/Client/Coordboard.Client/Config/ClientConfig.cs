@@ -160,7 +160,7 @@ public sealed class ClientConfig
 /// <summary>
 /// CB-676: one project's client merge worker. <see cref="Enabled"/> is off by default (the PO turns it on for a machine);
 /// <see cref="CredentialHandle"/> is the name the project admin registered on the board, and the secret under it lives in
-/// the OS credential store (<c>merge-cred:&lt;project&gt;:&lt;handle&gt;</c>), never in this file.
+/// the OS credential store (<c>CredentialKeys.MergeCredential</c>), never in this file.
 /// </summary>
 public sealed class MergeWorkerConfig
 {

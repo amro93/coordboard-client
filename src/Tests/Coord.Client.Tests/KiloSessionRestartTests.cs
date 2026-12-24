@@ -20,7 +20,7 @@ namespace Coord.Client.Tests;
 public sealed class KiloSessionRestartTests
 {
     private const string Handle = "kilo-dev";
-    private const string Key = "coordboard/local/kilo-session/BIM/kilo-dev";
+    private static readonly CredentialName Key = CredentialKeys.KiloSessionPassword("BIM", "kilo-dev");
 
     /// <summary>A fake <c>kilo serve</c> that answers the pusher's reads and records the prompts it got.</summary>
     private sealed class FakeKilo : HttpMessageHandler
@@ -73,7 +73,7 @@ public sealed class KiloSessionRestartTests
 
     private sealed class Harness : IDisposable
     {
-        private readonly InMemoryCredentialStore _store = new();
+        private readonly CredentialVault _store = CredentialVault.InMemory();
         private readonly DeviceKeys _keys;
         private readonly SignInService _signIn;
         private readonly DeviceTokenSource _tokens;

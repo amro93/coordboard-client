@@ -86,7 +86,7 @@ public sealed class KiloSessionManagerTests
         public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
     }
 
-    private static (HostHarness Harness, KiloSessionManager Manager, InMemoryCredentialStore Creds, FakeLauncher Launcher, FakeProcesses Procs) Create(
+    private static (HostHarness Harness, KiloSessionManager Manager, CredentialVault Creds, FakeLauncher Launcher, FakeProcesses Procs) Create(
         FakeKiloHttp http,
         Action<ClientConfig>? configure = null,
         string? workDir = null)
@@ -99,7 +99,7 @@ public sealed class KiloSessionManagerTests
             configure?.Invoke(c);
         });
         h.AddAgent("kilo-1", app: "kilo");
-        var creds = new InMemoryCredentialStore();
+        var creds = CredentialVault.InMemory();
         var pusher = new KiloSessionPusher(creds, h.Log, h.Clock, http);
         var launcher = new FakeLauncher();
         var procs = new FakeProcesses();
@@ -1117,7 +1117,7 @@ public sealed class KiloSessionManagerTests
         using var h = new HostHarness(c => c.Agents["kilo-1"] = new AgentLocalConfig { App = "kilo", WorkDir = dir, KiloSessionPort = 47800 });
         h.AddAgent("kilo-1", app: "kilo");
         h.Api.ClaimFactory = _ => new ClaimResponse([], null, null, null, false);
-        var creds = new InMemoryCredentialStore();
+        var creds = CredentialVault.InMemory();
         await creds.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-1"), "old_pw");
         var pusher = new KiloSessionPusher(creds, h.Log, h.Clock, http);
         h.Host.SessionPusher = pusher;
