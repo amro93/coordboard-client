@@ -35,7 +35,9 @@ public sealed class HandoverPreflightTests
         /// <summary>CB-2866: the local branches (name to tip); the agent's own branch is at its unpushed commit by default.</summary>
         public Dictionary<string, string> Locals { get; } = new(StringComparer.Ordinal) { ["agent/claude-bell-cb1"] = Unpushed };
 
-        public IEnumerable<string> LocalBranches(string dir) => Locals.Keys;
+        /// <summary>CB-2866: the local branches whose tip has the commit in its history.</summary>
+        public IEnumerable<string>? AgentBranchesContaining(string dir, string hash) =>
+            Locals.Keys.Where(k => Contains(dir, k, hash) is true).ToList();
 
         public bool HasCommit(string dir, string hash) => hash is Pushed or Unpushed or Joint or Foreign;
 
@@ -354,6 +356,49 @@ public sealed class HandoverPreflightTests
 
             Git(work, "push", "-q", "origin", "agent/claude-bell-cb1");
             preflight.Check("claude-bell", "CB-1", $"Hand-over: {own} on agent/claude-bell-cb1").ShouldBeNull();
+        }
+        finally
+        {
+            foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void A_check_with_many_own_branches_asks_git_a_fixed_number_of_times()
+    {
+        // CB-2866 (review): a commit of other work is asked of every agent branch; one call per branch took minutes on a
+        // real board repository. With 300 own branches the whole check stays within the budget of a few git calls.
+        var root = Directory.CreateTempSubdirectory("cb2866-many-").FullName;
+        try
+        {
+            var origin = Path.Combine(root, "origin.git");
+            var work = Path.Combine(root, "work");
+            Git(root, "init", "-q", "--bare", origin);
+            Git(root, "clone", "-q", origin, work);
+            Git(work, "config", "user.email", "t@example.test");
+            Git(work, "config", "user.name", "t");
+            Git(work, "checkout", "-q", "-b", "agent/claude-bell-cb1");
+            CommitFile(work, "a.txt", "CB-1: first");
+            Git(work, "push", "-q", "origin", "agent/claude-bell-cb1");
+            var first = Git(work, "rev-parse", "HEAD");
+            var own = CommitFile(work, "b.txt", "CB-1: own, not pushed");
+            Git(work, "checkout", "-q", "-b", "joint-work", first);
+            var other = CommitFile(work, "c.txt", "CB-3: other work, not pushed");
+            Git(work, "checkout", "-q", "agent/claude-bell-cb1");
+            Git(work, "update-ref", "--stdin", Enumerable.Range(0, 300).Select(i => $"create refs/heads/agent/claude-bell-many-{i:000} {first}").ToArray());
+            var preflight = new HandoverPreflight(ConfigFor(work), new GitWorkspaceProbe(), new ActivityLog(new FakeTimeProvider()));
+
+            var yardstick = Stopwatch.StartNew();
+            for (var i = 0; i < 3; i++) Git(work, "rev-parse", "--verify", "HEAD");
+            var oneCall = yardstick.Elapsed / 3;
+            var clock = Stopwatch.StartNew();
+            var refusal = preflight.Check("claude-bell", "CB-1", $"Hand-over: {own} and {other} on agent/claude-bell-cb1");
+            clock.Elapsed.ShouldBeLessThan(oneCall * 60 + TimeSpan.FromSeconds(1));
+
+            refusal.ShouldNotBeNull();
+            refusal.ShouldStartWith($"CB-1: commit {own} is not on GitHub (origin) yet");
+            refusal.ShouldNotContain(other);
         }
         finally
         {
