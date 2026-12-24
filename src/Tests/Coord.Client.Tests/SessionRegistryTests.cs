@@ -136,7 +136,7 @@ public sealed class SessionRegistryTests
     {
         using var h = new HostHarness();
         h.AddAgent();
-        var (_, token, run) = await h.Host.AttachAsync(Agent, 100);
+        var (token, _, run) = await h.Host.AttachAsync(Agent, 100);
         await h.Host.DetachAsync(run, 0);
 
         h.LocalTokens.TryResolve(token, out _).ShouldBeFalse();
