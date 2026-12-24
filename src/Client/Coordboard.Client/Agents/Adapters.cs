@@ -89,6 +89,8 @@ public sealed class RunUsage
     public List<string> Tests { get; } = [];
     public HashSet<string> PendingBashToolIds { get; } = new(StringComparer.Ordinal);
     public decimal? CostUsd { get; set; }
+    /// <summary>CB-2624: <see cref="CostUsd"/> is the whole session's cost so far, not this run's (<see cref="SessionCost"/> says for which apps).</summary>
+    public bool CostIsSessionTotal { get; set; }
     public string? TranscriptPath { get; set; }
     /// <summary>CB-503: external CLI session ID captured from the output stream (e.g. Kilo's <c>sessionID</c>).</summary>
     public string? ExternalSessionId { get; set; }
@@ -508,6 +510,7 @@ public static partial class OutputParsers
             if (root.TryGetProperty("total_cost_usd", out var cost) && cost.ValueKind == JsonValueKind.Number && cost.TryGetDecimal(out var d))
             {
                 usage.CostUsd = d;
+                usage.CostIsSessionTotal = true; // CB-2624
             }
 
             if (Str(root, "transcript_path") is { Length: > 0 } tp)
@@ -859,6 +862,7 @@ public static partial class OutputParsers
             if (u.TryGetProperty("costUsd", out var cost) && cost.ValueKind == JsonValueKind.Number && cost.TryGetDecimal(out var d))
             {
                 usage.CostUsd = d;
+                usage.CostIsSessionTotal = true; // CB-2624
             }
         }
 
