@@ -9,6 +9,22 @@ using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Setup;
 
+/// <summary>
+/// The wanted handle exists and its home is another computer, or none: the page's API asks for <c>homeExisting</c>, the
+/// terminal for <see cref="SetupArguments.Move"/> (CB-2610).
+/// </summary>
+public sealed class AgentHomedElsewhereException(string handle, string? home, bool attached, Exception inner) : InvalidOperationException(
+    home is null
+        ? $"{handle} already exists with no home device: home it on this device? (pass home_existing=true to confirm)"
+        : $"{handle} is homed on {home}{(attached ? " and attached now" : "")}: move it here? (pass home_existing=true to confirm)", inner)
+{
+    public string Handle { get; } = handle;
+
+    public string? Home { get; } = home;
+
+    public bool Attached { get; } = attached;
+}
+
 public sealed record AgentSetupRequest(string App, string Folder, string? Handle, bool HomeExisting = false);
 
 public sealed record ConnectionTest(bool Ok, string Detail);
@@ -121,13 +137,12 @@ public sealed class AgentSetupService(
                     if (!homeExisting)
                     {
                         var info = await api.GetAgentHomeAsync(userToken, project, handle, ct);
-                        if (info.HomeDeviceName is not null)
+                        if (info.HomeDeviceId == deviceId)
                         {
-                            var att = info.Attached ? " and attached now" : "";
-                            throw new InvalidOperationException($"{handle} is homed on {info.HomeDeviceName}{att}: move it here? (pass home_existing=true to confirm)", e);
+                            return handle; // CB-2610: set up on this computer before: nothing to move
                         }
 
-                        throw new InvalidOperationException($"{handle} already exists with no home device: home it on this device? (pass home_existing=true to confirm)", e);
+                        throw new AgentHomedElsewhereException(handle, info.HomeDeviceName, info.Attached, e);
                     }
 
                     await api.CallToolAsync(userToken, project, "agent_save", new { handle, home_device = deviceId.ToString() }, ct);

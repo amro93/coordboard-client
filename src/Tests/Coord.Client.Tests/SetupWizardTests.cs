@@ -153,6 +153,89 @@ public sealed class SetupWizardTests
         backend.Calls.ShouldContain("doctor");
     }
 
+    // CB-2610: an AI agent or a script runs setup without a terminal and reads the outcome from the output and the exit code.
+
+    [Fact]
+    public async Task Every_step_is_numbered_and_ends_with_its_result_then_come_the_next_command_and_the_guide()
+    {
+        var backend = new FakeBackend { SignedIn = true };
+        var console = new ScriptedConsole(new ThrowingReader());
+
+        (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(Yes: true, Unattended: true, Config: "/my files/client.json"))).ShouldBe(0);
+
+        var lines = console.Output.ToString().Split('\n').Select(l => l.TrimEnd()).ToList();
+        lines.Where(l => l.StartsWith("Step ", StringComparison.Ordinal)).ShouldBe([
+            "Step 1 of 6: Local port", "Step 2 of 6: Board and sign-in", "Step 3 of 6: Agent CLIs",
+            "Step 4 of 6: Agent", "Step 5 of 6: Launchers", "Step 6 of 6: Check",
+        ]);
+        lines.Where(l => l.StartsWith("  Result: ", StringComparison.Ordinal)).ShouldBe([
+            "  Result: ok", "  Result: ok, signed in already", "  Result: ok", "  Result: ok", "  Result: ok", "  Result: ok",
+        ]);
+        lines.Where(l => l.Length > 0).TakeLast(3).ShouldBe([
+            "Next: start the client and leave it running:",
+            "  coordboard-client --config \"/my files/client.json\"",
+            "Guide: https://coordboard.com/setup-guide",
+        ]);
+        console.Output.ToString().ShouldNotContain("Local page:", customMessage: "the client ends, so its page can't be opened");
+    }
+
+    [Fact]
+    public async Task Every_failure_names_a_fix_and_the_end_names_the_failed_steps_and_the_command_to_run_again()
+    {
+        var backend = new FakeBackend { SignInError = new HttpRequestException("Connection refused"), AgentFails = true, AliasFails = true };
+        var console = new ScriptedConsole(new ThrowingReader());
+
+        (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(Yes: true, Unattended: true, App: "kilo", Handle: "kilo-1"))).ShouldBe(1);
+
+        var text = console.Output.ToString();
+        text.ShouldContain("Sign-in failed: Connection refused");
+        text.ShouldContain("sign in with a code: coordboard-client connect --server https://board.test --project BIM");
+        text.ShouldContain("Fix: first fix step 2 (Board and sign-in), then run setup again");
+        text.ShouldContain("coordboard-client aliases --force");
+        text.Split('\n').Count(l => l.StartsWith("  Fix: ", StringComparison.Ordinal)).ShouldBe(3);
+        text.ShouldContain("Setup did not finish: step 2 (Board and sign-in), step 4 (Agent), step 5 (Launchers) failed.");
+        text.ShouldContain("coordboard-client setup --server https://board.test --project BIM --app kilo --handle kilo-1 --yes");
+        text.TrimEnd().ShouldEndWith("Guide: https://coordboard.com/setup-guide");
+    }
+
+    [Fact]
+    public async Task An_agent_of_another_computer_is_named_and_can_be_taken_over_with_an_option_that_setup_has()
+    {
+        var backend = new FakeBackend { SignedIn = true, HomedOn = "OFFICE-PC" };
+        var console = new ScriptedConsole(new ThrowingReader());
+
+        (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(Yes: true, Handle: "claude-1"))).ShouldBe(1);
+
+        var text = console.Output.ToString();
+        text.ShouldContain("claude-1 belongs to the computer OFFICE-PC and is working there now.");
+        text.ShouldContain("coordboard-client setup --server https://board.test --project BIM --handle claude-1 --move --yes");
+        text.ShouldNotContain("home_existing");
+
+        (await new SetupWizard(new ScriptedConsole(new ThrowingReader()), backend).RunAsync(new SetupWizardOptions(Yes: true, Handle: "claude-1", Move: true))).ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData("--server https://board.test --project BIM --port 8000 --app kilo --folder /x --handle k-1 --move --yes --config /c.json", null)]
+    [InlineData("--projct ACP", "Unknown option '--projct'. Did you mean --project?")]
+    [InlineData("--project=ACP", "Unknown option '--project=ACP'. Write it with a space: --project ACP.")]
+    [InlineData("--bogus", "Unknown option '--bogus'. setup knows --server,")]
+    [InlineData("ACP", "Unknown option 'ACP'.")]
+    [InlineData("--project --yes", "--project needs a value.")]
+    [InlineData("--yes --app", "--app needs a value.")]
+    public void An_option_setup_does_not_know_is_refused_by_name(string args, string? problem)
+    {
+        var said = SetupArguments.Problem(args.Split(' '));
+
+        if (problem is null)
+        {
+            said.ShouldBeNull();
+        }
+        else
+        {
+            said.ShouldNotBeNull().ShouldStartWith(problem);
+        }
+    }
+
     private static List<SetupCli> AllClis(bool available) =>
     [
         new("claude-code", "Claude Code", available, available ? "2.1.332" : null, available ? "/bin/claude" : null, null),
@@ -205,6 +288,10 @@ public sealed class SetupWizardTests
 
         public bool AliasFails { get; set; }
 
+        public Exception? SignInError { get; set; }
+
+        public string? HomedOn { get; set; }
+
         public string ConfigPath => "/home/me/.config/coordboard/client.json";
 
         public int Port { get; private set; } = 7788;
@@ -249,6 +336,11 @@ public sealed class SetupWizardTests
         public Task<bool> SignInAsync(CancellationToken ct = default)
         {
             Calls.Add("signin");
+            if (SignInError is not null)
+            {
+                throw SignInError;
+            }
+
             SignedIn = true;
             return Task.FromResult(true);
         }
@@ -266,6 +358,11 @@ public sealed class SetupWizardTests
             if (AgentFails)
             {
                 throw new InvalidOperationException("the agent is homed on another device");
+            }
+
+            if (HomedOn is not null && !request.HomeExisting)
+            {
+                throw new AgentHomedElsewhereException(request.Handle!, HomedOn, attached: true, new InvalidOperationException("exists"));
             }
 
             var handle = request.Handle ?? "claude-builder-1";
