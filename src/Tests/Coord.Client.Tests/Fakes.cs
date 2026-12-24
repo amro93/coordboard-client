@@ -43,6 +43,9 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>CB-85: the nth run report fails with this exception (1-based); null when it goes through.</summary>
     public Func<RunReport, int, Exception?>? RunReportFailure { get; set; }
 
+    /// <summary>CB-1927: awaited by every run report before it is stored (a slow board).</summary>
+    public Func<RunReport, Task>? OnRunReport { get; set; }
+
     private int _runReportCalls;
 
     public List<(string Handle, SessionStart Session)> Sessions { get; } = [];
@@ -637,20 +640,23 @@ public sealed class FakeServerApi : IServerApi
         return Task.CompletedTask;
     }
 
-    public Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct)
+    public async Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct)
     {
         var n = Interlocked.Increment(ref _runReportCalls);
         if (RunReportFailure?.Invoke(report, n) is { } failure)
         {
-            return Task.FromException(failure);
+            throw failure;
+        }
+
+        if (OnRunReport is { } wait)
+        {
+            await wait(report);
         }
 
         lock (Runs)
         {
             Runs.Add((handle, report));
         }
-
-        return Task.CompletedTask;
     }
 
     public List<(string Handle, WorkspaceReport Report)> Workspaces { get; } = [];

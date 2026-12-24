@@ -1012,14 +1012,17 @@ public static class LocalApi
             }
 
             var handle = host.AttachedRuns().FirstOrDefault(r => r.RunId == runId)?.Handle;
-            if (!await host.DetachAsync(runId, req.ExitCode))
+            // CB-1927: forgotten (or its backoff set) before the agent counts as free: a run the person closed is not restarted.
+            if (!await host.DetachAsync(runId, req.ExitCode, beforeFree: () =>
+                {
+                    if (handle is not null) handAttached?.OnRunEnded(handle, req.ExitCode, req.StoppedByUser);
+                }))
             {
                 return Results.NotFound();
             }
 
             if (handle is not null)
             {
-                handAttached?.OnRunEnded(handle, req.ExitCode, req.StoppedByUser);
                 _ = restarter.RememberAsync(handle, CancellationToken.None); // CB-370: the conversation it ended on
             }
 
