@@ -349,6 +349,9 @@ public sealed class AgentState(string handle)
 
     public long? LastContextTokens { get; set; }
 
+    /// <summary>CB-2624: the session's cost so far, for apps that report it; the next run's cost is the increase.</summary>
+    public SessionCostMark? SessionCost { get; set; }
+
     public bool ForceFresh { get; set; }
 
     public bool LastStartFailed { get; set; }
