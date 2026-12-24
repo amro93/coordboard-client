@@ -361,6 +361,9 @@ public sealed class AgentState(string handle)
     /// <summary>The last run was cut off by a client stop or restart: the next wake resumes it in the same session.</summary>
     public bool ResumeInterrupted { get; set; }
 
+    /// <summary>CB-2642: a STOP that came while a wake was starting (no run yet): that start is cancelled before its run begins.</summary>
+    public string? StopBeforeStart { get; set; }
+
     public string? InterruptedCard { get; set; }
 
     public List<long> InterruptedMessages { get; set; } = [];

@@ -592,6 +592,7 @@ public sealed class WakingGuardTests
         prompt.ShouldContain("Body 22");
         prompt.ShouldContain("Body 23");
 
+        h.Clock.Advance(TimeSpan.FromMinutes(2)); // a run under a minute is a fast failure and backs off
         h.Runner.Last.ExitWith(0);
         await HostHarness.Eventually(() => h.Api.Runs.Count == 1);
         h.Api.Runs[0].Report.MessageNumbers.ShouldBe([21L, 22L, 23L]);
@@ -604,6 +605,7 @@ public sealed class WakingGuardTests
         h.Runner.Last.Spec.StdIn!.ShouldContain("Body 41");
 
         // Nothing else was queued: when that run ends, no third claim and no third run.
+        h.Clock.Advance(TimeSpan.FromMinutes(2));
         h.Runner.Last.ExitWith(0);
         await HostHarness.Eventually(() => h.Api.Runs.Count == 2);
         await Task.Delay(50);
@@ -635,6 +637,11 @@ public sealed class WakingGuardTests
         await first;
         await HostHarness.Eventually(() => !h.Host.Find(Agent)!.Waking);
         h.Runner.Started.ShouldBeEmpty("a pause during the start must not start a run");
+
+        // The message claimed before the pause is kept: the resume runs it.
+        h.Host.Find(Agent)!.ResumeInterrupted.ShouldBeTrue();
+        h.Host.Resume(Agent).ShouldBeTrue();
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
     }
 
     [Fact]
@@ -661,5 +668,6 @@ public sealed class WakingGuardTests
         await first;
         await HostHarness.Eventually(() => !h.Host.Find(Agent)!.Waking);
         h.Runner.Started.ShouldBeEmpty("a STOP during the start must not start a run");
+        h.Host.Find(Agent)!.ResumeInterrupted.ShouldBeTrue();
     }
 }

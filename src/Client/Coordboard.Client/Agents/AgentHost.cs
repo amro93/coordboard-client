@@ -611,6 +611,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             lock (a.Gate)
             {
                 a.Waking = false;
+                a.StopBeforeStart = null; // CB-2642: a STOP during a start that began no run has nothing left to stop
                 if (!a.Running) ReleaseSlot(a); // the wake started no run
                 if (!a.Running && a.PendingWake && !_stopping)
                 {
@@ -927,14 +928,16 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 a.LostBackground = null;
             }
 
-            if (_stopping)
+            // CB-2642: a pause or a STOP that came while this wake was starting acts here, before any run begins.
+            if (_stopping || a.LocalPaused || a.StopBeforeStart is not null)
             {
-                // Ctrl-C came while this wake was claiming: no run starts; the claimed messages stay read and are
-                // put in the first prompt after the start (an interrupted run resumes them).
+                // Ctrl-C, a pause or a STOP came while this wake was claiming: no run starts; the claimed messages stay read
+                // and are put in the first prompt after the start (an interrupted run resumes them).
                 a.ResumeInterrupted = true;
                 a.InterruptedCard = claim.CurrentCard?.Key ?? a.InterruptedCard;
                 a.InterruptedMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
-                return new WakeResult(WakeOutcome.Unknown);
+                a.StopBeforeStart = null;
+                return new WakeResult(a.LocalPaused ? WakeOutcome.Paused : WakeOutcome.Unknown);
             }
 
             if (fresh)
@@ -4019,6 +4022,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
         lock (a.Gate)
         {
             runId = a.RunId;
+            // CB-2642: a wake still starting has no run yet; the STOP cancels that start before its run begins.
+            if (runId is null && a.Waking)
+            {
+                a.StopBeforeStart = reason;
+            }
         }
 
         if (runId is { } id)
