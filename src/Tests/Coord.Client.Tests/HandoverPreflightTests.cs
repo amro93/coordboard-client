@@ -22,12 +22,15 @@ public sealed class HandoverPreflightTests
     private const string Unknown = "0badc0de";
     /// <summary>CB-2640: a commit this folder has and origin has, which is not in the branch's history (a joint run's commit).</summary>
     private const string Joint = "c0ffee15";
+    /// <summary>CB-2866: a commit of another work (another repository's or agent's) this folder has, which origin lacks and which is not in this branch's history.</summary>
+    private const string Foreign = "beefcafe";
 
     private sealed class FakeProbe : IWorkspaceProbe
     {
-        public WorkspaceFacts Probe(string dir) => new(dir == Repo, dir == Repo ? "https://example.test/coordboard.git" : null, dir == Repo ? Pushed : null);
+        /// <summary>The agent's HEAD is its own unpushed commit, so its history holds that commit (CB-2866).</summary>
+        public WorkspaceFacts Probe(string dir) => new(dir == Repo, dir == Repo ? "https://example.test/coordboard.git" : null, dir == Repo ? Unpushed : null);
 
-        public bool HasCommit(string dir, string hash) => hash is Pushed or Unpushed or Joint;
+        public bool HasCommit(string dir, string hash) => hash is Pushed or Unpushed or Joint or Foreign;
 
         public (string Branch, string Ref, string Head)? Trunk(string dir) => null;
 
@@ -162,6 +165,24 @@ public sealed class HandoverPreflightTests
         refusal.ShouldContain("git push origin agent/claude-bell-cb1");
         refusal.ShouldContain("never force");
         refusal.ShouldEndWith("task_update was not sent.");
+    }
+
+    [Fact]
+    public void A_refusal_names_only_the_agents_own_unpushed_commits_not_a_commit_of_other_work()
+    {
+        // CB-2866: the own commit is refused and named alone; the foreign commit this folder has (not in the branch's history) is not.
+        var refusal = Preflight().Check("claude-bell", "CB-1", $"Hand-over: {Unpushed} on agent/claude-bell-cb1; the other repository's commit {Foreign}");
+
+        refusal.ShouldNotBeNull();
+        refusal.ShouldStartWith($"CB-1: commit {Unpushed} is not on GitHub (origin) yet");
+        refusal.ShouldNotContain(Foreign);
+    }
+
+    [Fact]
+    public void A_commit_of_other_work_that_origin_lacks_never_refuses_when_the_branch_tip_is_on_origin()
+    {
+        // CB-2866: a commit this folder has that origin lacks, named with the pushed tip of the agent's own branch, lets it through.
+        Preflight().Check("claude-bell", "CB-1", $"Hand-over: {Pushed} on agent/claude-bell-cb1; joint run {Foreign}").ShouldBeNull();
     }
 
     [Theory]

@@ -337,14 +337,18 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
     {
         if (string.IsNullOrWhiteSpace(note)) return null;
         if (!config.Current.Agents.TryGetValue(handle, out var local) || string.IsNullOrWhiteSpace(local.WorkDir)) return null;
-        if (!probe.Probe(local.WorkDir).Repo) return null;
+        var facts = probe.Probe(local.WorkDir);
+        if (!facts.Repo || facts.Head is not { } head) return null;
 
+        // CB-2866: only the agent's own commits (in this branch's history) can refuse; a commit named from another work
+        // (a joint run's, another agent's) that this folder has but origin lacks is not this agent's to push.
         var unpushed = new List<string>();
         foreach (var hash in Hashes(note))
         {
             switch (probe.IsOnRemote(local.WorkDir, hash))
             {
-                case false: unpushed.Add(hash); break;
+                case false when probe.Contains(local.WorkDir, head, hash) == true: unpushed.Add(hash); break;
+                case false: log.Write(LogKinds.Info, handle, $"hand-over check: {hash} is not on origin and not in this branch's history; not named in the refusal"); break;
                 case null: log.Write(LogKinds.Info, handle, $"hand-over check: could not tell whether {hash} is on origin; let through"); break;
             }
         }
