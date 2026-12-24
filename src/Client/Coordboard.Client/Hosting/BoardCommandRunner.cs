@@ -93,15 +93,74 @@ public sealed class BoardCommandRunner(
     ConsoleSessionManager? console = null,
     WorkRulesService? rules = null)
 {
-    private readonly ConcurrentDictionary<Guid, byte> _seen = new();
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _lanes = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>CB-1969: how many command ids are remembered against a second push of the same command.</summary>
+    internal const int SeenKept = 1000;
+
+    private readonly Lock _gate = new();
+    private readonly RecentIds _seen = new(SeenKept);
+
+    // One lane per agent, only while a command of it runs or waits (CB-1969).
+    private readonly Dictionary<string, Lane> _lanes = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class Lane
+    {
+        public SemaphoreSlim Turn { get; } = new(1, 1);
+
+        public int Users { get; set; }
+    }
+
+    internal (int Seen, int Lanes) Kept
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return (_seen.Count, _lanes.Count);
+            }
+        }
+    }
+
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
 
     /// <summary>Starts the command in the background when it is for this device (the push loop is never held up).</summary>
     public Task? Handle(PushEvent e)
     {
-        if (BoardCommand.From(e) is not { } c || config.Current.DeviceId != c.DeviceId || !_seen.TryAdd(c.Id, 0)) return null;
+        if (BoardCommand.From(e) is not { } c || config.Current.DeviceId != c.DeviceId || !IsNew(c.Id)) return null;
         return Task.Run(() => RunAsync(c, CancellationToken.None));
+    }
+
+    private bool IsNew(Guid id)
+    {
+        lock (_gate)
+        {
+            return _seen.TryAdd(id);
+        }
+    }
+
+    private Lane Enter(string agent)
+    {
+        lock (_gate)
+        {
+            if (!_lanes.TryGetValue(agent, out var lane))
+            {
+                _lanes[agent] = lane = new Lane();
+            }
+
+            lane.Users++;
+            return lane;
+        }
+    }
+
+    private void Leave(string agent, Lane lane)
+    {
+        lock (_gate)
+        {
+            if (--lane.Users == 0)
+            {
+                _lanes.Remove(agent);
+                lane.Turn.Dispose();
+            }
+        }
     }
 
     /// <summary>
@@ -112,8 +171,17 @@ public sealed class BoardCommandRunner(
     {
         ArgumentNullException.ThrowIfNull(c);
         if (config.Current is not { Project: { } project, DeviceId: { } device }) return null;
-        var lane = _lanes.GetOrAdd(c.Agent ?? "", _ => new SemaphoreSlim(1, 1));
-        await lane.WaitAsync(ct).ConfigureAwait(false);
+        var lane = Enter(c.Agent ?? "");
+        try
+        {
+            await lane.Turn.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            Leave(c.Agent ?? "", lane);
+            throw;
+        }
+
         string? token = null;
         var started = false;
         try
@@ -156,7 +224,8 @@ public sealed class BoardCommandRunner(
         }
         finally
         {
-            lane.Release();
+            lane.Turn.Release();
+            Leave(c.Agent ?? "", lane);
         }
     }
 

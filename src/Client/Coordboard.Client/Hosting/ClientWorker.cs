@@ -1,6 +1,7 @@
 using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Microsoft.Extensions.Hosting;
 
 namespace Coordboard.Client.Hosting;
@@ -31,7 +32,8 @@ public sealed class ClientWorker(
     Agents.Acp.IAcpSessionClient? acp = null,
     Agents.Acp.AcpDiscovery? acpDiscovery = null,
     ClaudeAcpAutoInstall? claudeAcp = null,
-    Setup.SignInAgentApp? signInApp = null) : BackgroundService
+    Setup.SignInAgentApp? signInApp = null,
+    ISessionRegistry? sessions = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
 
@@ -115,6 +117,7 @@ public sealed class ClientWorker(
                 cts.CancelAfter(TimeSpan.FromSeconds(3));
                 var token = await deviceTokens.GetAsync(cts.Token);
                 await api.UnregisterSupervisorAsync(token, proj, did, supervisor.InstanceId, cts.Token);
+                if (sessions is not null) await sessions.EndAsync(supervisor.InstanceId, "client stopping", cts.Token);
             }
             catch
             {
@@ -268,6 +271,12 @@ public sealed class ClientWorker(
                 var supState = _registered
                     ? await api.HeartbeatSupervisorAsync(token, cfg.Project!, cfg.DeviceId!.Value, supervisor.InstanceId, ct)
                     : await api.RegisterSupervisorAsync(token, cfg.Project!, cfg.DeviceId!.Value, supervisor.InstanceId, ct);
+                if (!_registered)
+                {
+                    // CB-1969: this client holds the device: one more entry in the list of what runs here.
+                    sessions?.Register(new SessionEntry(supervisor.InstanceId, SessionKind.Supervisor, cfg.Project!, "", TimeProvider.System.GetUtcNow(), null));
+                }
+
                 _registered = true;
                 if (_conflictShown)
                 {
@@ -287,6 +296,7 @@ public sealed class ClientWorker(
                 if (_registered)
                 {
                     _registered = false;
+                    if (sessions is not null) await sessions.EndAsync(supervisor.InstanceId, "supervisor taken over", ct);
                     host.StopAll("supervisor taken over by another instance");
                     host.SyncAgents([]);
                     log.Write(LogKinds.Error, null, $"supervisor taken over: {ex.Message}; agents stopped");
