@@ -23,8 +23,8 @@ public static class SessionContinuity
 
     /// <summary>
     /// CB-2293: the size past which an app that compacts itself is started fresh anyway. Only for an app whose adapter sets
-    /// no limit and which compacts (the limit is then 0): its compaction is trusted up to twice the project limit. Past that
-    /// it has not compacted (a claude-code agent over ACP re-read about 865K per call). 0 = no backstop.
+    /// no limit and which compacts (the limit is then 0): its own compaction is trusted up to twice the project limit. Past
+    /// that it starts fresh instead of waiting for the app to compact. 0 = no backstop.
     /// </summary>
     public static int CompactingBackstop(ClientConfig config, string app) =>
         DefaultAdapters.Resolve(config, app).ContextLimitTokens is null && CanCompact(config, app) ? 2 * config.ContextLimitTokens : 0;
@@ -74,7 +74,7 @@ public static class SessionContinuity
         var backstop = a.AutoCompact ? CompactingBackstop(config, app) : 0; // CB-2293
         if (backstop > 0 && a.LastContextTokens > backstop)
         {
-            return (true, $"context {a.LastContextTokens} > {backstop} tokens: the app did not compact");
+            return (true, $"context {a.LastContextTokens} > {backstop} tokens: fresh instead of waiting for the app to compact");
         }
 
         return (false, null);
