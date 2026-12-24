@@ -128,6 +128,55 @@ public class BackgroundWorkTests
         await HostHarness.Eventually(() => process.Sent.Count == 1);
     }
 
+    /// <summary>The lines of Claude Code 2.1.355 and 2.1.357 when it resumes a conversation whose background command was ended.</summary>
+    private const string LostCommand = """{"type":"system","subtype":"task_notification","task_id":"b0","status":"stopped"}""";
+    private const string Init = """{"type":"system","subtype":"init","mcp_servers":[{"name":"coordboard","status":"connected"}],"tools":["mcp__coordboard__board_inbox"]}""";
+    private const string EmptyResult = """{"type":"result","subtype":"success","num_turns":0,"result":"","stop_reason":null,"origin":{"kind":"task-notification"}}""";
+    private const string AnsweredPrompt = """{"type":"result","subtype":"success","num_turns":2,"result":"waiting","stop_reason":"end_turn"}""";
+    private const string AnsweredCommand = """{"type":"result","subtype":"success","num_turns":1,"result":"done","stop_reason":"end_turn","origin":{"kind":"task-notification","producer":"session-task"}}""";
+
+    [Fact]
+    public async Task A_resumed_run_that_first_reports_a_lost_command_still_takes_messages()
+    {
+        using var h = Harness();
+        var (_, process) = await h.StartRunAsync();
+        process.TakesMessages = true;
+        foreach (var line in new[] { LostCommand, Init, EmptyResult, Init, Working, Tasks("Queued gate run"), AnsweredPrompt }) process.Emit(line);
+        await HostHarness.Eventually(() => h.Host.Find(Agent)!.Activity.Waits);
+        process.InputClosed.ShouldBeFalse("the empty result came before the prompt's own turn");
+
+        h.Api.ClaimFactory = _ => Open("fp-1", 1);
+        await h.Host.WakeAsync(Agent, "push");
+        await HostHarness.Eventually(() => process.Sent.Count == 1);
+
+        foreach (var line in new[] { Init, Working, AnsweredPrompt, NoTasks, Init, Working, AnsweredCommand }) process.Emit(line);
+        await HostHarness.Eventually(() => process.InputClosed); // the last turn answers the command, and nothing runs any more
+    }
+
+    [Fact]
+    public async Task An_empty_result_after_the_prompts_turn_ends_the_run()
+    {
+        using var h = Harness();
+        var (_, process) = await WaitingAsync(h);
+
+        foreach (var line in new[] { NoTasks, Init, EmptyResult }) process.Emit(line);
+
+        await HostHarness.Eventually(() => process.InputClosed);
+    }
+
+    [Fact]
+    public async Task A_message_that_can_not_be_handed_over_is_logged()
+    {
+        using var h = Harness();
+        var (_, process) = await WaitingAsync(h);
+        process.TakesMessages = false;
+        h.Api.ClaimFactory = _ => Open("fp-1", 1);
+
+        await h.Host.WakeAsync(Agent, "push");
+
+        await HostHarness.Eventually(() => h.Log.Snapshot(e => e.Message.Contains("not handed to the waiting run", StringComparison.Ordinal)).Count == 1);
+    }
+
     [Fact]
     public async Task A_run_that_takes_no_messages_reads_them_in_the_next_run()
     {
@@ -234,28 +283,47 @@ public class BackgroundWorkTests
 
     /// <summary>
     /// Spike (costs tokens): <c>COORD_CLI_SPIKE=1 dotnet test --filter BackgroundWorkTests</c>. The real Claude Code CLI waits
-    /// for a background command, answers two messages meanwhile, and reports the command's result.
+    /// for a background command, answers two messages meanwhile, and reports the command's result; also when the run resumes a
+    /// conversation whose background command was ended with the run before.
     /// </summary>
-    [Fact]
-    public async Task The_real_cli_answers_messages_while_its_background_command_goes_on()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_real_cli_answers_messages_while_its_background_command_goes_on(bool afterALostCommand)
     {
         Assert.SkipUnless(Environment.GetEnvironmentVariable("COORD_CLI_SPIKE") == "1", "spike: set COORD_CLI_SPIKE=1 to start the real CLI (it costs tokens)");
         Assert.SkipWhen(CommandResolver.TryFind("claude") is null, "claude is not installed on this host");
         var work = Directory.CreateTempSubdirectory("cb2351-spike-").FullName;
         var adapter = new TemplateAdapter("claude-code", new AdapterConfig
         {
-            Command = "claude", PromptVia = "stdin", Parser = "claude-stream-json", ResumeArgs = [],
+            Command = "claude", PromptVia = "stdin", Parser = "claude-stream-json", ResumeArgs = ["-p", "--output-format", "stream-json", "--verbose", "--resume", "{sessionId}", "--allowedTools", "Bash"],
             FreshArgs = ["-p", "--output-format", "stream-json", "--verbose", "--session-id", "{sessionId}", "--allowedTools", "Bash"],
         });
-        var spec = adapter.Build(new RunContext(Agent, "BIM", Environment.GetEnvironmentVariable("COORD_CLI_SPIKE_MODEL") ?? "haiku", Guid.NewGuid(), true,
+        var session = Guid.NewGuid();
+        ProcessSpec Spec(bool fresh, string prompt) => adapter.Build(new RunContext(Agent, "BIM", Environment.GetEnvironmentVariable("COORD_CLI_SPIKE_MODEL") ?? "haiku",
+            session, fresh, prompt, work, "spike-token", "http://127.0.0.1:1/mcp"));
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+        if (afterALostCommand)
+        {
+            using var lost = new SystemProcessRunner().Start(Spec(true, "Run this with the Bash tool and run_in_background true: sleep 100. Then end your turn."));
+            var before = new RunUsage();
+            await foreach (var line in lost.Output.ReadAllAsync(limit.Token))
+            {
+                adapter.ParseLine(line, before, DateTimeOffset.UtcNow);
+                if (before.Activity.Waits) break;
+            }
+
+            lost.Kill();
+            await lost.Exit.WaitAsync(limit.Token);
+        }
+
+        using var process = new SystemProcessRunner().Start(Spec(!afterALostCommand,
             "Run this with the Bash tool and run_in_background true: sleep 60; echo gate-finished > done.txt. Then end your turn. "
-            + "Answer every later message with one word. When the command has finished, answer GATE-OK.", work, "spike-token", "http://127.0.0.1:1/mcp"));
-        using var process = new SystemProcessRunner().Start(spec);
+            + "Answer every later message with one word. When the command has finished, answer GATE-OK."));
         var usage = new RunUsage();
         var sent = 0;
         var answers = 0;
         var last = "";
-        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         try
         {
             await foreach (var line in process.Output.ReadAllAsync(limit.Token))

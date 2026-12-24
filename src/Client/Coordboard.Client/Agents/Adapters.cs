@@ -80,6 +80,9 @@ public sealed class RunUsage
     /// <summary>CB-2351: whether the turn has ended and what still runs in the background, for apps whose output says so.</summary>
     public RunActivity Activity { get; set; } = RunActivity.None;
 
+    /// <summary>CB-2351: whether the turn that answers the run's prompt has ended.</summary>
+    internal bool PromptAnswered { get; set; }
+
     public HashSet<string> FilesWritten { get; } = new(StringComparer.Ordinal);
     public List<string> CommandsRun { get; } = [];
     public List<string> Commits { get; } = [];
@@ -485,7 +488,17 @@ public static partial class OutputParsers
         }
         else if (type == "result")
         {
-            usage.Activity = usage.Activity with { TurnEnded = true };
+            // CB-2351: a resumed conversation that lost a background command first reports that, with an empty result line of
+            // its own (no turns), and only then takes the prompt. The run has not even begun, so its turn has not ended.
+            var promptStillWaits = !usage.PromptAnswered
+                && root.TryGetProperty("origin", out var origin) && Str(origin, "kind") == "task-notification"
+                && root.TryGetProperty("num_turns", out var turns) && turns.ValueKind == JsonValueKind.Number && turns.TryGetInt32(out var count) && count == 0;
+            if (!promptStillWaits)
+            {
+                usage.PromptAnswered = true;
+                usage.Activity = usage.Activity with { TurnEnded = true };
+            }
+
             if (root.TryGetProperty("usage", out var total))
             {
                 usage.TokensIn = Num(total, "input_tokens") + Num(total, "cache_read_input_tokens") + Num(total, "cache_creation_input_tokens");
