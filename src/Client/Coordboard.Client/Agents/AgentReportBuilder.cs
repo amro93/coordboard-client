@@ -101,7 +101,7 @@ public sealed partial class AgentReportBuilder
             string status;
             lock (a.Gate)
             {
-                status = Status(a, now).Status;
+                status = Status(a, now).Status + (a.SignedOutReason is null ? "" : ":signed out");
             }
 
             var attached = _host.AttachedFor(a.Handle) is not null ? "a" : "-";
@@ -343,6 +343,8 @@ public sealed partial class AgentReportBuilder
         _ when a.LimitUntil > now => ("at limit", $"at its usage limit until {a.LimitUntil.Value.ToString("u", CultureInfo.InvariantCulture)}"),
         { Running: true } => ("working", a.Card?.Key is { } k ? $"working on {k}" : "working"),
         _ when a.StuckReason is not null => ("stuck", $"stuck: {a.StuckReason}"),
+        // CB-2483: before the back-off, which only says that runs failed; the client tries again when it is over.
+        { Retired: false, SignedOutReason: { } signedOut } => (a.BackoffUntil > now ? "waiting" : "idle", signedOut),
         _ when a.BackoffUntil > now => ("waiting", $"backing off after failed runs until {a.BackoffUntil.Value.ToString("u", CultureInfo.InvariantCulture)}"),
         { Retired: true } => ("idle", "retired"),
         { WaitingForSessionSince: { } } => ("no session", "messages are waiting: attach a session"),
