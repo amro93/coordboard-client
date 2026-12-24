@@ -64,8 +64,11 @@ public sealed class PlanModeTests
 
         prompt.ShouldContain("Plan first (read-only)");
         prompt.ShouldContain("plan-CB-362");
+        prompt.ShouldContain("plan_request");
         prompt.ShouldContain("approval_request");
         prompt.ShouldContain("kind=\"plan\"");
+        // CB-2606: the plan request names the board tool first; the hidden permission tool only as the older fallback.
+        prompt.IndexOf("plan_request", StringComparison.Ordinal).ShouldBeLessThan(prompt.IndexOf("approval_request", StringComparison.Ordinal));
         prompt.ShouldNotContain("--permission-mode plan");
     }
 }
