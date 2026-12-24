@@ -10,6 +10,9 @@ public static class CommandAliases
 {
     public static readonly IReadOnlyList<string> Names = ["coordboard", "cb"];
 
+    /// <summary>The second line of a Unix launcher. The release zips carry the same text (deploy/launchers, CB-2609).</summary>
+    private const string Comment = "# coordboard / cb launcher for coordboard-client";
+
     /// <summary>The alias file name for a platform (no extension on Unix, <c>.cmd</c> on Windows).</summary>
     public static string FileName(string alias, bool windows) => windows ? alias + ".cmd" : alias;
 
@@ -27,14 +30,14 @@ public static class CommandAliases
             ? new[]
             {
                 "#!/bin/sh",
-                "# coordboard / cb launcher for coordboard-client (written by `coordboard-client aliases`)",
+                Comment,
                 "DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)",
                 $"exec {target} \"$@\"",
             }
             : new[]
             {
                 "#!/bin/sh",
-                "# coordboard / cb launcher for coordboard-client (written by `coordboard-client aliases`)",
+                Comment,
                 $"exec {target} \"$@\"",
             };
         return string.Join('\n', lines) + "\n";
@@ -52,6 +55,26 @@ public static class CommandAliases
         return "@echo off\r\n" + target + " %*\r\n";
     }
 
+    /// <summary>
+    /// What a launcher in <paramref name="directory"/> runs: the client's executable, but the <c>coordboard-client</c>
+    /// wrapper when the folder holds the macOS app the executable is in. The release zip's launchers run that wrapper too.
+    /// </summary>
+    private static string Target(string clientExe, string directory)
+    {
+        var wrapper = Path.Combine(directory, "coordboard-client");
+        return InAppBundleOf(clientExe, directory) && File.Exists(wrapper) ? wrapper : clientExe;
+    }
+
+    private static bool InAppBundleOf(string clientExe, string directory) =>
+        AppBundle(clientExe)?.Parent is { } holder
+        && string.Equals(
+            holder.FullName.TrimEnd(Path.DirectorySeparatorChar), directory.TrimEnd(Path.DirectorySeparatorChar), StringComparison.Ordinal);
+
+    /// <summary>The launcher without what may differ between versions: line ends and the comment that says who wrote it (CB-2609).</summary>
+    private static string WhatItRuns(string script) =>
+        string.Join('\n', script.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n')
+            .Where(line => !line.StartsWith(Comment, StringComparison.Ordinal)));
+
     /// <summary>Writes both aliases into <paramref name="directory"/> and reports whether it is on PATH; 0 on success.</summary>
     public static int Install(string directory, string clientExe, bool force, TextWriter output, TextWriter error, string? pathEnv = null)
     {
@@ -61,12 +84,15 @@ public static class CommandAliases
         ArgumentException.ThrowIfNullOrWhiteSpace(clientExe);
         var windows = OperatingSystem.IsWindows();
         var dir = Path.GetFullPath(directory);
-        var planned = Names.Select(alias => (Path: Path.Combine(dir, FileName(alias, windows)),
-            Content: windows ? WindowsScript(clientExe, dir) : UnixScript(clientExe, dir))).ToList();
+        string Script(string exe) => windows ? WindowsScript(exe, dir) : UnixScript(exe, dir);
+        var content = Script(Target(clientExe, dir));
+        // This client's launchers: what it writes now, and what it wrote beside a macOS app before CB-2609.
+        string[] own = [WhatItRuns(content), WhatItRuns(Script(clientExe))];
+        var planned = Names.Select(alias => Path.Combine(dir, FileName(alias, windows))).ToList();
 
         // Check every target first: without --force a single different existing file stops the whole install.
         var conflicts = new List<string>();
-        foreach (var (path, content) in planned)
+        foreach (var path in planned)
         {
             if (!File.Exists(path))
             {
@@ -84,7 +110,7 @@ public static class CommandAliases
                 continue;
             }
 
-            if (!string.Equals(existing.Replace("\r\n", "\n", StringComparison.Ordinal), content.Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal))
+            if (!own.Contains(WhatItRuns(existing), StringComparer.Ordinal))
             {
                 conflicts.Add($"{path} exists and is not this client's launcher");
             }
@@ -102,7 +128,7 @@ public static class CommandAliases
         }
 
         Directory.CreateDirectory(dir);
-        foreach (var (path, content) in planned)
+        foreach (var path in planned)
         {
             File.WriteAllText(path, content);
             if (!windows)
@@ -185,15 +211,15 @@ public static class CommandAliases
     {
         ArgumentNullException.ThrowIfNull(exe);
         var dir = Path.GetDirectoryName(exe) ?? Directory.GetCurrentDirectory();
-        var macos = new DirectoryInfo(dir);
-        if (macos.Name == "MacOS" && macos.Parent is { Name: "Contents" } contents
-            && contents.Parent is { } bundle && bundle.Name.EndsWith(".app", StringComparison.OrdinalIgnoreCase))
-        {
-            return bundle.Parent?.FullName ?? dir;
-        }
-
-        return dir;
+        return AppBundle(exe)?.Parent?.FullName ?? dir;
     }
+
+    /// <summary>The macOS app bundle the executable is in (<c>X.app/Contents/MacOS/exe</c>), else null.</summary>
+    private static DirectoryInfo? AppBundle(string exe) =>
+        Path.GetDirectoryName(exe) is { Length: > 0 } dir && new DirectoryInfo(dir) is { Name: "MacOS", Parent: { Name: "Contents", Parent: { } bundle } }
+        && bundle.Name.EndsWith(".app", StringComparison.OrdinalIgnoreCase)
+            ? bundle
+            : null;
 
     /// <summary><c>coordboard-client aliases [--dir DIR] [--force]</c>.</summary>
     public static int ExecuteAsync(string[] args, TextWriter output, TextWriter error)
