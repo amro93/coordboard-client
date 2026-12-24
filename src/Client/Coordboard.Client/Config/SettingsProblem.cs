@@ -3,8 +3,8 @@ namespace Coordboard.Client.Config;
 /// <summary>
 /// CB-2611: what stops this client from reading or writing its settings, as one plain line for the console, or null when
 /// the settings can be used. Checked before a command runs, so a broken client.json or an unusable settings folder ends
-/// with that line and exit 2 instead of an unhandled exception. Changes nothing: no folder or file is created, and
-/// client.json and client.lock are never opened for writing here (a running client holds client.lock exclusively).
+/// with that line and exit 2 instead of an unhandled exception. Changes nothing: no folder or file is kept, and client.json
+/// and client.lock are never opened for writing here (a running client holds client.lock exclusively).
 /// </summary>
 public static class SettingsProblem
 {
@@ -18,16 +18,25 @@ public static class SettingsProblem
         var folder = Path.GetDirectoryName(Path.GetFullPath(configPath)) ?? ".";
         var advice = $"The settings folder {folder} can't be used. Give this user write access to it, or pass --config with another file.";
 
-        if (File.Exists(folder))
+        // The folder the command needs. A folder that does not exist yet is created by the command, so it is judged by the
+        // first folder that exists above it, which is where it would be created.
+        var existing = folder;
+        while (!Directory.Exists(existing))
         {
-            return $"The settings folder {folder} is a file, not a folder. Rename or remove that file, or pass --config with another file.";
+            if (File.Exists(existing))
+            {
+                return $"The settings folder {folder} is a file, not a folder. Rename or remove that file, or pass --config with another file.";
+            }
+
+            var parent = Path.GetDirectoryName(existing);
+            if (parent is null || parent == existing) break;
+            existing = parent;
         }
 
-        // A folder that does not exist yet is created by the command that needs it; only an existing one is tested here.
-        if (Directory.Exists(folder) && WritingCommands.Contains(command))
+        if (Directory.Exists(existing) && WritingCommands.Contains(command))
         {
             // One file of its own name, created and removed again: the folder is left as it was.
-            var probe = Path.Combine(folder, $".write-check-{Guid.NewGuid():N}");
+            var probe = Path.Combine(existing, $".write-check-{Guid.NewGuid():N}");
             try
             {
                 using (File.Create(probe))

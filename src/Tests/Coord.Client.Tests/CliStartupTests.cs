@@ -161,6 +161,55 @@ public sealed class CliStartupTests
     }
 
     [Fact]
+    public void A_missing_settings_folder_under_a_file_ends_with_one_plain_line_on_every_system()
+    {
+        // CB-2611: the folder does not exist yet and its parent is a file: setup says so and creates nothing.
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var blocker = Path.Combine(dir, "blocker");
+        File.WriteAllText(blocker, "not a folder");
+        try
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, Path.Combine(blocker, "coordboard", "client.json"), ["setup"]);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            stderr.ShouldContain("The settings folder");
+            stderr.ShouldNotContain("Unhandled exception");
+            stderr.ShouldNotContain("   at ");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_missing_settings_folder_under_a_read_only_folder_ends_with_one_plain_line()
+    {
+        // CB-2611 (fresh computer: no ~/.config/coordboard and no write access to ~/.config). Linux only: Windows has no
+        // read-only bit for folders here, and a root user writes anywhere, so there the test has nothing to show.
+        if (!OperatingSystem.IsLinux() || Environment.UserName == "root") return;
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var readOnly = Path.Combine(dir, "config");
+        Directory.CreateDirectory(readOnly);
+        File.SetUnixFileMode(readOnly, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, Path.Combine(readOnly, "coordboard", "client.json"), ["setup"]);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            stderr.ShouldContain("The settings folder");
+            stderr.ShouldNotContain("Unhandled exception");
+            stderr.ShouldNotContain("   at ");
+            Directory.Exists(Path.Combine(readOnly, "coordboard")).ShouldBeFalse();
+        }
+        finally
+        {
+            File.SetUnixFileMode(readOnly, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void A_read_only_command_is_not_refused_while_a_running_client_holds_its_lock()
     {
         // CB-2611 review: a running client holds client.lock exclusively; that must not look like a broken settings folder.
