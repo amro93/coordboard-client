@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
+using Coordboard.Client.Connection;
 
 namespace Coordboard.Client.Proxy;
 
@@ -17,7 +18,7 @@ namespace Coordboard.Client.Proxy;
 /// <para><c>board_wait</c> is never counted: it is the bounded long-poll (CB-403) an app that can't be woken calls again
 /// and again, and each call sleeps on the board until new work or its timeout.</para>
 /// </summary>
-public sealed class LoopDetector(TimeProvider? clock = null)
+public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? sessions = null)
 {
     public const int Threshold = 5;
 
@@ -42,6 +43,9 @@ public sealed class LoopDetector(TimeProvider? clock = null)
     private readonly ConcurrentDictionary<Guid, RunCounters> _runs = new();
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _lastCall = new();
 
+    /// <summary>How many runs have counters or a last call here.</summary>
+    internal int RunsKept => Math.Max(_runs.Count, _lastCall.Count);
+
     /// <summary>CB-397: when the run last made a board call (null when it never did).</summary>
     public DateTimeOffset? LastCallAt(Guid runId) => _lastCall.TryGetValue(runId, out var at) ? at : null;
 
@@ -56,6 +60,25 @@ public sealed class LoopDetector(TimeProvider? clock = null)
 
     /// <summary>Records one call; true when this call makes (or continues) a loop.</summary>
     public bool Observe(Guid runId, string toolName, JsonElement? arguments)
+    {
+        if (sessions?.HasEnded(runId) == true)
+        {
+            return false; // CB-1969: a call that was under way when its run ended leaves no counters behind
+        }
+
+        var looping = Count(runId, toolName, arguments);
+        if (sessions?.HasEnded(runId) != true)
+        {
+            return looping;
+        }
+
+        // It ended between the question and the count: the end found nothing to drop, so it is dropped here.
+        _runs.TryRemove(runId, out _);
+        _lastCall.TryRemove(runId, out _);
+        return false;
+    }
+
+    private bool Count(Guid runId, string toolName, JsonElement? arguments)
     {
         // CB-397: every board call counts as activity (board_wait too), so the doctor can say how long a session is idle.
         _lastCall[runId] = _clock.GetUtcNow();

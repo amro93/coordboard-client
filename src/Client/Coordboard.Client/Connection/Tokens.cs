@@ -141,6 +141,9 @@ public sealed class TokenProvider(TimeProvider clock) : ITokenProvider
         return key.Kind == TokenKind.Task && _tokens.TryGetValue(key, out var held) ? held.Current as TaskToken : null;
     }
 
+    /// <summary>CB-1969: drops the agent's task token for the card.</summary>
+    public void EndTask(string handle, string card) => Drop(k => IsTask(k, handle, card.Trim()));
+
     private static bool IsTask((TokenKind Kind, TokenScope Scope) key, string handle, string card) =>
         key.Kind == TokenKind.Task && string.Equals(key.Scope.Handle, handle, StringComparison.OrdinalIgnoreCase)
         && string.Equals(key.Scope.Card, card, StringComparison.OrdinalIgnoreCase);
