@@ -38,6 +38,11 @@ public sealed class BoardCommandRunnerTests
         public string Fresh(string handle) { lock (Calls) Calls.Add("fresh " + handle); return "fresh next wake"; }
         public Task<BoardCommandOutcome> FixAsync(CancellationToken ct) { Calls.Add("fix"); return Task.FromResult(new BoardCommandOutcome("done", "healthy now")); }
         public void RestartClient() => Calls.Add("restart-client");
+        public Task<BoardCommandOutcome> InstallAppAsync(string app, string who, CancellationToken ct)
+        {
+            lock (Calls) Calls.Add($"install {app} {who}");
+            return Task.FromResult(new BoardCommandOutcome("done", "installed"));
+        }
     }
 
     private static readonly Guid Device = Guid.NewGuid();
@@ -175,6 +180,25 @@ public sealed class BoardCommandRunnerTests
         var steps = api.CommandSteps.Where(s => s.Command == id).ToList();
         steps.Select(s => s.Status).ShouldBe(["received", "working", "failed"]);
         steps[^1].Detail.ShouldBe("kilo serve did not answer on port 4096");
+    }
+
+    /// <summary>CB-1448: an install request runs only for an app on the client's list; any other name is refused and nothing is installed.</summary>
+    [Fact]
+    public async Task An_install_request_runs_a_listed_app_only_and_refuses_any_other_name()
+    {
+        var (runner, api, actions) = Make();
+        var id = Guid.NewGuid();
+        var ok = await runner.RunAsync(new BoardCommand(id, Device, "client.install", null, false, Text: " Codex ", RequestedBy: "po"), CancellationToken.None);
+        ok!.Status.ShouldBe("done");
+        actions.Calls.ShouldContain("install codex po");
+
+        foreach (var bad in new[] { "npm install evil", "gemini", "", "../bin/sh" })
+        {
+            var refused = await runner.RunAsync(new BoardCommand(Guid.NewGuid(), Device, "client.install", null, false, Text: bad), CancellationToken.None);
+            refused!.Status.ShouldBe("refused", $"'{bad}' must be refused");
+        }
+        actions.Calls.Count(c => c.StartsWith("install", StringComparison.Ordinal)).ShouldBe(1);
+        api.CommandSteps.Where(s => s.Command == id).Select(s => s.Status).ShouldBe(["received", "working", "done"]);
     }
 
     [Fact]

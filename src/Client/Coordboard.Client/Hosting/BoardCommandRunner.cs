@@ -72,6 +72,13 @@ public interface IBoardCommandActions
 
     /// <summary>Starts the restart helper and stops this client shortly after (the done step goes out first).</summary>
     void RestartClient();
+
+    /// <summary>
+    /// CB-1448: installs one agent app from the client's own recipe list through the install service (the board's approval on
+    /// the card comes first). The default refuses, so a test double or an older actions class keeps compiling.
+    /// </summary>
+    Task<BoardCommandOutcome> InstallAppAsync(string app, string who, CancellationToken ct) =>
+        Task.FromResult(new BoardCommandOutcome("refused", "this client cannot install apps: update it"));
 }
 
 /// <summary>
@@ -90,6 +97,9 @@ public sealed class BoardCommandRunner(
     TimeProvider? clock = null,
     ConsoleSessionManager? console = null)
 {
+    /// <summary>CB-1448: the apps the board may ask this client to install: names with a recipe in <see cref="CliInstallCatalog"/>.</summary>
+    public static readonly string[] BoardInstallApps = ["claude-code", "kilo-code", "codex", "antigravity"];
+
     private readonly ConcurrentDictionary<Guid, byte> _seen = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _lanes = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
@@ -236,6 +246,12 @@ public sealed class BoardCommandRunner(
                 if (!actions.CanRestartClient)
                     return new("refused", "this client serves several projects: restart it from its first project's Connected client page");
                 return new("done", "the client is restarting; it is back in a few seconds with the same agents");
+            case "client.install":
+                // CB-1448: only a name from this list; the install service checks the recipe and asks the board for approval.
+                var app = (c.Text ?? "").Trim().ToLowerInvariant();
+                if (!BoardInstallApps.Contains(app)) return new("refused", $"this client installs only {string.Join(", ", BoardInstallApps)}");
+                await Working($"installing {app}").ConfigureAwait(false);
+                return await actions.InstallAppAsync(app, c.RequestedBy ?? "board", ct).ConfigureAwait(false);
             default:
                 return new("refused", $"this client does not know the command {c.Kind}: update it");
         }
@@ -256,7 +272,8 @@ public sealed class ClientBoardCommandActions(
     DoctorFixer fixer,
     DoctorReporter reporter,
     ClientRestarter? clientRestarter = null,
-    AgentWindowOpener? windows = null) : IBoardCommandActions
+    AgentWindowOpener? windows = null,
+    CliInstallService? installs = null) : IBoardCommandActions
 {
     public bool Knows(string handle) => host.Find(handle) is not null;
 
@@ -348,4 +365,24 @@ public sealed class ClientBoardCommandActions(
     public bool CanRestartClient => clientRestarter is not null;
 
     public void RestartClient() => clientRestarter?.Restart();
+
+    /// <summary>
+    /// CB-1448: the install service runs the pinned recipe; its approval request goes to the board's card and the person
+    /// approves there. The detail sent back never carries the person's user folder (it is shown as ~).
+    /// </summary>
+    public async Task<BoardCommandOutcome> InstallAppAsync(string app, string who, CancellationToken ct)
+    {
+        if (installs is null) return new("refused", "this client cannot install apps: update it");
+        var result = await installs.InstallAsync(app, who, ct).ConfigureAwait(false);
+        var detail = Scrub(result.Detail);
+        return result.Ok ? new("done", detail)
+            : result.Outcome == CliInstallService.Failed ? new("failed", detail)
+            : new("refused", detail);
+    }
+
+    private static string Scrub(string detail)
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return home.Length > 0 ? detail.Replace(home, "~", StringComparison.OrdinalIgnoreCase) : detail;
+    }
 }
