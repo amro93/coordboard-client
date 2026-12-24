@@ -492,6 +492,142 @@ public sealed class ClientUpdateTests : IDisposable
         ClientBuilds.Read(_pointer)!.LastUpdate!.Reported.ShouldBeFalse();
     }
 
+    // ---- CB-2684: the new build is tried before the running client stops ----
+
+    [Fact]
+    public async Task CB2684_a_build_that_does_not_run_leaves_the_client_running_and_says_why()
+    {
+        ClientBuilds.Write(_pointer, new ClientBuildPointer(_running, "C:/builds/older", null));
+        var stopsAtTrial = -1;
+        FakeLauncher launcher = null!;
+        launcher = new FakeLauncher
+        {
+            Trial = (exe, version, _) =>
+            {
+                stopsAtTrial = launcher.Stops + launcher.Helpers.Count;
+                File.Exists(exe).ShouldBeTrue();
+                version.ShouldBe(Next);
+                return Task.FromResult<string?>("it ended with exit code 131");
+            },
+        };
+        var updater = Updater(new FakeFeed(Zip((ClientBuilds.ExeName, "new build"))), launcher);
+
+        var r = await updater.UpdateAsync();
+
+        stopsAtTrial.ShouldBe(0);
+        r.Outcome.ShouldBe(ClientUpdateResults.Failed);
+        r.Detail.ShouldContain("exit code 131");
+        launcher.Helpers.ShouldBeEmpty();
+        launcher.Stops.ShouldBe(0);
+        updater.IsUpdating.ShouldBeFalse("the next try is allowed");
+        Directory.GetDirectories(Path.GetDirectoryName(_running)!).ShouldBe([_running]);
+        var pointer = ClientBuilds.Read(_pointer)!;
+        pointer.Active.ShouldBe(_running);
+        pointer.Previous.ShouldBe("C:/builds/older");
+        pointer.LastUpdate!.Outcome.ShouldBe(ClientUpdateOutcomes.RolledBack);
+        pointer.LastUpdate.Reported.ShouldBeFalse();
+        pointer.LastUpdate.Reason!.ShouldContain("exit code 131");
+    }
+
+    [Fact]
+    public async Task CB2684_an_update_cancelled_during_the_trial_leaves_no_folder()
+    {
+        using var stop = new CancellationTokenSource();
+        var launcher = new FakeLauncher
+        {
+            Trial = async (_, _, ct) =>
+            {
+                await stop.CancelAsync();
+                ct.ThrowIfCancellationRequested();
+                return null;
+            },
+        };
+        await Should.ThrowAsync<OperationCanceledException>(() => Updater(new FakeFeed(Zip((ClientBuilds.ExeName, "new build"))), launcher).UpdateAsync(stop.Token));
+
+        Directory.GetDirectories(Path.GetDirectoryName(_running)!).ShouldBe([_running]);
+        launcher.Stops.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CB2684_the_running_client_reports_a_refused_build_without_a_restart()
+    {
+        var api = new FakeServerApi();
+        var file = Path.Combine(Path.GetDirectoryName(_pointer)!, "client.json");
+        var config = new ConfigStore(file, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        using var reporter = new ClientUpdateReporter(api, new FakeDeviceTokens(), config, clock);
+        await reporter.StartAsync(TestContext.Current.CancellationToken);
+
+        var launcher = new FakeLauncher { Trial = (_, _, _) => Task.FromResult<string?>("it did not say its version") };
+        await Updater(new FakeFeed(Zip((ClientBuilds.ExeName, "new build"))), launcher).UpdateAsync(TestContext.Current.CancellationToken);
+        for (var i = 0; i < 200 && api.ClientActions.Count == 0; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(30));
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+
+        api.ClientActions.ShouldHaveSingleItem().Item3.Reason!.ShouldContain("did not say its version");
+        for (var i = 0; i < 5; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(30));
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+
+        api.ClientActions.Count.ShouldBe(1);
+        await reporter.StopAsync(CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData("good", null)]
+    [InlineData("crash", "it ended with exit code 131 (no runtime here)")]
+    [InlineData("other", "it answered with version 10.0.0+ccccccc, not ")]
+    [InlineData("silent", "it did not say its version")]
+    [InlineData("hang", "it did not answer within 2 seconds")]
+    public async Task CB2684_trial_runs_the_new_build_for_real(string build, string? expected)
+    {
+        var exe = Script(build);
+        var limit = build == "hang" ? TimeSpan.FromSeconds(2) : TimeSpan.FromSeconds(60);
+        var started = System.Diagnostics.Stopwatch.StartNew();
+
+        var reason = await BuildTrial.RunAsync(exe, Next, limit, TestContext.Current.CancellationToken);
+
+        if (expected is null) reason.ShouldBeNull();
+        else reason.ShouldNotBeNull().ShouldStartWith(expected);
+        started.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(40));
+    }
+
+    [Fact]
+    public async Task CB2684_trial_of_a_damaged_file_says_it_could_not_be_started()
+    {
+        var exe = Path.Combine(_root, "damaged.exe");
+        await File.WriteAllBytesAsync(exe, [0x4d, 0x5a, 0, 1, 2, 3], TestContext.Current.CancellationToken);
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(exe, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        (await BuildTrial.RunAsync(exe, Next, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken))
+            .ShouldNotBeNull().ShouldStartWith("it could not be started (");
+    }
+
+    /// <summary>A stand-in for a new build: a shell script, or a batch file on Windows. It answers only <c>--version</c>.</summary>
+    private string Script(string build)
+    {
+        var windows = OperatingSystem.IsWindows();
+        var body = (build, windows) switch
+        {
+            ("good", true) => $"if \"%1\"==\"--version\" echo {Next}",
+            ("good", false) => $"[ \"$1\" = --version ] && [ \"${ClientBuilds.NoTrampolineVariable}\" = 1 ] && echo '{Next}'",
+            ("crash", true) => "echo no runtime here 1>&2\r\nexit /b 131",
+            ("crash", false) => "echo no runtime here >&2; exit 131",
+            ("other", _) => "echo 10.0.0+ccccccc",
+            ("hang", true) => "ping -n 60 127.0.0.1 >nul",
+            ("hang", false) => "sleep 60",
+            _ => windows ? "exit /b 0" : "exit 0",
+        };
+        var file = Path.Combine(_root, windows ? "build.cmd" : "build.sh");
+        File.WriteAllText(file, windows ? $"@echo off\r\n{body}\r\n" : $"#!/bin/sh\n{body}\n");
+        if (!windows) File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return file;
+    }
+
     // ---- helpers ----
 
     private UpdateApplyArgs ApplyArgs(int port = 7788)
@@ -545,6 +681,11 @@ public sealed class ClientUpdateTests : IDisposable
     {
         public List<(string Exe, IReadOnlyList<string> Args, string WorkDir)> Helpers { get; } = [];
         public int Stops;
+
+        /// <summary>What the trial of the new build answers (null: it runs).</summary>
+        public Func<string, string, CancellationToken, Task<string?>> Trial { get; init; } = (_, _, _) => Task.FromResult<string?>(null);
+
+        public Task<string?> TryBuildAsync(string exe, string version, CancellationToken ct) => Trial(exe, version, ct);
 
         public void StartHelper(string exe, IReadOnlyList<string> args, string workDir) => Helpers.Add((exe, args, workDir));
 
