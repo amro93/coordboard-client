@@ -46,33 +46,34 @@ public sealed class DeviceCallerAuthTests
             TimeSpan.FromMilliseconds(1),
             tokens: new TokenProvider(device, new FakeAgentTokens()));
 
-    /// <summary>A successful answer: the JSON null reads as a null result on both a GET and a POST path.</summary>
-    private static HttpResponseMessage Ok() => new(HttpStatusCode.OK) { Content = new StringContent("null", Encoding.UTF8, "application/json") };
+    /// <summary>A successful answer with the body the call reads (a JSON null where the call does not read one).</summary>
+    private static HttpResponseMessage Ok(string body = "null") => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
     private static HttpResponseMessage Unauthorized() => new(HttpStatusCode.Unauthorized) { Content = new StringContent("""{"detail":"refused"}""") };
 
     /// <summary>Each device-token call a caller of the connection makes, by the caller it serves.</summary>
-    private static IReadOnlyList<(string Caller, Func<HttpServerApi, Task> Call)> DeviceCalls { get; } =
+    /// <summary>Each device-token call a caller of the connection makes, with the body a successful answer carries.</summary>
+    private static IReadOnlyList<(string Caller, Func<HttpServerApi, Task> Call, string Body)> DeviceCalls { get; } =
     [
-        ("DeviceService.StatusOf", api => api.GetDeviceAsync(BoardBearer.Device, "BIM", Device, default)),
-        ("DeviceService.RotateKey", api => api.RotateKeyAsync(BoardBearer.Device, Device, "spki", "proof", default)),
-        ("MergeBoardApi.GetMergeQueue", api => api.GetMergeQueueAsync(BoardBearer.Device, "BIM", default)),
-        ("MergeBoardApi.ClaimMerge", api => api.ClaimMergeAsync(BoardBearer.Device, "BIM", "claude-ze-7", default)),
-        ("MergeBoardApi.ReportMergeRelease", api => api.ReportMergeReleaseAsync(BoardBearer.Device, "BIM", "BIM-1", "reason", default)),
-        ("ConsoleSessionManager.UploadAsync", api => api.UploadConsoleEventsAsync(BoardBearer.Device, "BIM", "claude-web-1", Guid.NewGuid(), new ConsoleUploadRequest([]), default)),
-        ("ConsoleSessionManager.Watchers", api => api.GetConsoleWatchersAsync(BoardBearer.Device, "BIM", "claude-web-1", default)),
-        ("SupervisedDriver.GetCardRun", api => api.GetCardRunAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", default)),
-        ("SupervisedDriver.RenewCardLease", api => api.RenewCardLeaseAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", 7, null, default)),
-        ("SupervisedDriver.BlockCard", api => api.BlockCardAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", 7, "reason", default)),
-        ("BoardCommandRunner.ReportDeviceCommand", api => api.ReportDeviceCommandAsync(BoardBearer.Device, "BIM", Device, Guid.NewGuid(), "received", null, default)),
+        ("DeviceService.StatusOf", api => api.GetDeviceAsync(BoardBearer.Device, "BIM", Device, default), "null"),
+        ("DeviceService.RotateKey", api => api.RotateKeyAsync(BoardBearer.Device, Device, "spki", "proof", default), """{"fingerprint":"fp"}"""),
+        ("MergeBoardApi.GetMergeQueue", api => api.GetMergeQueueAsync(BoardBearer.Device, "BIM", default), "null"),
+        ("MergeBoardApi.ClaimMerge", api => api.ClaimMergeAsync(BoardBearer.Device, "BIM", "claude-ze-7", default), "null"),
+        ("MergeBoardApi.ReportMergeRelease", api => api.ReportMergeReleaseAsync(BoardBearer.Device, "BIM", "BIM-1", "reason", default), "null"),
+        ("ConsoleSessionManager.UploadAsync", api => api.UploadConsoleEventsAsync(BoardBearer.Device, "BIM", "claude-web-1", Guid.NewGuid(), new ConsoleUploadRequest([]), default), "null"),
+        ("ConsoleSessionManager.Watchers", api => api.GetConsoleWatchersAsync(BoardBearer.Device, "BIM", "claude-web-1", default), "null"),
+        ("SupervisedDriver.GetCardRun", api => api.GetCardRunAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", default), "null"),
+        ("SupervisedDriver.RenewCardLease", api => api.RenewCardLeaseAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", 7, null, default), "null"),
+        ("SupervisedDriver.BlockCard", api => api.BlockCardAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", 7, "reason", default), "null"),
+        ("BoardCommandRunner.ReportDeviceCommand", api => api.ReportDeviceCommandAsync(BoardBearer.Device, "BIM", Device, Guid.NewGuid(), "received", null, default), "null"),
     ];
 
     [Fact]
     public async Task A_401_is_sent_once_more_with_a_fresh_device_token_for_every_device_call()
     {
-        foreach (var (caller, call) in DeviceCalls)
+        foreach (var (caller, call, body) in DeviceCalls)
         {
-            var board = new Board(i => i == 0 ? Unauthorized() : Ok());
+            var board = new Board(i => i == 0 ? Unauthorized() : Ok(body));
             var device = new CountingDeviceTokens();
 
             await call(Api(board, device));
@@ -88,7 +89,7 @@ public sealed class DeviceCallerAuthTests
     [Fact]
     public async Task A_second_401_reaches_the_caller_for_every_device_call_without_a_third_send()
     {
-        foreach (var (caller, call) in DeviceCalls)
+        foreach (var (caller, call, _) in DeviceCalls)
         {
             var board = new Board(_ => Unauthorized());
             var device = new CountingDeviceTokens();

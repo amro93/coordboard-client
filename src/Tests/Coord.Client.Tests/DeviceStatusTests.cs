@@ -19,30 +19,29 @@ public sealed class DeviceStatusTests
     private static readonly Uri Server = new("https://board.test");
 
     [Fact]
-    public async Task Only_the_board_explicit_pending_answer_is_pending_after_the_device_token_is_refreshed()
+    public async Task Only_the_board_explicit_pending_answer_is_pending_after_the_device_read_is_refused()
     {
         using var h = await StatusHarness.CreateAsync(signedIn: true);
-        h.Api.DeviceTokenFailure = new ServerApiException(401, "device PC is pending approval");
         h.Api.DeviceFailure = bearer => bearer != "user-at" ? new ServerApiException(401, "the token is not valid") : null;
         h.Api.DeviceResponder = _ => new DeviceInfo("pending", "PC", "fp", h.Start);
 
         (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Pending);
         h.Device.LastError.ShouldBeNull();
-        h.Api.DeviceTokenAttempts.ShouldBe(2); // the first issue, then the refresh after the 401
-        h.Api.DeviceReads.ShouldBe(["user-at"]); // only the person's read says pending
+        // CB-1958: the connection renews the device token itself; the refused device read is then asked of the person
+        h.Api.DeviceReads.Count.ShouldBe(2);
+        h.Api.DeviceReads[1].ShouldBe("user-at"); // only the person's read says pending
     }
 
     [Fact]
     public async Task A_401_with_nobody_signed_in_is_an_error_to_retry_not_pending()
     {
         using var h = await StatusHarness.CreateAsync(signedIn: false);
-        h.Api.DeviceTokenFailure = new ServerApiException(401, "device PC is pending approval");
         h.Api.DeviceFailure = _ => new ServerApiException(401, "the token is not valid");
 
         (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Error);
         h.Device.LastError.ShouldNotBeNull();
         h.Device.LastError!.ShouldContain("sign in", Case.Insensitive);
-        h.Api.DeviceReads.ShouldBeEmpty();
+        h.Api.DeviceReads.Count.ShouldBe(1); // the refused device read only; there is no person to ask
     }
 
     [Fact]
@@ -96,8 +95,8 @@ public sealed class DeviceStatusTests
 
         (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Revoked);
         h.Device.LastError.ShouldBeNull();
-        h.Api.DeviceTokenAttempts.ShouldBe(2); // a fresh token was tried before the person was asked
-        h.Api.DeviceReads.ShouldBe(["device-1", "device-2", "user-at"]);
+        h.Api.DeviceReads.Count.ShouldBe(2); // the refused device read, then the person's read
+        h.Api.DeviceReads[1].ShouldBe("user-at");
     }
 
     [Fact]
