@@ -14,6 +14,8 @@ public sealed record PermissionDenial(string Tool, string? Word);
 /// </summary>
 public static class PermissionDenialReport
 {
+    private static readonly System.Text.RegularExpressions.Regex EnvAssignment = new("^[A-Za-z_][A-Za-z0-9_]*=", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
     public static IReadOnlyList<PermissionDenial> FromResultLine(string line)
     {
         try
@@ -33,7 +35,8 @@ public static class PermissionDenialReport
                 if (item.TryGetProperty("tool_input", out var input) && input.ValueKind == JsonValueKind.Object
                     && input.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.String)
                 {
-                    word = command.GetString()?.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                    // NAME=value words before the program (API_TOKEN=... curl) can hold a secret: they are skipped.
+                    word = command.GetString()?.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(w => !EnvAssignment.IsMatch(w));
                 }
 
                 found.Add(new PermissionDenial(tool, word));

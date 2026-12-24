@@ -40,6 +40,12 @@ public static class HeadlessPermissions
         "Bash(git push*--force*)", "PowerShell(git push*--force*)",
         "Bash(git push* -f*)", "PowerShell(git push* -f*)",
         "Bash(git push*--delete*)", "PowerShell(git push*--delete*)",
+        // A push names one ref after the branch only: any second argument (a ref, a refspec, -d, -uf) is refused.
+        "Bash(git push origin * *)", "PowerShell(git push origin * *)",
+        // Options that run a program or a push from inside another git command.
+        "Bash(git rebase*--exec*)", "PowerShell(git rebase*--exec*)",
+        "Bash(git fetch*--upload-pack*)", "PowerShell(git fetch*--upload-pack*)",
+        "Bash(git diff*--ext-diff*)", "PowerShell(git diff*--ext-diff*)",
         "Bash(bash ~/gate-lock-main.sh run*)", "PowerShell(bash ~/gate-lock-main.sh run*)",
     ];
 
@@ -167,7 +173,10 @@ public static class HeadlessPermissions
         return Regex.IsMatch(command, "^" + Regex.Escape(pattern).Replace(@"\*", ".*") + "$");
     }
 
-    /// <summary>True when the folder's settings hold the refusals and the builder's tools: the agent can run commands.</summary>
+    /// <summary>
+    /// True when the folder's own rules let an edit, a git command and the gate-lock status call through. It asks what the
+    /// agent may do, not whether the file is the one this client wrote (a hand-written set counts too).
+    /// </summary>
     public static bool HasRules(string folder)
     {
         var path = Path.Combine(folder, ".claude", "settings.local.json");
@@ -181,7 +190,9 @@ public static class HeadlessPermissions
             var permissions = JsonNode.Parse(File.ReadAllText(path))?["permissions"];
             var allow = Strings(permissions?["allow"]);
             var deny = Strings(permissions?["deny"]);
-            return allow.Contains(McpConfigWriter.ClaudeAllowedTools[0]) && DenyRules.All(deny.Contains);
+            return Permits(allow, deny, "Edit", "")
+                && Permits(allow, deny, "Bash", "git status")
+                && Permits(allow, deny, "Bash", "bash ~/gate-lock-main.sh status");
         }
         catch (JsonException)
         {

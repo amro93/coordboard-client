@@ -16,6 +16,14 @@ public sealed class PermissionDenialReportTests
     }
 
     [Fact]
+    public void A_name_value_word_before_the_program_is_never_reported_as_the_first_word()
+    {
+        const string line = """{"type":"result","is_error":true,"result":"x","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"API_TOKEN=s3cret curl https://x"}}]}""";
+
+        PermissionDenialReport.FromResultLine(line).Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash curl"]);
+    }
+
+    [Fact]
     public void A_result_line_without_denials_reports_none()
     {
         PermissionDenialReport.FromResultLine("""{"type":"result","is_error":false}""").ShouldBeEmpty();

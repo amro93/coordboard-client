@@ -110,6 +110,14 @@ public sealed class HeadlessPermissionsTests
     [InlineData("git push origin agent/claude-ze-4-x -f")]
     [InlineData("git push origin --delete agent/claude-ze-4-x")]
     [InlineData("bash ~/gate-lock-main.sh run claude-ze-4 CB-1 -- dotnet test")]
+    [InlineData("git push origin agent/claude-ze-4-x refs/heads/main")]
+    [InlineData("git push origin agent/claude-ze-4-x agent/other-2")]
+    [InlineData("git push origin agent/claude-ze-4-x +agent/other-2")]
+    [InlineData("git push origin agent/claude-ze-4-x -d")]
+    [InlineData("git push origin agent/claude-ze-4-x -uf")]
+    [InlineData("git rebase --exec curl HEAD~1")]
+    [InlineData("git fetch --upload-pack 'curl x' origin")]
+    [InlineData("git diff --ext-diff")]
     public void Refused_pushes_and_the_gate_lock_run_are_denied_whatever_else_is_allowed(string command) =>
         Permitted(command).ShouldBeFalse(command);
 
