@@ -69,7 +69,8 @@ public static class PromptBuilder
                     .AppendLine("## Plan first (read-only)")
                     .Append("This card requires an approved plan before you may change code (this run is read-only: the editing tools are disabled). ")
                     .Append("Write the plan as a card doc named `plan-").Append(card.Key).Append("` (`doc_put`), ")
-                    .Append("then call `approval_request` with `kind=\"plan\"` and `doc=\"plan-").Append(card.Key).Append("`\", ")
+                    .Append("then call `plan_request` with `doc=\"plan-").Append(card.Key).Append("`\" (a board tool, so it works where Claude Code hides approval_request; ")
+                    .Append("on a board without it, call `approval_request` with `kind=\"plan\"` and the same doc), ")
                     .AppendLine("and end your turn to wait for PO approval.");
             }
         }
