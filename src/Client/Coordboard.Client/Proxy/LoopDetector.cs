@@ -67,7 +67,7 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
         }
 
         var looping = Count(runId, toolName, arguments);
-        if (sessions?.HasEnded(runId) != true)
+        if (sessions?.HasEnded(Guid.Empty) != true)
         {
             return looping;
         }

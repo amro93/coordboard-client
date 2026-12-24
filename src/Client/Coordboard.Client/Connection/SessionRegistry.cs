@@ -94,6 +94,7 @@ public sealed class SessionRegistry(TimeProvider clock, ActivityLog? log = null)
 #pragma warning restore CA1031
             {
                 log?.Write(LogKinds.Error, entry.Handle, $"run {runId} ended ({reason}), but something of it could not be dropped: {e.Message}");
+                throw;
             }
         }
     }

@@ -236,7 +236,6 @@ public sealed class McpSessionStore(ISessionRegistry? sessions = null)
         if (_byRunId.TryAdd(runId, session))
         {
             _bySessionId[(handle, sid)] = session;
-            RefuseEnded(runId, session);
             return session;
         }
 
@@ -304,7 +303,7 @@ public sealed class McpSessionStore(ISessionRegistry? sessions = null)
 
         session.SessionId = serverSessionId;
         _bySessionId[(session.Handle, serverSessionId)] = session;
-        if (!_byRunId.TryGetValue(session.RunId, out var current) || !ReferenceEquals(current, session))
+        if (_byRunId.TryGetValue(session.RunId, out var current) && current is null)
         {
             _bySessionId.TryRemove(KeyValuePair.Create((session.Handle, serverSessionId), session)); // it ended or was replaced meanwhile
         }
