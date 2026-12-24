@@ -14,14 +14,16 @@ namespace Coordboard.Client.Doctor;
 /// </summary>
 public static class DoctorCommand
 {
+    private const string Why = "the doctor runs inside it";
+
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error, CancellationToken ct = default)
     {
         var port = config.Current.Port;
         var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {
-            await error.WriteLineAsync($"coordboard-client is not running on port {port.ToString(CultureInfo.InvariantCulture)}: start it first (the doctor runs inside it).").ConfigureAwait(false);
-            return 3;
+            await error.WriteLineAsync(LocalClientMessage.NotRunning(port, Why)).ConfigureAwait(false);
+            return LocalClientMessage.ExitCode;
         }
 
         // CB-369 review: --fix verifies each fix with up to 3 doctor runs (each takes a process snapshot), so it gets longer.
@@ -31,6 +33,12 @@ public static class DoctorCommand
             Timeout = args.Contains("--fix") ? TimeSpan.FromMinutes(5) : TimeSpan.FromMinutes(1),
         };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
+        return await RunAsync(http, args, output, error, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Asks the running client through <paramref name="http"/> (CLI secret already set). Internal for tests.</summary>
+    internal static async Task<int> RunAsync(HttpClient http, string[] args, TextWriter output, TextWriter error, CancellationToken ct = default)
+    {
         // CB-342: --project KEY checks another project this client serves; without it, the first project.
         var project = args.SkipWhile(a => a != "--project").Skip(1).FirstOrDefault();
         var prefix = project is null ? "" : "/projects/" + Uri.EscapeDataString(project);
@@ -55,10 +63,10 @@ public static class DoctorCommand
                 json = await http.GetStringAsync(prefix + "/api/local/doctor", ct).ConfigureAwait(false);
             }
         }
-        catch (HttpRequestException e)
+        catch (Exception e) when (LocalClientMessage.IsNoAnswer(e, ct))
         {
-            await error.WriteLineAsync($"the client did not answer: {e.Message}").ConfigureAwait(false);
-            return 3;
+            await error.WriteLineAsync(LocalClientMessage.NoAnswer(e, http, Why)).ConfigureAwait(false); // CB-1638
+            return LocalClientMessage.ExitCode;
         }
 
         if (args.Contains("--json"))
@@ -101,10 +109,10 @@ public static class DoctorCommand
             resp.EnsureSuccessStatusCode();
             json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         }
-        catch (HttpRequestException e)
+        catch (Exception e) when (LocalClientMessage.IsNoAnswer(e, ct))
         {
-            await error.WriteLineAsync($"the client did not answer: {e.Message}").ConfigureAwait(false);
-            return 3;
+            await error.WriteLineAsync(LocalClientMessage.NoAnswer(e, http, Why)).ConfigureAwait(false); // CB-1638
+            return LocalClientMessage.ExitCode;
         }
 
         if (args.Contains("--json"))

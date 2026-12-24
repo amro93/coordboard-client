@@ -76,6 +76,8 @@ public static class CliCommand
         }
     }
 
+    private const string InstallWhy = "the PO's approval and the install run through it";
+
     /// <summary>CB-656: the running client installs it (it holds the board connection and asks the PO's approval).</summary>
     private static async Task<int> InstallAsync(string name, ConfigStore config, TextWriter output, TextWriter error)
     {
@@ -83,8 +85,8 @@ public static class CliCommand
         var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {
-            await error.WriteLineAsync($"coordboard-client is not running on port {port.ToString(CultureInfo.InvariantCulture)}: start it first (the PO's approval and the install run through it).").ConfigureAwait(false);
-            return 3;
+            await error.WriteLineAsync(LocalClientMessage.NotRunning(port, InstallWhy)).ConfigureAwait(false);
+            return LocalClientMessage.ExitCode;
         }
 
         using var http = new HttpClient
@@ -93,6 +95,25 @@ public static class CliCommand
             Timeout = TimeSpan.FromMinutes(15),
         };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
+        return await InstallAsync(http, name, output, error).ConfigureAwait(false);
+    }
+
+    /// <summary>Asks the running client through <paramref name="http"/> (CLI secret already set). Internal for tests.</summary>
+    internal static async Task<int> InstallAsync(HttpClient http, string name, TextWriter output, TextWriter error)
+    {
+        try
+        {
+            return await AskInstallAsync(http, name, output, error).ConfigureAwait(false);
+        }
+        catch (Exception e) when (LocalClientMessage.IsNoAnswer(e))
+        {
+            await error.WriteLineAsync(LocalClientMessage.NoAnswer(e, http, InstallWhy)).ConfigureAwait(false); // CB-1638
+            return LocalClientMessage.ExitCode;
+        }
+    }
+
+    private static async Task<int> AskInstallAsync(HttpClient http, string name, TextWriter output, TextWriter error)
+    {
         using var resp = await http.PostAsync($"/api/local/clis/{Uri.EscapeDataString(name)}/install", null).ConfigureAwait(false);
         var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
