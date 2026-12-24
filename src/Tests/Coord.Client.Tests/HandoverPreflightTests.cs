@@ -27,8 +27,15 @@ public sealed class HandoverPreflightTests
 
     private sealed class FakeProbe : IWorkspaceProbe
     {
-        /// <summary>The agent's HEAD is its own unpushed commit, so its history holds that commit (CB-2866).</summary>
-        public WorkspaceFacts Probe(string dir) => new(dir == Repo, dir == Repo ? "https://example.test/coordboard.git" : null, dir == Repo ? Unpushed : null);
+        /// <summary>CB-2866: the folder's HEAD; by default the agent's own unpushed commit, so its history holds that commit.</summary>
+        public string HeadHash { get; set; } = Unpushed;
+
+        public WorkspaceFacts Probe(string dir) => new(dir == Repo, dir == Repo ? "https://example.test/coordboard.git" : null, dir == Repo ? HeadHash : null);
+
+        /// <summary>CB-2866: the local branches (name to tip); the agent's own branch is at its unpushed commit by default.</summary>
+        public Dictionary<string, string> Locals { get; } = new(StringComparer.Ordinal) { ["agent/claude-bell-cb1"] = Unpushed };
+
+        public IEnumerable<string> LocalBranches(string dir) => Locals.Keys;
 
         public bool HasCommit(string dir, string hash) => hash is Pushed or Unpushed or Joint or Foreign;
 
@@ -41,7 +48,7 @@ public sealed class HandoverPreflightTests
         public bool? IsOnRemote(string dir, string hash) => hash switch
         {
             Pushed or Joint => true,
-            Unpushed => false,
+            Unpushed or Foreign => false,
             _ => null,
         };
 
@@ -52,9 +59,17 @@ public sealed class HandoverPreflightTests
 
         public string? RemoteBranchTip(string dir, string branch) => !Reachable ? null : Remote.GetValueOrDefault(branch, "");
 
-        /// <summary>A tip has itself and <see cref="Older"/> in its history.</summary>
-        public bool? Contains(string dir, string tip, string hash) =>
-            tip.StartsWith(hash, StringComparison.OrdinalIgnoreCase) || hash == Older;
+        /// <summary>
+        /// A tip has itself and <see cref="Older"/> in its history; a local branch name stands for its tip; the unpushed
+        /// commit's history holds the pushed one (the agent's branch is built on it). Joint and Foreign are not in it.
+        /// </summary>
+        public bool? Contains(string dir, string tip, string hash)
+        {
+            var at = Locals.GetValueOrDefault(tip, tip);
+            return at.StartsWith(hash, StringComparison.OrdinalIgnoreCase)
+                   || hash == Older
+                   || hash == Pushed && at.StartsWith(Unpushed, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     private const string Older = "5eedbeef";
@@ -126,7 +141,20 @@ public sealed class HandoverPreflightTests
         var refusal = Preflight(probe).Check("claude-bell", "CB-1", $"Hand-over: {Pushed} on agent/claude-bell-cb1; joint run {Joint}");
 
         refusal.ShouldNotBeNull();
-        refusal.ShouldContain($"branch agent/claude-bell-cb1 on GitHub (origin) is at {Older}, which does not have");
+        refusal.ShouldContain($"branch agent/claude-bell-cb1 on GitHub (origin) is at {Older}, which does not have {Pushed}");
+        refusal.ShouldNotContain(Joint); // CB-2866: the joint run's commit is other work's, not named
+    }
+
+    [Fact]
+    public void A_commit_named_without_a_branch_is_refused_when_the_folder_moved_on_to_another_branch()
+    {
+        // CB-2866: HEAD is another card's commit; the agent's own branch (agent/claude-bell-cb1) holds the unpushed one.
+        var probe = new FakeProbe { HeadHash = Joint };
+
+        var refusal = Preflight(probe).Check("claude-bell", "CB-1", $"Hand-over: {Unpushed}");
+
+        refusal.ShouldNotBeNull();
+        refusal.ShouldStartWith($"CB-1: commit {Unpushed} is not on GitHub (origin) yet");
     }
 
     [Theory]
@@ -293,6 +321,61 @@ public sealed class HandoverPreflightTests
             foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
             Directory.Delete(root, true);
         }
+    }
+
+    [Fact]
+    public void The_git_refusal_names_only_the_own_unpushed_commit_and_goes_through_once_it_is_pushed()
+    {
+        // CB-2866 (point 3): a real repository with its own origin. The agent's own commit is unpushed; another local branch
+        // holds a commit of other work that origin lacks, and it is not named. Once the own branch is pushed, the hand-over goes through.
+        var root = Directory.CreateTempSubdirectory("cb2866-").FullName;
+        try
+        {
+            var origin = Path.Combine(root, "origin.git");
+            var work = Path.Combine(root, "work");
+            Git(root, "init", "-q", "--bare", origin);
+            Git(root, "clone", "-q", origin, work);
+            Git(work, "config", "user.email", "t@example.test");
+            Git(work, "config", "user.name", "t");
+            Git(work, "checkout", "-q", "-b", "agent/claude-bell-cb1");
+            CommitFile(work, "a.txt", "CB-1: first");
+            Git(work, "push", "-q", "origin", "agent/claude-bell-cb1");
+            var own = CommitFile(work, "b.txt", "CB-1: own, not pushed");
+            Git(work, "checkout", "-q", "-b", "joint-work", "HEAD~1");
+            var other = CommitFile(work, "c.txt", "CB-3: other work, not pushed");
+            Git(work, "checkout", "-q", "agent/claude-bell-cb1");
+            var preflight = new HandoverPreflight(ConfigFor(work), new GitWorkspaceProbe(), new ActivityLog(new FakeTimeProvider()));
+
+            var refusal = preflight.Check("claude-bell", "CB-1", $"Hand-over: {own} and {other} on agent/claude-bell-cb1");
+
+            refusal.ShouldNotBeNull();
+            refusal.ShouldStartWith($"CB-1: commit {own} is not on GitHub (origin) yet");
+            refusal.ShouldNotContain(other);
+
+            Git(work, "push", "-q", "origin", "agent/claude-bell-cb1");
+            preflight.Check("claude-bell", "CB-1", $"Hand-over: {own} on agent/claude-bell-cb1").ShouldBeNull();
+        }
+        finally
+        {
+            foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static ConfigStore ConfigFor(string dir) => new(null, new ClientConfig
+    {
+        Server = "https://board.test",
+        Project = "CB",
+        Agents = { ["claude-bell"] = new AgentLocalConfig { WorkDir = dir } },
+    });
+
+    /// <summary>Writes a file, commits it and returns the new HEAD.</summary>
+    private static string CommitFile(string dir, string file, string message)
+    {
+        File.WriteAllText(Path.Combine(dir, file), file);
+        Git(dir, "add", file);
+        Git(dir, "commit", "-q", "-m", message);
+        return Git(dir, "rev-parse", "HEAD");
     }
 
     private static string Git(string dir, params string[] args) => Git(dir, args, stdin: null);
