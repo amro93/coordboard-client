@@ -103,7 +103,7 @@ public sealed class MergeLoopTests : IDisposable
             MergeTurn = new MergeWorkerTurn("turn-1", "CB-1", "Build the thing", "coord", "main", "agent/builder",
                 [_tip], [], "merge-1", DateTimeOffset.UtcNow.AddMinutes(20)),
         };
-        var board = new MergeBoardApi(server, new DeviceTokens(), config, credentials);
+        var board = new MergeBoardApi(server, config, credentials);
         var loop = new MergeLoop(new MergeCoordinator(new MergeWorker()), board, config, NullLogger<MergeLoop>.Instance);
         return (loop, server, config);
     }
@@ -160,7 +160,7 @@ public sealed class MergeLoopTests : IDisposable
                 [new string('a', 40)], [], "merge-1", DateTimeOffset.UtcNow.AddMinutes(20)),
         };
         var loop = new MergeLoop(new MergeCoordinator(new MergeWorker()),
-            new MergeBoardApi(server, new DeviceTokens(), config, credentials), config, NullLogger<MergeLoop>.Instance);
+            new MergeBoardApi(server, config, credentials), config, NullLogger<MergeLoop>.Instance);
 
         var outcome = await loop.RunOnceAsync(default);
 

@@ -47,7 +47,7 @@ public sealed class BoardCommandRunnerTests
         var api = new FakeServerApi();
         var actions = new FakeActions();
         var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Device });
-        return (new BoardCommandRunner(api, new FakeDeviceTokens(), config, actions, new ActivityLog(new FakeTimeProvider())), api, actions);
+        return (new BoardCommandRunner(api, config, actions, new ActivityLog(new FakeTimeProvider())), api, actions);
     }
 
     private static PushEvent Push(Guid id, Guid device, string command, string? agent = null, bool force = false) =>

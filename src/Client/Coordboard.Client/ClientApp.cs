@@ -271,7 +271,7 @@ public static class ClientApp
         // CB-676: the client takes a merge turn only when mergeWorker.enabled is on and the board names this device.
         s.AddSingleton<MergeWorker>();
         s.AddSingleton<MergeCoordinator>();
-        s.AddSingleton(sp => new MergeBoardApi(sp.GetRequiredService<IServerApi>(), sp.GetRequiredService<IDeviceTokenSource>(),
+        s.AddSingleton(sp => new MergeBoardApi(sp.GetRequiredService<IServerApi>(),
             config, sp.GetRequiredService<ICredentialStore>()));
         s.AddSingleton<MergeLoop>();
         s.AddSingleton(sp => new KiloPortProbe(sp.GetRequiredService<TimeProvider>())); // CB-1739/CB-1589: shared so a successful start can reset the port health probe

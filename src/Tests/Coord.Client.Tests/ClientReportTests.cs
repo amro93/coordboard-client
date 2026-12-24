@@ -363,7 +363,7 @@ public sealed class ClientReportTests : IDisposable
         using var h = Harness((Builder, Folder, false), (Ba, @"D:\Repos\coordboard-worktrees\cb357-no-such-folder", true));
         var id = Add(h, Builder, "claude-code");
         Add(h, Ba, "claude-code");
-        var reporter = new ClientReporter(h.Api, h.DeviceTokens, h.Config, Reports(h), h.Clock, new ActivityLog(h.Clock));
+        var reporter = new ClientReporter(h.Api, h.Config, Reports(h), h.Clock, new ActivityLog(h.Clock));
 
         await reporter.ReportAsync(default);
         await reporter.ReportAsync(default);
@@ -633,7 +633,7 @@ public sealed class ClientReportTests : IDisposable
         Gate(h, Folder, TimeSpan.Zero);
         reports.StatusSignature().ShouldNotBe(before);
 
-        var reporter = new ClientReporter(h.Api, h.DeviceTokens, h.Config, reports, h.Clock, new ActivityLog(h.Clock));
+        var reporter = new ClientReporter(h.Api, h.Config, reports, h.Clock, new ActivityLog(h.Clock));
         await reporter.ReportAsync(default);
         h.Clock.Advance(TimeSpan.FromMinutes(4));
         File.SetLastWriteTimeUtc(Path.Combine(lockDir, "beat"), h.Clock.GetUtcNow().UtcDateTime);
@@ -841,7 +841,7 @@ public sealed class ClientReportTests : IDisposable
         h.Host.IsOwnerAlive = (_, _) => alive;
         await h.Host.AttachAsync(Ba, 4242, via: AttachVia.Run, command: "claude --model opus");
         var builder = Reports(h);
-        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.DeviceTokens, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
+        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
             h.Clock, new ActivityLog(h.Clock));
 
         (await pulse.TickAsync(default)).ShouldBeFalse(); // the first pulse only remembers the state
@@ -866,7 +866,7 @@ public sealed class ClientReportTests : IDisposable
         var up = true;
         var ports = new KiloPortProbe(h.Clock, _ => up);
         var builder = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, kiloBusy: _ => false, kiloPorts: ports);
-        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.DeviceTokens, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
+        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
             h.Clock, new ActivityLog(h.Clock));
 
         (await pulse.TickAsync(default)).ShouldBeFalse(); // the first pulse only remembers the state
