@@ -1322,6 +1322,18 @@ public sealed class ConsoleSessionTests
         reader.Get(Handle, DateTimeOffset.UtcNow).ShouldNotBeNull().ConsoleSessionId.ShouldBe(id);
     }
 
+    /// <summary>CB-2796 proof, temporary: both scenarios that wait on the remembered end, 50 times in a row. Taken out again before the hand-over.</summary>
+    [Fact]
+    public async Task CB2796_proof_both_end_scenarios_fifty_times_in_a_row()
+    {
+        for (var round = 1; round <= 50; round++)
+        {
+            await CB2525_the_start_never_sends_the_end_of_a_new_turn_ahead_of_that_turn();
+            await CB2525_an_end_the_board_never_got_is_delivered_after_a_restart_with_its_own_number(false);
+            await CB2525_an_end_the_board_never_got_is_delivered_after_a_restart_with_its_own_number(true);
+        }
+    }
+
     [Fact]
     public async Task CB2525_a_turn_that_still_runs_after_a_connection_loss_is_not_reported_lost()
     {
