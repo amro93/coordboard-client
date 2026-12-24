@@ -98,6 +98,15 @@ public sealed class RunUsage
     /// there or the app's output doesn't say.
     /// </summary>
     public string? BoardToolsMissing { get; set; }
+
+    /// <summary>CB-2497: Claude Code's tool calls still without an outcome (id to tool and what it touches), newest 64.</summary>
+    internal Dictionary<string, (string Tool, string? Target)> OpenToolCalls { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// CB-2497: calls that were refused for a missing rule, and calls of the same kinds that went through, in the order the
+    /// output shows them. The host takes them out after every line.
+    /// </summary>
+    public Queue<WorkToolOutcome> WorkOutcomes { get; } = new();
 }
 
 public interface IAgentAdapter
@@ -356,6 +365,10 @@ public static partial class OutputParsers
         {
             usage.BoardToolsMissing = ClaudeBoardToolsMissing(root);
         }
+        else if (type == "system" && Str(root, "subtype") == "permission_denied")
+        {
+            ClaudeOutcome(usage, Str(root, "tool_use_id"), Str(root, "tool_name"), Str(root, "message"), error: true);
+        }
         else if (type == "assistant" && root.TryGetProperty("message", out var msg))
         {
             if (msg.TryGetProperty("usage", out var u))
@@ -377,6 +390,11 @@ public static partial class OutputParsers
                         usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
                         if (c.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
                         {
+                            if (Str(c, "id") is { Length: > 0 } callId)
+                            {
+                                if (usage.OpenToolCalls.Count >= 64) usage.OpenToolCalls.Clear(); // calls whose result never came
+                                usage.OpenToolCalls[callId] = (toolName, Str(inp, "file_path") ?? Str(inp, "notebook_path") ?? Str(inp, "path") ?? Str(inp, "command"));
+                            }
                             if (toolName is "Write" or "Edit" or "MultiEdit" or "NotebookEdit"
                                 && (Str(inp, "file_path") ?? Str(inp, "path")) is { Length: > 0 } filePath)
                             {
@@ -402,6 +420,8 @@ public static partial class OutputParsers
             {
                 if (Str(c, "type") != "tool_result") continue;
                 var toolUseId = Str(c, "tool_use_id");
+                ClaudeOutcome(usage, toolUseId, null, c.TryGetProperty("content", out var said) ? ResultText(said) : null,
+                    c.TryGetProperty("is_error", out var bad) && bad.ValueKind == JsonValueKind.True);
                 if (toolUseId is not null && !usage.PendingBashToolIds.Remove(toolUseId)) continue;
                 if (c.TryGetProperty("content", out var rc))
                 {
@@ -442,6 +462,34 @@ public static partial class OutputParsers
             }
         }
     }
+
+    /// <summary>
+    /// CB-2497: a call's outcome. Claude Code names a refusal twice (its own event at once, then the call's result): the
+    /// first one takes the call off the open list, so it counts once.
+    /// </summary>
+    private static void ClaudeOutcome(RunUsage usage, string? id, string? tool, string? message, bool error)
+    {
+        var refused = error && ClaudeWorkCheck.IsMissingRule(message);
+        if (id is null || !usage.OpenToolCalls.TryGetValue(id, out var call))
+        {
+            if (!refused || tool is null) return; // its result after the event, or a call never seen
+            call = (tool, null);
+        }
+        else
+        {
+            usage.OpenToolCalls.Remove(id);
+        }
+
+        var kind = ClaudeWorkCheck.KindOf(call.Tool, call.Target);
+        if (refused || (!error && kind != WorkToolKind.Other)) usage.WorkOutcomes.Enqueue(new WorkToolOutcome(kind, call.Tool, call.Target, refused));
+    }
+
+    private static string? ResultText(JsonElement content) => content.ValueKind switch
+    {
+        JsonValueKind.String => content.GetString(),
+        JsonValueKind.Array => content.EnumerateArray().Select(i => Str(i, "text")).FirstOrDefault(t => t is not null),
+        _ => null,
+    };
 
     /// <summary>
     /// CB-1261: why Claude Code's <c>system/init</c> line shows the run without the board's tools, or null. The line lists

@@ -154,6 +154,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     private volatile bool _stopping;
     private readonly Proxy.McpSessionStore? _mcpSessions;
 
+    /// <summary>CB-2497: whether the Claude Code agents run here may change files.</summary>
+    public ClaudeWorkCheck ClaudeWork { get; }
+
     public AgentHost(
         IServerApi api,
         IDeviceTokenSource deviceTokens,
@@ -175,10 +178,12 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         WorktreeManager? worktrees = null,
         Hosting.SupervisorAlertEvents? alertEvents = null,
         Hosting.SupervisorMetrics? supervisorMetrics = null,
-        AgentFolders? folders = null)
+        AgentFolders? folders = null,
+        ClaudeWorkCheck? claudeWork = null)
     {
         Supervisor = supervisor;
         Folders = folders;
+        ClaudeWork = claudeWork ?? new ClaudeWorkCheck();
         _metrics = metrics;
         _alertEvents = alertEvents ?? new Hosting.SupervisorAlertEvents(clock);
         _supervisorMetrics = supervisorMetrics ?? new Hosting.SupervisorMetrics(_alertEvents);
@@ -1146,6 +1151,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             var tail = new Queue<string>();
+            var claude = DefaultAdapters.NormalizeApp(app) == "claude-code";
+            if (claude) ClaudeWork.RunStarts(a.Handle, workDir);
             var live = new OutputTail(); // CB-417: the console's Live sessions page shows the last lines while it runs
             a.Tail = live;
             // CB-516: a supervised run feeds the card; Add never blocks the reader.
@@ -1157,6 +1164,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 {
                     Interlocked.Exchange(ref lastOutputTicks, _clock.GetUtcNow().UtcTicks);
                     adapter.ParseLine(line, usage, _clock.GetUtcNow());
+                    while (usage.WorkOutcomes.TryDequeue(out var outcome))
+                    {
+                        // CB-2497: the next status check (4 s) tells the board; a refusal that doesn't stop the work is only logged.
+                        if (!claude) continue;
+                        var stops = ClaudeWork.Saw(a.Handle, workDir, outcome);
+                        if (outcome.Refused)
+                            _log.Write(LogKinds.Run, a.Handle, $"Claude Code refused {ClaudeWorkCheck.Describe(outcome)}: no rule allows it{(stops ? "; the board gives it no work until its rules change" : "")}");
+                    }
+
                     // CB-1261: without the board's tools every board call fails and nothing is settled: stop now, not at the end.
                     if (usage.BoardToolsMissing is { } missing)
                     {

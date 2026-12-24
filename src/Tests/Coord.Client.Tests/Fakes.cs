@@ -899,7 +899,7 @@ public sealed class HostHarness : IDisposable
 {
     public static readonly DateTimeOffset Start = new(2026, 11, 26, 8, 0, 0, TimeSpan.Zero);
 
-    public HostHarness(Action<ClientConfig>? configure = null, AgentStateStore? store = null, MachineSlots? slots = null, ClientMetrics? metrics = null)
+    public HostHarness(Action<ClientConfig>? configure = null, AgentStateStore? store = null, MachineSlots? slots = null, ClientMetrics? metrics = null, string? claudeHome = null)
     {
         var cfg = new ClientConfig
         {
@@ -922,7 +922,8 @@ public sealed class HostHarness : IDisposable
         Config = new ConfigStore(null, cfg);
         Log = new ActivityLog(Clock);
         Slots = slots ?? new MachineSlots(Config, Clock);
-        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics);
+        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics,
+            claudeWork: new ClaudeWorkCheck(claudeHome ?? Path.Combine(Path.GetTempPath(), "no-claude-home"))); // CB-2497: never this machine's own Claude settings
     }
 
     /// <summary>The machine's run slots the host uses (CB-494: the supervisor loop reads the same gate).</summary>
