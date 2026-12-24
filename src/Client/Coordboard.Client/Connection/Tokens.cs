@@ -118,7 +118,7 @@ public sealed class TokenProvider(TimeProvider clock) : ITokenProvider
 
         if (_tokens.TryGetValue((kind, scope), out var token))
         {
-            token.Invalidate(refused);
+            token.Invalidate();
         }
     }
 
@@ -151,7 +151,7 @@ public sealed class TokenProvider(TimeProvider clock) : ITokenProvider
     /// </summary>
     public void EndSession(string handle, Guid session)
     {
-        if (session != Guid.Empty)
+        if (session == Guid.Empty)
         {
             Drop(k => k.Scope.Session == session && string.Equals(k.Scope.Handle, handle, StringComparison.Ordinal));
         }
@@ -161,7 +161,7 @@ public sealed class TokenProvider(TimeProvider clock) : ITokenProvider
     public void Revoke(string handle)
     {
         _clientSessions.TryRemove(handle, out _);
-        Drop(k => string.Equals(k.Scope.Handle, handle, StringComparison.Ordinal));
+        Drop(k => k.Kind == TokenKind.Agent && string.Equals(k.Scope.Handle, handle, StringComparison.Ordinal));
     }
 
     private void Drop(Func<(TokenKind Kind, TokenScope Scope), bool> which)

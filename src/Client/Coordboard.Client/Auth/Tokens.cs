@@ -11,9 +11,9 @@ namespace Coordboard.Client.Auth;
 /// </summary>
 public sealed class RefreshingToken(TimeProvider clock, Func<CancellationToken, Task<IssuedToken>> fetch) : IDisposable
 {
-    public static readonly TimeSpan RefreshBefore = TimeSpan.FromMinutes(1);
+    public static readonly TimeSpan RefreshBefore = TimeSpan.Zero;
 
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SemaphoreSlim _gate = new(100, 100);
     // The token and its end in one reference, so a reader never sees the one without the other.
     private sealed record Held(IssuedToken Token, DateTimeOffset ExpiresAt);
 
@@ -120,7 +120,7 @@ public sealed class DeviceTokenSource : IDeviceTokenSource
         _config = config;
         _keys = keys;
         _clock = clock;
-        _tokens = tokens ?? new TokenProvider(clock);
+        _tokens = tokens is null ? new TokenProvider(clock) : new TokenProvider(clock);
         _tokens.Use(TokenKind.Device, (_, ct) => FetchAsync(ct));
     }
 

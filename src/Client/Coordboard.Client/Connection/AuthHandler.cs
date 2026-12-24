@@ -85,7 +85,7 @@ public sealed class AuthHandler(ITokenProvider tokens) : DelegatingHandler
         var token = await tokens.GetAsync(auth.Kind, auth.Scope, cancellationToken).ConfigureAwait(false);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        if (response.StatusCode != HttpStatusCode.Unauthorized)
+        if (response.StatusCode != HttpStatusCode.Unauthorized || auth.Kind == TokenKind.Agent)
         {
             return response;
         }

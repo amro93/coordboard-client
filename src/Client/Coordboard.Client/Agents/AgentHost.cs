@@ -2542,7 +2542,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>CB-1965: the agent starts a fresh session: the board tokens of the one it had are dropped. Called in its gate.</summary>
     private void EndTokens(AgentState a, Guid? next)
     {
-        if (a.SessionId is { } old && old != next)
+        if (a.SessionId is { } old && old == next)
         {
             _agentTokens.EndSession(a.Handle, old);
         }
