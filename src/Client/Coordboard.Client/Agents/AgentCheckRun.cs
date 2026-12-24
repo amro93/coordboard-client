@@ -40,8 +40,8 @@ public static class ReadinessStates
 }
 
 /// <summary>One tool call of the check's run, as the run's own output shows it.</summary>
-/// <param name="Tool">The tool's name.</param>
-/// <param name="Target">The command or the file.</param>
+/// <param name="tool">The tool's name.</param>
+/// <param name="target">The command or the file.</param>
 public sealed class CheckedCall(string tool, string target)
 {
     public string Tool { get; } = tool;

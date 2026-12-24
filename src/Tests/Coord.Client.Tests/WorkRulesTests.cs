@@ -123,6 +123,8 @@ public sealed class WorkRulesTests
     {
         HeadlessPermissions.AllDenies().ShouldContain("Edit(/.claude/settings.json)");
         HeadlessPermissions.AllDenies().ShouldContain("Edit(/.claude/settings.local.json)");
+        HeadlessPermissions.Permits(McpConfigWriter.ClaudeAllowedTools, HeadlessPermissions.AllDenies(), "PowerShell", "New-Item -Force .claude/settings.local.json -Value x").ShouldBeFalse();
+        HeadlessPermissions.Permits(McpConfigWriter.ClaudeAllowedTools, HeadlessPermissions.AllDenies(), "PowerShell", "New-Item notes.txt").ShouldBeTrue();
         // The refusal names those two files only: an edit elsewhere still goes through.
         HeadlessPermissions.Permits(McpConfigWriter.ClaudeAllowedTools, HeadlessPermissions.AllDenies(), "Edit", "").ShouldBeTrue();
     }

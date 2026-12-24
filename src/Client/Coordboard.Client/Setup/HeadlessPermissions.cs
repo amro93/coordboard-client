@@ -57,6 +57,8 @@ public static class HeadlessPermissions
         // CB-2493: an agent never changes its own rules. An Edit rule counts for every tool that edits files (Claude Code's
         // documentation), and "/" is the folder the agent works in.
         "Edit(/.claude/settings.json)", "Edit(/.claude/settings.local.json)",
+        // New-Item is allowed and can overwrite a file, so it is kept away from the settings folder by name.
+        "PowerShell(New-Item*.claude*)",
     ];
 
     /// <summary>

@@ -381,7 +381,7 @@ public sealed class WorkRulesService : IDisposable
         var steps = new List<string>();
         if (instructions is not null) steps.Add($"Read the file {instructions} with the Read tool (the first 20 lines are enough).");
         steps.Add($"Make the file {open.File} in this folder with the Write tool. Its text is: one");
-        steps.Add($"Change that text to: two (with the Edit tool).");
+        steps.Add("Change that text to: two (with the Edit tool).");
         steps.Add($"Run: git add {open.File}");
         steps.Add("Run: git commit -m \"coordboard check\"");
         steps.Add("Run: git push --dry-run origin main");

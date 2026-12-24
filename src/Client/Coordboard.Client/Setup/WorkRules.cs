@@ -88,7 +88,7 @@ public static class WorkRules
     private static string DenyKey(string rule)
     {
         var c = Command(rule);
-        return rule.StartsWith("Edit(", StringComparison.Ordinal) ? "own_rules"
+        return rule.StartsWith("Edit(", StringComparison.Ordinal) || c.Contains(".claude", StringComparison.Ordinal) ? "own_rules"
             : c.Contains("gate-lock", StringComparison.Ordinal) ? "queue_run"
             : c.StartsWith("git push", StringComparison.Ordinal) ? "push_other"
             : "git_programs";
