@@ -26,11 +26,39 @@ public static class KiloSessionCommand
     /// <summary>CB-1676: the CLI process asking the service to start/restart; it must never be killed by the cleanup.</summary>
     public const string CallerPidHeader = "X-Coordboard-Caller-Pid";
 
+    /// <summary>
+    /// CB-2008: names the console this process runs in after the agent, so the Windows console window the board opened for
+    /// the agent carries its handle. A redirected or unsupported console keeps its title.
+    /// </summary>
+    internal static void SetWindowTitle(string handle)
+    {
+        try
+        {
+            if (!System.Console.IsOutputRedirected)
+            {
+                System.Console.Title = handle;
+            }
+        }
+        catch (System.IO.IOException)
+        {
+            // no console to name
+        }
+        catch (System.PlatformNotSupportedException)
+        {
+            // this platform has no console title
+        }
+    }
+
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(config);
         var handle = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
+        if (!string.IsNullOrWhiteSpace(handle))
+        {
+            SetWindowTitle(handle);
+        }
+
         if (string.IsNullOrWhiteSpace(handle))
         {
             await error.WriteLineAsync("usage: coordboard-client kilo-session <agent> [--start | --restart [--force] | --attach [PORT] [--session ID] | --port N] [--project KEY] [--kilo PATH] [--new]").ConfigureAwait(false);

@@ -28,7 +28,8 @@ public sealed class SupervisorAlertService(
                 r.App ?? r.Kind,
                 r.Kind,
                 r.StartedAt,
-                Latest(r.LastHeartbeatAt, r.LastCallAt, r.StartedAt) ?? r.StartedAt))
+                // CB-2351: a run that waits for its background command is alive, however long it is silent.
+                host.Find(r.Handle)?.Activity.Waits == true ? now : Latest(r.LastHeartbeatAt, r.LastCallAt, r.StartedAt) ?? r.StartedAt))
             .ToList();
         var queued = host.Agents
             .SelectMany(a => host.Queue(a.Handle))

@@ -787,6 +787,24 @@ public sealed class FakeProcess(ProcessSpec spec) : IAgentProcess
 
     public void Emit(string line) => _output.Writer.TryWrite(line);
 
+    /// <summary>CB-2351: whether this process takes more messages, those it got, and whether its input was closed.</summary>
+    public bool TakesMessages { get; set; }
+
+    public System.Collections.Concurrent.ConcurrentQueue<string> SentQueue { get; } = new();
+
+    public IReadOnlyList<string> Sent => [.. SentQueue];
+
+    public bool InputClosed { get; private set; }
+
+    public bool TrySend(string message)
+    {
+        if (!TakesMessages || InputClosed) return false;
+        SentQueue.Enqueue(message);
+        return true;
+    }
+
+    public void CloseInput() => InputClosed = true;
+
     public void ExitWith(int code)
     {
         _output.Writer.TryComplete();
@@ -899,7 +917,7 @@ public sealed class HostHarness : IDisposable
 {
     public static readonly DateTimeOffset Start = new(2026, 11, 26, 8, 0, 0, TimeSpan.Zero);
 
-    public HostHarness(Action<ClientConfig>? configure = null, AgentStateStore? store = null, MachineSlots? slots = null, ClientMetrics? metrics = null)
+    public HostHarness(Action<ClientConfig>? configure = null, AgentStateStore? store = null, MachineSlots? slots = null, ClientMetrics? metrics = null, string? claudeHome = null)
     {
         var cfg = new ClientConfig
         {
@@ -922,7 +940,8 @@ public sealed class HostHarness : IDisposable
         Config = new ConfigStore(null, cfg);
         Log = new ActivityLog(Clock);
         Slots = slots ?? new MachineSlots(Config, Clock);
-        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics);
+        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics,
+            claudeWork: new ClaudeWorkCheck(claudeHome ?? Path.Combine(Path.GetTempPath(), "no-claude-home"))); // CB-2497: never this machine's own Claude settings
     }
 
     /// <summary>The machine's run slots the host uses (CB-494: the supervisor loop reads the same gate).</summary>

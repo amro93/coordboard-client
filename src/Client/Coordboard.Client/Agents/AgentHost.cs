@@ -154,6 +154,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     private volatile bool _stopping;
     private readonly Proxy.McpSessionStore? _mcpSessions;
 
+    /// <summary>CB-2497: whether the Claude Code agents run here may change files.</summary>
+    public ClaudeWorkCheck ClaudeWork { get; }
+
     public AgentHost(
         IServerApi api,
         IDeviceTokenSource deviceTokens,
@@ -175,10 +178,12 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         WorktreeManager? worktrees = null,
         Hosting.SupervisorAlertEvents? alertEvents = null,
         Hosting.SupervisorMetrics? supervisorMetrics = null,
-        AgentFolders? folders = null)
+        AgentFolders? folders = null,
+        ClaudeWorkCheck? claudeWork = null)
     {
         Supervisor = supervisor;
         Folders = folders;
+        ClaudeWork = claudeWork ?? new ClaudeWorkCheck();
         _metrics = metrics;
         _alertEvents = alertEvents ?? new Hosting.SupervisorAlertEvents(clock);
         _supervisorMetrics = supervisorMetrics ?? new Hosting.SupervisorMetrics(_alertEvents);
@@ -546,6 +551,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             if (a.Running || a.Waking || Console?.IsTurnRunning(handle) == true)
             {
                 a.PendingWake = true; // handled when the run or console turn ends
+                if (a.Activity.Waits) _ = TellWaitingRunAsync(a); // CB-2351: or at once, when the run only waits
                 return new WakeResult(WakeOutcome.Queued);
             }
 
@@ -701,7 +707,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             forced = a.ForceRun || a.ForceFresh || a.ResumeInterrupted || claim.CardClaimed
                      || (Driver.IsSupervised(a.Handle) && Driver.IsInterrupted(claim.CurrentCard))
                      // CB-496: the check step put the card at nudging: the nudge turn is due.
-                     || (Driver.IsSupervised(a.Handle) && Driver.IsNudging(claim.CurrentCard));
+                     || (Driver.IsSupervised(a.Handle) && Driver.IsNudging(claim.CurrentCard))
+                     || a.LostBackground is not null; // CB-2351: the agent waits for a result that will never come
             a.ForceRun = false;
             resumed = a.ResumeInterrupted ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages]) : null;
         }
@@ -914,6 +921,12 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         RunRecord run;
         lock (a.Gate)
         {
+            if (a.LostBackground is { } lost && !_stopping)
+            {
+                prompt = lost.PromptNote() + prompt; // CB-2351
+                a.LostBackground = null;
+            }
+
             if (_stopping)
             {
                 // Ctrl-C came while this wake was claiming: no run starts; the claimed messages stay read and are
@@ -966,6 +979,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 UnreadFingerprint = claim.UnreadFingerprint,
             };
             a.RunId = run.RunId;
+            a.Activity = RunActivity.None;
+            a.ToldFingerprint = claim.UnreadFingerprint;
             a.RunDir = workDir;
             a.Runs.Add(run);
             if (a.Runs.Count > 200)
@@ -1022,7 +1037,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     }
 
     /// <summary>CB-497 (sop-v2/13 C1): true when a run printed nothing for a whole idle window.</summary>
-    private static async Task<bool> WatchIdleAsync(Func<long> lastOutputTicks, TimeSpan every, TimeProvider clock, CancellationToken ct)
+    private static async Task<bool> WatchIdleAsync(Func<long> lastOutputTicks, Func<bool> waits, TimeSpan every, TimeProvider clock, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
@@ -1036,7 +1051,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 return false;
             }
 
-            if (lastOutputTicks() == seen) return true;
+            if (lastOutputTicks() == seen && !waits()) return true;
         }
 
         return false;
@@ -1104,7 +1119,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
 var readOnly = a.Card?.PlanRequired ?? false;
             var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl,
-                IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId, TraceParent: attempt?.TraceParent));
+                IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId, TraceParent: attempt?.TraceParent, MaxRunMinutes: cfg.MaxRunMinutes));
             // CB-1204: an agent with an ACP command takes the turn over ACP; when it can't be opened, the same wake runs the CLI.
             try
             {
@@ -1146,6 +1161,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             var tail = new Queue<string>();
+            var claude = DefaultAdapters.NormalizeApp(app) == "claude-code";
+            if (claude) ClaudeWork.RunStarts(a.Handle, workDir);
             var live = new OutputTail(); // CB-417: the console's Live sessions page shows the last lines while it runs
             a.Tail = live;
             // CB-516: a supervised run feeds the card; Add never blocks the reader.
@@ -1157,6 +1174,16 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 {
                     Interlocked.Exchange(ref lastOutputTicks, _clock.GetUtcNow().UtcTicks);
                     adapter.ParseLine(line, usage, _clock.GetUtcNow());
+                    ActivityChanged(a, process, usage.Activity, canTell: driven is null);
+                    while (usage.WorkOutcomes.TryDequeue(out var outcome))
+                    {
+                        // CB-2497: the next status check (4 s) tells the board; a refusal that doesn't stop the work is only logged.
+                        if (!claude) continue;
+                        var stops = ClaudeWork.Saw(a.Handle, workDir, outcome);
+                        if (outcome.Refused)
+                            _log.Write(LogKinds.Run, a.Handle, $"Claude Code refused {ClaudeWorkCheck.Describe(outcome)}: no rule allows it{(stops ? "; the board gives it no work until its rules change" : "")}");
+                    }
+
                     // CB-1261: without the board's tools every board call fails and nothing is settled: stop now, not at the end.
                     if (usage.BoardToolsMissing is { } missing)
                     {
@@ -1178,19 +1205,20 @@ var readOnly = a.Card?.PlanRequired ?? false;
             });
 
             using var timeoutCts = new CancellationTokenSource();
-            var timeout = Task.Delay(TimeSpan.FromMinutes(cfg.MaxRunMinutes), _clock, timeoutCts.Token);
+            // CB-2351: the limit is on work: a run that only waits for its background command is not over time.
+            var timeout = BackgroundWork.WorkedTooLongAsync(() => ActivityOf(a), TimeSpan.FromMinutes(cfg.MaxRunMinutes), process.CloseInput, _clock, timeoutCts.Token);
             // CB-497 (sop-v2/13 C1): a supervised run that prints nothing for the idle timeout is *stalled*; a hang must
             // not sit until the time box. Hand-started runs keep their time box only.
             var idleEvery = TimeSpan.FromSeconds(Math.Max(1, cfg.IdleTimeoutSeconds));
             var watch = driven is null
                 ? null
-                : WatchIdleAsync(() => Volatile.Read(ref lastOutputTicks), idleEvery, _clock, timeoutCts.Token);
+                : WatchIdleAsync(() => Volatile.Read(ref lastOutputTicks), () => ActivityOf(a).Waits, idleEvery, _clock, timeoutCts.Token);
             var pending = new List<Task> { process.Exit, timeout };
             if (watch is not null) pending.Add(watch);
             var first = await Task.WhenAny(pending);
             if (first == timeout)
             {
-                StopRun(a, run.RunId, RunResults.Timeout, $"run exceeded {cfg.MaxRunMinutes} min");
+                StopRun(a, run.RunId, RunResults.Timeout, $"run exceeded {cfg.MaxRunMinutes} min of work");
             }
             else if (first == watch && await watch)
             {
@@ -1385,6 +1413,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         bool fastFailure;
         DateTimeOffset? backoffUntil = null;
         bool pending;
+        LostBackground? lost = null;
         // One locked step: a save in between sees either the running run or the ended run with its resume flags.
         lock (a.Gate)
         {
@@ -1501,6 +1530,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.InterruptedMessages = [.. run.MessageNumbers];
             }
 
+            // CB-2351: what the agent had in the background ended with a run the client stopped: the next prompt and the card say so.
+            if (stopResult is not null && a.Activity.Background.Count > 0)
+            {
+                a.LostBackground = lost = new LostBackground(a.Activity.Background, stopReason ?? stopResult);
+            }
+
+            a.Activity = RunActivity.None;
             a.Running = false;
             ReleaseSlot(a);
             if (usage.LimitHit && usage.LimitUntil is { } pauseUntil)
@@ -1544,6 +1580,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         Save(); // the run's end is on disk before it is reported
         await ReportAsync(run);
+        if (lost is not null && run.Card is { } lostCard)
+        {
+            Task SendNoteAsync() => SendCardNoteAsync(a.Handle, lostCard, lost.CardNote());
+            if (!await TrySendAsync(a.Handle, "card note", SendNoteAsync))
+            {
+                QueueReportRetry(new PendingReport(a.Handle, "card note", SendNoteAsync, null));
+            }
+        }
+
         if (usage.BoardToolsMissing is { } noTools)
         {
             await ReportNoBoardToolsAsync(a, app, noTools, backoffUntil);
@@ -1607,9 +1652,118 @@ var readOnly = a.Card?.PlanRequired ?? false;
         {
             // CB-644: nothing to resume while paused; the resume wake starts a new watcher.
             SessionPusher?.StopWatch(handle);
+            EndWaitingRun(_agents[handle], "paused on this device");
         }
 
         return ok;
+    }
+
+    /// <summary>
+    /// CB-2351: a pause ends a run that only waits for a background command: nothing else would tell it. A run in the middle
+    /// of a turn is told by its next board call and ends its turn itself, with its work committed.
+    /// </summary>
+    private void EndWaitingRun(AgentState a, string reason)
+    {
+        Guid? waiting;
+        lock (a.Gate)
+        {
+            waiting = a.Running && a.Activity.Waits ? a.RunId : null;
+        }
+
+        if (waiting is { } run) StopRun(a, run, RunResults.Killed, reason);
+    }
+
+    private static RunActivity ActivityOf(AgentState a)
+    {
+        lock (a.Gate)
+        {
+            return a.Activity;
+        }
+    }
+
+    /// <summary>CB-2351: follows what the run is doing after each output line (see <see cref="RunActivity"/>).</summary>
+    private void ActivityChanged(AgentState a, IAgentProcess process, RunActivity activity, bool canTell)
+    {
+        RunActivity before;
+        bool tell;
+        lock (a.Gate)
+        {
+            before = a.Activity;
+            if (ReferenceEquals(before, activity) || (before.TurnEnded == activity.TurnEnded && before.Background.SequenceEqual(activity.Background))) return;
+            a.Activity = activity;
+            a.TellsMessages = canTell;
+            tell = activity.Waits && a.PendingWake;
+        }
+
+        if (activity.Waits && !before.Waits)
+        {
+            _log.Write(LogKinds.Run, a.Handle, $"the turn ended; the run waits for: {string.Join("; ", activity.Background)}");
+        }
+
+        if (!before.Background.SequenceEqual(activity.Background)) Save(); // a client that is killed can say after its start what was lost
+        if (activity.TurnEnded && !before.TurnEnded && activity.Background.Count == 0)
+        {
+            process.CloseInput(); // done: the app ends, and a noted wake starts the next run
+        }
+        else if (tell)
+        {
+            _ = TellWaitingRunAsync(a);
+        }
+    }
+
+    /// <summary>
+    /// CB-2351: hands the board's open messages to a run that only waits for a background command; the command goes on. The
+    /// wake stays noted, so whatever is still open when the run ends starts the next one as before. When the board is stopped
+    /// or paused the run is ended instead.
+    /// </summary>
+    private async Task TellWaitingRunAsync(AgentState a)
+    {
+        lock (a.Gate)
+        {
+            a.TellAgain = true;
+            if (a.Telling || !a.TellsMessages) return;
+            a.Telling = true;
+        }
+
+        while (true)
+        {
+            Guid run;
+            lock (a.Gate)
+            {
+                if (!a.TellAgain || !a.Running || !a.Activity.Waits || a.StopResult is not null || a.RunId is not { } id)
+                {
+                    a.Telling = false;
+                    return;
+                }
+
+                a.TellAgain = false;
+                run = id;
+            }
+
+            try
+            {
+                var open = await OpenWorkAsync(a.Handle, CancellationToken.None).ConfigureAwait(false);
+                if (open is null) continue;
+                if (open.Stop || open.Paused)
+                {
+                    StopRun(a, run, RunResults.Killed, "the board is paused");
+                    continue;
+                }
+
+                lock (a.Gate)
+                {
+                    if (a.RunId != run || !a.Activity.Waits || a.StopResult is not null || a.ToldFingerprint == open.Fingerprint
+                        || a.Process?.TrySend(TemplateAdapter.ClaudeMessage(WakePrompt.Build(open))) != true) continue;
+                    a.ToldFingerprint = open.Fingerprint;
+                }
+
+                _log.Write(LogKinds.Wake, a.Handle, $"{open.Count} open item(s) handed to the waiting run; its background command goes on");
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                _log.Write(LogKinds.Error, a.Handle, $"could not hand the messages to the waiting run (it reads them when its command ends): {e.Message}");
+            }
+        }
     }
 
     public bool Resume(string handle)
@@ -1752,6 +1906,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
                 _log.Write(LogKinds.Push, target.Handle, "paused by the board");
                 SessionPusher?.StopWatch(target.Handle); // CB-644: no resume prompts while paused
+                EndWaitingRun(target, "paused by the board");
                 Save();
                 break;
             case "resume" when target is not null:
@@ -2413,6 +2568,12 @@ var readOnly = a.Card?.PlanRequired ?? false;
     {
         var token = await ReportTokenAsync(handle, CancellationToken.None).ConfigureAwait(false);
         await _api.CallToolAsync(token, _config.Current.Project!, "board_status", new { text = $"errored on {card}: {text}" }, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private async Task SendCardNoteAsync(string handle, string card, string note)
+    {
+        var token = await ReportTokenAsync(handle, CancellationToken.None).ConfigureAwait(false);
+        await _api.CallToolAsync(token, _config.Current.Project!, "task_update", new { key = card, note }, CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>CB-613: the wake summary for a headless run, from what the claim handed the agent.</summary>
@@ -3541,6 +3702,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 ResumeInterrupted = a.ResumeInterrupted,
                 InterruptedCard = a.InterruptedCard,
                 InterruptedMessages = [.. a.InterruptedMessages],
+                Background = [.. a.Activity.Background],
+                LostBackground = a.LostBackground,
                 RunStarts = [.. a.RunStarts],
                 Runs = [.. a.Runs.TakeLast(AgentStateStore.KeepRuns)],
                 Queue = [.. a.Queue.TakeLast(AgentStateStore.KeepQueue)],
@@ -3684,6 +3847,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         a.ResumeInterrupted = s.ResumeInterrupted;
         a.InterruptedCard = s.InterruptedCard;
         a.InterruptedMessages = s.InterruptedMessages ?? [];
+        a.LostBackground = s.LostBackground;
         a.RunStarts.AddRange(s.RunStarts ?? []);
         a.Runs.AddRange(s.Runs ?? []);
         a.Queue.AddRange(s.Queue ?? []);
@@ -3701,6 +3865,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.ResumeInterrupted = true;
                 a.InterruptedCard = cut.Card;
                 a.InterruptedMessages = [.. cut.MessageNumbers];
+                if (s.Background is { Count: > 0 } background) a.LostBackground = new LostBackground(background, InterruptedReason); // CB-2351
             }
         }
 
