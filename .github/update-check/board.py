@@ -54,9 +54,19 @@ class Board(http.server.BaseHTTPRequestHandler):
             return self.answer([])
         return self.answer({"title": "not here"}, 404)
 
+    def body(self):
+        if "chunked" not in (self.headers.get("Transfer-Encoding") or "").lower():
+            return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        data = b""
+        while size := int(self.rfile.readline().split(b";")[0], 16):
+            data += self.rfile.read(size)
+            self.rfile.readline()
+        self.rfile.readline()
+        return data
+
     def do_POST(self):
         path = self.path.split("?")[0]
-        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace")
+        raw = self.body().decode("utf-8", "replace")
         self.note("POST " + path + ((" " + raw[:3000]) if path.endswith("/report") else ""))
         if path == "/connect/device":
             return self.answer({"device_code": "d", "user_code": "TEST", "verification_uri": base + "/device", "expires_in": 600, "interval": 1})
