@@ -21,7 +21,8 @@ public enum HeadlessPermissionResult
 /// <summary>
 /// CB-2304: the command rules a headless Claude Code agent needs. They are written only after the device sponsor's one
 /// approval. A deny beats an allow in Claude Code, so the denies name only the refused pushes (main, HEAD, refspecs,
-/// force, delete) and the allow names the agent's own branches (agent/&lt;handle&gt;-*). The gate lock's run command is denied.
+/// force, delete), the options that run a program, and the gate lock's run; the allow names the agent's own branches
+/// (agent/&lt;handle&gt;-*).
 /// </summary>
 public static class HeadlessPermissions
 {
@@ -29,29 +30,47 @@ public static class HeadlessPermissions
     public const string NoRulesReason = "can't run commands: no permissions set";
 
     /// <summary>
-    /// The refused commands, in the form Claude Code matches (a tool and a glob over its command). A push to main, to
-    /// HEAD, with a refspec (a colon: a deletion or a named ref), forced or deleting is refused whatever else is allowed.
+    /// The refused commands, in the form Claude Code matches (a tool and a glob over its command). A push to main or HEAD,
+    /// with a refspec (any colon), forced or deleting is refused whatever else is allowed.
     /// </summary>
     public static readonly string[] DenyRules =
     [
         "Bash(git push* main*)", "PowerShell(git push* main*)",
         "Bash(git push* HEAD*)", "PowerShell(git push* HEAD*)",
-        "Bash(git push*:*)", "PowerShell(git push*:*)",
+        // A refspec: any colon after the push. The ending "**" is not the legacy ":*" suffix, which Claude Code reads as
+        // "push* *" and which would refuse the agent's own branch pushes too (CB-2304 review item 5).
+        "Bash(git push*:**)", "PowerShell(git push*:**)",
         "Bash(git push*--force*)", "PowerShell(git push*--force*)",
         "Bash(git push* -f*)", "PowerShell(git push* -f*)",
         "Bash(git push*--delete*)", "PowerShell(git push*--delete*)",
         // A push names one ref after the branch only: any second argument (a ref, a refspec, -d, -uf) is refused.
         "Bash(git push origin * *)", "PowerShell(git push origin * *)",
-        // Options that run a program or a push from inside another git command.
-        "Bash(git rebase*--exec*)", "PowerShell(git rebase*--exec*)",
-        "Bash(git fetch*--upload-pack*)", "PowerShell(git fetch*--upload-pack*)",
-        "Bash(git diff*--ext-diff*)", "PowerShell(git diff*--ext-diff*)",
+        // Options that run a program (--exec, --upload-pack) or change the diff tool (--ext-diff), in any abbreviation git
+        // accepts: "--ex" and "--up" cover them, and a command that names such an option is refused.
+        "Bash(git *--ex*)", "PowerShell(git *--ex*)",
+        "Bash(git *--up*)", "PowerShell(git *--up*)",
         "Bash(bash ~/gate-lock-main.sh run*)", "PowerShell(bash ~/gate-lock-main.sh run*)",
     ];
 
     /// <summary>
-    /// CB-2304 (review): the spellings a device's agent shell can use for the gate lock script: the home path, the Windows
-    /// and the Git-Bash forms of the user's folder, each with and without a leading "bash".
+    /// CB-2304: the rules earlier builds of this client wrote. Their broad forms (a git prefix, a push with a colon) are
+    /// removed from a folder when the rules are written again, so an old rule cannot stay beside the new ones.
+    /// </summary>
+    public static readonly string[] RetiredRules =
+    [
+        "Bash(git:*)", "PowerShell(git:*)",
+        "Bash(git push*:*)", "PowerShell(git push*:*)",
+        "Bash(git rebase*)", "PowerShell(git rebase*)",
+        "Bash(git fetch*)", "PowerShell(git fetch*)",
+        "Bash(git merge*)", "PowerShell(git merge*)",
+        "Bash(git rebase*--exec*)", "PowerShell(git rebase*--exec*)",
+        "Bash(git fetch*--upload-pack*)", "PowerShell(git fetch*--upload-pack*)",
+        "Bash(git diff*--ext-diff*)", "PowerShell(git diff*--ext-diff*)",
+    ];
+
+    /// <summary>
+    /// CB-2304 (review item 2): the spellings a device's agent shell can use for the gate lock script: the home path, the
+    /// Windows and the Git-Bash forms of the user's folder, each with and without a leading "bash".
     /// </summary>
     public static IReadOnlyList<string> GateLockSpellings(string user)
     {
@@ -82,6 +101,13 @@ public static class HeadlessPermissions
     public static bool IsApproved(Config.ClientConfig config) =>
         config.HeadlessPermissionsApproved && config.HeadlessPermissionsListHash == ListHash();
 
+    /// <summary>
+    /// The rules to write for a new or re-linked Claude agent folder: the builder's tools once the sponsor approved this list,
+    /// otherwise null (nothing is written, so the agent gets no work run until the approval).
+    /// </summary>
+    public static IReadOnlyList<string>? RulesIfApproved(Config.ClientConfig config) =>
+        IsApproved(config) ? McpConfigWriter.ClaudeAllowedTools : null;
+
     /// <summary>Every refusal written for an agent folder: the fixed ones and the gate lock's run in each spelling.</summary>
     public static IReadOnlyList<string> AllDenies() => [.. DenyRules, .. GateLockDenies(Environment.UserName)];
 
@@ -93,7 +119,8 @@ public static class HeadlessPermissions
 
     /// <summary>
     /// The settings file with <paramref name="allow"/> and <paramref name="deny"/> added to permissions. Entries already
-    /// present are kept once, other settings are kept, and nothing is removed.
+    /// present are kept once, other settings are kept, and no rule of a person's own is removed: only the rules earlier
+    /// builds of this client wrote (<see cref="RetiredRules"/>) that the new set no longer has.
     /// </summary>
     public static string Merge(string? existing, IEnumerable<string> allow, IEnumerable<string> deny)
     {
@@ -113,8 +140,12 @@ public static class HeadlessPermissions
             root["permissions"] = permissions;
         }
 
-        AddMissing(List(permissions, "allow"), allow);
-        AddMissing(List(permissions, "deny"), deny);
+        var allowList = allow.ToList();
+        var denyList = deny.ToList();
+        RemoveRetired(List(permissions, "allow"), allowList);
+        RemoveRetired(List(permissions, "deny"), denyList);
+        AddMissing(List(permissions, "allow"), allowList);
+        AddMissing(List(permissions, "deny"), denyList);
         return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
     }
 
@@ -147,10 +178,10 @@ public static class HeadlessPermissions
     /// CB-2304: after the approval is removed no write happens (<see cref="Apply"/> refuses); the files that still hold the
     /// rules are listed, so a person can remove them by hand. Empty when the folder has none.
     /// </summary>
-    public static IReadOnlyList<string> RemainingRules(string folder)
+    public static IReadOnlyList<string> RemainingRules(string folder, string? claudeHome = null)
     {
         var path = Path.Combine(folder, ".claude", "settings.local.json");
-        return File.Exists(path) && HasRules(folder) ? new[] { path } : Array.Empty<string>();
+        return File.Exists(path) && HasRules(folder, claudeHome) ? new[] { path } : Array.Empty<string>();
     }
 
     /// <summary>
@@ -161,16 +192,13 @@ public static class HeadlessPermissions
         !deny.Any(r => Matches(r, tool, command)) && allow.Any(r => Matches(r, tool, command));
 
     /// <summary>
-    /// CB-2304: the self-test after the rules are written. It asks the folder's own rules whether one edit, one git command
-    /// and one gate-lock call go through. It decides from the rules and does not start an agent: a real run is the device's own check.
+    /// CB-2304: the self-test after the rules are written. It asks the folder's rules whether one edit, one git command and
+    /// one gate-lock status call go through. It decides from the rules and does not start an agent: a real run is the
+    /// device's own check.
     /// </summary>
-    public static IReadOnlyList<SelfTestResult> SelfTest(string folder)
+    public static IReadOnlyList<SelfTestResult> SelfTest(string folder, string? claudeHome = null)
     {
-        var path = Path.Combine(folder, ".claude", "settings.local.json");
-        var permissions = File.Exists(path) ? TryPermissions(File.ReadAllText(path)) : null;
-        var allow = Strings(permissions?["allow"]).ToList();
-        var deny = Strings(permissions?["deny"]).ToList();
-
+        var (allow, deny) = RulesFor(folder, claudeHome);
         return
         [
             new("edit", "Edit", Permits(allow, deny, "Edit", "")),
@@ -179,11 +207,67 @@ public static class HeadlessPermissions
         ];
     }
 
-    private static JsonNode? TryPermissions(string text)
+    /// <summary>
+    /// CB-2304 (review item 6): whether a work run may start. A headless Claude agent whose folder has no command rules gets
+    /// no run: every command of that run would be refused. Other apps, and agents with no folder, are not held back here.
+    /// </summary>
+    public static bool WorkMayStart(string? app, string? workDir, Func<string, bool>? hasRules = null)
     {
+        if (!string.Equals(app, "claude-code", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(workDir))
+        {
+            return true;
+        }
+
+        Func<string, bool> check = hasRules ?? (folder => HasRules(folder));
+        return check(workDir);
+    }
+
+    /// <summary>
+    /// True when the rules that apply to the folder (the user's settings, the folder's settings and its local settings) let an
+    /// edit and a git status through. It asks what the agent may do, not which file holds the rule: a hand-written set counts too.
+    /// </summary>
+    public static bool HasRules(string folder, string? claudeHome = null)
+    {
+        var (allow, deny) = RulesFor(folder, claudeHome);
+        return Permits(allow, deny, "Edit", "") && Permits(allow, deny, "Bash", "git status");
+    }
+
+    /// <summary>The user's default Claude settings folder (~/.claude), where the user's own settings.json lives.</summary>
+    public static string DefaultClaudeHome => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+
+    /// <summary>
+    /// The allow and deny rules Claude Code reads for an agent folder: the user's settings.json, the folder's settings.json and
+    /// its settings.local.json. A file that is missing or not valid JSON adds nothing.
+    /// </summary>
+    private static (HashSet<string> Allow, HashSet<string> Deny) RulesFor(string folder, string? claudeHome)
+    {
+        var allow = new HashSet<string>(StringComparer.Ordinal);
+        var deny = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var path in new[]
+                 {
+                     Path.Combine(claudeHome ?? DefaultClaudeHome, "settings.json"),
+                     Path.Combine(folder, ".claude", "settings.json"),
+                     Path.Combine(folder, ".claude", "settings.local.json"),
+                 })
+        {
+            var permissions = ReadPermissions(path);
+            allow.UnionWith(Strings(permissions?["allow"]));
+            deny.UnionWith(Strings(permissions?["deny"]));
+        }
+
+        return (allow, deny);
+    }
+
+    private static JsonNode? ReadPermissions(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
         try
         {
-            return JsonNode.Parse(text)?["permissions"];
+            return JsonNode.Parse(File.ReadAllText(path))?["permissions"];
         }
         catch (JsonException)
         {
@@ -206,44 +290,22 @@ public static class HeadlessPermissions
         }
 
         var pattern = rule[(open + 1)..^1];
-        return Regex.IsMatch(command, "^" + Regex.Escape(pattern).Replace(@"\*", ".*") + "$");
+        // The legacy "prefix:*" suffix means the same as "prefix *" (Claude Code's documentation).
+        if (pattern.EndsWith(":*", StringComparison.Ordinal))
+        {
+            pattern = pattern[..^2] + " *";
+        }
+
+        // A trailing " *" that is the only star also matches the bare command: "git *" matches "git" and "git status".
+        if (pattern.EndsWith(" *", StringComparison.Ordinal) && pattern.Count(c => c == '*') == 1)
+        {
+            return Regex.IsMatch(command, "^" + Glob(pattern[..^2]) + "( .*)?$");
+        }
+
+        return Regex.IsMatch(command, "^" + Glob(pattern) + "$");
     }
 
-    /// <summary>
-    /// CB-2304 (review item 6): whether a work run may start. A headless Claude agent whose folder has no command rules gets
-    /// no run: every command of that run would be refused. Other apps, and agents with no folder, are not held back here.
-    /// </summary>
-    public static bool WorkMayStart(string? app, string? workDir, Func<string, bool>? hasRules = null) =>
-        !string.Equals(app, "claude-code", StringComparison.OrdinalIgnoreCase)
-        || string.IsNullOrWhiteSpace(workDir)
-        || (hasRules ?? HasRules)(workDir);
-
-    /// <summary>
-    /// True when the folder's own rules let an edit, a git command and the gate-lock status call through. It asks what the
-    /// agent may do, not whether the file is the one this client wrote (a hand-written set counts too).
-    /// </summary>
-    public static bool HasRules(string folder)
-    {
-        var path = Path.Combine(folder, ".claude", "settings.local.json");
-        if (!File.Exists(path))
-        {
-            return false;
-        }
-
-        try
-        {
-            var permissions = JsonNode.Parse(File.ReadAllText(path))?["permissions"];
-            var allow = Strings(permissions?["allow"]);
-            var deny = Strings(permissions?["deny"]);
-            return Permits(allow, deny, "Edit", "")
-                && Permits(allow, deny, "Bash", "git status")
-                && Permits(allow, deny, "Bash", "bash ~/gate-lock-main.sh status");
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
+    private static string Glob(string text) => Regex.Escape(text).Replace(@"\*", ".*");
 
     private static HashSet<string> Strings(JsonNode? node)
     {
@@ -272,6 +334,20 @@ public static class HeadlessPermissions
         list = [];
         permissions[name] = list;
         return list;
+    }
+
+    /// <summary>Removes the retired rules this client wrote earlier, unless the new set writes them again.</summary>
+    private static void RemoveRetired(JsonArray list, IEnumerable<string> keep)
+    {
+        var kept = keep.ToHashSet(StringComparer.Ordinal);
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            var value = list[i]?.GetValueKind() == JsonValueKind.String ? list[i]!.GetValue<string>() : null;
+            if (value is not null && RetiredRules.Contains(value, StringComparer.Ordinal) && !kept.Contains(value))
+            {
+                list.RemoveAt(i);
+            }
+        }
     }
 
     private static void AddMissing(JsonArray list, IEnumerable<string> values)

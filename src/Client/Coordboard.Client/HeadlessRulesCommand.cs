@@ -53,6 +53,13 @@ public static class HeadlessRulesCommand
                     var result = HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, handle);
                     await output.WriteLineAsync($"{handle}: {(result == HeadlessPermissionResult.Written ? "rules written to" : "not written:")} "
                         + Path.Combine(folder, ".claude", "settings.local.json")).ConfigureAwait(false);
+                    if (result != HeadlessPermissionResult.Written) continue;
+
+                    // CB-2304 (review item 9): the self-test runs after the write, so its result is shown for the rules just written.
+                    foreach (var test in HeadlessPermissions.SelfTest(folder))
+                    {
+                        await output.WriteLineAsync($"  self-test {test.Name} ({test.Command}): {(test.Allowed ? "ok" : "refused")}").ConfigureAwait(false);
+                    }
                 }
 
                 await output.WriteLineAsync("approved. Agents set up later on this device get the same rules.").ConfigureAwait(false);

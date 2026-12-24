@@ -20,7 +20,34 @@ public sealed class PermissionDenialReportTests
     {
         const string line = """{"type":"result","is_error":true,"result":"x","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"API_TOKEN=s3cret curl https://x"}}]}""";
 
-        PermissionDenialReport.FromResultLine(line).Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash curl"]);
+        PermissionDenialReport.FromResultLine(line).Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash -"]);
+    }
+
+    // CB-2304 review item 7: a word is named only when it is a plain program name; a split inside a quoted value or after a
+    // new line never puts a secret on the board.
+    [Theory]
+    [InlineData("git push origin x", "git")]
+    [InlineData("cd\nAPI_TOKEN=s3cret curl x", "cd")]
+    [InlineData("API_TOKEN=\"one two\" curl x", null)]
+    [InlineData("API_TOKEN=s3cret curl x", null)]
+    [InlineData("curl \"a b\" x", "curl")]
+    [InlineData("\"quoted prog\" x", null)]
+    [InlineData("rm$(x) y", null)]
+    [InlineData("", null)]
+    public void Only_a_plain_program_name_is_named(string command, string? expected) =>
+        PermissionDenialReport.ProgramName(command).ShouldBe(expected);
+
+    [Fact]
+    public void The_refusals_of_every_result_line_of_a_run_are_kept()
+    {
+        const string first = """{"type":"result","is_error":true,"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}]}""";
+        const string second = """{"type":"result","is_error":true,"permission_denials":[{"tool_name":"Edit","tool_input":{"file_path":"C:/x/y.cs"}}]}""";
+        var usage = new RunUsage();
+
+        OutputParsers.ParseClaudeStreamJson(first, usage);
+        OutputParsers.ParseClaudeStreamJson(second, usage);
+
+        usage.RefusedCommands.Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash git", "Edit -"]);
     }
 
     [Fact]

@@ -648,6 +648,16 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         var supervised = Driver.IsSupervised(a.Handle);
         var autoClaim = !(Supervisor?.IsDraining(project) ?? false)
                         && (supervised || (cfg.Agents.TryGetValue(a.Handle, out var agentConfig) && agentConfig.AutoClaim));
+
+        // CB-2304 (review item 3): no rules, no claim. The board keeps the cards and messages for the agent, so nothing is
+        // handed out that no run could act on. Only work runs are held back: the claim of an agent with rules is unchanged.
+        if (cfg.Agents.TryGetValue(a.Handle, out var rulesCfg)
+            && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir, CommandRulesCheck))
+        {
+            _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {Setup.HeadlessPermissions.NoRulesReason} (run coordboard-client headless-rules approve on this device)");
+            return new WakeResult(WakeOutcome.NothingNew);
+        }
+
         var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim, Supervised: supervised), ct);
         if (claim.CardClaimed)
         {
@@ -694,14 +704,6 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             }
 
             return new WakeResult(WakeOutcome.Paused);
-        }
-
-        // CB-2304 (review item 6): a Claude agent with no command rules gets no work run; its run would be refused every command.
-        if (cfg.Agents.TryGetValue(a.Handle, out var rulesCfg)
-            && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir, CommandRulesCheck))
-        {
-            _log.Write(LogKinds.Wake, a.Handle, "not started: no command rules for this agent (run coordboard-client headless-rules approve on this device)");
-            return new WakeResult(WakeOutcome.NothingNew);
         }
 
         bool forced;
@@ -2258,7 +2260,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// CB-2304 (review item 6): whether a headless Claude agent's folder holds command rules. The device uses the folder's own
     /// settings file (<see cref="Setup.HeadlessPermissions.HasRules"/>); a test harness with no real folders sets its own.
     /// </summary>
-    public Func<string, bool> CommandRulesCheck { get; set; } = Setup.HeadlessPermissions.HasRules;
+    public Func<string, bool> CommandRulesCheck { get; set; } = folder => Setup.HeadlessPermissions.HasRules(folder);
 
     /// <summary>CB-545: posts board pushes into agents' live Kilo sessions (set by the worker).</summary>
     public KiloSessionPusher? SessionPusher { get; set; }

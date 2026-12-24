@@ -196,7 +196,8 @@ public sealed class AgentFolders(
             if (_apps.For(app).Linkable)
             {
                 Snapshot([.. _apps.LinkedFiles(app, folder)], undo);
-                AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath);
+                AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
+                    headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current));
             }
 
             config.Update(c =>
@@ -270,8 +271,9 @@ public sealed class AgentFolders(
 
         try
         {
-            AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath);
-            var text = $"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)";
+            AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
+                headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current));
+            var text =$"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)";
             log?.Write(LogKinds.Info, handle, text);
             return null;
         }

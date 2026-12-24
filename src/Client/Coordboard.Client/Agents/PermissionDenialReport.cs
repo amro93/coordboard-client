@@ -15,6 +15,7 @@ public sealed record PermissionDenial(string Tool, string? Word);
 public static class PermissionDenialReport
 {
     private static readonly System.Text.RegularExpressions.Regex EnvAssignment = new("^[A-Za-z_][A-Za-z0-9_]*=", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    private static readonly System.Text.RegularExpressions.Regex PlainName = new("^[A-Za-z0-9._-]+$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     public static IReadOnlyList<PermissionDenial> FromResultLine(string line)
     {
@@ -35,8 +36,7 @@ public static class PermissionDenialReport
                 if (item.TryGetProperty("tool_input", out var input) && input.ValueKind == JsonValueKind.Object
                     && input.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.String)
                 {
-                    // NAME=value words before the program (API_TOKEN=... curl) can hold a secret: they are skipped.
-                    word = command.GetString()?.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(w => !EnvAssignment.IsMatch(w));
+                    word = ProgramName(command.GetString());
                 }
 
                 found.Add(new PermissionDenial(tool, word));
@@ -51,8 +51,19 @@ public static class PermissionDenialReport
     }
 
     /// <summary>
+    /// The program a command starts, for the board: its first word, but only when that word is a plain program name (letters,
+    /// digits, '.', '_', '-'). A command that starts with NAME=value (which can hold a secret), or whose first word is anything
+    /// else, gives null: the board then gets the tool alone. The first word is split at any whitespace, a new line included.
+    /// </summary>
+    public static string? ProgramName(string? command)
+    {
+        var first = command?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        return first is not null && !EnvAssignment.IsMatch(first) && PlainName.IsMatch(first) ? first : null;
+    }
+
+    /// <summary>
     /// One line for the run's board report: "refused: Bash git; Edit". Empty when nothing was refused. It names the tool and
-    /// the first word only, so a token in a command never reaches the board.
+    /// the program only, so a token in a command never reaches the board.
     /// </summary>
     public static string Describe(IReadOnlyList<PermissionDenial> denials)
     {

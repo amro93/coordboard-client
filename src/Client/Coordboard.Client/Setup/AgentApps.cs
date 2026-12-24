@@ -130,17 +130,24 @@ public static class McpConfigWriter
     /// ask for permission, so without these every board call is refused and the agent ends its run doing nothing.
     /// </summary>
     /// <summary>
-    /// CB-2304: git without push. A broad "git:*" would allow any push, and the push rule (own branch only) would not hold;
-    /// pushing is allowed for the agent's own branches through <see cref="HeadlessPermissions.OwnBranchPush"/> alone.
+    /// CB-2304: the git commands an agent needs, in the exact forms it uses. There is no push here: the agent's own branches
+    /// are allowed through <see cref="HeadlessPermissions.OwnBranchPush"/> alone. fetch and rebase take only the forms the
+    /// agents use, because an option of either can run a program (--exec, --upload-pack, -x). No merge: an agent rebases onto
+    /// origin/main.
     /// </summary>
-    private static readonly string[] GitSubcommands =
-        ["status", "add", "commit", "diff", "log", "show", "fetch", "switch", "checkout", "rebase", "merge"];
+    private static readonly string[] GitAllowed =
+    [
+        "Bash(git status*)", "Bash(git add*)", "Bash(git commit*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)",
+        "Bash(git switch*)", "Bash(git checkout*)",
+        "Bash(git fetch origin)", "Bash(git fetch)",
+        "Bash(git rebase origin/main)", "Bash(git rebase --continue)", "Bash(git rebase --abort)",
+    ];
 
     public static readonly string[] ClaudeAllowedTools =
     [
         "mcp__" + ServerName, "Read", "Edit", "Write", "Glob", "Grep",
-        .. GitSubcommands.Select(g => $"Bash(git {g}*)"),
-        .. GitSubcommands.Select(g => $"PowerShell(git {g}*)"),
+        .. GitAllowed,
+        .. GitAllowed.Select(r => r.Replace("Bash(", "PowerShell(", StringComparison.Ordinal)),
         "Bash(mkdir:*)", "Bash(ls:*)",
         // CB-2304: the gate lock's wait, release and status in every spelling the agent's shell can use; its run is refused.
         .. HeadlessPermissions.GateLockAllow(Environment.UserName),

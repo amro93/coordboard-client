@@ -511,7 +511,8 @@ public static partial class OutputParsers
             }
 
             // CB-2304 part 5: what the run was refused (names and first words only; see PermissionDenialReport).
-            usage.RefusedCommands = PermissionDenialReport.FromResultLine(line);
+            // A run can have several result lines (CB-2351): the refusals of each are added, none replaces another.
+            usage.RefusedCommands = [.. usage.RefusedCommands, .. PermissionDenialReport.FromResultLine(line)];
         }
     }
 
