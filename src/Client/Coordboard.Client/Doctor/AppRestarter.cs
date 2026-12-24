@@ -59,7 +59,7 @@ public interface IAppProcesses
     int StartVisible(string fileName, IReadOnlyList<string> args, string workDir, string? title) => StartVisible(fileName, args, workDir);
 
     /// <summary>
-    /// Starts a GUI app (Antigravity) that needs no terminal: on Windows like <see cref="StartVisible"/>, elsewhere as a
+    /// Starts a GUI app (Antigravity) that needs no terminal: on Windows like <see cref="StartVisible(string, IReadOnlyList{string}, string)"/>, elsewhere as a
     /// plain detached process, never inside a terminal emulator (CB-1256).
     /// </summary>
     int StartDetached(string fileName, IReadOnlyList<string> args, string workDir);
