@@ -83,18 +83,48 @@ public sealed class PushListener(
     private long _digestUntil;
 
     // CB-2871: a wake runs in the background, so the listener keeps taking board events while an agent's start is held
-    // (a pause or a STOP must reach the start). The cursor saved to the state store never passes a wake still running:
-    // when the client ends during one, the board replays that event on the next connect.
+    // (a pause or a STOP must reach the start). Each run of RunAsync keeps its own positions per project, and a wake keeps
+    // the position it started in. The saved cursor never passes a wake still running: when the client ends during one (or
+    // the listener starts again), the board replays that event.
+    public const int MaxWakeAttempts = 3;
+
+    public static readonly TimeSpan WakeRetryDelay = TimeSpan.FromSeconds(1);
+
     private readonly object _cursorGate = new();
-    private readonly SortedSet<long> _wakesInFlight = new();
-    private string? _cursorProject;
-    private long _frontier; // the highest sequence applied in memory (ahead of the saved cursor while wakes run)
+    private readonly List<Task> _wakes = [];
+    private Dictionary<string, ProjectCursor> _cursors = new(StringComparer.Ordinal);
+    private ProjectCursor? _current; // the project of the event being dispatched
+
+    /// <summary>CB-2871: the highest sequence applied in memory for one project, and the wakes of its events still running.</summary>
+    private sealed class ProjectCursor(string? project)
+    {
+        public string? Project { get; } = project;
+
+        public long Frontier;
+
+        public readonly SortedSet<long> InFlight = new();
+    }
+
+    /// <summary>CB-2871: completes when every wake started so far has ended (for tests).</summary>
+    public Task WakesIdleAsync()
+    {
+        Task[] running;
+        lock (_cursorGate) running = [.. _wakes];
+        return Task.WhenAll(running);
+    }
 
     /// <summary>CB-30: "stream" (SSE) or "long-poll" (after the stream kept being cut).</summary>
     public string Mode => _pollUntil is { } until && clock.GetUtcNow() < until ? "long-poll" : "stream";
 
     public async Task RunAsync(CancellationToken ct)
     {
+        lock (_cursorGate)
+        {
+            // CB-2871: a run starts from the saved positions; a wake of an earlier run keeps the positions it started with.
+            _cursors = new Dictionary<string, ProjectCursor>(StringComparer.Ordinal);
+            _current = null;
+        }
+
         var attempt = 0;
         while (!ct.IsCancellationRequested)
         {
@@ -244,7 +274,7 @@ public sealed class PushListener(
     private async Task PollOnceAsync(string project, CancellationToken ct)
     {
         var token = await deviceTokens.GetAsync(ct);
-        var saved = state?.LastSeq(project) ?? 0;
+        var saved = Position(project); // CB-2871: from the position in memory: a poll during a wake does not ask for applied events
         var asked = clock.GetUtcNow();
         var r = await api.PollEventsAsync(token, project, saved, saved > 0 ? PollWaitSeconds : 0, ct);
         if (State != "live") Live();
@@ -312,8 +342,8 @@ public sealed class PushListener(
             return true;
         }
 
-        _cursorProject = project;
-        var applied = Math.Max(_frontier, state?.LastSeq(project) ?? 0);
+        var cursor = CursorFor(project);
+        var applied = Position(project);
         if (e.Seq is { } seq)
         {
             if (seq <= applied) return true; // already applied (a replay or a duplicate delivery)
@@ -327,6 +357,7 @@ public sealed class PushListener(
 
         try
         {
+            _current = cursor;
             await DispatchAsync(e, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -338,14 +369,11 @@ public sealed class PushListener(
                 $"push event {e.Seq?.ToString(CultureInfo.InvariantCulture) ?? "?"} ({e.Event}{kind}) could not be handled and is skipped: {ex.Message}");
         }
 
+        _current = null;
         if (e.Seq is { } reached)
         {
-            lock (_cursorGate)
-            {
-                _frontier = Math.Max(_frontier, reached);
-            }
-
-            SaveCursor(project);
+            lock (_cursorGate) cursor.Frontier = Math.Max(cursor.Frontier, reached);
+            SaveCursor(cursor);
         }
 
         return true;
@@ -355,40 +383,71 @@ public sealed class PushListener(
     /// CB-2871: saves the cursor up to the highest applied event, but not past a wake still running (its event stays
     /// unsaved until the wake ends, so a client that ends during it gets the event replayed).
     /// </summary>
-    private void SaveCursor(string project)
+    private void SaveCursor(ProjectCursor c)
     {
+        if (c.Project is not { } project) return;
         lock (_cursorGate)
         {
-            var safe = _wakesInFlight.Count == 0 ? _frontier : _wakesInFlight.Min - 1;
+            var safe = c.InFlight.Count == 0 ? c.Frontier : c.InFlight.Min - 1;
             if (safe > 0) state?.SaveLastSeq(project, safe);
         }
     }
 
-    /// <summary>CB-2871: the wake of a message event, run in the background; its event is released when the wake ends.</summary>
-    private async Task WakeInBackgroundAsync(Guid participantId, string reason, long? seq, CancellationToken ct)
+    /// <summary>CB-2871: the position of one project in this run.</summary>
+    private ProjectCursor CursorFor(string project)
     {
-        try
+        lock (_cursorGate)
         {
-            await host.WakeByParticipantAsync(participantId, reason, ct);
+            if (!_cursors.TryGetValue(project, out var c)) _cursors[project] = c = new ProjectCursor(project);
+            return c;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+    }
+
+    /// <summary>CB-2871: where the events of a project are applied from: the newer of the position in memory and the saved one.</summary>
+    private long Position(string project)
+    {
+        var c = CursorFor(project);
+        lock (_cursorGate) return Math.Max(c.Frontier, state?.LastSeq(project) ?? 0);
+    }
+
+    /// <summary>CB-2871: the wake of a message event, run in the background; its event is released when the wake ends.</summary>
+    private async Task WakeInBackgroundAsync(Guid participantId, string reason, long? seq, ProjectCursor cursor, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
         {
-            return; // the client is ending: the event stays unsaved, so the board replays it on the next connect
-        }
-        catch (Exception ex)
-        {
-            // Like CB-1880: a wake that fails is logged and its event is released, not retried.
-            log.Write(LogKinds.Error, null, $"push wake ({reason}) failed: {ex.Message}");
+            try
+            {
+                await host.WakeByParticipantAsync(participantId, reason, ct);
+                break;
+            }
+            catch (Exception) when (ct.IsCancellationRequested)
+            {
+                return; // the client is ending: the event stays in flight and unsaved, so the next start replays it
+            }
+            catch (Exception ex) when (attempt < MaxWakeAttempts)
+            {
+                // CB-2871: a claim that ran into the HTTP time limit is tried again, a few times only (CB-1880).
+                log.Write(LogKinds.Error, null, $"push wake ({reason}) failed, tries again: {ex.Message}");
+                try
+                {
+                    await Task.Delay(WakeRetryDelay, clock, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                log.Write(LogKinds.Error, null, $"push wake ({reason}) failed {attempt} times and is given up: {ex.Message}");
+                break;
+            }
         }
 
         if (seq is { } s)
         {
-            lock (_cursorGate)
-            {
-                _wakesInFlight.Remove(s);
-            }
-
-            if (_cursorProject is { } project) SaveCursor(project);
+            lock (_cursorGate) cursor.InFlight.Remove(s);
+            SaveCursor(cursor);
         }
     }
 
@@ -414,15 +473,18 @@ public sealed class PushListener(
                     }
 
                     log.Write(LogKinds.Push, agent?.Handle, $"{e.Event}{(e.Kind is { } k ? $" ({k})" : "")}");
+                    var cursor = _current ?? new ProjectCursor(null); // a direct call (a test) keeps no saved position
                     if (e.Seq is { } wakeSeq)
                     {
-                        lock (_cursorGate)
-                        {
-                            _wakesInFlight.Add(wakeSeq);
-                        }
+                        lock (_cursorGate) cursor.InFlight.Add(wakeSeq);
                     }
 
-                    _ = WakeInBackgroundAsync(pid, $"push {e.Event}", e.Seq, ct);
+                    var wake = WakeInBackgroundAsync(pid, $"push {e.Event}", e.Seq, cursor, ct);
+                    lock (_cursorGate)
+                    {
+                        _wakes.RemoveAll(t => t.IsCompleted);
+                        _wakes.Add(wake);
+                    }
                 }
 
                 break;

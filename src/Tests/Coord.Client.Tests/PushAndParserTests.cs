@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Threading.Channels;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
@@ -70,26 +71,108 @@ public sealed class PushListenerTests
         h.Log.Snapshot(e => e.Message.Contains("paused by the board", StringComparison.Ordinal)).ShouldHaveSingleItem();
 
         claim.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 1));
-        await Task.Delay(200);
+        await push.WakesIdleAsync();
         h.Runner.Started.ShouldBeEmpty("the board paused the agent during its start: no run begins");
     }
 
     [Fact]
-    public async Task CB2871_a_stop_during_a_held_claim_starts_no_run()
+    public async Task CB2871_a_board_stop_during_a_held_claim_starts_no_run()
     {
+        // The board's own agent.stop command, sent through the listener as the push stream delivers it.
         using var h = new HostHarness();
         var pid = h.AddAgent();
         var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
         h.Api.AsyncClaimFactory = _ => claim.Task;
-        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
+        var actions = new StopActions(h.Host);
+        var commands = new BoardCommandRunner(h.Api, h.DeviceTokens, h.Config, actions, h.Log);
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log, commands: commands);
 
         await push.DispatchAsync(new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}"}""")), default);
         await HostHarness.Eventually(() => h.Api.ClaimCalls.Count == 1);
 
-        h.Host.StopAgent("claude-web-1", kill: false).ShouldBeTrue();
+        var stop = JsonSerializer.SerializeToElement(new
+        {
+            kind = "command", id = Guid.NewGuid(), deviceId = h.Config.Current.DeviceId!.Value,
+            command = "agent.stop", agent = "claude-web-1", force = true,
+        });
+        await push.DispatchAsync(new PushEvent("control", stop), default);
+        await actions.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
         claim.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 1));
-        await Task.Delay(200);
+        await push.WakesIdleAsync();
         h.Runner.Started.ShouldBeEmpty("a STOP during the start cancels it: no run begins");
+    }
+
+    /// <summary>The board actions of a client: a STOP pauses the agent and stops its start (as BoardActions does).</summary>
+    private sealed class StopActions(AgentHost host) : IBoardCommandActions
+    {
+        public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool InTurn(string handle) => false;
+        public bool IsKilo(string handle) => false;
+        public bool IsHandAttached(string handle) => false;
+        public bool Knows(string handle) => true;
+        public Task<string> StartAsync(string handle, CancellationToken ct) => Task.FromResult("started");
+
+        public string Stop(string handle)
+        {
+            host.Pause(handle);
+            host.StopAgent(handle, kill: false);
+            Stopped.TrySetResult();
+            return "stopped";
+        }
+
+        public Task<BoardCommandOutcome> RestartAsync(string handle, CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "restarted"));
+        public Task<BoardCommandOutcome> OpenWindowAsync(string handle, CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "window open"));
+        public string Fresh(string handle) => "fresh next wake";
+        public Task<BoardCommandOutcome> FixAsync(CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "healthy now"));
+        public void RestartClient() { }
+    }
+
+    [Fact]
+    public async Task CB2871_a_poll_during_a_held_claim_asks_from_the_position_in_memory()
+    {
+        // The board answers a poll with the message 5; its claim is held. The next poll must ask after 5 (applied), not 4
+        // (saved), and an empty answer waits on the clock instead of asking again at once.
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        var state = AgentStateStore.InMemory();
+        var streams = new List<Channel<PushEvent>>();
+        h.Api.PushFactory = _ =>
+        {
+            var c = Channel.CreateUnbounded<PushEvent>();
+            lock (streams) streams.Add(c);
+            return c;
+        };
+        h.Api.PollAnswers.Enqueue(new PushPollResult(5, false, null,
+            [new PushEvent("message", Json.Parse($$"""{"participantId":"{{pid}}"}"""), 5)]));
+        var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = _ => claim.Task;
+        var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log, state: state);
+        using var cts = new CancellationTokenSource();
+        var loop = push.RunAsync(cts.Token);
+
+        for (var cut = 1; cut <= PushListener.DropsBeforePoll; cut++)
+        {
+            await HostHarness.Eventually(() => h.Api.PushConnects == cut);
+            var stream = streams[cut - 1];
+            stream.Writer.TryWrite(new PushEvent("ready", Json.Parse("""{"head":4}""")));
+            await HostHarness.Eventually(() => state.LastSeq("BIM") == 4);
+            stream.Writer.TryComplete(); // a proxy cuts it at once
+            await HostHarness.Eventually(() => push.State == "reconnecting in 1s");
+            h.Clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        await HostHarness.Eventually(() => h.Api.ClaimCalls.Count == 1 && h.Api.PollAfter.Count >= 2);
+        h.Api.PollAfter[0].ShouldBe(4);
+        h.Api.PollAfter[1].ShouldBe(5, "the poll asks after the applied event 5, its wake still runs");
+        await Task.Delay(100);
+        h.Api.PollAfter.Count.ShouldBe(2, "the empty answer waits on the clock: no poll goes out in a tight loop");
+
+        claim.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 1));
+        await HostHarness.Eventually(() => state.LastSeq("BIM") == 5);
+        await cts.CancelAsync();
+        await loop;
     }
 
     [Fact]
