@@ -491,6 +491,45 @@ public sealed class ClientReportTests : IDisposable
         after.StatusReason.ShouldBeNull();
     }
 
+    [Theory]
+    // CB-2498: no limit of its own (an older copy of the script): 180 minutes, a release ticket 240.
+    [InlineData(61, null, null, true)]
+    [InlineData(170, null, null, true)]
+    [InlineData(185, null, null, false)]
+    [InlineData(200, null, "release", true)]
+    [InlineData(245, null, "release", false)]
+    // Its own limit counts, whatever its kind; one that is no number is as good as none.
+    [InlineData(200, "300", null, true)]
+    [InlineData(61, "60", null, false)]
+    [InlineData(245, "300", "release", true)]
+    [InlineData(170, "soon", null, true)]
+    [InlineData(185, "", null, false)]
+    public void A_queue_ticket_counts_until_its_own_limit(int ageMinutes, string? limit, string? kind, bool counts)
+    {
+        using var h = Harness((Builder, Folder, false));
+        var now = h.Clock.GetUtcNow();
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        void Ticket(string name, int pid, string what, int age, params string[] more)
+        {
+            var d = Directory.CreateDirectory(Path.Combine(lockDir + ".q", name)).FullName;
+            var started = now.AddMinutes(-age);
+            File.WriteAllLines(Path.Combine(d, "info"), [$"pid={pid}", "who=amro", $"what={what}",
+                $"started={started.ToUnixTimeSeconds()}", $"started_at={started.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}", $"dir={Folder}", .. more]);
+        }
+        List<string> own = [];
+        if (limit is not null) own.Add($"limit={limit}");
+        if (kind is not null) own.Add($"kind={kind}");
+        // A ticket whose process is gone never counts, however long its limit is.
+        Ticket("000001", 999999, "gone", ageMinutes, "limit=9999");
+        Ticket("000002", Environment.ProcessId, "old", ageMinutes, [.. own]);
+        Ticket("000003", Environment.ProcessId, "new", 1);
+
+        var queue = new GateProbe(lockDir, h.Clock).Queue();
+
+        // The one behind it keeps its right place.
+        queue.Select(t => (t.Position, t.What)).ShouldBe(counts ? [(1, "old"), (2, "new")] : [(1, "new")]);
+    }
+
     [Fact]
     public void A_kilo_agent_reports_auto_approve_on_unless_opted_out_and_other_apps_report_none()
     {
