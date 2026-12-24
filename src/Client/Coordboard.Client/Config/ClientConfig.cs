@@ -125,6 +125,9 @@ public sealed class ClientConfig
     /// </summary>
     public bool HeadlessPermissionsApproved { get; set; }
 
+    /// <summary>CB-2304 (review item 1): the list hash the sponsor approved (<see cref="Setup.HeadlessPermissions.ListHash"/>); an approval for another list is not in force.</summary>
+    public string? HeadlessPermissionsListHash { get; set; }
+
     /// <summary>
     /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
     /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its

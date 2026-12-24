@@ -49,6 +49,42 @@ public static class HeadlessPermissions
         "Bash(bash ~/gate-lock-main.sh run*)", "PowerShell(bash ~/gate-lock-main.sh run*)",
     ];
 
+    /// <summary>
+    /// CB-2304 (review): the spellings a device's agent shell can use for the gate lock script: the home path, the Windows
+    /// and the Git-Bash forms of the user's folder, each with and without a leading "bash".
+    /// </summary>
+    public static IReadOnlyList<string> GateLockSpellings(string user)
+    {
+        var paths = new[] { "~/gate-lock-main.sh", $"C:/Users/{user}/gate-lock-main.sh", $"/c/Users/{user}/gate-lock-main.sh" };
+        return [.. paths.SelectMany(p => new[] { p, "bash " + p })];
+    }
+
+    /// <summary>The gate lock's wait, release and status for every spelling: allowed. Its run is refused (see <see cref="GateLockDenies"/>).</summary>
+    public static IReadOnlyList<string> GateLockAllow(string user) =>
+        [.. GateLockSpellings(user).SelectMany(s => new[] { "wait", "release", "status" }.Select(v => $"Bash({s} {v}*)"))];
+
+    /// <summary>The gate lock's run for every spelling, in both shells: refused whatever else is allowed.</summary>
+    public static IReadOnlyList<string> GateLockDenies(string user) =>
+        [.. GateLockSpellings(user).SelectMany(s => new[] { $"Bash({s} run*)", $"PowerShell({s} run*)" })];
+
+    /// <summary>
+    /// What the sponsor is shown and approves: the builder's tools and the refusals, all spellings included. A client that
+    /// changes this list makes an older approval stale (<see cref="IsApproved"/>).
+    /// </summary>
+    public static string ListHash()
+    {
+        var text = string.Join("\n", McpConfigWriter.ClaudeAllowedTools) + "\n--\n"
+                   + string.Join("\n", DenyRules.Concat(GateLockDenies(Environment.UserName)));
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+    }
+
+    /// <summary>The approval counts only for the list it was given for: a flag without the matching list hash is not an approval.</summary>
+    public static bool IsApproved(Config.ClientConfig config) =>
+        config.HeadlessPermissionsApproved && config.HeadlessPermissionsListHash == ListHash();
+
+    /// <summary>Every refusal written for an agent folder: the fixed ones and the gate lock's run in each spelling.</summary>
+    public static IReadOnlyList<string> AllDenies() => [.. DenyRules, .. GateLockDenies(Environment.UserName)];
+
     /// <summary>The agent may push its own branches only: agent/&lt;handle&gt;-*, nothing else.</summary>
     public static IReadOnlyList<string> OwnBranchPush(string handle) =>
     [
@@ -99,7 +135,7 @@ public static class HeadlessPermissions
         var path = Path.Combine(folder, ".claude", "settings.local.json");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var existing = File.Exists(path) ? File.ReadAllText(path) : null;
-        var text = Merge(existing, rules, DenyRules);
+        var text = Merge(existing, rules, AllDenies());
 
         var beside = path + ".new";
         File.WriteAllText(beside, text, new UTF8Encoding(false));

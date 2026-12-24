@@ -129,6 +129,25 @@ public sealed class HeadlessPermissionsTests
     public void Pushes_to_another_agent_or_without_a_branch_are_refused_because_nothing_allows_them(string command) =>
         Permitted(command).ShouldBeFalse(command);
 
+    [Fact]
+    public void Every_spelling_of_the_gate_lock_status_is_allowed_and_its_run_refused()
+    {
+        var allow = McpConfigWriter.ClaudeAllowedTools;
+        var deny = HeadlessPermissions.AllDenies();
+        foreach (var spelling in HeadlessPermissions.GateLockSpellings(Environment.UserName))
+        {
+            HeadlessPermissions.Permits(allow, deny, "Bash", spelling + " status").ShouldBeTrue(spelling);
+            HeadlessPermissions.Permits(allow, deny, "Bash", spelling + " run claude-ze-4 CB-1 -- dotnet test").ShouldBeFalse(spelling);
+        }
+    }
+
+    [Theory]
+    [InlineData("dotnet build src/FSH.Starter.slnx")]
+    [InlineData("dotnet test src/Tests/Coord.Tests --filter Delivery")]
+    [InlineData("npm test")]
+    public void The_project_build_and_test_commands_are_allowed(string command) =>
+        HeadlessPermissions.Permits(McpConfigWriter.ClaudeAllowedTools, HeadlessPermissions.AllDenies(), "Bash", command).ShouldBeTrue(command);
+
     private static bool Permitted(string command) =>
         HeadlessPermissions.Permits(Allow, HeadlessPermissions.DenyRules, "Bash", command);
 

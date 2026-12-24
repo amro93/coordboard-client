@@ -142,8 +142,11 @@ public static class McpConfigWriter
         .. GitSubcommands.Select(g => $"Bash(git {g}*)"),
         .. GitSubcommands.Select(g => $"PowerShell(git {g}*)"),
         "Bash(mkdir:*)", "Bash(ls:*)",
-        // CB-2304: the gate lock's wait, release and status; its run is refused (HeadlessPermissions.DenyRules).
-        "Bash(bash ~/gate-lock-main.sh wait*)", "Bash(bash ~/gate-lock-main.sh release*)", "Bash(bash ~/gate-lock-main.sh status*)",
+        // CB-2304: the gate lock's wait, release and status in every spelling the agent's shell can use; its run is refused.
+        .. HeadlessPermissions.GateLockAllow(Environment.UserName),
+        // CB-2304 (review item 5): the project's build and test commands.
+        "Bash(dotnet build*)", "Bash(dotnet test*)", "Bash(npm test*)", "Bash(npm run build*)", "Bash(npm run test*)",
+        "PowerShell(dotnet build*)", "PowerShell(dotnet test*)", "PowerShell(npm test*)", "PowerShell(npm run build*)", "PowerShell(npm run test*)",
         "PowerShell(mkdir:*)", "PowerShell(New-Item:*)", "PowerShell(Get-ChildItem:*)",
     ];
 
