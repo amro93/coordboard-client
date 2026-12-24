@@ -673,7 +673,7 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
-    private sealed class NoopBoardActions : IBoardCommandActions
+    internal sealed class NoopBoardActions : IBoardCommandActions
     {
         public bool InTurn(string handle) => false;
         public bool IsKilo(string handle) => false;
@@ -696,7 +696,7 @@ public sealed class ConsoleSessionTests
         var sessionId = Guid.NewGuid();
         (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
         await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "modes"));
-        var runner = new BoardCommandRunner(h.Api, h.DeviceTokens, h.Config, new NoopBoardActions(), h.Log, console: manager);
+        var runner = new BoardCommandRunner(h.Api, h.Config, new NoopBoardActions(), h.Log, console: manager);
         var commandId = Guid.NewGuid();
         var command = new BoardCommand(commandId, h.Config.Current.DeviceId!.Value, "console.mode", Handle, false, sessionId, Choice: "plan", RequestedBy: "alice");
 
@@ -1227,7 +1227,7 @@ public sealed class ConsoleSessionTests
         await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "session.started"));
         h1.Api.ConsoleUploadFault = Away;
         await died.PromptAsync(Handle, id, "hello", "po");
-        await HostHarness.Eventually(() => new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count == 1);
+        await AwaitRememberedEndAsync(file, Handle, id);
         var end = new ConsoleSessionMemory(file).UnsentOf(Handle, id)[0];
 
         var (h2, back, _) = Client(file);
@@ -1244,6 +1244,146 @@ public sealed class ConsoleSessionTests
         sent.Data.GetProperty("ok").GetBoolean().ShouldBeTrue();
         await back.StopAsync(CancellationToken.None);
         await died.StopAsync(CancellationToken.None);
+    }
+
+    /// <summary>
+    /// CB-2796: waits (up to 60 s, not the 5 s of the other waits) until the first client has remembered its end; a timeout names
+    /// how many unsent ends the memory holds at that moment, so a failure shows whether the end was lost, doubled or late.
+    /// </summary>
+    private static async Task AwaitRememberedEndAsync(string file, string handle, Guid id)
+    {
+        var until = DateTime.UtcNow.AddSeconds(60);
+        while (new ConsoleSessionMemory(file).UnsentOf(handle, id).Count != 1)
+        {
+            if (DateTime.UtcNow > until)
+            {
+                throw new TimeoutException($"CB-2796: {new ConsoleSessionMemory(file).UnsentOf(handle, id).Count} unsent end(s) remembered after 60 s, 1 expected");
+            }
+
+            await Task.Delay(10);
+        }
+    }
+
+    private static ConsoleEventUpload TurnEnd(long sequence) =>
+        new(sequence, "turn.ended", System.Text.Json.JsonSerializer.SerializeToElement(new { ok = true }));
+
+    /// <summary>CB-2796: an end saved while another program holds the file for a moment is on disk once it is free.</summary>
+    [Fact]
+    public async Task CB2796_an_end_saved_while_the_file_is_held_for_a_moment_is_on_disk_afterwards()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var memory = new ConsoleSessionMemory(file);
+        memory.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        using var hold = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var release = Task.Run(async () =>
+        {
+            await Task.Delay(80);
+            hold.Dispose();
+        });
+
+        memory.EndQueued(Handle, id, TurnEnd(2));
+        await release;
+
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count.ShouldBe(1);
+    }
+
+    /// <summary>CB-2796: a file held longer than the tries does not throw; the next write puts the end on disk.</summary>
+    [Fact]
+    public void CB2796_an_end_saved_while_the_file_is_held_too_long_is_on_disk_after_the_next_write()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var memory = new ConsoleSessionMemory(file);
+        memory.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Should.NotThrow(() => memory.EndQueued(Handle, id, TurnEnd(2)));
+        }
+
+        memory.TurnStarted("other-handle", new RememberedConsole(Guid.NewGuid(), 1, null, DateTimeOffset.UtcNow));
+
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count.ShouldBe(1);
+    }
+
+    /// <summary>CB-2796: a file that cannot be read yet is not remembered as empty: it is read again on the next call.</summary>
+    [Fact]
+    public void CB2796_a_memory_file_that_was_unreadable_is_read_again_on_the_next_call()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        new ConsoleSessionMemory(file).TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        var reader = new ConsoleSessionMemory(file);
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            reader.Get(Handle, DateTimeOffset.UtcNow).ShouldBeNull();
+        }
+
+        reader.Get(Handle, DateTimeOffset.UtcNow).ShouldNotBeNull().ConsoleSessionId.ShouldBe(id);
+    }
+
+    /// <summary>CB-2796: after a busy file, a read alone writes the end that was held back: nothing changes after a turn's end.</summary>
+    [Fact]
+    public void CB2796_an_end_held_back_by_a_busy_file_is_written_by_a_read_alone()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var memory = new ConsoleSessionMemory(file);
+        memory.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            memory.EndQueued(Handle, id, TurnEnd(2));
+        }
+
+        memory.UnsentOf(Handle, id).Count.ShouldBe(1);
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count.ShouldBe(1);
+    }
+
+    /// <summary>CB-2796: a console changed while the file was unreadable keeps the ends the file already holds for it.</summary>
+    [Fact]
+    public void CB2796_a_console_changed_while_the_file_was_unreadable_keeps_the_end_the_file_holds()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var first = new ConsoleSessionMemory(file);
+        first.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        first.EndQueued(Handle, id, TurnEnd(2));
+
+        var later = new ConsoleSessionMemory(file);
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            later.TurnStarted(Handle, new RememberedConsole(id, 3, null, DateTimeOffset.UtcNow, TurnOpen: true));
+        }
+
+        later.UnsentOf(Handle, id).Select(e => e.Sequence).ShouldBe([2L]);
+        var reread = new ConsoleSessionMemory(file).Get(Handle, DateTimeOffset.UtcNow).ShouldNotBeNull();
+        reread.LastSequence.ShouldBe(3);
+        reread.TurnOpen.ShouldBeTrue();
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Select(e => e.Sequence).ShouldBe([2L]);
+    }
+
+    /// <summary>CB-2796: an entry another agent writes while the file was unreadable is kept, beside the merged console.</summary>
+    [Fact]
+    public void CB2796_an_entry_another_agent_writes_meanwhile_is_kept_beside_the_merged_console()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var first = new ConsoleSessionMemory(file);
+        first.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        first.EndQueued(Handle, id, TurnEnd(2));
+
+        var later = new ConsoleSessionMemory(file);
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            later.TurnStarted(Handle, new RememberedConsole(id, 3, null, DateTimeOffset.UtcNow, TurnOpen: true));
+        }
+
+        new ConsoleSessionMemory(file).TurnStarted("other-agent", new RememberedConsole(Guid.NewGuid(), 1, null, DateTimeOffset.UtcNow));
+
+        later.UnsentOf(Handle, id).Count.ShouldBe(1);
+        var reread = new ConsoleSessionMemory(file);
+        reread.Get("other-agent", DateTimeOffset.UtcNow).ShouldNotBeNull();
+        reread.UnsentOf(Handle, id).Select(e => e.Sequence).ShouldBe([2L]);
     }
 
     [Fact]
@@ -1634,7 +1774,7 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
-    private sealed class FakeAcp : IAcpSessionClient
+    internal sealed class FakeAcp : IAcpSessionClient
     {
         public AcpModels? Models { get; init; }
 
@@ -1686,7 +1826,7 @@ public sealed class ConsoleSessionTests
             throw new NotSupportedException();
     }
 
-    private sealed class FakeSession(bool waitForCancel, string id = "s1") : IAcpSession
+    internal sealed class FakeSession(bool waitForCancel, string id = "s1") : IAcpSession
     {
         private readonly TaskCompletionSource<string> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

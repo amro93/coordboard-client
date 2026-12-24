@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Server;
 
@@ -10,7 +11,7 @@ namespace Coordboard.Client.Agents;
 /// CB-357: sends the client report (<see cref="AgentReportBuilder"/>) on every sync: only when it changed, or every
 /// <see cref="Refresh"/> so the board can tell the report is current. The board replaces the stored report each time.
 /// </summary>
-public sealed class ClientReporter(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, AgentReportBuilder builder, TimeProvider clock, ActivityLog log)
+public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentReportBuilder builder, TimeProvider clock, ActivityLog log)
 {
     public static readonly TimeSpan Refresh = TimeSpan.FromMinutes(10);
 
@@ -45,7 +46,8 @@ public sealed class ClientReporter(IServerApi api, IDeviceTokenSource deviceToke
 
         try
         {
-            await api.ReportClientAsync(await deviceTokens.GetAsync(ct), cfg.Project, deviceId, report, ct);
+            // CB-1958: AuthHandler sends the device token and renews it after a 401.
+            await api.ReportClientAsync(BoardBearer.Device, cfg.Project, deviceId, report, ct);
             lock (_gate)
             {
                 _sent = (body, now);

@@ -89,6 +89,8 @@ public sealed class RunUsage
     public List<string> Tests { get; } = [];
     public HashSet<string> PendingBashToolIds { get; } = new(StringComparer.Ordinal);
     public decimal? CostUsd { get; set; }
+    /// <summary>CB-2624: <see cref="CostUsd"/> is the whole session's cost so far, not this run's (<see cref="SessionCost"/> says for which apps).</summary>
+    public bool CostIsSessionTotal { get; set; }
     public string? TranscriptPath { get; set; }
     /// <summary>CB-503: external CLI session ID captured from the output stream (e.g. Kilo's <c>sessionID</c>).</summary>
     public string? ExternalSessionId { get; set; }
@@ -508,6 +510,7 @@ public static partial class OutputParsers
             if (root.TryGetProperty("total_cost_usd", out var cost) && cost.ValueKind == JsonValueKind.Number && cost.TryGetDecimal(out var d))
             {
                 usage.CostUsd = d;
+                usage.CostIsSessionTotal = true; // CB-2624
             }
 
             if (Str(root, "transcript_path") is { Length: > 0 } tp)
@@ -539,8 +542,9 @@ public static partial class OutputParsers
             usage.OpenToolCalls.Remove(id);
         }
 
-        var kind = ClaudeWorkCheck.KindOf(call.Tool, call.Target);
-        if (refused || (!error && kind != WorkToolKind.Other)) usage.WorkOutcomes.Enqueue(new WorkToolOutcome(kind, call.Tool, call.Target, refused));
+        // CB-2685: a refusal that names its parts is judged by those parts only: "git commit; gh pr list" with only gh refused is not git's.
+        var kind = refused ? ClaudeWorkCheck.KindOfRefusal(call.Tool, call.Target, message) : ClaudeWorkCheck.KindOf(call.Tool, call.Target);
+        if (kind != WorkToolKind.Other && (refused || !error)) usage.WorkOutcomes.Enqueue(new WorkToolOutcome(kind, call.Tool, call.Target, refused));
     }
 
     private static string? ResultText(JsonElement content) => content.ValueKind switch
@@ -859,6 +863,7 @@ public static partial class OutputParsers
             if (u.TryGetProperty("costUsd", out var cost) && cost.ValueKind == JsonValueKind.Number && cost.TryGetDecimal(out var d))
             {
                 usage.CostUsd = d;
+                usage.CostIsSessionTotal = true; // CB-2624
             }
         }
 

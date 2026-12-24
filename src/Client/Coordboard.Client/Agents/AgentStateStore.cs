@@ -24,6 +24,9 @@ public sealed class SavedAgent
     public DateTimeOffset? SessionStartedAt { get; set; }
     public string? SessionCard { get; set; }
     public long? LastContextTokens { get; set; }
+
+    /// <summary>CB-2624: the session's cost so far, so the first run after a restart does not get all of it.</summary>
+    public SessionCostMark? SessionCost { get; set; }
     public bool ForceFresh { get; set; }
     public bool LastStartFailed { get; set; }
 

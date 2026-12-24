@@ -203,7 +203,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         _runSettings = new RunSettingsApplier(config, log);
         _clock = clock;
         _log = log;
-        Driver = new SupervisedDriver(api, deviceTokens, config, log, clock, _supervisorMetrics, _alertEvents);
+        Driver = new SupervisedDriver(api, config, log, clock, _supervisorMetrics, _alertEvents);
         _store = store ?? AgentStateStore.InMemory();
         _project = config.Current.Project;
         _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
@@ -1439,6 +1439,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             run.ContextTokens = usage.ContextTokens;
             run.TokensIn = usage.TokensIn;
             run.TokensOut = usage.TokensOut;
+            // CB-2624: Claude Code and ACP report the session's cost so far; the run, its note and the metrics get this run's part.
+            (usage.CostUsd, a.SessionCost) = SessionCost.OfRun(usage, run, a.SessionCost, a.Runs);
+            usage.CostIsSessionTotal = false;
             run.CostUsd = usage.CostUsd;
             run.TranscriptPath = usage.TranscriptPath;
             run.LoopDetected = stopResult == RunResults.Loop;
@@ -3766,6 +3769,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 SessionStartedAt = a.SessionStartedAt,
                 SessionCard = a.SessionCard,
                 LastContextTokens = a.LastContextTokens,
+                SessionCost = a.SessionCost,
                 ForceFresh = a.ForceFresh,
                 LastStartFailed = a.LastStartFailed,
                 StartFailures = a.StartFailures,
@@ -3912,6 +3916,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         a.SessionStartedAt = s.SessionStartedAt;
         a.SessionCard = s.SessionCard;
         a.LastContextTokens = s.LastContextTokens;
+        a.SessionCost = s.SessionCost;
         a.ForceFresh = s.ForceFresh;
         a.LastStartFailed = s.LastStartFailed;
         a.StartFailures = s.StartFailures is 0 && s.LastStartFailed ? 1 : s.StartFailures; // state saved before CB-32

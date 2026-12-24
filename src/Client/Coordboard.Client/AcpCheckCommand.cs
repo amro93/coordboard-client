@@ -20,8 +20,8 @@ public static class AcpCheckCommand
         var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {
-            await error.WriteLineAsync($"coordboard-client is not running on port {port.ToString(CultureInfo.InvariantCulture)}: start it first.").ConfigureAwait(false);
-            return 3;
+            await error.WriteLineAsync(LocalClientMessage.NotRunning(port)).ConfigureAwait(false);
+            return LocalClientMessage.ExitCode;
         }
 
         // A handshake may take up to the two ACP step timeouts per agent.
@@ -61,10 +61,10 @@ public static class AcpCheckCommand
 
             return 0;
         }
-        catch (HttpRequestException e)
+        catch (Exception e) when (LocalClientMessage.IsNoAnswer(e, ct))
         {
-            await error.WriteLineAsync($"the client did not answer: {e.Message}").ConfigureAwait(false);
-            return 3;
+            await error.WriteLineAsync(LocalClientMessage.NoAnswer(e, http)).ConfigureAwait(false); // CB-1638
+            return LocalClientMessage.ExitCode;
         }
     }
 }
