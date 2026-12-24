@@ -150,12 +150,33 @@ public sealed class ProjectFolderTests : IDisposable
         var part = Path.Combine(folder, ".git", "part");
         await File.WriteAllTextAsync(part, "x");
         File.SetAttributes(part, FileAttributes.ReadOnly);
+        // A project may hold a link to a folder that is not part of it: what is there stays as it is.
+        var letter = At("outside", "letter.txt");
+        Directory.CreateDirectory(At("outside"));
+        await File.WriteAllTextAsync(letter, "dear ada");
+        File.SetAttributes(letter, FileAttributes.ReadOnly);
+        LinkFolder(Path.Combine(folder, "link"), At("outside"));
 
         await stop.CancelAsync();
 
         await Should.ThrowAsync<OperationCanceledException>(() => copy);
         runner.Started.ShouldHaveSingleItem().Killed.ShouldBeTrue();
         Directory.Exists(folder).ShouldBeFalse();
+        File.GetAttributes(letter).HasFlag(FileAttributes.ReadOnly).ShouldBeTrue();
+    }
+
+    /// <summary>On Windows a junction: it needs no special right, a symbolic link does.</summary>
+    private static void LinkFolder(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(link, target);
+            return;
+        }
+
+        using var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target]) { UseShellExecute = false, CreateNoWindow = true })!;
+        made.WaitForExit();
+        made.ExitCode.ShouldBe(0);
     }
 
     private sealed class NoGit : IProcessRunner

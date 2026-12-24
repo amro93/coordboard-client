@@ -217,7 +217,9 @@ public sealed partial class ProjectFolder(IProcessRunner processes, ActivityLog 
         try
         {
             if (!Directory.Exists(folder)) return;
-            foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+            // Links are left out: a copied project may hold one that points outside the folder.
+            var own = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (var file in Directory.EnumerateFiles(folder, "*", own))
             {
                 File.SetAttributes(file, FileAttributes.Normal); // git's object files are read-only, which Windows refuses to delete
             }
