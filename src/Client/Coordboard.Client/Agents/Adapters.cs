@@ -539,9 +539,8 @@ public static partial class OutputParsers
             usage.OpenToolCalls.Remove(id);
         }
 
-        // CB-2685: a refusal that names its part is judged by that part only: "git commit; gh pr list" with only gh refused is not git's.
-        var judged = refused && ClaudeWorkCheck.RefusedPart(message) is { } part ? part : call.Target;
-        var kind = ClaudeWorkCheck.KindOf(call.Tool, judged);
+        // CB-2685: a refusal that names its parts is judged by those parts only: "git commit; gh pr list" with only gh refused is not git's.
+        var kind = refused ? ClaudeWorkCheck.KindOfRefusal(call.Tool, call.Target, message) : ClaudeWorkCheck.KindOf(call.Tool, call.Target);
         if (kind != WorkToolKind.Other && (refused || !error)) usage.WorkOutcomes.Enqueue(new WorkToolOutcome(kind, call.Tool, call.Target, refused));
     }
 

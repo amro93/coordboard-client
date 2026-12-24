@@ -296,22 +296,35 @@ public sealed partial class ClaudeWorkCheck
         if (m.StartsWith("Error: ", StringComparison.Ordinal)) m = m[7..];
         return (m.StartsWith("Claude requested permissions", StringComparison.OrdinalIgnoreCase) && m.Contains("haven't granted", StringComparison.OrdinalIgnoreCase))
             || m.StartsWith("This command requires approval", StringComparison.OrdinalIgnoreCase)
-            || (m.StartsWith("This Bash command ", StringComparison.OrdinalIgnoreCase) && m.Contains("requires approval", StringComparison.OrdinalIgnoreCase));
+            || (m.StartsWith("This Bash command ", StringComparison.OrdinalIgnoreCase)
+                && (m.Contains("requires approval", StringComparison.OrdinalIgnoreCase) || m.Contains("require approval", StringComparison.OrdinalIgnoreCase)));
     }
 
     /// <summary>
-    /// CB-2685: the part of a refusal that Claude Code names ("... The following part requires approval: gh pr list -R x"), or
-    /// null when it names none. Only that part says what was refused; the rest of the command line was not refused.
+    /// CB-2685: the parts of a refusal that Claude Code names ("... The following part requires approval: gh pr list -R x", or
+    /// "... The following parts require approval: head -4, git commit -m x"), or none when it names none. Only those parts were
+    /// refused; the rest of the command line was not.
     /// </summary>
-    public static string? RefusedPart(string? message)
+    public static IReadOnlyList<string> RefusedParts(string? message)
     {
         var m = message?.TrimStart() ?? "";
         if (m.StartsWith("Error: ", StringComparison.Ordinal)) m = m[7..];
-        const string Marker = "requires approval:";
-        var at = m.IndexOf(Marker, StringComparison.OrdinalIgnoreCase);
-        if (at < 0) return null;
-        var part = m[(at + Marker.Length)..].Trim();
-        return part.Length > 0 ? part : null;
+        var named = NamedParts().Match(m);
+        return named.Success
+            ? named.Groups[1].Value.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList()
+            : new List<string>();
+    }
+
+    /// <summary>
+    /// CB-2685: what a refused call was, judged by the parts that were refused when the refusal names them (a part that is git
+    /// add or git commit makes it a git refusal), otherwise by the whole command line as before.
+    /// </summary>
+    public static WorkToolKind KindOfRefusal(string tool, string? target, string? message)
+    {
+        var parts = RefusedParts(message);
+        return parts.Count == 0
+            ? KindOf(tool, target)
+            : parts.Select(p => KindOf(tool, p)).FirstOrDefault(k => k != WorkToolKind.Other, WorkToolKind.Other);
     }
 
     private static string Cut(string s) => Shorten(s, MaxReason);
@@ -320,6 +333,9 @@ public sealed partial class ClaudeWorkCheck
 
     [GeneratedRegex(@"(?:^|[;&|(\n]\s*)git(?:\s+-[Cc]\s+(?:""[^""]*""|\S+)|\s+--?[\w-]+(?:=\S+)?)*\s+(?:add|commit)\b")]
     private static partial Regex GitWrite();
+
+    [GeneratedRegex(@"\brequires? approval:\s*(.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex NamedParts();
 
     [GeneratedRegex(@"[^\s,(]+(?:\([^)]*\))?")]
     private static partial Regex ToolRule();

@@ -284,8 +284,23 @@ public sealed class ClaudeWorkCheckTests : IDisposable
         Parse(Use("4", "git commit -m x; date"), Result("4", "This Bash command contains multiple operations. The following part requires approval: date", true)).ShouldBeEmpty();
         Parse(Use("5", "git add -A && date"), Result("5", "This Bash command contains multiple operations, and it requires approval", true))
             .ShouldBe([new WorkToolOutcome(WorkToolKind.GitCommit, "Bash", "git add -A && date", true)]);
-        ClaudeWorkCheck.RefusedPart(Named).ShouldBe("gh pr list -R amro93/coordboard-client");
-        ClaudeWorkCheck.RefusedPart("This command requires approval").ShouldBeNull();
+        ClaudeWorkCheck.RefusedParts(Named).ShouldBe(["gh pr list -R amro93/coordboard-client"]);
+        ClaudeWorkCheck.RefusedParts("This command requires approval").ShouldBeEmpty();
+    }
+
+    /// <summary>CB-2685: the plural wording ("parts require approval", comma-separated) names each part, and each is judged.</summary>
+    [Fact]
+    public void A_refusal_naming_several_parts_is_judged_part_by_part()
+    {
+        const string Plural = "This Bash command contains multiple operations. The following parts require approval: ";
+        Parse(Use("1", "head -4 x; date"), Result("1", Plural + "head -4 x, date", true)).ShouldBeEmpty();
+        Parse(Use("2", "mkdir out, date"), Result("2", Plural + "mkdir out, date", true)).ShouldBeEmpty();
+        Parse(Use("3", "mkdir out && git commit -m x"), Result("3", Plural + "mkdir out, git commit -m x", true))
+            .ShouldBe([new WorkToolOutcome(WorkToolKind.GitCommit, "Bash", "mkdir out && git commit -m x", true)]);
+        Parse(Use("4", "head -4 x; git commit -m x"), Result("4", Plural + "head -4 x, git commit -m x", true))
+            .ShouldBe([new WorkToolOutcome(WorkToolKind.GitCommit, "Bash", "head -4 x; git commit -m x", true)]);
+        ClaudeWorkCheck.RefusedParts(Plural + "head -4 x, git commit -m x").ShouldBe(["head -4 x", "git commit -m x"]);
+        ClaudeWorkCheck.IsMissingRule(Plural + "head -4 x, git commit -m x").ShouldBeTrue();
     }
 
     // ---- the report
