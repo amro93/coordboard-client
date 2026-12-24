@@ -14,8 +14,9 @@ public sealed record RememberedConsole(Guid ConsoleSessionId, long LastSequence,
 /// <summary>
 /// Keeps each agent's console session (<see cref="RememberedConsole"/>) in <c>console-sessions.json</c> beside client.json, so
 /// a client that restarts (an update, a redeploy, a crash) continues the same console and the agent's conversation on the
-/// next prompt instead of starting both again. Without a config file (tests) it only remembers in memory. A file it cannot
-/// read or write is treated as empty: the console then starts fresh, as it did before.
+/// next prompt instead of starting both again. Without a config file (tests) it only remembers in memory. A busy file is tried
+/// again for a short time; a file that stays unreadable is read again on the next call, and a change that cannot be written yet
+/// is written by a later call (CB-2796). A corrupt file is treated as empty: the console then starts fresh, as it did before.
 /// </summary>
 public sealed class ConsoleSessionMemory
 {
@@ -25,6 +26,14 @@ public sealed class ConsoleSessionMemory
     private readonly string? _path;
     private readonly object _gate = new();
     private Dictionary<string, RememberedConsole>? _entries;
+    private bool _dirty;
+    private bool _unreadable;
+
+    /// <summary>Tries for a busy file: about 15 times over 300 ms, under the lock.</summary>
+    private const int FlushAttempts = 15;
+    private const int FileAttempts = 15;
+    private const int FlushPause = 20;
+    private const int FilePause = 20;
 
     public ConsoleSessionMemory(string? path) => _path = path;
 
@@ -174,40 +183,114 @@ public sealed class ConsoleSessionMemory
         }
     }
 
+    /// <summary>
+    /// The memory as it is, read from the file when it has not been read yet, or again after a read that failed. A file that
+    /// is busy (another program reads or scans it) is tried again for a moment, and a file that still cannot be read is not
+    /// taken for an empty memory for good: the next call reads it again, and nothing is written over it until it can be read.
+    /// Changes not yet on disk are written first (<see cref="TryFlush"/>).
+    /// </summary>
     private Dictionary<string, RememberedConsole> Load()
     {
-        if (_entries is not null) return _entries;
-        _entries = new Dictionary<string, RememberedConsole>(StringComparer.OrdinalIgnoreCase);
-        if (_path is null || !File.Exists(_path)) return _entries;
-        try
+        if (_entries is not null && !_unreadable)
         {
-            var read = JsonSerializer.Deserialize<Dictionary<string, RememberedConsole>>(File.ReadAllText(_path), Json);
-            if (read is not null)
-            {
-                foreach (var (handle, console) in read) _entries[handle] = console;
-            }
-        }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
-        {
-            // An unreadable file is an empty memory: the next console simply starts fresh.
+            if (_dirty) TryFlush(_entries);
+            return _entries;
         }
 
+        var pending = _entries;
+        var entries = new Dictionary<string, RememberedConsole>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (_path is not null && File.Exists(_path))
+            {
+                var read = JsonSerializer.Deserialize<Dictionary<string, RememberedConsole>>(ReadFile(_path), Json);
+                if (read is not null)
+                {
+                    foreach (var (handle, console) in read) entries[handle] = console;
+                }
+            }
+
+            _unreadable = false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _unreadable = true;
+        }
+        catch (JsonException)
+        {
+            // A corrupt file is an empty memory: the next console simply starts fresh.
+            _unreadable = false;
+        }
+
+        if (_unreadable)
+        {
+            // Changes made meanwhile are kept in memory and written once the file can be read again.
+            _entries = pending ?? entries;
+            return _entries;
+        }
+
+        if (pending is not null)
+        {
+            foreach (var (handle, console) in pending) entries[handle] = console;
+            _dirty = true;
+        }
+
+        _entries = entries;
+        if (_dirty) TryFlush(_entries);
         return _entries;
+    }
+
+    private static string ReadFile(string path)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return File.ReadAllText(path);
+            }
+            catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && attempt < FileAttempts)
+            {
+                System.Threading.Thread.Sleep(FilePause);
+            }
+        }
     }
 
     private void Write(Dictionary<string, RememberedConsole> entries)
     {
-        if (_path is null) return;
-        try
+        _dirty = true;
+        TryFlush(entries);
+    }
+
+    /// <summary>
+    /// Puts <paramref name="entries"/> on disk: the file is replaced, and when another program holds it for a moment the replace
+    /// is tried again, for a bounded time (under the lock). Best effort: after the last try it stays dirty, and the next call
+    /// writes it. No exception goes to the caller.
+    /// </summary>
+    private void TryFlush(Dictionary<string, RememberedConsole> entries)
+    {
+        if (_path is null)
         {
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_path)!);
-            var temp = _path + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(entries, Json));
-            File.Move(temp, _path, overwrite: true);
+            _dirty = false;
+            return;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+
+        if (_unreadable) return;
+        for (var attempt = 1; ; attempt++)
         {
-            // Best effort: losing it only means the next console after a restart starts fresh.
+            try
+            {
+                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_path)!);
+                var temp = _path + ".tmp";
+                File.WriteAllText(temp, JsonSerializer.Serialize(entries, Json));
+                File.Move(temp, _path, overwrite: true);
+                _dirty = false;
+                return;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                if (attempt >= FlushAttempts) return;
+                System.Threading.Thread.Sleep(FlushPause);
+            }
         }
     }
 }

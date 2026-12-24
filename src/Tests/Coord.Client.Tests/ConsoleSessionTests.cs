@@ -1227,7 +1227,7 @@ public sealed class ConsoleSessionTests
         await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "session.started"));
         h1.Api.ConsoleUploadFault = Away;
         await died.PromptAsync(Handle, id, "hello", "po");
-        await AwaitRememberedEndAsync(file, Handle, id, 1);
+        await AwaitRememberedEndAsync(file, Handle, id);
         var end = new ConsoleSessionMemory(file).UnsentOf(Handle, id)[0];
 
         var (h2, back, _) = Client(file);
@@ -1250,18 +1250,76 @@ public sealed class ConsoleSessionTests
     /// CB-2796: waits (up to 60 s, not the 5 s of the other waits) until the first client has remembered its end; a timeout names
     /// how many unsent ends the memory holds at that moment, so a failure shows whether the end was lost, doubled or late.
     /// </summary>
-    private static async Task AwaitRememberedEndAsync(string file, string handle, Guid id, int round)
+    private static async Task AwaitRememberedEndAsync(string file, string handle, Guid id)
     {
         var until = DateTime.UtcNow.AddSeconds(60);
         while (new ConsoleSessionMemory(file).UnsentOf(handle, id).Count != 1)
         {
             if (DateTime.UtcNow > until)
             {
-                throw new TimeoutException($"CB-2796 round {round}: {new ConsoleSessionMemory(file).UnsentOf(handle, id).Count} unsent end(s) remembered after 60 s, 1 expected");
+                throw new TimeoutException($"CB-2796: {new ConsoleSessionMemory(file).UnsentOf(handle, id).Count} unsent end(s) remembered after 60 s, 1 expected");
             }
 
             await Task.Delay(10);
         }
+    }
+
+    private static ConsoleEventUpload TurnEnd(long sequence) =>
+        new(sequence, "turn.ended", System.Text.Json.JsonSerializer.SerializeToElement(new { ok = true }));
+
+    /// <summary>CB-2796: an end saved while another program holds the file for a moment is on disk once it is free.</summary>
+    [Fact]
+    public async Task CB2796_an_end_saved_while_the_file_is_held_for_a_moment_is_on_disk_afterwards()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var memory = new ConsoleSessionMemory(file);
+        memory.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        using var hold = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var release = Task.Run(async () =>
+        {
+            await Task.Delay(80);
+            hold.Dispose();
+        });
+
+        memory.EndQueued(Handle, id, TurnEnd(2));
+        await release;
+
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count.ShouldBe(1);
+    }
+
+    /// <summary>CB-2796: a file held longer than the tries does not throw; the next write puts the end on disk.</summary>
+    [Fact]
+    public void CB2796_an_end_saved_while_the_file_is_held_too_long_is_on_disk_after_the_next_write()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var memory = new ConsoleSessionMemory(file);
+        memory.TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Should.NotThrow(() => memory.EndQueued(Handle, id, TurnEnd(2)));
+        }
+
+        memory.TurnStarted("other-handle", new RememberedConsole(Guid.NewGuid(), 1, null, DateTimeOffset.UtcNow));
+
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count.ShouldBe(1);
+    }
+
+    /// <summary>CB-2796: a file that cannot be read yet is not remembered as empty: it is read again on the next call.</summary>
+    [Fact]
+    public void CB2796_a_memory_file_that_was_unreadable_is_read_again_on_the_next_call()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        new ConsoleSessionMemory(file).TurnStarted(Handle, new RememberedConsole(id, 1, null, DateTimeOffset.UtcNow));
+        var reader = new ConsoleSessionMemory(file);
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            reader.Get(Handle, DateTimeOffset.UtcNow).ShouldBeNull();
+        }
+
+        reader.Get(Handle, DateTimeOffset.UtcNow).ShouldNotBeNull().ConsoleSessionId.ShouldBe(id);
     }
 
     [Fact]
