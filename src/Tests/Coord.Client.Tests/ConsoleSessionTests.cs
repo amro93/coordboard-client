@@ -1165,6 +1165,55 @@ public sealed class ConsoleSessionTests
         await died.StopAsync(CancellationToken.None);
     }
 
+    // What HttpServerApi throws when the board does not answer in time (connect 15 s, a plain call 60 s).
+    private static readonly TaskCanceledException NoAnswer = new("the board did not answer in time", new TimeoutException());
+
+    [Fact]
+    public async Task ZzProbe_the_end_of_a_turn_outlasts_a_board_that_does_not_answer_in_time()
+    {
+        var file = MemoryFile();
+        var (h, manager, _) = Client(file);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.started"));
+
+        h.Api.ConsoleUploadFault = NoAnswer;
+        await manager.PromptAsync(Handle, id, "hello", "po");
+        await Task.Delay(1000, TestContext.Current.CancellationToken);
+        var tries = h.Api.FailedConsoleUploads;
+        h.Api.ConsoleUploadFault = null;
+        await Task.Delay(3000, TestContext.Current.CancellationToken);
+
+        Uploaded(h.Api).Count(e => e.Kind == "turn.ended").ShouldBe(1, $"PROBE running: {tries} tries in 1 s, then the board was back for 3 s; left in the file: {LeftIn(file).Count}");
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task ZzProbe_a_lost_turn_is_reported_after_a_start_at_which_the_board_does_not_answer_in_time()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var (h1, died, _) = Client(file, waitForCancel: true);
+        using var host1 = h1;
+        await died.OpenAsync(Handle, id);
+        await died.PromptAsync(Handle, id, "a long one", "po");
+        await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "turn.started"));
+
+        var (h2, back, _) = Client(file);
+        using var host2 = h2;
+        h2.Api.ConsoleUploadFault = NoAnswer;
+        await back.StartAsync(TestContext.Current.CancellationToken);
+        await Task.Delay(1000, TestContext.Current.CancellationToken);
+        var tries = h2.Api.FailedConsoleUploads;
+        h2.Api.ConsoleUploadFault = null;
+        await Task.Delay(3000, TestContext.Current.CancellationToken);
+
+        Uploaded(h2.Api).Count(e => e.Kind == "session.lost").ShouldBe(1, $"PROBE start: {tries} tries in 1 s, then the board was back for 3 s; left in the file: {LeftIn(file).Count}");
+        await back.StopAsync(CancellationToken.None);
+        await died.StopAsync(CancellationToken.None);
+    }
+
     [Fact]
     public async Task CB2525_a_turn_that_still_runs_after_a_connection_loss_is_not_reported_lost()
     {
