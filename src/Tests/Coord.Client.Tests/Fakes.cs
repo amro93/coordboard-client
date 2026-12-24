@@ -943,7 +943,7 @@ public sealed class HostHarness : IDisposable
         Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics,
             claudeWork: new ClaudeWorkCheck(claudeHome ?? Path.Combine(Path.GetTempPath(), "no-claude-home"))); // CB-2497: never this machine's own Claude settings
         // CB-2304: these fake folders hold no command rules; the rule (no work run without rules) is tested on its own (HeadlessPermissionsTests).
-        Host.CommandRulesCheck = _ => true;
+        Host.CommandRulesCheck = (_, _) => true;
     }
 
     /// <summary>The machine's run slots the host uses (CB-494: the supervisor loop reads the same gate).</summary>

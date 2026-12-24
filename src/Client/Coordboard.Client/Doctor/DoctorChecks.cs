@@ -121,14 +121,14 @@ public static class DoctorChecks
     {
         foreach (var (handle, agent) in c.Config.Agents)
         {
-            if (agent.App != "claude-code" || string.IsNullOrEmpty(agent.WorkDir) || Setup.HeadlessPermissions.HasRules(agent.WorkDir))
-            {
-                continue;
-            }
+            if (agent.App != "claude-code" || string.IsNullOrEmpty(agent.WorkDir)) continue;
+            // CB-2304 (review round 2): the same answer as the hold on claims and the agent report.
+            var (allowed, why) = Setup.HeadlessPermissions.Assess(agent.WorkDir, DefaultAdapters.Resolve(c.Config, agent.App).FreshArgs);
+            if (allowed) continue;
 
             yield return new("headless-rules:" + handle, "headless-rules", handle, Severities.Medium,
-                $"{handle}: {Setup.HeadlessPermissions.NoRulesReason}",
-                $"No command rules in {agent.WorkDir}/.claude/settings.local.json: every edit and command in a headless run is refused.",
+                $"{handle}: {why}",
+                $"The rules a headless run in {agent.WorkDir} reads refuse it: {why}. Every edit and command in such a run is refused, and the agent gets no work.",
                 "Approve the standard command rules once for this device; the setup then writes them for this agent.",
                 FixKinds.Manual, "CB-2304");
         }

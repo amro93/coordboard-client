@@ -112,7 +112,8 @@ public sealed partial class ClaudeWorkCheck
                 else if (r.Rules != a.Rules) a.Refusal = null; // the rules changed: try again
             }
 
-            return Rules(files, folder, args, acpMode) is { } why ? (false, Cut(why)) : a.Refusal is { } refused ? (false, refused.Reason) : (true, null);
+            var view = Rules(files, folder, args, acpMode);
+            return view.EditRefusal is { } why ? (false, Cut(why)) : a.Refusal is { } refused ? (false, refused.Reason) : (true, null);
         }
     }
 
@@ -123,9 +124,11 @@ public sealed partial class ClaudeWorkCheck
         Local,
     }
 
-    private IEnumerable<(string Name, Level Level, string Path)> Files(string folder)
+    private IEnumerable<(string Name, Level Level, string Path)> Files(string folder) => FilesIn(folder, _configDir);
+
+    private static IEnumerable<(string Name, Level Level, string Path)> FilesIn(string folder, string configDir)
     {
-        yield return ("the user's Claude settings.json", Level.User, Path.Combine(_configDir, "settings.json"));
+        yield return ("the user's Claude settings.json", Level.User, Path.Combine(configDir, "settings.json"));
         yield return (".claude/settings.json", Level.Project, Path.Combine(folder, ".claude", "settings.json"));
         // Tried with Claude Code 2.1.356: in a worktree the main checkout's local file counts in full (allow, deny, ask and
         // mode), its settings.json does not.
@@ -133,6 +136,13 @@ public sealed partial class ClaudeWorkCheck
             yield return ("the main checkout's .claude/settings.local.json", Level.Local, Path.Combine(main, ".claude", "settings.local.json"));
         yield return (".claude/settings.local.json", Level.Local, Path.Combine(folder, ".claude", "settings.local.json"));
     }
+
+    /// <summary>
+    /// CB-2304 (review round 2): the rules one run folder gets, read the way Claude Code reads them. Every reader of the rules
+    /// (the hold on claims, the agent report, the doctor) uses this, so they give the same answer.
+    /// </summary>
+    internal static RuleView Evaluate(string folder, string configDir, IReadOnlyList<string> args, string? acpMode) =>
+        Rules(FilesIn(folder, configDir).Select(f => (f.Name, f.Level, Text: Read(f.Path))).ToList(), folder, args, acpMode);
 
     /// <summary>
     /// The main checkout of a linked git worktree, or null: the worktree's <c>.git</c> is a file that names its git folder,
@@ -168,21 +178,37 @@ public sealed partial class ClaudeWorkCheck
         }
     }
 
-    /// <summary>Why the rules don't let the agent edit and create files, or null when they do.</summary>
-    private static string? Rules(IEnumerable<(string Name, Level Level, (string? Text, string? Error) Text)> files, string folder, IReadOnlyList<string> args, string? acpMode)
+    /// <summary>
+    /// The rules of a run folder: why an edit is refused (null when it is allowed), the permission mode in force, and the allow
+    /// and deny rules. A file that can't be read or parsed is named in the refusal, and the other files are still read.
+    /// </summary>
+    internal sealed record RuleView(string? EditRefusal, string? Mode, IReadOnlyList<string> Allow, IReadOnlyList<string> Deny);
+
+    private static RuleView Rules(IEnumerable<(string Name, Level Level, (string? Text, string? Error) Text)> files, string folder, IReadOnlyList<string> args, string? acpMode)
     {
         var allow = Values(args, many: true, "--allowedTools", "--allowed-tools").SelectMany(SplitTools).ToList();
         var deny = Values(args, many: true, "--disallowedTools", "--disallowed-tools").SelectMany(SplitTools).Select(r => (Rule: r, File: "its command")).ToList();
         var ask = new List<(string Rule, string File)>();
         string? mode = null;
+        string? unreadable = null;
         foreach (var (name, level, text) in files)
         {
-            if (text.Error is not null) return $"{name} can't be read ({text.Error})";
+            if (text.Error is not null)
+            {
+                unreadable ??= $"{name} can't be read ({text.Error})";
+                continue;
+            }
+
             if (string.IsNullOrWhiteSpace(text.Text)) continue;
             try
             {
                 using var doc = JsonDocument.Parse(text.Text);
-                if (doc.RootElement.ValueKind != JsonValueKind.Object) return $"{name} can't be read (not a JSON object)";
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    unreadable ??= $"{name} can't be read (not a JSON object)";
+                    continue;
+                }
+
                 if (!doc.RootElement.TryGetProperty("permissions", out var p) || p.ValueKind != JsonValueKind.Object) continue;
                 allow.AddRange(List(p, "allow"));
                 deny.AddRange(List(p, "deny").Select(r => (r, name)));
@@ -194,22 +220,26 @@ public sealed partial class ClaudeWorkCheck
             }
             catch (JsonException)
             {
-                return $"{name} can't be read (not valid JSON)";
+                unreadable ??= $"{name} can't be read (not valid JSON)";
             }
         }
 
         mode = args.Contains("--dangerously-skip-permissions") ? "bypassPermissions" : Values(args, many: false, "--permission-mode").LastOrDefault() ?? mode;
-        if (deny.Find(r => CoversAll(r.Rule, "Edit") || CoversAll(r.Rule, "Write")) is { Rule: not null } denied)
-            return $"a deny rule ({denied.Rule}) in {denied.File} forbids changing files";
-        if (mode == "plan") return "its permission mode is plan, which doesn't change files";
-        if (FreeModes.Contains(mode, StringComparer.Ordinal) || FreeModes.Contains(acpMode, StringComparer.Ordinal)) return null;
+        var allowed = allow.ToList();
+        var denied = deny.Select(d => d.Rule).ToList();
+        if (unreadable is not null) return new RuleView(unreadable, mode, allowed, denied);
+        if (deny.Find(r => CoversAll(r.Rule, "Edit") || CoversAll(r.Rule, "Write")) is { Rule: not null } hit)
+            return new RuleView($"a deny rule ({hit.Rule}) in {hit.File} forbids changing files", mode, allowed, denied);
+        if (mode == "plan") return new RuleView("its permission mode is plan, which doesn't change files", mode, allowed, denied);
+        if (FreeModes.Contains(mode, StringComparer.Ordinal) || FreeModes.Contains(acpMode, StringComparer.Ordinal)) return new RuleView(null, mode, allowed, denied);
         if (ask.Find(r => CoversAll(r.Rule, "Edit") || CoversAll(r.Rule, "Write")) is { Rule: not null } asked)
-            return $"a rule ({asked.Rule}) in {asked.File} asks a person before every change";
+            return new RuleView($"a rule ({asked.Rule}) in {asked.File} asks a person before every change", mode, allowed, denied);
         // An Edit rule covers every tool that changes files, so creating too. A rule for some folders counts: a refusal elsewhere shows.
-        if (allow.Exists(r => Allows(r, "Edit", folder))) return null;
-        return allow.Exists(r => Allows(r, "Write", folder))
+        if (allow.Exists(r => Allows(r, "Edit", folder))) return new RuleView(null, mode, allowed, denied);
+        var why = allow.Exists(r => Allows(r, "Write", folder))
             ? "Claude Code may create files but not edit them (no allow rule for Edit)"
             : "Claude Code may not edit or create files (no allow rule for Edit)";
+        return new RuleView(why, mode, allowed, denied);
     }
 
     private static bool CoversAll(string rule, string tool) =>

@@ -22,7 +22,7 @@ public sealed class HeldBackAgentTests
         {
             using var h = new HostHarness(cfg => cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = folder, App = "claude-code", AutoClaim = true });
             h.AddAgent(Agent, app: "claude-code");
-            h.Host.CommandRulesCheck = f => HeadlessPermissions.HasRules(f, home);
+            h.Host.CommandRulesCheck = (f, _) => HeadlessPermissions.HasRules(f, home);
             h.Api.Claims.Enqueue(FakeServerApi.Batch("f1", "BIM-1", 1, 2));
 
             var wake = await h.Host.WakeAsync(Agent, "test");
@@ -50,7 +50,7 @@ public sealed class HeldBackAgentTests
             HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, Agent);
             using var h = new HostHarness(cfg => cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = folder, App = "claude-code", AutoClaim = true });
             h.AddAgent(Agent, app: "claude-code");
-            h.Host.CommandRulesCheck = f => HeadlessPermissions.HasRules(f, home);
+            h.Host.CommandRulesCheck = (f, _) => HeadlessPermissions.HasRules(f, home);
             h.Api.Claims.Enqueue(FakeServerApi.Batch("f1", "BIM-1", 1, 2));
 
             await h.Host.WakeAsync(Agent, "test");

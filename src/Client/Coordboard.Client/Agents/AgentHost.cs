@@ -652,7 +652,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         // CB-2304 (review item 3): no rules, no claim. The board keeps the cards and messages for the agent, so nothing is
         // handed out that no run could act on. Only work runs are held back: the claim of an agent with rules is unchanged.
         if (cfg.Agents.TryGetValue(a.Handle, out var rulesCfg)
-            && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir, CommandRulesCheck))
+            && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir,
+                folder => CommandRulesCheck(folder, DefaultAdapters.Resolve(cfg, rulesCfg.App ?? a.App ?? "generic").FreshArgs)))
         {
             _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {Setup.HeadlessPermissions.NoRulesReason} (run coordboard-client headless-rules approve on this device)");
             return new WakeResult(WakeOutcome.NothingNew);
@@ -2257,10 +2258,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
     public AgentFolders? Folders { get; set; }
 
     /// <summary>
-    /// CB-2304 (review item 6): whether a headless Claude agent's folder holds command rules. The device uses the folder's own
-    /// settings file (<see cref="Setup.HeadlessPermissions.HasRules"/>); a test harness with no real folders sets its own.
+    /// CB-2304 (review item 6, round 2): whether a headless Claude run in this folder, with these start options, may work
+    /// (<see cref="Setup.HeadlessPermissions.Assess"/>: the same answer as the agent report and the doctor). A test harness
+    /// with no real folders sets its own.
     /// </summary>
-    public Func<string, bool> CommandRulesCheck { get; set; } = folder => Setup.HeadlessPermissions.HasRules(folder);
+    public Func<string, IReadOnlyList<string>, bool> CommandRulesCheck { get; set; } = (folder, args) => Setup.HeadlessPermissions.Assess(folder, args).Allowed;
 
     /// <summary>CB-545: posts board pushes into agents' live Kilo sessions (set by the worker).</summary>
     public KiloSessionPusher? SessionPusher { get; set; }

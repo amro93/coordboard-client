@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Coordboard.Client.Agents;
 
 namespace Coordboard.Client.Setup;
 
@@ -178,13 +179,21 @@ public static class HeadlessPermissions
     }
 
     /// <summary>
-    /// CB-2304: after the approval is removed no write happens (<see cref="Apply"/> refuses); the files that still hold the
-    /// rules are listed, so a person can remove them by hand. Empty when the folder has none.
+    /// CB-2304: after the approval is removed no write happens (<see cref="Apply"/> refuses); the file that still holds the
+    /// rules is listed, so a person can remove them by hand. The file is listed when it has one of this client's rules (the
+    /// standard set, the own-branch push, or a retired one), whatever else it holds. Empty when it has none.
     /// </summary>
     public static IReadOnlyList<string> RemainingRules(string folder, string? claudeHome = null)
     {
         var path = Path.Combine(folder, ".claude", "settings.local.json");
-        return File.Exists(path) && HasRules(folder, claudeHome) ? new[] { path } : Array.Empty<string>();
+        if (!File.Exists(path)) return Array.Empty<string>();
+        var ours = McpConfigWriter.ClaudeAllowedTools.Concat(AllDenies()).Concat(RetiredRules).ToHashSet(StringComparer.Ordinal);
+        var permissions = ReadPermissions(path);
+        var rules = Strings(permissions?["allow"]).Concat(Strings(permissions?["deny"]));
+        var has = rules.Any(r => ours.Contains(r)
+                                 || r.StartsWith("Bash(git push origin agent/", StringComparison.Ordinal)
+                                 || r.StartsWith("PowerShell(git push origin agent/", StringComparison.Ordinal));
+        return has ? new[] { path } : Array.Empty<string>();
     }
 
     /// <summary>
@@ -226,14 +235,31 @@ public static class HeadlessPermissions
     }
 
     /// <summary>
-    /// True when the rules that apply to the folder (the user's settings, the folder's settings and its local settings) let an
-    /// edit and a git status through. It asks what the agent may do, not which file holds the rule: a hand-written set counts too.
+    /// CB-2304 (review round 2): the one answer to "may this headless Claude run work in this folder": an edit and a git status
+    /// must get through the rules the run reads (the user's settings, the folder's settings, a worktree's main checkout, its
+    /// local settings, the start options' tools, and its permission mode). The hold on claims, the agent report and the doctor
+    /// all ask this, so they give the same answer. The reason is what the board and the doctor show.
     /// </summary>
-    public static bool HasRules(string folder, string? claudeHome = null)
+    public static (bool Allowed, string? Reason) Assess(string folder, IReadOnlyList<string>? args = null, string? claudeHome = null)
     {
-        var (allow, deny) = RulesFor(folder, claudeHome);
-        return Permits(allow, deny, "Edit", "") && Permits(allow, deny, "Bash", "git status");
+        ArgumentException.ThrowIfNullOrEmpty(folder);
+        var home = claudeHome ?? DefaultClaudeHome;
+        var view = ClaudeWorkCheck.Evaluate(folder, home, args ?? Array.Empty<string>(), acpMode: null);
+        if (view.Mode == "bypassPermissions") return (true, null);
+        if (view.EditRefusal is { } why)
+        {
+            // No rule in any settings file (the start options' own tools do not count): the plain "no permissions set" reason.
+            var files = ClaudeWorkCheck.Evaluate(folder, home, [], acpMode: null);
+            return (false, files.Allow.Count == 0 && files.Mode is not ("acceptEdits" or "auto") ? NoRulesReason : why);
+        }
+
+        if (!Permits(view.Allow, view.Deny, "Bash", "git status"))
+            return (false, "Claude Code may not run git status: no allow rule for it");
+        return (true, null);
     }
+
+    /// <summary>True when <see cref="Assess"/> allows the headless run in this folder (with no start options of its own).</summary>
+    public static bool HasRules(string folder, string? claudeHome = null) => Assess(folder, null, claudeHome).Allowed;
 
     /// <summary>
     /// True when the folder's rules allow an edit or a git status at all: a folder with only some rules is not "no rules".
@@ -254,21 +280,9 @@ public static class HeadlessPermissions
     /// </summary>
     private static (HashSet<string> Allow, HashSet<string> Deny) RulesFor(string folder, string? claudeHome)
     {
-        var allow = new HashSet<string>(StringComparer.Ordinal);
-        var deny = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var path in new[]
-                 {
-                     Path.Combine(claudeHome ?? DefaultClaudeHome, "settings.json"),
-                     Path.Combine(folder, ".claude", "settings.json"),
-                     Path.Combine(folder, ".claude", "settings.local.json"),
-                 })
-        {
-            var permissions = ReadPermissions(path);
-            allow.UnionWith(Strings(permissions?["allow"]));
-            deny.UnionWith(Strings(permissions?["deny"]));
-        }
-
-        return (allow, deny);
+        // CB-2304 (review round 2): the same reader as the hold, so a worktree's main checkout counts here too.
+        var view = ClaudeWorkCheck.Evaluate(folder, claudeHome ?? DefaultClaudeHome, [], acpMode: null);
+        return (view.Allow.ToHashSet(StringComparer.Ordinal), view.Deny.ToHashSet(StringComparer.Ordinal));
     }
 
     private static JsonNode? ReadPermissions(string path)

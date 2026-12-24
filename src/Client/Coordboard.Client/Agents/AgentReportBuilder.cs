@@ -313,12 +313,15 @@ public sealed partial class AgentReportBuilder
         var local = cfg.Agents.GetValueOrDefault(a.Handle);
         var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App ?? "generic";
         if (DefaultAdapters.NormalizeApp(app) != "claude-code") return (null, null);
-        var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, DefaultAdapters.Resolve(cfg, app).FreshArgs, local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app));
-        // CB-2304 (claude-ba): no command permissions on this device for the agent's folder: it can't work yet, and the board
-        // is told so, whatever the other rules say. The folder's own rules decide only when they are there.
-        if (check.CanWork != false && local?.WorkDir is { Length: > 0 } folder && !Setup.HeadlessPermissions.HasAnyRules(folder))
+        var args = DefaultAdapters.Resolve(cfg, app).FreshArgs;
+        var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args, local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app));
+        if (check.CanWork == false) return check;
+        // CB-2304 (review round 2): the same answer as the hold on claims and the doctor: the rules a headless run reads (no
+        // command permissions approved, or an edit or git status they refuse) mean the agent can't work yet, with the reason.
+        if (local?.WorkDir is { Length: > 0 } folder)
         {
-            return (false, "no command permissions approved on this device");
+            var (allowed, why) = Setup.HeadlessPermissions.Assess(folder, args);
+            if (!allowed) return (false, why);
         }
 
         return check;
