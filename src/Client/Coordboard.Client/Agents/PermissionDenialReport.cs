@@ -50,15 +50,25 @@ public static class PermissionDenialReport
         }
     }
 
+    /// <summary>The program and subcommand the board may see (claude-ba's decision, CB-2304): nothing else is named.</summary>
+    private static readonly string[] NamedCommands = ["git push", "git rebase", "npm test", "dotnet test", "dotnet build"];
+
     /// <summary>
-    /// The program a command starts, for the board: its first word, but only when that word is a plain program name (letters,
-    /// digits, '.', '_', '-'). A command that starts with NAME=value (which can hold a secret), or whose first word is anything
-    /// else, gives null: the board then gets the tool alone. The first word is split at any whitespace, a new line included.
+    /// The command the board may see for a refusal: the program and its subcommand, only for the fixed list above; any other
+    /// command gives null and the board gets the tool alone. Words are split at any whitespace, a new line included; a command
+    /// that starts with NAME=value (which can hold a secret) gives null, and each word must be a plain name (letters, digits,
+    /// '.', '_', '-').
     /// </summary>
     public static string? ProgramName(string? command)
     {
-        var first = command?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-        return first is not null && !EnvAssignment.IsMatch(first) && PlainName.IsMatch(first) ? first : null;
+        var words = command?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries) ?? [];
+        if (words.Length < 2 || EnvAssignment.IsMatch(words[0]) || !PlainName.IsMatch(words[0]) || !PlainName.IsMatch(words[1]))
+        {
+            return null;
+        }
+
+        var named = words[0] + " " + words[1];
+        return NamedCommands.Contains(named, StringComparer.Ordinal) ? named : null;
     }
 
     /// <summary>

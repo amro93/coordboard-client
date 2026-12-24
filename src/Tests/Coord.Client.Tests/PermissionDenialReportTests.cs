@@ -12,7 +12,7 @@ public sealed class PermissionDenialReportTests
 
         var denials = PermissionDenialReport.FromResultLine(line);
 
-        denials.Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash git", "Edit -"]);
+        denials.Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash git push", "Edit -"]);
     }
 
     [Fact]
@@ -26,12 +26,15 @@ public sealed class PermissionDenialReportTests
     // CB-2304 review item 7: a word is named only when it is a plain program name; a split inside a quoted value or after a
     // new line never puts a secret on the board.
     [Theory]
-    [InlineData("git push origin x", "git")]
-    [InlineData("cd\nAPI_TOKEN=s3cret curl x", "cd")]
-    [InlineData("API_TOKEN=\"one two\" curl x", null)]
+    [InlineData("git push origin x", "git push")]
+    [InlineData("git push\norigin x", "git push")]
+    [InlineData("npm test --watch", "npm test")]
+    [InlineData("git status", null)]
+    [InlineData("cd\nAPI_TOKEN=s3cret git push origin x", null)]
+    [InlineData("API_TOKEN=\"one two\" git push origin x", null)]
     [InlineData("API_TOKEN=s3cret curl x", null)]
-    [InlineData("curl \"a b\" x", "curl")]
-    [InlineData("\"quoted prog\" x", null)]
+    [InlineData("curl \"a b\" x", null)]
+    [InlineData("git push\"x y\" z", null)]
     [InlineData("rm$(x) y", null)]
     [InlineData("", null)]
     public void Only_a_plain_program_name_is_named(string command, string? expected) =>
@@ -47,7 +50,7 @@ public sealed class PermissionDenialReportTests
         OutputParsers.ParseClaudeStreamJson(first, usage);
         OutputParsers.ParseClaudeStreamJson(second, usage);
 
-        usage.RefusedCommands.Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash git", "Edit -"]);
+        usage.RefusedCommands.Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash git push", "Edit -"]);
     }
 
     [Fact]
@@ -86,6 +89,6 @@ public sealed class PermissionDenialReportTests
 
         OutputParsers.ParseClaudeStreamJson(line, usage);
 
-        usage.RefusedCommands.Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash git", "Edit -"]);
+        usage.RefusedCommands.Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash git push", "Edit -"]);
     }
 }
