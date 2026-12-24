@@ -147,7 +147,6 @@ public sealed class DeviceSignInTests
     {
         var api = new FakeServerApi { TokenResponder = Answers(Pending(), Outage(kind), Outage(kind), Outage(kind), Outage(kind), Outage(kind), Pending(), Approved()) };
         var (signIn, waits) = WithClock(api);
-        using var _ = signIn;
         var notices = new List<string>();
         var prompt = await signIn.BeginDeviceAsync("BIM", "muse-vm", default);
 
@@ -167,7 +166,6 @@ public sealed class DeviceSignInTests
     {
         var api = new FakeServerApi { TokenResponder = Answers(Outage("502"), Outage("502"), Pending(), Outage("connection"), Approved()) };
         var (signIn, _) = WithClock(api);
-        using var __ = signIn;
         var notices = new List<string>();
 
         await signIn.WaitDeviceAsync(await signIn.BeginDeviceAsync("BIM", "muse-vm", default), notices.Add, default);
@@ -181,7 +179,6 @@ public sealed class DeviceSignInTests
         var slow = new ServerApiException(400, "slow", "slow_down");
         var api = new FakeServerApi { TokenResponder = Answers(slow, slow, slow, slow, slow, slow, Outage("502"), Outage("502"), Approved()) };
         var (signIn, waits) = WithClock(api);
-        using var _ = signIn;
 
         await signIn.WaitDeviceAsync(await signIn.BeginDeviceAsync("BIM", "muse-vm", default), null, default);
 
@@ -193,7 +190,6 @@ public sealed class DeviceSignInTests
     {
         var api = new FakeServerApi { TokenResponder = _ => throw Outage("connection") };
         var (signIn, waits) = WithClock(api);
-        using var _ = signIn;
         var prompt = await signIn.BeginDeviceAsync("BIM", "muse-vm", default);
 
         var error = await Should.ThrowAsync<DeviceSignInException>(() => signIn.WaitDeviceAsync(prompt, null, default));
@@ -208,13 +204,11 @@ public sealed class DeviceSignInTests
     {
         var denied = new FakeServerApi { TokenResponder = Answers(Outage("503"), new ServerApiException(400, "denied", "access_denied")) };
         var (signIn, _) = WithClock(denied);
-        using var __ = signIn;
         (await Should.ThrowAsync<DeviceSignInException>(async () =>
             await signIn.WaitDeviceAsync(await signIn.BeginDeviceAsync("BIM", "muse-vm", default), null, default))).ErrorCode.ShouldBe("access_denied");
 
         var refused = new FakeServerApi { TokenResponder = _ => throw new ServerApiException(400, "no", "invalid_client") };
         var (other, _) = WithClock(refused);
-        using var ___ = other;
         await Should.ThrowAsync<ServerApiException>(async () =>
             await other.WaitDeviceAsync(await other.BeginDeviceAsync("BIM", "muse-vm", default), null, default));
         refused.TokenRequests.Count.ShouldBe(1);
@@ -226,7 +220,6 @@ public sealed class DeviceSignInTests
         using var stop = new CancellationTokenSource();
         var api = new FakeServerApi { TokenResponder = _ => { stop.Cancel(); throw new OperationCanceledException(stop.Token); } };
         var (signIn, _) = WithClock(api);
-        using var __ = signIn;
         var notices = new List<string>();
         var prompt = await signIn.BeginDeviceAsync("BIM", "muse-vm", default);
 
