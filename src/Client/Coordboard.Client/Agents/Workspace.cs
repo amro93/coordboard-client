@@ -48,9 +48,6 @@ public interface IWorkspaceProbe
     /// not in this folder.
     /// </summary>
     bool? Contains(string dir, string tip, string hash) => null;
-
-    /// <summary>CB-2866: the local branches of the repository at <paramref name="dir"/> (names as git shows them); none when unknown.</summary>
-    IEnumerable<string> LocalBranches(string dir) => Array.Empty<string>();
 }
 
 public sealed class GitWorkspaceProbe : IWorkspaceProbe
@@ -112,11 +109,6 @@ public sealed class GitWorkspaceProbe : IWorkspaceProbe
         // Both commits are here: is-ancestor exits 0 (in the history) or 1 (not), which Git() reads as "" or null.
         return Git(dir, "merge-base", "--is-ancestor", h, t) is not null;
     }
-
-    public IEnumerable<string> LocalBranches(string dir) =>
-        Directory.Exists(dir) && Git(dir, "for-each-ref", "--format=%(refname:short)", "refs/heads/agent/") is { Length: > 0 } names
-            ? names.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            : Array.Empty<string>();
 
     public bool? IsOnRemote(string dir, string hash)
     {
@@ -345,37 +337,21 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
     {
         if (string.IsNullOrWhiteSpace(note)) return null;
         if (!config.Current.Agents.TryGetValue(handle, out var local) || string.IsNullOrWhiteSpace(local.WorkDir)) return null;
-        var dir = local.WorkDir;
-        var facts = probe.Probe(dir);
-        if (!facts.Repo || facts.Head is not { } head) return null;
-
-        // CB-2866: the agent's own history is HEAD plus its own local branches (agent/<handle>, agent/<handle>-...); a commit of
-        // other work (a joint run's, another agent's) that this folder has but origin lacks is not this agent's to push.
-        var ownTips = new List<string> { head };
-        ownTips.AddRange(probe.LocalBranches(dir).Where(b => IsOwn(handle, b)));
+        if (!probe.Probe(local.WorkDir).Repo) return null;
 
         var unpushed = new List<string>();
         foreach (var hash in Hashes(note))
         {
-            var onRemote = probe.IsOnRemote(dir, hash);
-            if (onRemote is null)
+            switch (probe.IsOnRemote(local.WorkDir, hash))
             {
-                log.Write(LogKinds.Info, handle, $"hand-over check: could not tell whether {hash} is on origin; let through");
-                continue;
-            }
-            if (onRemote is true) continue;
-
-            switch (InOwnHistory(dir, ownTips, hash))
-            {
-                case true: unpushed.Add(hash); break;
-                case null: log.Write(LogKinds.Info, handle, $"hand-over check: could not tell whether {hash} is in this branch's history; not named in the refusal"); break;
-                case false: log.Write(LogKinds.Info, handle, $"hand-over check: {hash} is not on origin and not in this branch's history; not named in the refusal"); break;
+                case false: unpushed.Add(hash); break;
+                case null: log.Write(LogKinds.Info, handle, $"hand-over check: could not tell whether {hash} is on origin; let through"); break;
             }
         }
-        if (unpushed.Count == 0 && BranchProblem(handle, card, note, dir, ownTips) is { } branchProblem) return branchProblem;
+        if (unpushed.Count == 0 && BranchProblem(handle, card, note, local.WorkDir) is { } branchProblem) return branchProblem;
         if (unpushed.Count == 0) return null;
 
-        var branch = probe.Branch(dir);
+        var branch = probe.Branch(local.WorkDir);
         var push = branch is null ? "git push origin <your agent/" + handle + "-... branch>" : $"git push origin {branch}";
         var which = unpushed.Count == 1 ? $"commit {unpushed[0]} is" : $"commits {string.Join(", ", unpushed)} are";
         return $"{card ?? "the card"}: {which} not on GitHub (origin) yet, so the reviewer and the merger can't see {(unpushed.Count == 1 ? "it" : "them")}. " +
@@ -389,7 +365,7 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
     /// lacks a named commit this folder has refuses it too (an older tip was pushed). A branch written <c>repo:agent/...</c>
     /// is in another repository and is not checked; origin unreachable lets the call through (logged).
     /// </summary>
-    private string? BranchProblem(string handle, string? card, string note, string dir, IReadOnlyList<string> ownTips)
+    private string? BranchProblem(string handle, string? card, string note, string dir)
     {
         var hashes = Hashes(note).ToList();
         foreach (var branch in Branches(note))
@@ -413,8 +389,7 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
             // CB-2640: a commit the note names that is the branch's tip on origin is the one handed over; the other numbers in the
             // note (a joint run's commit, an earlier round) don't refuse it. An older tip, with no named commit at the tip, still does.
             if (hashes.Any(h => tip.StartsWith(h, StringComparison.OrdinalIgnoreCase))) continue;
-            // CB-2866: only the agent's own commits are listed; a commit of other work that origin's tip lacks is not.
-            var stale = hashes.Where(h => probe.HasCommit(dir, h) && probe.Contains(dir, tip, h) == false && InOwnHistory(dir, ownTips, h) is true).ToList();
+            var stale = hashes.Where(h => probe.HasCommit(dir, h) && probe.Contains(dir, tip, h) == false).ToList();
             if (stale.Count > 0)
             {
                 return $"{card ?? "the card"}: branch {branch} on GitHub (origin) is at {tip[..Math.Min(8, tip.Length)]}, which does not have " +
@@ -424,22 +399,6 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
         }
 
         return null;
-    }
-
-    /// <summary>
-    /// CB-2866: whether the commit is in the history of one of the agent's own tips (HEAD or its own branches). Null when no
-    /// tip can tell (the commit or the tips are not in this folder), which is not the same as "not in the history".
-    /// </summary>
-    private bool? InOwnHistory(string dir, IEnumerable<string> ownTips, string hash)
-    {
-        var answered = false;
-        foreach (var tip in ownTips)
-        {
-            var contains = probe.Contains(dir, tip, hash);
-            if (contains is true) return true;
-            answered |= contains is false;
-        }
-        return answered ? false : null;
     }
 
     /// <summary>The agent's own branch: agent/&lt;handle&gt; or agent/&lt;handle&gt;-anything (decision #94).</summary>
