@@ -36,7 +36,7 @@ public static class UpdateCommand
         using var http = new HttpClient
         {
             BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"),
-            Timeout = TimeSpan.FromMinutes(11), // the client bounds the download at 10 minutes
+            Timeout = TimeSpan.FromMinutes(13), // the client bounds the download at 10 minutes and the new build's trial at one
         };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
         using var resp = await http.PostAsync(new Uri("/api/local/update", UriKind.Relative), null).ConfigureAwait(false);
