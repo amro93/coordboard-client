@@ -77,13 +77,14 @@ public sealed class BoardConnectionTests
         using var bim = Connection("BIM", "acme", primary);
         using var ops = Connection("OPS", "globex", primary);
 
-        using (await bim.Http.SendAsync(Get("/api/cards", BoardAuth.Device))) { }
-        using (await ops.Http.SendAsync(Get("/api/cards", BoardAuth.Device))) { }
+        using (await bim.Http.SendAsync(Get("/api/cards"))) { }
+        using (await ops.Http.SendAsync(Get("/api/cards"))) { }
 
-        primary.Requests[0].Bearer.ShouldBe("BIM-Device");
         primary.Requests[0].Tenant.ShouldBe("acme");
-        primary.Requests[1].Bearer.ShouldBe("OPS-Device");
         primary.Requests[1].Tenant.ShouldBe("globex");
+        // The token is each connection's own (AuthHandler adds it, over the connection's client, in HttpServerApi).
+        (await bim.Tokens.GetAsync(TokenKind.Device, TokenScope.None)).ShouldBe("BIM-Device");
+        (await ops.Tokens.GetAsync(TokenKind.Device, TokenScope.None)).ShouldBe("OPS-Device");
         bim.EnrolmentKey.ShouldNotBe(ops.EnrolmentKey);
     }
 

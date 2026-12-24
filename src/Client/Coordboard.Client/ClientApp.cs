@@ -118,11 +118,10 @@ public static class ClientApp
         // CB-1966: the one connection of this project: its token (AuthHandler) and tenant header (TenantHandler) on every
         // request, over the shared primary handler (CB-1101: bounded connects, TCP keepalive).
         s.AddSingleton(sp => new Connection.BoardConnection(
-            new Uri(config.Current.Server ?? "https://localhost", UriKind.Absolute),
-            config.Current.Project ?? "-",
-            config.Current.Tenant,
+            () => Connection.BoardAddress.From(config.Current.Server, config.Current.Project, config.Current.Tenant),
             new Connection.DeferredTokenProvider(sp.GetRequiredService<Connection.ITokenProvider>),
             o.ServerHandler ?? Server.BoardHttp.Handler()));
+        s.AddSingleton<Connection.IBoardConnection>(sp => sp.GetRequiredService<Connection.BoardConnection>());
         s.AddSingleton(sp => sp.GetRequiredService<Connection.BoardConnection>().Http);
         if (o.ServerApi is not null)
         {
