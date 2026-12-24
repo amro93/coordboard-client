@@ -3444,8 +3444,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>
     /// Ends one attached run and reports it. <paramref name="result"/> and <paramref name="error"/> override the outcome
     /// inferred from <paramref name="exitCode"/> (CB-86: a revoked run is killed with the reason, not a bare error).
+    /// CB-1927: <paramref name="beforeFree"/> runs before the agent counts as free, so whoever restarts runs knows how this
+    /// one ended before it can look; the report to the board, which can take long, comes after both.
     /// </summary>
-    public async Task<bool> DetachAsync(Guid runId, int exitCode, string? result = null, string? error = null)
+    public async Task<bool> DetachAsync(Guid runId, int exitCode, string? result = null, string? error = null, Action? beforeFree = null)
     {
         if (!_attached.TryRemove(runId, out var entry))
         {
@@ -3475,6 +3477,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
         // CB-417: the console's Live sessions page lists lately ended sessions with the reason.
         _ended.Enqueue(new EndedSession(run.Handle, KindOf(entry), runId, run.StartedAt, run.EndedAt.Value, run.Error ?? "ended"));
         while (_ended.Count > EndedKept) _ended.TryDequeue(out _);
+        try
+        {
+            beforeFree?.Invoke();
+        }
+        catch (Exception e)
+        {
+            _log.Write(LogKinds.Error, run.Handle, $"run ended, but how it ended was not recorded: {e.Message}"); // the agent must come free
+        }
+
         var pending = false;
         if (_agents.TryGetValue(run.Handle, out var a))
         {

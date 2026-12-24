@@ -397,8 +397,12 @@ public sealed class HandAttachedRestarter(
             }
         }
 
-        await host.DetachAsync(runId, exitCode).ConfigureAwait(false);
-        OnRunEnded(handle, exitCode);
+        // CB-1927: the failure and its backoff are recorded before the agent counts as free, or a reconcile during the
+        // report to the board starts the run again at once.
+        if (!await host.DetachAsync(runId, exitCode, beforeFree: () => OnRunEnded(handle, exitCode)).ConfigureAwait(false))
+        {
+            OnRunEnded(handle, exitCode);
+        }
     }
 
     private void RecordFailure(string handle, string error, int? exitCode)

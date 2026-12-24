@@ -148,7 +148,7 @@ public sealed class HandAttachedRestartTests : IDisposable
 
         // Started child crashes too -> backoff 30s (failure 2).
         launcher.Started[0].Proc.Exit(2);
-        await Task.Delay(50);
+        await Ended(h);
         await restarter.ReconcileAsync();
         launcher.Started.Count.ShouldBe(1);
 
@@ -162,7 +162,7 @@ public sealed class HandAttachedRestartTests : IDisposable
 
         // Failure 3 -> hits MaxFailures=3, gives up and raises agent.health finding.
         launcher.Started[1].Proc.Exit(3);
-        await Task.Delay(50);
+        await Ended(h);
 
         var findings = restarter.HealthFindings();
         findings.Count.ShouldBe(1);
@@ -174,6 +174,46 @@ public sealed class HandAttachedRestartTests : IDisposable
         clock.Advance(TimeSpan.FromMinutes(30));
         await restarter.ReconcileAsync();
         launcher.Started.Count.ShouldBe(2);
+    }
+
+    /// <summary>CB-1927: the agent comes free after the end of its run is recorded, however long a busy machine takes for it.</summary>
+    private static Task Ended(HostHarness h) => HostHarness.Eventually(() => !h.Host.Find(Handle)!.Running, timeoutMs: 60_000);
+
+    [Fact]
+    public async Task A_reconcile_while_the_board_is_slow_to_take_the_report_keeps_the_backoff()
+    {
+        using var store = new AgentStateStore(DbPath);
+        using var h = new HostHarness(store: store);
+        h.AddAgent(Handle);
+        var launcher = new FakeLauncher();
+        await using var restarter = new HandAttachedRestarter(h.Host, store, h.Config, h.Clock, h.Log, launcher);
+        restarter.Remember(Handle, "python", ["bridge.py", "7805"], @"D:\work\cb");
+        await restarter.ReconcileAsync();
+        launcher.Started.Count.ShouldBe(1);
+
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.OnRunReport = _ =>
+        {
+            asked.TrySetResult();
+            return answer.Task;
+        };
+        launcher.Started[0].Proc.Exit(2);
+        await asked.Task.WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken);
+
+        try
+        {
+            await restarter.ReconcileAsync();
+            launcher.Started.Count.ShouldBe(1, "restarted at once, without the backoff");
+
+            h.Clock.Advance(TimeSpan.FromSeconds(5));
+            await restarter.ReconcileAsync();
+            launcher.Started.Count.ShouldBe(2);
+        }
+        finally
+        {
+            answer.SetResult(); // the restarter's own end waits for the report
+        }
     }
 
     [Fact]
@@ -211,20 +251,21 @@ public sealed class HandAttachedRestartTests : IDisposable
 
         // Attempt 1 exits immediately -> failure 1 (5s backoff).
         await restarter.ReconcileAsync();
-        await HostHarness.Eventually(() => launcher.Started.Count == 1);
-        await Task.Delay(50);
+        launcher.Started.Count.ShouldBe(1);
+        await Ended(h);
 
         // Attempt 2 after 5s -> exits immediately -> failure 2 (30s backoff).
         h.Clock.Advance(TimeSpan.FromSeconds(5));
         await restarter.ReconcileAsync();
-        await HostHarness.Eventually(() => launcher.Started.Count == 2);
-        await Task.Delay(50);
+        launcher.Started.Count.ShouldBe(2);
+        await Ended(h);
 
         // Attempt 3 after 30s -> exits immediately -> failure 3 -> gives up + HealthAlert + finding.
         h.Clock.Advance(TimeSpan.FromSeconds(30));
         await restarter.ReconcileAsync();
-        await HostHarness.Eventually(() => restarter.HealthFindings().Count == 1);
+        await Ended(h);
 
+        restarter.HealthFindings().Count.ShouldBe(1);
         launcher.Started.Count.ShouldBe(3);
         alerts.Count.ShouldBe(1);
     }
