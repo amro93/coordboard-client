@@ -62,7 +62,7 @@ public sealed class AcpUsageTests
         var list = events.ToArray();
         list.OfType<AcpTextEvent>().Select(e => e.Text).ShouldBe(["pong"]);
         list.OfType<AcpUsageEvent>().ShouldContain(u => u.ContextTokens == 8607 && u.ContextLimit == 1048576);
-        list.OfType<AcpUsageEvent>().ShouldContain(u => u.InputTokens == 8603 && u.OutputTokens == 4 && u.ContextTokens is null);
+        list.OfType<AcpUsageEvent>().ShouldContain(u => u.InputTokens == 8603 && u.OutputTokens == 4 && u.ContextTokens == null);
     }
 
     [Fact]
@@ -85,8 +85,8 @@ public sealed class AcpUsageTests
 
         result.Ok.ShouldBeTrue(result.Detail);
         var usage = events.ToArray().OfType<AcpUsageEvent>().ToArray();
-        usage.Where(u => u.ContextTokens is not null).Select(u => u.ContextTokens!.Value).ShouldBe([80000L]);
-        usage.ShouldContain(u => u.InputTokens == 899000 && u.OutputTokens == 1000 && u.ContextTokens is null);
+        usage.Where(u => u.ContextTokens != null).Select(u => u.ContextTokens!.Value).ShouldBe([80000L]);
+        usage.ShouldContain(u => u.InputTokens == 899000 && u.OutputTokens == 1000 && u.ContextTokens == null);
     }
 
     [Fact]
