@@ -60,7 +60,7 @@ try {
     }
     $after = WaitFor { $p = OwnerOf $port; if ($p -and $p.Id -ne $before.Id) { $p } } 180
     Check ([bool]$after) 'another process answers on the port'
-    "now running: pid $($after.Id), $($after.Path)"
+    $newPath = $after.Path; "now running: pid $($after.Id), $newPath"
     Check ($after.Path -ne $exe) 'it runs from a new folder'
     Check (-not (Get-Process -Id $before.Id -ErrorAction SilentlyContinue)) 'the old process has ended'
     Check ([bool](WaitFor { (Get-Content $pointer -Raw -ErrorAction SilentlyContinue) -match '"outcome"\s*:\s*"updated"' } 120)) 'the update is recorded as done, no rollback'
@@ -74,7 +74,8 @@ try {
     Check ([bool](WaitFor { -not (OwnerOf $port) } 30)) 'stopped'
     Start-Process $exe -ArgumentList 'serve' -WindowStyle Hidden
     $restarted = WaitFor { OwnerOf $port } 90
-    Check ($restarted -and $restarted.Path -eq $after.Path) 'the installed command starts the new build after a restart'
+    "after the restart: pid $($restarted.Id), $($restarted.Path)"
+    Check ($restarted -and $newPath -and $restarted.Path -eq $newPath) 'the installed command starts the new build after a restart'
     'PASS (update on Windows)'
 } finally {
     '--- client'; Get-Content $out, $err -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'local UI' }
