@@ -20,6 +20,12 @@ public interface IConsoleHost
 
     bool HasPendingWake(string handle);
 
+    /// <summary>
+    /// CB-2309: stops the run the client started for the agent, recorded as taken over with <paramref name="reason"/>, and
+    /// waits a while for its end. Never touches a session a person attached by hand.
+    /// </summary>
+    Task<RunTakeover> TakeOverRunAsync(string handle, string reason, CancellationToken ct = default);
+
     void NotifyConsoleTurnEnded(string handle);
 
     string? AppOf(string handle);
@@ -34,6 +40,21 @@ public interface IConsoleHost
 
     /// <summary>CB-2080: the agent's live Kilo session (<c>kilo serve</c>) registered on this client, or null when none runs.</summary>
     KiloSessionTarget? KiloSession(string handle);
+}
+
+/// <summary>CB-2309: what became of the agent's own run when a person took over.</summary>
+public enum RunTakeover
+{
+    /// <summary>The client has no run of the agent going.</summary>
+    NoRun,
+
+    /// <summary>A session a person attached by hand holds the agent: it is left alone.</summary>
+    AttachedByHand,
+
+    Stopped,
+
+    /// <summary>The run was told to stop but has not ended yet; its end starts the queued prompt.</summary>
+    Stopping,
 }
 
 /// <summary>CB-1713: the result of a console command (done, refused or failed, with a plain reason).</summary>
@@ -67,6 +88,15 @@ public sealed class ConsoleSessionManager(
     /// <summary>Why an adopted console's session is reopened; the page shows it on the reopen line.</summary>
     internal const string RestartedReason = "the client restarted";
 
+    /// <summary>
+    /// CB-2525: the events that end a turn on the board. The board can't write them itself, so they are kept (also over a
+    /// restart, <see cref="ConsoleSessionMemory"/>) until it has accepted them.
+    /// </summary>
+    private static bool IsEnd(ConsoleEventUpload e) => e.Kind is "turn.ended" or "session.lost";
+
+    /// <summary>CB-2525: the pause before the next try of an upload, by the number of the failed try (from 0).</summary>
+    internal Func<int, TimeSpan> UploadRetryDelay { get; set; } = attempt => TimeSpan.FromMilliseconds(Math.Min(250 * (1 << Math.Min(attempt, 6)), 15_000));
+
     public static readonly TimeSpan IdleClose = TimeSpan.FromMinutes(30);
 
     /// <summary>CB-1716: a permission request nobody answers on the page in this long is denied.</summary>
@@ -92,15 +122,18 @@ public sealed class ConsoleSessionManager(
 
     private sealed record QueuedPrompt(string Text, string? By);
 
+    /// <summary>CB-2672: the reason the page shows on a queued prompt that Stop dropped before it ran.</summary>
+    private const string StopDroppedReason = "Stop was pressed before it ran";
+
     /// <summary>CB-1716: a permission request waiting for the board's answer: its session-scope key, risk and title.</summary>
     private sealed record PendingPermission(string Key, string Risk, string Tool, string? Title, string? Kind, TaskCompletionSource<string> Answer);
 
-    private sealed class OpenConsole(string handle, Guid sessionId, ConsoleSessionManager owner, long startSequence)
+    private sealed class OpenConsole(string handle, Guid sessionId, ConsoleSessionManager owner, long startSequence, IReadOnlyList<ConsoleEventUpload> unsent)
     {
         public object Gate { get; } = new();
         public string Handle { get; } = handle;
         public Guid SessionId { get; } = sessionId;
-        public ConsoleEventUploader Uploader { get; } = new(owner, handle, sessionId, startSequence);
+        public ConsoleEventUploader Uploader { get; } = new(owner, handle, sessionId, startSequence, unsent);
 
         /// <summary>Set (under <see cref="Gate"/>) when this console is forgotten: its later uploads are not remembered again.</summary>
         public bool Forgotten { get; set; }
@@ -413,17 +446,22 @@ public sealed class ConsoleSessionManager(
         var open = Find(handle);
         if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
         CancellationTokenSource? turn;
-        int removed;
+        List<QueuedPrompt> dropped;
         lock (open.Gate)
         {
             if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
-            removed = open.Queue.Count;
+            dropped = open.Queue.ToList();
             open.Queue.Clear();
             open.QueueReason = null;
             turn = open.TurnCts;
         }
 
-        if (removed > 0) open.Uploader.Enqueue("prompt.cancelled", new { count = removed });
+        // CB-2672: a prompt Stop drops is lost, not cancelled by the person: the page keeps its bubble, marks it Lost with
+        // the reason and offers Send again (prompt.lost, as on session close).
+        foreach (var q in dropped)
+        {
+            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, reason = StopDroppedReason });
+        }
         if (turn is not null)
         {
             await CancelTurnAsync(turn).ConfigureAwait(false);
@@ -442,7 +480,17 @@ public sealed class ConsoleSessionManager(
             return new ConsoleOutcome("done", "the running turn was stopped");
         }
 
-        return new ConsoleOutcome("done", "no turn was running");
+        // CB-2672: no console turn is running, but the agent may have a run that started before the console was opened
+        // (a wake, or a run from the board). Stop ends it the same way Stop & take over does (CB-2309), recorded as
+        // stopped by a person. A session started by hand in a terminal is never ended from the console.
+        var outcome = await _host.TakeOverRunAsync(handle, "stopped by a person from the console", ct).ConfigureAwait(false);
+        return outcome switch
+        {
+            RunTakeover.Stopped => new ConsoleOutcome("done", "the agent's run was stopped"),
+            RunTakeover.Stopping => new ConsoleOutcome("done", "the agent's run was told to stop"),
+            RunTakeover.AttachedByHand => new ConsoleOutcome("refused", "a session started by hand is attached to this agent: end it where it was started"),
+            _ => new ConsoleOutcome("done", "no turn was running"),
+        };
     }
 
     /// <summary>
@@ -509,20 +557,27 @@ public sealed class ConsoleSessionManager(
         }));
     }
 
-    /// <summary>CB-1714: Stop &amp; take over: cancels the running wake turn and keeps the queued prompt to run next.</summary>
+    /// <summary>
+    /// CB-1714: Stop &amp; take over: cancels the running wake turn and keeps the queued prompt to run next. CB-2309: a run
+    /// that started before the console was opened has a process of its own, so the agent host stops that one.
+    /// </summary>
     public async Task<ConsoleOutcome> TakeoverAsync(string handle, string? reason = null, CancellationToken ct = default)
     {
         var open = Find(handle);
         if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
-        CancellationTokenSource? turn;
+        var why = string.IsNullOrWhiteSpace(reason) ? "took interactive control from the console" : reason.Trim();
+        CancellationTokenSource? turn = null;
         lock (open.Gate)
         {
             if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
-            if (!open.TurnRunning || !open.TurnIsWake || open.TurnCts is null)
-                return new ConsoleOutcome("refused", "no wake turn is running in this console");
-            open.TurnCancelReason = string.IsNullOrWhiteSpace(reason) ? "took interactive control from the console" : reason.Trim();
-            turn = open.TurnCts;
+            if (open.TurnRunning && open.TurnIsWake && open.TurnCts is not null)
+            {
+                open.TurnCancelReason = why;
+                turn = open.TurnCts;
+            }
         }
+
+        if (turn is null) return await TakeOverOwnRunAsync(handle, open, why, ct).ConfigureAwait(false);
 
         await CancelTurnAsync(turn).ConfigureAwait(false);
         if (open.Session is { } session)
@@ -538,6 +593,27 @@ public sealed class ConsoleSessionManager(
         }
 
         return new ConsoleOutcome("done", "the wake turn was cancelled for take-over");
+    }
+
+    /// <summary>CB-2309: take over when the console itself has no wake turn: the agent's run outside it, if there is one.</summary>
+    private async Task<ConsoleOutcome> TakeOverOwnRunAsync(string handle, OpenConsole open, string reason, CancellationToken ct)
+    {
+        var outcome = await _host.TakeOverRunAsync(handle, reason, ct).ConfigureAwait(false);
+        switch (outcome)
+        {
+            case RunTakeover.Stopped:
+                return new ConsoleOutcome("done", "the agent's run was stopped for take-over");
+            case RunTakeover.Stopping:
+                return new ConsoleOutcome("done", "the agent's run was told to stop; a queued prompt runs when it has ended");
+            case RunTakeover.AttachedByHand:
+                return new ConsoleOutcome("refused", "a session started by hand is attached to this agent: end it where it was started");
+            default:
+                bool ownTurn;
+                lock (open.Gate) ownTurn = open.TurnRunning;
+                if (ownTurn) return new ConsoleOutcome("refused", "a console prompt is running, not a run of the board: Stop ends it");
+                OnWakeEnded(handle); // a prompt that waited for a wake which started no run goes now
+                return new ConsoleOutcome("refused", "no run is going");
+        }
     }
 
     public async Task<ConsoleOutcome> CloseAsync(string handle, string reason, CancellationToken ct = default)
@@ -627,6 +703,15 @@ public sealed class ConsoleSessionManager(
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        // CB-2525: a turn that was open when the client went away, and end events it could not deliver any more.
+        foreach (var (handle, sessionId) in _memory.Unfinished())
+        {
+            LoseOpenTurn(handle, sessionId);
+            // Taken now: the end of a turn that starts from here on is the uploader's, behind that turn's own start.
+            var left = _memory.UnsentOf(handle, sessionId).Select(e => e.Sequence).ToHashSet();
+            _ = Task.Run(() => DeliverEndsAsync(handle, sessionId, left), CancellationToken.None);
+        }
+
         _loop = Task.Run(LoopAsync, CancellationToken.None);
         return Task.CompletedTask;
     }
@@ -666,9 +751,59 @@ public sealed class ConsoleSessionManager(
         }
     }
 
-    private OpenConsole NewOpen(string handle, Guid sessionId, long startSequence = 0)
+    /// <summary>CB-2525: a remembered open turn of a console that is not open here any more is reported lost, once.</summary>
+    private void LoseOpenTurn(string handle, Guid sessionId) =>
+        _memory.LoseOpenTurn(handle, sessionId, AdoptSequenceGap, JsonSerializer.SerializeToElement(new { reason = RestartedReason, reopens = true }, Json));
+
+    /// <summary>
+    /// CB-2525: sends the end events a former run of the client left behind, until the board has accepted them, the console is
+    /// replaced or the client stops. A console continued meanwhile sends them too: the board counts a number once.
+    /// </summary>
+    private async Task DeliverEndsAsync(string handle, Guid sessionId, HashSet<long> left)
     {
-        var open = new OpenConsole(handle, sessionId, this, startSequence) { LastActivityAt = _clock.GetUtcNow() };
+        try
+        {
+            for (var attempt = 0; _memory.UnsentOf(handle, sessionId).Where(e => left.Contains(e.Sequence)).ToList() is { Count: > 0 } ends; attempt++)
+            {
+                try
+                {
+                    await UploadAsync(handle, sessionId, ends, _loopCts.Token).ConfigureAwait(false);
+                    _memory.Delivered(handle, sessionId, ends);
+                    _log.Write(LogKinds.Info, handle, "console: told the board how the turn before the restart ended");
+                    return;
+                }
+                catch (Exception e) when (e is not OperationCanceledException || !_loopCts.IsCancellationRequested) // a request that times out is "cancelled" too
+                {
+                    if (IsRefusal(e))
+                    {
+                        _memory.Delivered(handle, sessionId, ends);
+                        _log.Write(LogKinds.Error, handle, $"console: the board refused the end of an earlier turn: {e.Message}");
+                        return;
+                    }
+
+                    await Task.Delay(UploadRetryDelay(attempt), _loopCts.Token).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException)
+        {
+            // The client stops: the events stay remembered for its next start.
+        }
+    }
+
+    private async Task UploadAsync(string handle, Guid sessionId, IReadOnlyList<ConsoleEventUpload> events, CancellationToken ct)
+    {
+        var project = _config.Current.Project ?? throw new InvalidOperationException("no project is set");
+        var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+        await _api.UploadConsoleEventsAsync(token, project, handle, sessionId, new ConsoleUploadRequest([.. events]), ct).ConfigureAwait(false);
+    }
+
+    /// <summary>CB-2525: the board read the upload and will never take it (as opposed to not being reachable, busy or signed out).</summary>
+    private static bool IsRefusal(Exception e) => e is ServerApiException { Status: 400 or 403 or 404 or 410 or 413 or 422 };
+
+    private OpenConsole NewOpen(string handle, Guid sessionId, long startSequence = 0, IReadOnlyList<ConsoleEventUpload>? unsent = null)
+    {
+        var open = new OpenConsole(handle, sessionId, this, startSequence, unsent ?? []) { LastActivityAt = _clock.GetUtcNow() };
         open.Uploader.Sent = sequence => Remember(open, sequence);
         lock (_gate) _open[handle] = open;
         return open;
@@ -682,9 +817,10 @@ public sealed class ConsoleSessionManager(
     private OpenConsole? Adopt(string handle, Guid? sessionId, long? boardSequence = null)
     {
         if (sessionId is not { } id || id == Guid.Empty) return null;
+        LoseOpenTurn(handle, id);
         if (_memory.Get(handle, _clock.GetUtcNow()) is not { } remembered || remembered.ConsoleSessionId != id) return null;
         var lastSequence = boardSequence is { } stored && stored > remembered.LastSequence ? stored : remembered.LastSequence;
-        var open = NewOpen(handle, id, ContinueAfter(lastSequence));
+        var open = NewOpen(handle, id, ContinueAfter(lastSequence), _memory.UnsentOf(handle, id));
         lock (open.Gate)
         {
             open.LastAcpSessionId = remembered.AcpSessionId;
@@ -1190,6 +1326,11 @@ public sealed class ConsoleSessionManager(
             open.TurnCts = linked;
             open.TurnIsWake = isWake;
             open.TurnCancelReason = null;
+            // CB-2525: before the board hears of the turn, so a client that dies in it knows at its next start.
+            if (!open.Forgotten)
+            {
+                _memory.TurnStarted(open.Handle, new RememberedConsole(open.SessionId, open.Uploader.LastSequence, open.LastAcpSessionId, _clock.GetUtcNow()));
+            }
         }
 
         open.Uploader.Enqueue("turn.started", new { source = isWake ? "wake" : "console", by });
@@ -1528,7 +1669,7 @@ public sealed class ConsoleSessionManager(
 
     private sealed class ConsoleEventUploader
     {
-        /// <summary>Tries per event batch: about 30 s of backoff in all.</summary>
+        /// <summary>Tries per event batch: about 30 s of backoff in all. A batch with an end event is tried until the board has it (CB-2525).</summary>
         private const int UploadAttempts = 8;
 
         private readonly ConsoleSessionManager _owner;
@@ -1537,17 +1678,24 @@ public sealed class ConsoleSessionManager(
         private readonly Channel<ConsoleEventUpload> _queue = Channel.CreateUnbounded<ConsoleEventUpload>(new UnboundedChannelOptions { SingleReader = true });
         private readonly object _seqGate = new();
         private long _sequence;
+        private bool _completed;
         private readonly Task _pump;
+
+        public long LastSequence
+        {
+            get { lock (_seqGate) return _sequence; }
+        }
 
         /// <summary>Called with the highest sequence of each batch the board accepted.</summary>
         public Action<long>? Sent { get; set; }
 
-        public ConsoleEventUploader(ConsoleSessionManager owner, string handle, Guid sessionId, long startSequence)
+        public ConsoleEventUploader(ConsoleSessionManager owner, string handle, Guid sessionId, long startSequence, IReadOnlyList<ConsoleEventUpload> unsent)
         {
             _owner = owner;
             _handle = handle;
             _sessionId = sessionId;
             _sequence = startSequence;
+            foreach (var end in unsent) _queue.Writer.TryWrite(end); // CB-2525: first what an earlier run left behind
             _pump = Task.Run(PumpAsync);
         }
 
@@ -1556,14 +1704,22 @@ public sealed class ConsoleSessionManager(
             var json = data is JsonElement el ? el : JsonSerializer.SerializeToElement(data ?? new { }, Json);
             lock (_seqGate)
             {
+                if (_completed) return;
                 _sequence++;
-                _queue.Writer.TryWrite(new ConsoleEventUpload(_sequence, kind, json));
+                var upload = new ConsoleEventUpload(_sequence, kind, json);
+                if (IsEnd(upload)) _owner._memory.EndQueued(_handle, _sessionId, upload); // CB-2525: remembered before it is sent
+                _queue.Writer.TryWrite(upload);
             }
         }
 
         public async Task CloseAsync(CancellationToken ct)
         {
-            _queue.Writer.TryComplete();
+            lock (_seqGate)
+            {
+                _completed = true;
+                _queue.Writer.TryComplete();
+            }
+
             try
             {
                 await _pump.WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
@@ -1599,28 +1755,44 @@ public sealed class ConsoleSessionManager(
 
         private async Task SendAsync(List<ConsoleEventUpload> batch)
         {
-            var cfg = _owner._config.Current;
-            if (cfg.Project is null) return;
-            for (var attempt = 0; attempt < UploadAttempts; attempt++)
+            if (_owner._config.Current.Project is null) return;
+            for (var attempt = 0; ; attempt++)
             {
                 try
                 {
-                    var token = await _owner._deviceTokens.GetAsync(CancellationToken.None).ConfigureAwait(false);
-                    await _owner._api.UploadConsoleEventsAsync(token, cfg.Project, _handle, _sessionId,
-                        new ConsoleUploadRequest(batch), CancellationToken.None).ConfigureAwait(false);
+                    await _owner.UploadAsync(_handle, _sessionId, batch, CancellationToken.None).ConfigureAwait(false);
+                    _owner._memory.Delivered(_handle, _sessionId, batch);
                     Sent?.Invoke(batch.Max(b => b.Sequence));
                     return;
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
+                catch (Exception e) // also a request that timed out: that is a TaskCanceledException, and nothing cancels an upload here
                 {
-                    if (attempt == UploadAttempts - 1)
+                    if (attempt >= UploadAttempts - 1)
                     {
-                        _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
-                        return;
+                        var ends = batch.Where(IsEnd).ToList();
+                        var refused = IsRefusal(e);
+                        if (refused && ends.Count > 0 && ends.Count < batch.Count)
+                        {
+                            // CB-2525: something else in the batch may be what the board refuses: the end goes alone.
+                            batch = ends;
+                            attempt = -1;
+                            continue;
+                        }
+
+                        // A stopping client leaves the end event remembered for its next start.
+                        if (!refused && _owner._loopCts.IsCancellationRequested) return;
+
+                        // CB-2525: an end event is kept until the board has it, as long as this console is the remembered one.
+                        if (refused || ends.Count == 0 || _owner._memory.UnsentOf(_handle, _sessionId).Count == 0)
+                        {
+                            _owner._memory.Delivered(_handle, _sessionId, ends);
+                            _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
+                            return;
+                        }
                     }
 
                     // Back off up to 15 s: a short network or API outage (a redeploy) delays the transcript, it does not drop it.
-                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(250 * (1 << attempt), 15_000))).ConfigureAwait(false);
+                    await Task.Delay(_owner.UploadRetryDelay(attempt)).ConfigureAwait(false);
                 }
             }
         }

@@ -108,6 +108,100 @@ public sealed class CommandAliasesTests
         }
     }
 
+    // CB-2609: setup writes the launchers beside the client, where a release zip has put its own already.
+
+    private static string Packaged(string file, [System.Runtime.CompilerServices.CallerFilePath] string here = "") =>
+        Lf(File.ReadAllText(Path.Combine(Path.GetDirectoryName(here)!, "..", "..", "..", "deploy", "launchers", file))); // a Windows checkout has CRLF
+
+    private static string Lf(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("coordboard")]
+    [InlineData("cb")]
+    public void The_launchers_in_the_release_zips_are_the_ones_the_client_writes(string alias)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "cb-packaged");
+
+        Packaged(alias).ShouldBe(CommandAliases.UnixScript(Path.Combine(dir, "coordboard-client"), dir));
+        Packaged(alias + ".cmd").ShouldBe(Lf(CommandAliases.WindowsScript(Path.Combine(dir, "coordboard-client.exe"), dir)));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" (copied into release zips; `coordboard-client aliases` writes the same)")] // zips up to v1.1.0
+    [InlineData(" (written by `coordboard-client aliases`)")] // the client up to v1.1.0
+    public void The_launchers_a_release_zip_brought_are_no_conflict(string writtenBy)
+    {
+        var (dir, exe) = MakeClient();
+        try
+        {
+            foreach (var alias in CommandAliases.Names)
+            {
+                var file = CommandAliases.FileName(alias, OperatingSystem.IsWindows());
+                File.WriteAllText(Path.Combine(dir, file), Packaged(file).Replace("for coordboard-client\n", $"for coordboard-client{writtenBy}\n", StringComparison.Ordinal));
+            }
+
+            var error = new StringWriter();
+            CommandAliases.Install(dir, exe, force: false, new StringWriter(), error, pathEnv: dir).ShouldBe(0, error.ToString());
+            error.ToString().ShouldBeEmpty();
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Beside_a_macOS_app_the_zips_launchers_are_no_conflict_and_keep_running_its_wrapper()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "POSIX shell launchers only");
+        var (dir, wrapper) = MakeClient(); // in the macOS zip, coordboard-client is a script that starts the app
+        try
+        {
+            var exe = Path.Combine(dir, "coordboard-client.app", "Contents", "MacOS", "coordboard-client");
+            Directory.CreateDirectory(Path.GetDirectoryName(exe)!);
+            File.WriteAllText(exe, "");
+            File.Exists(wrapper).ShouldBeTrue();
+            var cb = Path.Combine(dir, "cb");
+            foreach (var before in new[] { Packaged("cb"), CommandAliases.UnixScript(exe, dir) }) // the zip's, and one an older client wrote
+            {
+                File.WriteAllText(cb, before);
+                var error = new StringWriter();
+
+                CommandAliases.Install(CommandAliases.DefaultDirectory(exe), exe, force: false, new StringWriter(), error, pathEnv: dir).ShouldBe(0, error.ToString());
+
+                File.ReadAllText(cb).ShouldBe(Packaged("cb"));
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_launcher_that_says_it_is_ours_but_runs_something_else_is_not_replaced()
+    {
+        var (dir, exe) = MakeClient();
+        try
+        {
+            var file = CommandAliases.FileName("cb", OperatingSystem.IsWindows());
+            var other = Packaged(file).Replace("coordboard-client", "another-program", StringComparison.Ordinal)
+                .Replace("for another-program", "for coordboard-client", StringComparison.Ordinal);
+            File.WriteAllText(Path.Combine(dir, file), other);
+
+            var error = new StringWriter();
+            CommandAliases.Install(dir, exe, force: false, new StringWriter(), error, pathEnv: dir).ShouldBe(2);
+
+            error.ToString().ShouldContain("--force");
+            File.ReadAllText(Path.Combine(dir, file)).ShouldBe(other);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public void Scripts_in_another_folder_point_at_the_absolute_exe_path()
     {

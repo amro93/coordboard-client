@@ -8,9 +8,10 @@ using Microsoft.Extensions.Hosting;
 namespace Coordboard.Client.Update;
 
 /// <summary>
-/// CB-728: on start, reports the last update's outcome (updated, or rolled back with its reason) to the board once, as the
+/// CB-728: reports the last update's outcome (updated, or rolled back with its reason) to the board once, as the
 /// client action <c>client.update</c> on the device, and keeps the same row in the local action log. Marked reported only
 /// when the board took it, so an update that finished while the board was unreachable is reported when it is back.
+/// CB-2684: it keeps looking while the client runs, because a build that was refused never led to a restart.
 /// </summary>
 public sealed class ClientUpdateReporter(IServerApi api, IDeviceTokenSource tokens, ConfigStore config, TimeProvider clock,
     AgentStateStore? store = null, ActivityLog? log = null) : BackgroundService
@@ -20,17 +21,17 @@ public sealed class ClientUpdateReporter(IServerApi api, IDeviceTokenSource toke
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var logged = false;
+        DateTimeOffset? logged = null; // the outcome the local action log has
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                if (await ReportOnceAsync(ClientBuilds.PathFor(config.FilePath), api, tokens, config, logged ? null : store, stoppingToken).ConfigureAwait(false))
-                {
-                    return;
-                }
-
-                logged = true;
+                var pointerPath = ClientBuilds.PathFor(config.FilePath);
+                if (pointerPath is null) return;
+                var last = ClientBuilds.Read(pointerPath)?.LastUpdate;
+                var known = last is null || last.At == logged;
+                if (config.Current is { Project: not null, DeviceId: not null }) logged = last?.At;
+                await ReportOnceAsync(pointerPath, api, tokens, config, known ? null : store, stoppingToken).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {

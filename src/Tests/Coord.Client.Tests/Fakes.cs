@@ -696,9 +696,26 @@ public sealed class FakeServerApi : IServerApi
 
     public int ConsoleWatchers { get; set; }
 
+    /// <summary>CB-2525: when set, every console upload fails with it (the board is away, or refuses).</summary>
+    public Exception? ConsoleUploadFault { get; set; }
+
+    /// <summary>CB-2525: when set, only the uploads it picks fail with <see cref="ConsoleUploadFault"/>.</summary>
+    public Func<ConsoleUploadRequest, bool>? ConsoleUploadFaultWhen { get; set; }
+
+    /// <summary>CB-2525: uploads that failed with <see cref="ConsoleUploadFault"/>.</summary>
+    public int FailedConsoleUploads => Volatile.Read(ref _failedConsoleUploads);
+
+    private int _failedConsoleUploads;
+
     public Task<ConsoleUploadAnswer> UploadConsoleEventsAsync(string deviceToken, string project, string handle, Guid sessionId,
         ConsoleUploadRequest request, CancellationToken ct)
     {
+        if (ConsoleUploadFault is { } fault && ConsoleUploadFaultWhen?.Invoke(request) != false)
+        {
+            Interlocked.Increment(ref _failedConsoleUploads);
+            return Task.FromException<ConsoleUploadAnswer>(fault);
+        }
+
         lock (ConsoleUploads)
         {
             ConsoleUploads.Add((project, handle, sessionId, request));
@@ -786,6 +803,24 @@ public sealed class FakeProcess(ProcessSpec spec) : IAgentProcess
     public Task<int> Exit => _exit.Task;
 
     public void Emit(string line) => _output.Writer.TryWrite(line);
+
+    /// <summary>CB-2351: whether this process takes more messages, those it got, and whether its input was closed.</summary>
+    public bool TakesMessages { get; set; }
+
+    public System.Collections.Concurrent.ConcurrentQueue<string> SentQueue { get; } = new();
+
+    public IReadOnlyList<string> Sent => [.. SentQueue];
+
+    public bool InputClosed { get; private set; }
+
+    public bool TrySend(string message)
+    {
+        if (!TakesMessages || InputClosed) return false;
+        SentQueue.Enqueue(message);
+        return true;
+    }
+
+    public void CloseInput() => InputClosed = true;
 
     public void ExitWith(int code)
     {
@@ -899,7 +934,7 @@ public sealed class HostHarness : IDisposable
 {
     public static readonly DateTimeOffset Start = new(2026, 11, 26, 8, 0, 0, TimeSpan.Zero);
 
-    public HostHarness(Action<ClientConfig>? configure = null, AgentStateStore? store = null, MachineSlots? slots = null, ClientMetrics? metrics = null)
+    public HostHarness(Action<ClientConfig>? configure = null, AgentStateStore? store = null, MachineSlots? slots = null, ClientMetrics? metrics = null, string? claudeHome = null)
     {
         var cfg = new ClientConfig
         {
@@ -922,7 +957,8 @@ public sealed class HostHarness : IDisposable
         Config = new ConfigStore(null, cfg);
         Log = new ActivityLog(Clock);
         Slots = slots ?? new MachineSlots(Config, Clock);
-        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics);
+        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics,
+            claudeWork: new ClaudeWorkCheck(claudeHome ?? Path.Combine(Path.GetTempPath(), "no-claude-home"))); // CB-2497: never this machine's own Claude settings
     }
 
     /// <summary>The machine's run slots the host uses (CB-494: the supervisor loop reads the same gate).</summary>

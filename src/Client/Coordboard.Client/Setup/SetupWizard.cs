@@ -26,7 +26,13 @@ public sealed record SetupWizardOptions(
     string? App = null,
     string? Folder = null,
     string? Handle = null,
-    bool Yes = false);
+    bool Yes = false,
+    bool Move = false,
+    bool Unattended = false,
+    string? Config = null);
+
+// CB-2610: Move = take an agent another computer has; Unattended = no terminal, so the client ends after the wizard;
+// Config = the --config the caller named, repeated in the commands the wizard prints.
 
 /// <summary>One agent CLI as the wizard shows it (all six apps: Claude Code, Kilo Code, Antigravity, Codex, OpenCode, Goose).</summary>
 public sealed record SetupCli(string Cli, string Name, bool Available, string? Version, string? Path, string? SignIn);
@@ -80,15 +86,97 @@ public interface ISetupBackend
 /// apps with an optional install through CliInstallService, agent app/folder/handle through AgentSetupService, launchers,
 /// doctor check, and a summary ending with the local page link. Every write is a question with a default answer; the
 /// flags (<c>--port --server --project --app --folder --handle</c>) set defaults and <c>--yes</c> takes them without reading.
+/// CB-2610: the steps are numbered and each ends with its result; a failure names its cause and a fix; the last lines are
+/// the next command and the guide, so that an AI agent can follow the output and read the outcome.
 /// </summary>
 public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
 {
+    private const int Steps = 6;
+    private readonly List<string> _failed = [];
+    private int _step;
+    private string _stepName = "";
+    private bool _stepFailed;
+
     public async Task<int> RunAsync(SetupWizardOptions options, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        var w = console.Writer;
         _yes = options.Yes;
-        var ok = true;
+        var exit = await RunStepsAsync(options, ct).ConfigureAwait(false);
+        Close(options, exit);
+        return exit;
+    }
+
+    /// <summary>A time-out inside a step (a slow board or program), not a caller that gave up.</summary>
+    private static bool TimedOut(Exception e, CancellationToken ct) => e is OperationCanceledException && !ct.IsCancellationRequested;
+
+    private static string Cause(Exception e) => e is OperationCanceledException ? "no answer in time" : e.Message;
+
+    private void Step(string name)
+    {
+        _step++;
+        _stepName = name;
+        _stepFailed = false;
+        console.Writer.WriteLine($"Step {_step} of {Steps}: {name}");
+    }
+
+    private void Fail(string cause, string fix)
+    {
+        console.Writer.WriteLine($"  {cause}");
+        console.Writer.WriteLine($"  Fix: {fix}");
+        _stepFailed = true;
+    }
+
+    private void EndStep(string result)
+    {
+        console.Writer.WriteLine($"  Result: {(_stepFailed ? "failed" : result)}");
+        console.Writer.WriteLine();
+        if (_stepFailed)
+        {
+            _failed.Add($"step {_step} ({_stepName})");
+        }
+    }
+
+    /// <summary>The last lines: how it went, the next command and the guide.</summary>
+    private void Close(SetupWizardOptions options, int exit)
+    {
+        var w = console.Writer;
+        if (exit != 0)
+        {
+            w.WriteLine($"Setup did not finish: {string.Join(", ", _failed)} failed. The fix is under each step.");
+            w.WriteLine("Next: run setup again:");
+            w.WriteLine($"  {SetupCommand(options)}");
+        }
+        else if (options.Unattended)
+        {
+            w.WriteLine("Setup finished. Without a terminal the client does not stay running.");
+            w.WriteLine("Next: start the client and leave it running:");
+            w.WriteLine($"  {Command("", options)}");
+        }
+        else
+        {
+            w.WriteLine("Setup finished.");
+            w.WriteLine($"Next: open the local page: {backend.LocalPageUrl}");
+        }
+
+        w.WriteLine($"Guide: {SetupArguments.Docs}");
+    }
+
+    private static string Command(string rest, SetupWizardOptions options) =>
+        "coordboard-client" + (rest.Length > 0 ? " " + rest : "") + (options.Config is { } config ? $" --config {Quoted(config)}" : "");
+
+    private string SetupCommand(SetupWizardOptions options) =>
+        Command($"setup --server {backend.Server ?? "https://board.example.com"} --project {backend.Project ?? "KEY"}"
+                + (options.App is { } app ? $" --app {app}" : "")
+                + (options.Folder is { } folder ? $" --folder {Quoted(folder)}" : "")
+                + (options.Handle is { } handle ? $" --handle {handle}" : "")
+                + (options.Move ? $" {SetupArguments.Move}" : "")
+                + (options.Yes ? " --yes" : ""), options);
+
+    private static string Quoted(string path) => path.Contains(' ', StringComparison.Ordinal) ? $"\"{path}\"" : path;
+
+    private async Task<int> RunStepsAsync(SetupWizardOptions options, CancellationToken ct)
+    {
+        var w = console.Writer;
 
         w.WriteLine("coordboard-client setup");
         w.WriteLine($"  Config:  {backend.ConfigPath}");
@@ -99,7 +187,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         w.WriteLine("  CLIs:    " + string.Join(", ", clis.Select(c => c.Available ? $"{c.Name} {c.Version}".Trim() : $"{c.Name} (not found)")));
         w.WriteLine();
 
-        // 1. Local port.
+        Step("Local port");
         var port = AskPort(options.Port ?? backend.Port);
         if (port != backend.Port)
         {
@@ -110,22 +198,28 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
             catch (InvalidOperationException e)
             {
-                w.WriteLine($"  Port not changed: {e.Message}");
+                Fail($"Port not changed: {e.Message}", $"choose a free port: {Command("setup --port N", options)}");
             }
         }
 
-        // 2. Server and project, with browser sign-in.
+        EndStep("ok");
+
+        Step("Board and sign-in");
         var server = AskServer(options.Server ?? backend.Server ?? "");
         if (server.Length == 0)
         {
-            w.WriteLine("A board server URL is required: pass --server or answer the question.");
+            Fail("A board server URL is required: pass --server or answer the question.",
+                $"name the board: {Command("setup --server https://board.example.com --project KEY", options)}");
+            EndStep("failed");
             return 2;
         }
 
         var project = AskProject(options.Project ?? backend.Project ?? "");
         if (project.Length == 0)
         {
-            w.WriteLine("A project key is required: pass --project or answer the question.");
+            Fail("A project key is required: pass --project or answer the question.",
+                $"name the project (the letters before a card's number): {Command($"setup --server {server} --project KEY", options)}");
+            EndStep("failed");
             return 2;
         }
 
@@ -134,7 +228,10 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         await backend.ConfigureAsync(server, project, ct).ConfigureAwait(false);
         w.WriteLine($"  Board: {server} project {project}");
         var signedIn = await backend.IsSignedInAsync(ct).ConfigureAwait(false);
-        if (AskYesNo("Sign in in the browser now", defaultYes: !signedIn || changed))
+        var signInFix = $"check that {server} opens from this computer, then run setup again. Without a browser here, sign in with a code: "
+                        + Command($"connect --server {server} --project {project}", options);
+        var signInNow = AskYesNo("Sign in in the browser now", defaultYes: !signedIn || changed);
+        if (signInNow)
         {
             w.WriteLine("  Opening the browser; waiting for the sign-in to finish...");
             try
@@ -145,21 +242,20 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                 }
                 else
                 {
-                    w.WriteLine("  Sign-in did not finish. Sign in later on the local page.");
-                    ok = false;
+                    Fail("Sign-in did not finish within 5 minutes.", signInFix);
                 }
             }
-            catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException or TimeoutException)
+            catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException or TimeoutException
+                                          or Coordboard.Client.Server.ServerApiException || TimedOut(e, ct))
             {
-                w.WriteLine($"  Sign-in failed: {e.Message}");
-                ok = false;
+                Fail($"Sign-in failed: {Cause(e)}", signInFix);
             }
         }
 
-        w.WriteLine();
+        EndStep(signInNow ? "ok" : signedIn ? "ok, signed in already" : "skipped, not signed in");
 
-        // 3. CLI detection for all six apps, with an optional install for the missing ones.
-        w.WriteLine("Agent CLIs:");
+        // Detection for all six apps, with an optional install for the missing ones.
+        Step("Agent CLIs");
         foreach (var cli in clis)
         {
             w.WriteLine(cli.Available
@@ -178,10 +274,13 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             try
             {
                 var result = await backend.InstallCliAsync(cli.Cli, ct).ConfigureAwait(false);
-                w.WriteLine($"  {cli.Name}: {result.Outcome}: {result.Detail}");
-                if (!result.Ok)
+                if (result.Ok)
                 {
-                    ok = false;
+                    w.WriteLine($"  {cli.Name}: {result.Outcome}: {result.Detail}");
+                }
+                else
+                {
+                    Fail($"{cli.Name}: {result.Outcome}: {result.Detail}", InstallFix(cli));
                 }
 
                 if (result.SignIn is { Length: > 0 } instruction && result.Ok)
@@ -189,18 +288,18 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                     w.WriteLine($"  Sign in: {instruction}");
                 }
             }
-            catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException)
+            catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException || TimedOut(e, ct))
             {
-                w.WriteLine($"  {cli.Name}: install failed: {e.Message}");
-                ok = false;
+                Fail($"{cli.Name}: install failed: {Cause(e)}", InstallFix(cli));
             }
         }
 
         clis = await backend.DetectClisAsync(ct).ConfigureAwait(false);
         w.WriteLine("  After: " + string.Join(", ", clis.Select(c => c.Available ? $"{c.Name} {c.Version}".Trim() : $"{c.Name} (not found)")));
-        w.WriteLine();
+        EndStep(clis.Any(c => c.Available) ? "ok" : "none found: install one before an agent can work");
 
-        // 4. Agent app, folder and handle through AgentSetupService.
+        // App, folder and handle through AgentSetupService.
+        Step("Agent");
         var apps = await backend.DetectAppsAsync(ct).ConfigureAwait(false);
         var appKeys = apps.Count > 0 ? apps.Select(a => a.Key).ToList() : AgentApps.Known.Select(a => a.Key).ToList();
         var defaultApp = options.App is { Length: > 0 } wanted
@@ -210,7 +309,8 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         var app = AskApp(appKeys, defaultApp);
         var folder = AskFolder(options.Folder ?? backend.DefaultFolder);
         var handle = Ask("Agent handle (empty: the next free)", options.Handle ?? "");
-        if (AskYesNo("Set up this agent now", defaultYes: true))
+        var setUp = AskYesNo("Set up this agent now", defaultYes: true);
+        if (setUp)
         {
             try
             {
@@ -220,26 +320,41 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                     w.WriteLine($"  Note: {installed.Name} was not found on PATH; the agent is set up and its CLI can be installed or its path set later.");
                 }
 
-                var result = await backend.SetupAgentAsync(new AgentSetupRequest(app, folder, string.IsNullOrWhiteSpace(handle) ? null : handle), ct).ConfigureAwait(false);
+                var result = await backend.SetupAgentAsync(new AgentSetupRequest(app, folder, string.IsNullOrWhiteSpace(handle) ? null : handle, options.Move), ct).ConfigureAwait(false);
                 w.WriteLine($"  Agent {result.Handle} ({result.App}) in {result.Folder}");
                 w.WriteLine($"  MCP setting: {result.ConfigFile}");
-                w.WriteLine($"  Connection test: {(result.Test.Ok ? "ok" : "failed")}: {result.Test.Detail}");
-                if (!result.Test.Ok)
+                if (result.Test.Ok)
                 {
-                    ok = false;
+                    w.WriteLine($"  Connection test: ok: {result.Test.Detail}");
+                }
+                else
+                {
+                    Fail($"Connection test: failed: {result.Test.Detail}",
+                        $"start the client ({Command("", options)}), then check it in a second terminal: {Command("doctor", options)}");
                 }
             }
-            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.Net.Http.HttpRequestException or Coordboard.Client.Server.ServerApiException)
+            catch (AgentHomedElsewhereException e)
             {
-                w.WriteLine($"  Agent setup failed: {e.Message}");
-                ok = false;
+                Fail(e.Home is { } home
+                        ? $"Agent setup failed: {e.Handle} belongs to the computer {home}{(e.Attached ? " and is working there now" : "")}."
+                        : $"Agent setup failed: {e.Handle} exists already and has no computer yet.",
+                    $"use another --handle, or take it over: {SetupCommand(options with { Handle = e.Handle, Move = true })}");
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.Net.Http.HttpRequestException or Coordboard.Client.Server.ServerApiException
+                                          || TimedOut(e, ct))
+            {
+                Fail($"Agent setup failed: {Cause(e)}", _failed.Count > 0
+                    ? $"first fix {_failed[^1]}, then run setup again"
+                    : "correct what the message names, then run setup again");
             }
         }
 
-        w.WriteLine();
+        EndStep(setUp ? "ok" : "skipped");
 
-        // 5. Launchers next to the client.
-        if (AskYesNo("Write the coordboard and cb launchers", defaultYes: true))
+        // Launchers next to the client.
+        Step("Launchers");
+        var writeLaunchers = AskYesNo("Write the coordboard and cb launchers", defaultYes: true);
+        if (writeLaunchers)
         {
             try
             {
@@ -251,14 +366,15 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             {
-                w.WriteLine($"  Launchers not written: {e.Message}");
-                ok = false;
+                Fail($"Launchers not written: {e.Message}",
+                    "move the named file away, or let the client replace it: coordboard-client aliases --force. coordboard-client itself works without them");
             }
         }
 
-        w.WriteLine();
+        EndStep(writeLaunchers ? "ok" : "skipped");
 
-        // 6. Doctor check.
+        Step("Check");
+        var checkResult = "ok";
         try
         {
             var doctor = await backend.RunDoctorAsync(ct).ConfigureAwait(false);
@@ -268,27 +384,35 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
             else
             {
-                w.WriteLine($"Doctor: {doctor.Lines.Count} finding(s); run `coordboard doctor` for details and fixes.");
+                checkResult = $"done, {doctor.Lines.Count} finding(s) to look at";
+                w.WriteLine($"Doctor: {doctor.Lines.Count} finding(s); run `{Command("doctor", options)}` while the client runs for details and fixes.");
                 foreach (var line in doctor.Lines)
                 {
                     w.WriteLine("  " + line);
                 }
             }
         }
-        catch (Exception e) when (e is InvalidOperationException or IOException)
+        catch (Exception e) when (e is InvalidOperationException or IOException || TimedOut(e, ct))
         {
-            w.WriteLine($"Doctor check failed: {e.Message}");
-            ok = false;
+            Fail($"Doctor check failed: {Cause(e)}", $"start the client ({Command("", options)}), then run {Command("doctor", options)} in a second terminal");
         }
 
-        w.WriteLine();
+        EndStep(checkResult);
         w.WriteLine("Summary:");
         w.WriteLine($"  Config:  {backend.ConfigPath}");
         w.WriteLine($"  Port:    {port}");
         w.WriteLine($"  Server:  {server}");
         w.WriteLine($"  Project: {project}");
-        w.WriteLine($"  Local page: {backend.LocalPageUrl}");
-        return ok ? 0 : 1;
+        if (!options.Unattended)
+        {
+            w.WriteLine($"  Local page: {backend.LocalPageUrl}");
+        }
+
+        w.WriteLine();
+        return _failed.Count == 0 ? 0 : 1;
+
+        string InstallFix(SetupCli cli) =>
+            $"install {cli.Name} yourself, then run setup again; if it is installed already, name it: {Command($"cli set-path {cli.Cli} <path>", options)}";
     }
 
     private string Ask(string prompt, string defaultValue)
@@ -303,6 +427,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         var line = console.Reader.ReadLine();
         if (line is null)
         {
+            _inputEnded = true;
             return defaultValue;
         }
 
@@ -324,6 +449,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             var line = console.Reader.ReadLine();
             if (line is null)
             {
+                _inputEnded = true;
                 return defaultYes;
             }
 
@@ -348,6 +474,10 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
     }
 
     private bool _yes;
+    private bool _inputEnded;
+
+    /// <summary>CB-2610: nobody answers (--yes, or the input ended): a question asked again would be asked for ever.</summary>
+    private bool NobodyAnswers => _yes || _inputEnded;
 
     private int AskPort(int defaultPort)
     {
@@ -360,7 +490,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine("  Port must be a number from 1024 to 65535.");
-            if (_yes)
+            if (NobodyAnswers)
             {
                 return defaultPort;
             }
@@ -383,7 +513,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine("  Enter the board's http(s) address, e.g. https://board.example.com.");
-            if (_yes)
+            if (NobodyAnswers)
             {
                 return "";
             }
@@ -406,7 +536,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine("  " + ProjectKey.Problem(raw));
-            if (_yes)
+            if (NobodyAnswers)
             {
                 return "";
             }
@@ -430,7 +560,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine($"  Choose one of: {string.Join(", ", appKeys)}.");
-            if (_yes)
+            if (NobodyAnswers)
             {
                 return defaultApp;
             }
@@ -448,7 +578,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine("  Enter the folder as a full path (e.g. /home/me/source/app or C:\\source\\app).");
-            if (_yes)
+            if (NobodyAnswers)
             {
                 return Path.GetFullPath(defaultFolder);
             }

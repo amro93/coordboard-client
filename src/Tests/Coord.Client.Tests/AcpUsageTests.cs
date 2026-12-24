@@ -62,7 +62,31 @@ public sealed class AcpUsageTests
         var list = events.ToArray();
         list.OfType<AcpTextEvent>().Select(e => e.Text).ShouldBe(["pong"]);
         list.OfType<AcpUsageEvent>().ShouldContain(u => u.ContextTokens == 8607 && u.ContextLimit == 1048576);
-        list.OfType<AcpUsageEvent>().ShouldContain(u => u.InputTokens == 8603 && u.OutputTokens == 4 && u.ContextTokens == 8607);
+        list.OfType<AcpUsageEvent>().ShouldContain(u => u.InputTokens == 8603 && u.OutputTokens == 4 && u.ContextTokens == null);
+    }
+
+    [Fact]
+    public async Task The_prompt_response_total_does_not_replace_the_context_that_usage_update_reported()
+    {
+        // CB-2293: the response's totalTokens is the turn's sum (900K here); the context is the usage_update's 80K.
+        var transport = new ReplayGooseTransport(
+        [
+            """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":80000,"size":1048576}}}""",
+            """{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"totalTokens":900000,"inputTokens":899000,"outputTokens":1000}}}""",
+        ]);
+        var client = new AcpSessionClient(new FakeFactory(transport), Fast(), NullLogger<AcpSessionClient>.Instance);
+        var opened = await client.OpenAsync(new AcpAgentCommand("fake", ["acp"]), "/work");
+        opened.Ok.ShouldBeTrue(opened.Failure?.Detail);
+        await using var session = opened.Session!;
+        var events = new ConcurrentQueue<AcpSessionEvent>();
+        session.TurnEvent += events.Enqueue;
+
+        var result = await session.PromptAsync("count");
+
+        result.Ok.ShouldBeTrue(result.Detail);
+        var usage = events.ToArray().OfType<AcpUsageEvent>().ToArray();
+        usage.Where(u => u.ContextTokens != null).Select(u => u.ContextTokens!.Value).ShouldBe([80000L]);
+        usage.ShouldContain(u => u.InputTokens == 899000 && u.OutputTokens == 1000 && u.ContextTokens == null);
     }
 
     [Fact]
@@ -189,8 +213,12 @@ public sealed class AcpUsageTests
         private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public ReplayGooseTransport(string fixture)
+            : this(File.ReadLines(fixture).Where(l => l.StartsWith('{')).ToList())
         {
-            var lines = File.ReadLines(fixture).Where(l => l.StartsWith('{')).ToList();
+        }
+
+        public ReplayGooseTransport(List<string> lines)
+        {
             _updates = [.. lines.Where(l => l.Contains("\"session/update\"", StringComparison.Ordinal))];
             var response = lines.Single(l => l.Contains("\"id\":4", StringComparison.Ordinal));
             using var doc = JsonDocument.Parse(response);

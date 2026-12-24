@@ -95,22 +95,31 @@ public static class CliDetection
 
     private static async Task<string?> NpmPrefixAsync(IProcessRunner runner, CancellationToken ct)
     {
+        IAgentProcess? proc = null;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(8));
-            var proc = runner.Start(new ProcessSpec(OperatingSystem.IsWindows() ? "npm.cmd" : "npm", ["prefix", "-g"], null,
+            proc = runner.Start(new ProcessSpec(OperatingSystem.IsWindows() ? "npm.cmd" : "npm", ["prefix", "-g"], null,
                 new Dictionary<string, string>(StringComparer.Ordinal), null));
             string? line = null;
             await foreach (var l in proc.Output.ReadAllAsync(timeout.Token).ConfigureAwait(false))
                 if (!string.IsNullOrWhiteSpace(l)) { line = l.Trim(); break; }
             var code = await proc.Exit.WaitAsync(timeout.Token).ConfigureAwait(false);
-            proc.Dispose();
             return code == 0 && line is { Length: > 0 } ? line : null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            proc?.Kill(); // CB-2610: a slow npm only means that its folder is not known; the caller goes on without it
+            return null;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             return null;
+        }
+        finally
+        {
+            proc?.Dispose();
         }
     }
 }

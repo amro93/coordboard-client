@@ -19,7 +19,8 @@ public sealed record RunContext(
     bool IsSupervised = false,
     bool ReadOnly = false,
     string? CliSessionId = null,
-    string? TraceParent = null);
+    string? TraceParent = null,
+    int MaxRunMinutes = 0);
 
 /// <summary>A process to start. Secrets travel only in <see cref="Env"/>, never in files.</summary>
 public sealed record ProcessSpec(
@@ -27,7 +28,9 @@ public sealed record ProcessSpec(
     IReadOnlyList<string> Args,
     string? WorkDir,
     IReadOnlyDictionary<string, string> Env,
-    string? StdIn);
+    string? StdIn,
+    // CB-2351: the input stays open for more messages (JSON lines) until the client closes it.
+    bool TakesMessages = false);
 
 /// <summary>What the adapter read from the agent app's output during a run.</summary>
 public sealed class RunUsage
@@ -73,6 +76,13 @@ public sealed class RunUsage
     /// calls (then the supervisor's no-progress guard relies on the loop detector and the commits only).
     /// </summary>
     public int? ToolCalls { get; set; }
+
+    /// <summary>CB-2351: whether the turn has ended and what still runs in the background, for apps whose output says so.</summary>
+    public RunActivity Activity { get; set; } = RunActivity.None;
+
+    /// <summary>CB-2351: whether the turn that answers the run's prompt has ended.</summary>
+    internal bool PromptAnswered { get; set; }
+
     public HashSet<string> FilesWritten { get; } = new(StringComparer.Ordinal);
     public List<string> CommandsRun { get; } = [];
     public List<string> Commits { get; } = [];
@@ -98,6 +108,18 @@ public sealed class RunUsage
     /// there or the app's output doesn't say.
     /// </summary>
     public string? BoardToolsMissing { get; set; }
+
+    /// <summary>CB-2483: the app's own error says it is not signed in on this computer (<see cref="SignInFailure"/>).</summary>
+    public bool SignedOut { get; set; }
+
+    /// <summary>CB-2497: Claude Code's tool calls still without an outcome (id to tool and what it touches), newest 64.</summary>
+    internal Dictionary<string, (string Tool, string? Target)> OpenToolCalls { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// CB-2497: calls that were refused for a missing rule, and calls of the same kinds that went through, in the order the
+    /// output shows them. The host takes them out after every line.
+    /// </summary>
+    public Queue<WorkToolOutcome> WorkOutcomes { get; } = new();
 }
 
 public interface IAgentAdapter
@@ -205,6 +227,7 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         if (string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
         {
             env[BoardCallLimits.ClaudeVariable] = BoardCallLimits.ClaudeToolTimeout(Environment.GetEnvironmentVariable(BoardCallLimits.ClaudeVariable));
+            env[BackgroundWork.ClaudeVariable] = BackgroundWork.ClaudeLimit(Environment.GetEnvironmentVariable(BackgroundWork.ClaudeVariable), ctx.MaxRunMinutes); // CB-2351
         }
 
         foreach (var (k, v) in template.Env)
@@ -224,8 +247,29 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         }
 
         var stdin = string.Equals(template.PromptVia, "stdin", StringComparison.OrdinalIgnoreCase) ? ctx.Prompt : null;
-        return new ProcessSpec(template.Command, args, ctx.WorkDir, env, stdin);
+        // CB-2351: a run that waits for a background command takes the board's messages meanwhile.
+        var takesMessages = stdin is not null && string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase) && CanStreamInput(args);
+        if (takesMessages)
+        {
+            args.AddRange(["--input-format", "stream-json"]);
+            stdin = ClaudeMessage(stdin!);
+        }
+
+        return new ProcessSpec(template.Command, args, ctx.WorkDir, env, stdin, takesMessages);
     }
+
+    /// <summary>CB-2351: Claude Code takes streamed input only in print mode with streamed output; a command line with its own input format is left alone.</summary>
+    private static bool CanStreamInput(List<string> args)
+    {
+        var output = args.IndexOf("--output-format");
+        return (args.Contains("-p") || args.Contains("--print"))
+            && ((output >= 0 && output + 1 < args.Count && args[output + 1] == "stream-json") || args.Contains("--output-format=stream-json"))
+            && !args.Exists(a => a.StartsWith("--input-format", StringComparison.Ordinal));
+    }
+
+    /// <summary>CB-2351: one user message as Claude Code's streamed input takes it (one JSON line).</summary>
+    public static string ClaudeMessage(string text) =>
+        JsonSerializer.Serialize(new { type = "user", message = new { role = "user", content = new[] { new { type = "text", text } } } }) + "\n";
 
     public bool CountsToolCalls => _parser.CountsToolCalls;
 
@@ -236,6 +280,12 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         if (!acp)
         {
             _parser.ParseLine(line, usage);
+        }
+
+        // CB-2483: whatever the limit settings say.
+        if (acp ? acpAgentError && SignInFailure.Is(usage.LastErrorMessage) : OutputParsers.SaysSignedOut(line, usage))
+        {
+            usage.SignedOut = true;
         }
 
         // JSON-speaking apps: only their error lines (and non-JSON stderr) can announce a usage limit,
@@ -355,9 +405,20 @@ public static partial class OutputParsers
         if (type == "system" && Str(root, "subtype") == "init")
         {
             usage.BoardToolsMissing = ClaudeBoardToolsMissing(root);
+            usage.Activity = usage.Activity with { TurnEnded = false };
+        }
+        else if (type == "system" && Str(root, "subtype") == "background_tasks_changed"
+                 && root.TryGetProperty("tasks", out var tasks) && tasks.ValueKind == JsonValueKind.Array)
+        {
+            usage.Activity = usage.Activity with { Background = [.. tasks.EnumerateArray().Select(t => BackgroundWork.Name(t.ValueKind == JsonValueKind.Object ? Str(t, "description") : null))] };
+        }
+        else if (type == "system" && Str(root, "subtype") == "permission_denied")
+        {
+            ClaudeOutcome(usage, Str(root, "tool_use_id"), Str(root, "tool_name"), Str(root, "message"), error: true);
         }
         else if (type == "assistant" && root.TryGetProperty("message", out var msg))
         {
+            usage.Activity = usage.Activity with { TurnEnded = false };
             if (msg.TryGetProperty("usage", out var u))
             {
                 usage.ContextTokens = Num(u, "input_tokens") + Num(u, "cache_read_input_tokens") + Num(u, "cache_creation_input_tokens") + Num(u, "output_tokens");
@@ -377,6 +438,11 @@ public static partial class OutputParsers
                         usage.ToolCalls = (usage.ToolCalls ?? 0) + 1;
                         if (c.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
                         {
+                            if (Str(c, "id") is { Length: > 0 } callId)
+                            {
+                                if (usage.OpenToolCalls.Count >= 64) usage.OpenToolCalls.Clear(); // calls whose result never came
+                                usage.OpenToolCalls[callId] = (toolName, Str(inp, "file_path") ?? Str(inp, "notebook_path") ?? Str(inp, "path") ?? Str(inp, "command"));
+                            }
                             if (toolName is "Write" or "Edit" or "MultiEdit" or "NotebookEdit"
                                 && (Str(inp, "file_path") ?? Str(inp, "path")) is { Length: > 0 } filePath)
                             {
@@ -402,6 +468,8 @@ public static partial class OutputParsers
             {
                 if (Str(c, "type") != "tool_result") continue;
                 var toolUseId = Str(c, "tool_use_id");
+                ClaudeOutcome(usage, toolUseId, null, c.TryGetProperty("content", out var said) ? ResultText(said) : null,
+                    c.TryGetProperty("is_error", out var bad) && bad.ValueKind == JsonValueKind.True);
                 if (toolUseId is not null && !usage.PendingBashToolIds.Remove(toolUseId)) continue;
                 if (c.TryGetProperty("content", out var rc))
                 {
@@ -420,6 +488,17 @@ public static partial class OutputParsers
         }
         else if (type == "result")
         {
+            // CB-2351: a resumed conversation that lost a background command first reports that, with an empty result line of
+            // its own (no turns), and only then takes the prompt. The run has not even begun, so its turn has not ended.
+            var promptStillWaits = !usage.PromptAnswered
+                && root.TryGetProperty("origin", out var origin) && Str(origin, "kind") == "task-notification"
+                && root.TryGetProperty("num_turns", out var turns) && turns.ValueKind == JsonValueKind.Number && turns.TryGetInt32(out var count) && count == 0;
+            if (!promptStillWaits)
+            {
+                usage.PromptAnswered = true;
+                usage.Activity = usage.Activity with { TurnEnded = true };
+            }
+
             if (root.TryGetProperty("usage", out var total))
             {
                 usage.TokensIn = Num(total, "input_tokens") + Num(total, "cache_read_input_tokens") + Num(total, "cache_creation_input_tokens");
@@ -442,6 +521,34 @@ public static partial class OutputParsers
             }
         }
     }
+
+    /// <summary>
+    /// CB-2497: a call's outcome. Claude Code names a refusal twice (its own event at once, then the call's result): the
+    /// first one takes the call off the open list, so it counts once.
+    /// </summary>
+    private static void ClaudeOutcome(RunUsage usage, string? id, string? tool, string? message, bool error)
+    {
+        var refused = error && ClaudeWorkCheck.IsMissingRule(message);
+        if (id is null || !usage.OpenToolCalls.TryGetValue(id, out var call))
+        {
+            if (!refused || tool is null) return; // its result after the event, or a call never seen
+            call = (tool, null);
+        }
+        else
+        {
+            usage.OpenToolCalls.Remove(id);
+        }
+
+        var kind = ClaudeWorkCheck.KindOf(call.Tool, call.Target);
+        if (refused || (!error && kind != WorkToolKind.Other)) usage.WorkOutcomes.Enqueue(new WorkToolOutcome(kind, call.Tool, call.Target, refused));
+    }
+
+    private static string? ResultText(JsonElement content) => content.ValueKind switch
+    {
+        JsonValueKind.String => content.GetString(),
+        JsonValueKind.Array => content.EnumerateArray().Select(i => Str(i, "text")).FirstOrDefault(t => t is not null),
+        _ => null,
+    };
 
     /// <summary>
     /// CB-1261: why Claude Code's <c>system/init</c> line shows the run without the board's tools, or null. The line lists
@@ -1388,6 +1495,23 @@ public static partial class OutputParsers
         {
             return false;
         }
+    }
+
+    /// <summary>CB-2483: an error event of the app, or a plain line before the run used any tool, says the app is not signed in.</summary>
+    public static bool SaysSignedOut(string line, RunUsage usage)
+    {
+        ArgumentNullException.ThrowIfNull(usage);
+        if (!SignInFailure.Is(line) || !IsErrorOrPlainLine(line)) return false;
+        if (!TryParse(line, out var root)) return (usage.ToolCalls ?? 0) == 0;
+        // The message itself, not the rest of the event. Claude Code: result; Codex: message or error.message; Kilo: error.data.message.
+        var message = Str(root, "result") ?? Str(root, "message") ?? Str(root, "error");
+        if (message is null && root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+        {
+            message = Str(error, "message") ?? (error.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object ? Str(data, "message") : null);
+        }
+
+        // An app says this in a sentence; a long text is the agent's own last answer.
+        return message is { Length: <= 500 } && SignInFailure.Is(message);
     }
 
     public static bool IsErrorOrPlainLine(string line)

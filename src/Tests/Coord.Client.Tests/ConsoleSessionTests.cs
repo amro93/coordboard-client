@@ -304,6 +304,48 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task Stop_ends_a_run_that_started_before_the_console_was_opened_and_drops_the_queued_prompt()
+    {
+        // CB-2672: a wake run that started before the console was opened has no console turn; Stop ends it anyway.
+        var (h, manager, _) = Make();
+        using var host = h;
+        var (wake, process) = await h.StartRunAsync(Handle);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await manager.PromptAsync(Handle, null, "after the run", "alice");
+
+        var stopped = await manager.CancelAsync(Handle);
+        stopped.Status.ShouldBe("done");
+        await HostHarness.Eventually(() => process.Killed);
+        (await wake.Run!).Result.ShouldBe(RunResults.TakenOver);
+        // CB-2672 (review): the dropped prompt is lost, with its text, who sent it and why, so the page can keep it.
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.lost"));
+        var lost = Uploaded(h.Api).Last(e => e.Kind == "prompt.lost");
+        lost.Data.GetProperty("text").GetString().ShouldBe("after the run");
+        lost.Data.GetProperty("by").GetString().ShouldBe("alice");
+        lost.Data.GetProperty("reason").GetString().ShouldBe("Stop was pressed before it ran");
+        Uploaded(h.Api).Any(e => e.Kind == "prompt.cancelled").ShouldBeFalse("Stop loses the prompt; Cancel on the bubble is the one that cancels it");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task Stop_never_ends_a_session_started_by_hand_in_a_terminal()
+    {
+        // CB-2672: Stop from the console is refused for a session a person started by hand; the run goes on.
+        var (h, manager, _) = Make();
+        using var host = h;
+        await h.Host.AttachAsync(Handle, 200);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        h.Host.AttachedFor(Handle).ShouldNotBeNull();
+
+        var stopped = await manager.CancelAsync(Handle);
+        stopped.Status.ShouldBe("refused");
+        stopped.Detail.ShouldContain("started by hand");
+        // CB-2672 (review): the hand-started session is still attached after Stop: it was refused, not ended.
+        h.Host.AttachedFor(Handle).ShouldNotBeNull("Stop from the console never ends a session started by hand");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task Takeover_cancels_the_wake_turn_with_the_reason_and_runs_the_queued_prompt()
     {
         var (h, manager, acp) = Make(waitForCancel: true);
@@ -330,6 +372,125 @@ public sealed class ConsoleSessionTests
         await HostHarness.Eventually(() => acp.Session.Prompts.Contains("queued after takeover"));
         acp.Session.Disposed.ShouldBeFalse("the console session survives take-over");
 
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB2309_takeover_stops_a_run_that_started_before_the_console_and_runs_the_queued_prompt()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        h.Api.Claims.Enqueue(FakeServerApi.Batch("fp-1", "BIM-1", 7));
+        var (wake, process) = await h.StartRunAsync(Handle);
+        (await manager.PromptAsync(Handle, null, "queued behind the run", "alice")).Detail.ShouldBe("queued");
+        // A message of the board during the run must not start the next run before the person's prompt.
+        (await h.Host.WakeAsync(Handle, "push")).Outcome.ShouldBe(WakeOutcome.Queued);
+
+        var takeover = await manager.TakeoverAsync(Handle, "alice took over");
+
+        takeover.Status.ShouldBe("done", takeover.Detail);
+        takeover.Detail.ShouldContain("stopped");
+        process.GracefulStops.ShouldBe(1);
+        var run = await wake.Run!;
+        run.Result.ShouldBe(RunResults.TakenOver);
+        run.Error.ShouldBe("alice took over");
+        await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count >= 1);
+        acp.Session!.Prompts[0].ShouldBe("queued behind the run");
+        h.Runner.Started.Count.ShouldBe(1, "no other run started in between");
+
+        // The board hears a take over, not a failure; the card and the message stay with the agent.
+        await HostHarness.Eventually(() => h.Api.Runs.Any(r => r.Report.Result == RunResults.TakenOver));
+        run.Card.ShouldBe("BIM-1");
+        run.MessageNumbers.ShouldBe([7L]);
+        h.Host.Find(Handle)!.Card!.Key.ShouldBe("BIM-1");
+        h.Host.Find(Handle)!.BackoffUntil.ShouldBeNull("a take over is no failure, so nothing waits");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB2309_what_the_stopped_run_had_open_is_picked_up_by_the_next_wake()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-1", "BIM-1", 7);
+        var (wake, _) = await h.StartRunAsync(Handle);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        (await manager.TakeoverAsync(Handle)).Status.ShouldBe("done");
+        (await wake.Run!).Result.ShouldBe(RunResults.TakenOver);
+        await manager.CloseAsync(Handle, "test");
+
+        // The same unread message again: a run that ended well would not start for it, this one does.
+        var next = await h.Host.WakeAsync(Handle, "push");
+
+        next.Outcome.ShouldBe(WakeOutcome.Started);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 2);
+        h.Runner.Last.ExitWith(0);
+        (await next.Run!).MessageNumbers.ShouldBe([7L]);
+    }
+
+    [Fact]
+    public async Task CB2309_takeover_during_a_wake_that_is_still_starting_stops_its_run()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = _ => claim.Task;
+        var waking = h.Host.WakeAsync(Handle, "test");
+        await HostHarness.Eventually(() => h.Host.IsWakeRunning(Handle));
+        (await manager.PromptAsync(Handle, null, "queued", "alice")).Detail.ShouldBe("queued");
+
+        var takeover = manager.TakeoverAsync(Handle);
+        claim.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 7));
+
+        (await takeover).Status.ShouldBe("done");
+        (await (await waking).Run!).Result.ShouldBe(RunResults.TakenOver);
+        await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count >= 1);
+        acp.Session!.Prompts[0].ShouldBe("queued");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB2309_takeover_without_any_run_says_that_no_run_is_going()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true);
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+
+        var none = await manager.TakeoverAsync(Handle);
+        none.Status.ShouldBe("refused");
+        none.Detail.ShouldBe("no run is going");
+
+        // The person's own prompt is not a run of the board: Stop ends it, take over leaves it alone.
+        (await manager.PromptAsync(Handle, null, "long work", "alice")).Detail.ShouldBe("started");
+        await acp.Session!.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+        var own = await manager.TakeoverAsync(Handle);
+        own.Status.ShouldBe("refused");
+        own.Detail.ShouldContain("Stop");
+        acp.Session.Cancelled.ShouldBeFalse();
+        await manager.CancelAsync(Handle);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Theory]
+    [InlineData(AttachVia.Run)]
+    [InlineData(AttachVia.Mcp)]
+    public async Task CB2309_takeover_never_ends_a_session_attached_by_hand(string via)
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var attached = await h.Host.AttachAsync(Handle, 4242, via: via, command: "coordboard-client mcp " + Handle);
+        (await manager.PromptAsync(Handle, null, "behind the terminal", "alice")).Detail.ShouldBe("queued");
+
+        var refused = await manager.TakeoverAsync(Handle);
+
+        refused.Status.ShouldBe("refused");
+        refused.Detail.ShouldContain("by hand");
+        h.Host.AttachedRuns().ShouldHaveSingleItem().RunId.ShouldBe(attached.RunId);
+        acp.Opens.ShouldBeEmpty("the prompt still waits for the terminal");
+
+        // The refusal left no trace: the session ends as its own end says.
+        (await h.Host.DetachAsync(attached.RunId, 0)).ShouldBeTrue();
+        h.Host.Runs(Handle).Single(r => r.RunId == attached.RunId).Result.ShouldBe(RunResults.Ok);
         await manager.CloseAsync(Handle, "test");
     }
 
@@ -903,6 +1064,253 @@ public sealed class ConsoleSessionTests
         File.WriteAllText(file, "{ not json");
 
         new ConsoleSessionMemory(file).Get(Handle, DateTimeOffset.UtcNow).ShouldBeNull();
+    }
+
+    #endregion
+
+    #region CB-2525: the board always hears that a turn ended
+
+    private static readonly HttpRequestException Away = new("the board can't be reached");
+
+    /// <summary>What HttpClient throws when the board doesn't answer in time.</summary>
+    private static readonly TaskCanceledException NoAnswer = new("the request timed out", new TimeoutException());
+
+    private static string MemoryFile() => Path.Combine(Directory.CreateTempSubdirectory("cb2525-").FullName, ConsoleSessionMemory.FileName);
+
+    /// <summary>A client with its memory in <paramref name="file"/>, which tries a failed upload again at once.</summary>
+    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp) Client(string file, bool waitForCancel = false)
+    {
+        var made = Make(waitForCancel, memory: new ConsoleSessionMemory(file));
+        made.Manager.UploadRetryDelay = _ => TimeSpan.FromMilliseconds(2);
+        return made;
+    }
+
+    /// <summary>What the next start of the client finds in <paramref name="file"/>.</summary>
+    private static IReadOnlyList<(string Handle, Guid ConsoleSessionId)> LeftIn(string file) => new ConsoleSessionMemory(file).Unfinished();
+
+    [Fact]
+    public async Task CB2525_a_client_that_died_in_a_turn_reports_it_lost_once_at_its_next_start()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var (h1, died, _) = Client(file, waitForCancel: true);
+        using var host1 = h1;
+        await died.OpenAsync(Handle, id);
+        await died.PromptAsync(Handle, id, "a long one", "po");
+        await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "turn.started"));
+        var last = Uploaded(h1.Api).Max(e => e.Sequence);
+
+        // The computer goes off here: nothing is stopped or closed. The next start reads the same file.
+        var (h2, back, _) = Client(file);
+        using var host2 = h2;
+        await back.StartAsync(TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => LeftIn(file).Count == 0);
+
+        var lost = Uploaded(h2.Api).ShouldHaveSingleItem();
+        lost.Kind.ShouldBe("session.lost");
+        lost.Data.GetProperty("reason").GetString().ShouldBe(ConsoleSessionManager.RestartedReason);
+        lost.Sequence.ShouldBeGreaterThan(last);
+        h2.Api.ConsoleUploads.ShouldAllBe(u => u.Session == id && u.Handle == Handle);
+
+        var (h3, again, _) = Client(file);
+        using var host3 = h3;
+        await again.StartAsync(TestContext.Current.CancellationToken);
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        Uploaded(h3.Api).ShouldBeEmpty();
+        await back.StopAsync(CancellationToken.None);
+        await again.StopAsync(CancellationToken.None);
+        await died.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2525_a_prompt_right_after_the_restart_comes_after_the_lost_turn()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var (h1, died, _) = Client(file, waitForCancel: true);
+        using var host1 = h1;
+        await died.OpenAsync(Handle, id);
+        await died.PromptAsync(Handle, id, "a long one", "po");
+        await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "turn.started"));
+
+        var (h2, back, _) = Client(file);
+        using var host2 = h2;
+        await back.StartAsync(TestContext.Current.CancellationToken);
+        (await back.PromptAsync(Handle, id, "are you there?", "po")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h2.Api).Any(e => e.Kind == "turn.ended"));
+
+        // The console and the start may both send it: the board counts a number once.
+        var events = Uploaded(h2.Api).DistinctBy(e => e.Sequence).ToList();
+        events[0].Kind.ShouldBe("session.lost");
+        events.Count(e => e.Kind == "session.lost").ShouldBe(1);
+        events.Select(e => e.Kind).ShouldContain("session.reconnected");
+        await HostHarness.Eventually(() => LeftIn(file).Count == 0);
+        await back.StopAsync(CancellationToken.None);
+        await died.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2525_the_start_never_sends_the_end_of_a_new_turn_ahead_of_that_turn()
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var (h1, died, _) = Client(file, waitForCancel: true);
+        using var host1 = h1;
+        await died.OpenAsync(Handle, id);
+        await died.PromptAsync(Handle, id, "a long one", "po");
+        await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "turn.started"));
+
+        // Both senders fail once and wait at the gate, until the new turn has ended too.
+        var (h2, back, _) = Client(file);
+        using var host2 = h2;
+        using var gate = new ManualResetEventSlim();
+        back.UploadRetryDelay = _ =>
+        {
+            gate.Wait(TimeSpan.FromSeconds(30));
+            return TimeSpan.FromMilliseconds(200);
+        };
+        h2.Api.ConsoleUploadFault = Away;
+        await back.StartAsync(TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => h2.Api.FailedConsoleUploads > 0);
+        (await back.PromptAsync(Handle, id, "are you there?", "po")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count == 2);
+
+        // From here on only the console's own events of the new turn are held back.
+        h2.Api.ConsoleUploadFaultWhen = r => r.Events.Any(e => e.Kind is "session.reconnected" or "turn.started");
+        gate.Set();
+        await HostHarness.Eventually(() => Uploaded(h2.Api).Any(e => e.Kind == "session.lost"));
+        Uploaded(h2.Api).ShouldNotContain(e => e.Kind == "turn.ended");
+
+        h2.Api.ConsoleUploadFault = null;
+        await HostHarness.Eventually(() => Uploaded(h2.Api).Any(e => e.Kind == "turn.ended"));
+        await HostHarness.Eventually(() => LeftIn(file).Count == 0);
+        await back.StopAsync(CancellationToken.None);
+        await died.StopAsync(CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CB2525_the_end_of_a_turn_outlasts_a_long_connection_loss(bool timesOut)
+    {
+        var file = MemoryFile();
+        var (h, manager, _) = Client(file);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.started"));
+
+        h.Api.ConsoleUploadFault = timesOut ? NoAnswer : Away;
+        await manager.PromptAsync(Handle, id, "hello", "po");
+        // Far more tries than the eight after which other events are given up.
+        await HostHarness.Eventually(() => h.Api.FailedConsoleUploads > 40);
+        LeftIn(file).ShouldHaveSingleItem();
+        h.Api.ConsoleUploadFault = null;
+
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        await HostHarness.Eventually(() => LeftIn(file).Count == 0);
+        Uploaded(h.Api).Count(e => e.Kind == "turn.ended").ShouldBe(1);
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "session.lost");
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CB2525_an_end_the_board_never_got_is_delivered_after_a_restart_with_its_own_number(bool timesOut)
+    {
+        var file = MemoryFile();
+        var id = Guid.NewGuid();
+        var (h1, died, _) = Client(file);
+        using var host1 = h1;
+        await died.OpenAsync(Handle, id);
+        await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "session.started"));
+        h1.Api.ConsoleUploadFault = Away;
+        await died.PromptAsync(Handle, id, "hello", "po");
+        await HostHarness.Eventually(() => new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count == 1);
+        var end = new ConsoleSessionMemory(file).UnsentOf(Handle, id)[0];
+
+        var (h2, back, _) = Client(file);
+        using var host2 = h2;
+        h2.Api.ConsoleUploadFault = timesOut ? NoAnswer : Away; // still away when the client starts
+        await back.StartAsync(TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => h2.Api.FailedConsoleUploads > 10);
+        h2.Api.ConsoleUploadFault = null;
+        await HostHarness.Eventually(() => LeftIn(file).Count == 0);
+
+        var sent = Uploaded(h2.Api).ShouldHaveSingleItem();
+        sent.Kind.ShouldBe("turn.ended");
+        sent.Sequence.ShouldBe(end.Sequence);
+        sent.Data.GetProperty("ok").GetBoolean().ShouldBeTrue();
+        await back.StopAsync(CancellationToken.None);
+        await died.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2525_a_turn_that_still_runs_after_a_connection_loss_is_not_reported_lost()
+    {
+        var file = MemoryFile();
+        var (h, manager, _) = Client(file, waitForCancel: true);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.StartAsync(TestContext.Current.CancellationToken);
+        await manager.OpenAsync(Handle, id);
+        await manager.PromptAsync(Handle, id, "a long one", "po");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.started"));
+
+        h.Api.ConsoleUploadFault = Away;
+        await manager.DequeueAsync(Handle, TestContext.Current.CancellationToken);
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        h.Api.ConsoleUploadFault = null;
+
+        manager.IsTurnRunning(Handle).ShouldBeTrue();
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "session.lost" || e.Kind == "turn.ended");
+        await manager.CancelAsync(Handle, TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "session.lost");
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2525_an_end_the_board_refuses_is_given_up_and_not_sent_again()
+    {
+        var file = MemoryFile();
+        var (h, manager, _) = Client(file);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.started"));
+
+        h.Api.ConsoleUploadFault = new ServerApiException(404, "no agent claude-web-1");
+        await manager.PromptAsync(Handle, id, "hello", "po");
+
+        await HostHarness.Eventually(() => h.Api.FailedConsoleUploads > 0 && LeftIn(file).Count == 0);
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2525_a_client_stopped_in_a_turn_leaves_nothing_to_report()
+    {
+        var file = MemoryFile();
+        var (h, manager, _) = Client(file, waitForCancel: true);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await manager.PromptAsync(Handle, id, "a long one", "po");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.started"));
+
+        await manager.StopAsync(CancellationToken.None);
+
+        Uploaded(h.Api).Select(e => e.Kind).ShouldContain("session.closed");
+        LeftIn(file).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void CB2525_each_project_of_the_client_has_a_memory_file_of_its_own()
+    {
+        ConsoleSessionMemory.FileOf(null).ShouldBe(ConsoleSessionMemory.FileName);
+        ConsoleSessionMemory.FileOf("abc-1").ShouldBe("console-sessions.abc-1.json");
+        ConsoleSessionMemory.FileOf("a/../b").ShouldBe("console-sessions.a----b.json");
     }
 
     #endregion

@@ -1,4 +1,4 @@
 #!/bin/sh
-# coordboard / cb launcher for coordboard-client (copied into release zips; `coordboard-client aliases` writes the same)
+# coordboard / cb launcher for coordboard-client
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec "$DIR/coordboard-client" "$@"

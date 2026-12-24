@@ -82,6 +82,9 @@ public sealed record ClientUpdateContext(
 /// <summary>CB-728: starts the new build's helper and stops this client (a fake in tests).</summary>
 public interface IUpdateLauncher
 {
+    /// <summary>CB-2684: runs the new build once; null when it starts and answers <paramref name="version"/>, otherwise why not.</summary>
+    Task<string?> TryBuildAsync(string exe, string version, CancellationToken ct);
+
     /// <summary>Starts <paramref name="exe"/> hidden, with the trampoline off; it outlives this client.</summary>
     void StartHelper(string exe, IReadOnlyList<string> args, string workDir);
 
@@ -92,6 +95,8 @@ public interface IUpdateLauncher
 /// <summary>The real launcher.</summary>
 public sealed class ProcessUpdateLauncher(IHostApplicationLifetime lifetime) : IUpdateLauncher
 {
+    public Task<string?> TryBuildAsync(string exe, string version, CancellationToken ct) => BuildTrial.RunAsync(exe, version, BuildTrial.Timeout, ct);
+
     public void StartHelper(string exe, IReadOnlyList<string> args, string workDir)
     {
         ArgumentNullException.ThrowIfNull(args);
@@ -131,8 +136,8 @@ public sealed record ClientUpdateAvailability(
 
 /// <summary>
 /// CB-728: updates the client from the board: reads the feed, downloads the zip, checks its size and SHA-256, unpacks it
-/// into a NEW sibling folder (never over the running one), starts the new build's hidden <c>update-apply</c> helper and
-/// asks this client to stop cleanly. The helper switches the pointer, starts the new build the way this one was started
+/// into a NEW sibling folder (never over the running one), runs the new build once (CB-2684: a build that can't start never
+/// stops this client), starts its hidden <c>update-apply</c> helper and asks this client to stop cleanly. The helper switches the pointer, starts the new build the way this one was started
 /// and rolls back when it does not come up (<see cref="UpdateApplier"/>).
 /// </summary>
 public sealed class ClientUpdater(IClientBuildFeed feed, IUpdateLauncher launcher, ClientUpdateContext context, ActivityLog? log = null)
@@ -168,6 +173,7 @@ public sealed class ClientUpdater(IClientBuildFeed feed, IUpdateLauncher launche
 
         var stopping = false;
         string? zip = null;
+        string? untried = null;
         ClientBuildManifest? build = null;
         try
         {
@@ -212,7 +218,14 @@ public sealed class ClientUpdater(IClientBuildFeed feed, IUpdateLauncher launche
 
             var newDir = NewBuildFolder(context.CurrentDir, build.Version, Directory.Exists);
             Unpack(zip, newDir, context.CurrentDir);
+            untried = newDir;
             log?.Write(LogKinds.Info, null, $"update: {build.Version} unpacked into {newDir}");
+            if (await launcher.TryBuildAsync(ClientBuilds.ExeIn(newDir), build.Version, ct).ConfigureAwait(false) is { } reason)
+            {
+                return Refused(build, reason);
+            }
+
+            untried = null;
 
             var helperArgs = new UpdateApplyArgs(context.CurrentDir, newDir, context.Pid, context.WorkDir, context.Port, context.PointerPath,
                 context.Version ?? "unknown", build.Version, context.Args).ToArgs();
@@ -236,10 +249,48 @@ public sealed class ClientUpdater(IClientBuildFeed feed, IUpdateLauncher launche
                 TryDelete(zip);
             }
 
+            if (untried is not null)
+            {
+                RemoveBuild(untried);
+            }
+
             if (!stopping)
             {
                 Volatile.Write(ref _running, 0);
             }
+        }
+    }
+
+    /// <summary>CB-2684: the new build does not run here: this client goes on, and the board hears why like for a rollback.</summary>
+    private ClientUpdateResult Refused(ClientBuildManifest build, string reason)
+    {
+        var why = $"the new build was tried before the running client stopped, and {reason}";
+        log?.Write(LogKinds.Error, null, $"update to {build.Version} refused: {why}");
+        try
+        {
+            var pointer = ClientBuilds.Read(context.PointerPath) ?? new ClientBuildPointer(context.CurrentDir, null, null);
+            ClientBuilds.Write(context.PointerPath!, pointer with
+            {
+                LastUpdate = new ClientUpdateOutcome(context.Version ?? "unknown", build.Version, ClientUpdateOutcomes.RolledBack, why, DateTimeOffset.UtcNow),
+            });
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log?.Write(LogKinds.Error, null, $"update: the outcome could not be saved, so the board does not get it: {e.Message}");
+        }
+
+        return Failed(build, $"The update to {build.Version} was refused: {why}. The running client keeps running.");
+    }
+
+    private void RemoveBuild(string dir)
+    {
+        try
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log?.Write(LogKinds.Error, null, $"update: could not remove {dir}: {e.Message}");
         }
     }
 

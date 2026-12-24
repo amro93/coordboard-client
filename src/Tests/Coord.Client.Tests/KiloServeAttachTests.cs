@@ -32,6 +32,8 @@ public sealed class KiloServeAttachTests
 
         public bool HasPendingWake(string handle) => false;
 
+        public Task<RunTakeover> TakeOverRunAsync(string handle, string reason, CancellationToken ct = default) => Task.FromResult(RunTakeover.NoRun);
+
         public void NotifyConsoleTurnEnded(string handle) { }
 
         public string? AppOf(string handle) => "kilo-code";
