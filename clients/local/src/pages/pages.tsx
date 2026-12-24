@@ -124,6 +124,8 @@ export function DevicesPage({ device, setupRequested, version, port, clis, lastU
   return (
     <div className="grid gap-4">
       <PageHeading title={t("nav.devices")} subtitle={t("page.devices.subtitle")} />
+      {/* CB-1450: whoever comes from the board's setup sees the step first. */}
+      {device && setupRequested && <SetupPanel device={device} open />}
       {device && <DevicePanel device={device} />}
       <Card title={t("build.title")} >
         <Dl
@@ -144,7 +146,7 @@ export function DevicesPage({ device, setupRequested, version, port, clis, lastU
           </ul>
         )}
       </Card>
-      {device && <SetupPanel device={device} open={setupRequested} />}
+      {device && !setupRequested && <SetupPanel device={device} open={false} />}
       <ProjectsPanel />
       <Card title={t("settings.title")}>
         <SettingsForm onDone={() => undefined} />

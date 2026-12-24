@@ -144,6 +144,8 @@ export type SetupInfo = {
   project: string | null;
   deviceStatus: string;
   defaultFolder: string;
+  /** CB-1450: where project folders go by default (Documents/coordboard); an older client does not send it. */
+  folderRoot?: string;
   apps: DetectedApp[];
   agents: { handle: string; app: string | null; workDir: string | null }[];
 };
@@ -156,6 +158,7 @@ export type AgentSetupResult = {
   folder: string;
   created: boolean;
   gitInit: boolean;
+  cloned?: boolean;
   configFile: string;
   test: ConnectionTest;
 };
@@ -273,7 +276,12 @@ export const signOut = () => apiFetch<void>(`${BASE}/signout`, { method: "POST" 
 export const getSettings = () => apiFetch<Settings>(`${BASE}/settings`);
 export const saveSettings = (s: Settings) => apiFetch<void>(`${BASE}/settings`, { method: "PUT", body: JSON.stringify(s) });
 export const getSetup = () => apiFetch<SetupInfo>(`${BASE}/setup`);
-export const setupAgent = (req: { app: string; folder: string; handle?: string }) =>
+export type FolderSource = "create" | "choose" | "clone";
+export type AgentSetupRequest = { app: string; folder: string; handle?: string; source: FolderSource; cloneUrl?: string };
+/** CB-1450: opens this computer's own folder window. No folder and no reason: the person closed it. */
+export const pickFolder = (start: string) =>
+  apiFetch<{ folder: string | null; unavailable: string | null }>(`${BASE}/setup/pick-folder`, { method: "POST", body: JSON.stringify({ start }) });
+export const setupAgent = (req: AgentSetupRequest) =>
   apiFetch<AgentSetupResult>(`${BASE}/setup/agent`, { method: "POST", body: JSON.stringify(req) });
 export const testAgent = (handle: string) =>
   apiFetch<ConnectionTest>(`${BASE}/setup/test`, { method: "POST", body: JSON.stringify({ handle }) });

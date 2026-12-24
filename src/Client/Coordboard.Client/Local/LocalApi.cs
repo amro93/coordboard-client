@@ -102,6 +102,9 @@ public sealed record RestartRequest(bool Confirm = false, int? Pid = null);
 
 public sealed record TestRequest(string Handle);
 
+/// <summary>CB-1450: where the folder window starts.</summary>
+public sealed record PickFolderRequest(string? Start);
+
 /// <summary>CB-655: the path a user set for a CLI.</summary>
 public sealed record CliPathRequest(string? Path);
 
@@ -989,6 +992,7 @@ public static class LocalApi
             project = config.Current.Project,
             deviceStatus = device.Status,
             defaultFolder = setup.DefaultFolder(),
+            folderRoot = ProjectFolder.Root(),
             apps = setup.Apps(),
             agents = config.Current.Agents.Select(kv => new { handle = kv.Key, app = kv.Value.App, workDir = kv.Value.WorkDir }),
         }, Json));
@@ -1000,6 +1004,10 @@ public static class LocalApi
                 worker.Kick();
                 return Results.Json(result, Json);
             })).Audited("setup-agent", c => c.Arg<AgentSetupRequest>()?.Handle);
+
+        // CB-1450: this computer's own folder window; it closes when the page is left.
+        api.MapPost("/setup/pick-folder", async (PickFolderRequest req, IFolderPicker picker, CancellationToken ct) =>
+            await Try(async () => Results.Json(await picker.PickAsync(req.Start, ct), Json))).Audited("setup-pick-folder", _ => null);
 
         api.MapPost("/setup/test", async (TestRequest req, AgentSetupService setup, CancellationToken ct) =>
             await Try(async () => Results.Json(await setup.TestAsync(req.Handle, ct), Json))).Audited("setup-test", c => c.Arg<TestRequest>()?.Handle);
