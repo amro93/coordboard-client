@@ -34,11 +34,6 @@ public static class SetupArguments
                     return $"{arg} needs a value.";
                 }
 
-                if (ValueProblem(arg, args[i + 1]) is { } wrong)
-                {
-                    return wrong;
-                }
-
                 i++;
                 continue;
             }
@@ -49,17 +44,6 @@ public static class SetupArguments
 
         return null;
     }
-
-    /// <summary>A value setup could never use is refused here, not by a question that nobody may be there to answer.</summary>
-    private static string? ValueProblem(string option, string value) => option switch
-    {
-        "--server" when !Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") =>
-            $"--server must be the board's http(s) address, e.g. https://board.example.com (got '{value}').",
-        "--project" when ProjectKey.Problem(value) is { } problem => $"--project: {problem}",
-        "--app" when AgentApps.Find(value) is null => $"--app must be one of: {string.Join(", ", AgentApps.Known.Select(a => a.Key))} (got '{value}').",
-        "--folder" when !Path.IsPathFullyQualified(value) => $"--folder must be a full path, e.g. {Path.GetFullPath(value)} (got '{value}').",
-        _ => null,
-    };
 
     private static string Hint(string arg, List<string> known)
     {

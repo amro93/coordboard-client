@@ -106,11 +106,6 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         return exit;
     }
 
-    /// <summary>A time-out inside a step (a slow board or program), not a caller that gave up.</summary>
-    private static bool TimedOut(Exception e, CancellationToken ct) => e is OperationCanceledException && !ct.IsCancellationRequested;
-
-    private static string Cause(Exception e) => e is OperationCanceledException ? "no answer in time" : e.Message;
-
     private void Step(string name)
     {
         _step++;
@@ -246,9 +241,9 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                 }
             }
             catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException or TimeoutException
-                                          or Coordboard.Client.Server.ServerApiException || TimedOut(e, ct))
+                                          or Coordboard.Client.Server.ServerApiException || (e is OperationCanceledException && !ct.IsCancellationRequested))
             {
-                Fail($"Sign-in failed: {Cause(e)}", signInFix);
+                Fail($"Sign-in failed: {e.Message}", signInFix);
             }
         }
 
@@ -288,9 +283,9 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                     w.WriteLine($"  Sign in: {instruction}");
                 }
             }
-            catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException || TimedOut(e, ct))
+            catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException)
             {
-                Fail($"{cli.Name}: install failed: {Cause(e)}", InstallFix(cli));
+                Fail($"{cli.Name}: install failed: {e.Message}", InstallFix(cli));
             }
         }
 
@@ -340,10 +335,9 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                         : $"Agent setup failed: {e.Handle} exists already and has no computer yet.",
                     $"use another --handle, or take it over: {SetupCommand(options with { Handle = e.Handle, Move = true })}");
             }
-            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.Net.Http.HttpRequestException or Coordboard.Client.Server.ServerApiException
-                                          || TimedOut(e, ct))
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.Net.Http.HttpRequestException or Coordboard.Client.Server.ServerApiException)
             {
-                Fail($"Agent setup failed: {Cause(e)}", _failed.Count > 0
+                Fail($"Agent setup failed: {e.Message}", _failed.Count > 0
                     ? $"first fix {_failed[^1]}, then run setup again"
                     : "correct what the message names, then run setup again");
             }
@@ -392,9 +386,9 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                 }
             }
         }
-        catch (Exception e) when (e is InvalidOperationException or IOException || TimedOut(e, ct))
+        catch (Exception e) when (e is InvalidOperationException or IOException)
         {
-            Fail($"Doctor check failed: {Cause(e)}", $"start the client ({Command("", options)}), then run {Command("doctor", options)} in a second terminal");
+            Fail($"Doctor check failed: {e.Message}", $"start the client ({Command("", options)}), then run {Command("doctor", options)} in a second terminal");
         }
 
         EndStep(checkResult);
@@ -427,7 +421,6 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         var line = console.Reader.ReadLine();
         if (line is null)
         {
-            _inputEnded = true;
             return defaultValue;
         }
 
@@ -449,7 +442,6 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             var line = console.Reader.ReadLine();
             if (line is null)
             {
-                _inputEnded = true;
                 return defaultYes;
             }
 
@@ -474,10 +466,6 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
     }
 
     private bool _yes;
-    private bool _inputEnded;
-
-    /// <summary>CB-2610: nobody answers (--yes, or the input ended): a question asked again would be asked for ever.</summary>
-    private bool NobodyAnswers => _yes || _inputEnded;
 
     private int AskPort(int defaultPort)
     {
@@ -490,7 +478,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine("  Port must be a number from 1024 to 65535.");
-            if (NobodyAnswers)
+            if (_yes)
             {
                 return defaultPort;
             }
@@ -513,7 +501,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine("  Enter the board's http(s) address, e.g. https://board.example.com.");
-            if (NobodyAnswers)
+            if (_yes)
             {
                 return "";
             }
@@ -536,7 +524,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine("  " + ProjectKey.Problem(raw));
-            if (NobodyAnswers)
+            if (_yes)
             {
                 return "";
             }
@@ -560,7 +548,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine($"  Choose one of: {string.Join(", ", appKeys)}.");
-            if (NobodyAnswers)
+            if (_yes)
             {
                 return defaultApp;
             }
@@ -578,7 +566,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             }
 
             console.Writer.WriteLine("  Enter the folder as a full path (e.g. /home/me/source/app or C:\\source\\app).");
-            if (NobodyAnswers)
+            if (_yes)
             {
                 return Path.GetFullPath(defaultFolder);
             }
