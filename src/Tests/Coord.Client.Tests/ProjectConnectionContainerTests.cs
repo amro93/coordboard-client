@@ -1,7 +1,10 @@
 using System.Net;
 using Coordboard.Client;
+using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
+using Coordboard.Client.Local;
+using Coordboard.Client.Security;
 using Coordboard.Client.Server;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
