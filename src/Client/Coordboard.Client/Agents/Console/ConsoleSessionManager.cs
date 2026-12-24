@@ -745,7 +745,7 @@ public sealed class ConsoleSessionManager(
     {
         try
         {
-            for (var attempt = 0; _memory.UnsentOf(handle, sessionId).Where(e => left.Contains(e.Sequence)).ToList() is { Count: > 0 } ends; attempt++)
+            for (var attempt = 0; _memory.UnsentOf(handle, sessionId).Where(e => left.Count >= 0).ToList() is { Count: > 0 } ends; attempt++)
             {
                 try
                 {
