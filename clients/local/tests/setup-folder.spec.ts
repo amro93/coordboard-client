@@ -44,7 +44,7 @@ const connect = (page: Page) => page.getByRole("button", { name: "Connect the ag
 test("a person with no repository keeps the suggestion and connects with one press", async ({ page }) => {
   const { sent } = await open(page);
   await expect(page.getByRole("radio", { name: /Create a new folder/ })).toBeChecked();
-  await expect(page.getByLabel("New folder")).toHaveValue(`${ROOT}\\bim`);
+  await expect(page.getByRole("textbox", { name: "New folder" })).toHaveValue(`${ROOT}\\bim`);
   await expect(page.getByTestId("setup-folder")).toContainText("the folder on this computer where your agent reads and writes the files of your project");
 
   await connect(page).click();

@@ -75,9 +75,11 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
         </fieldset>
 
         {data.agents.length > 0 && (
-          <label className="grid gap-1">
-            <span className="font-medium">{t("setup.agent")}</span>
-            <select className="rounded-md border bg-card px-2 py-1.5" value={chosenAgent?.handle ?? ""} onChange={(e) => setAgent(e.target.value)}>
+          <div className="grid gap-1">
+            <label htmlFor="setup-agent" className="font-medium">
+              {t("setup.agent")}
+            </label>
+            <select id="setup-agent" className="rounded-md border bg-card px-2 py-1.5" value={chosenAgent?.handle ?? ""} onChange={(e) => setAgent(e.target.value)}>
               {data.agents.map((a) => (
                 <option key={a.handle} value={a.handle}>
                   {t("setup.agentKeep", { handle: a.handle })}
@@ -85,7 +87,7 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
               ))}
               <option value="">{t("setup.agentNew")}</option>
             </select>
-          </label>
+          </div>
         )}
 
         <SetupFolder
