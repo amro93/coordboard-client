@@ -5,6 +5,7 @@ using Coordboard.Client.Agents;
 using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Doctor;
 using Coordboard.Client.Server;
 using Coordboard.Client.Update;
@@ -115,7 +116,7 @@ public sealed class BoardCommandRunner(
         var started = false;
         try
         {
-            token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            token = BoardBearer.Device; // CB-1958: AuthHandler sends the device token and renews it after a 401
             var go = await api.ReportDeviceCommandAsync(token, project, device, c.Id, "received", null, ct).ConfigureAwait(false);
             if (!go.Run)
             {

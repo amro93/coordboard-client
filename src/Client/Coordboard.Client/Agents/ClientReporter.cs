@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Server;
 
@@ -45,7 +46,8 @@ public sealed class ClientReporter(IServerApi api, IDeviceTokenSource deviceToke
 
         try
         {
-            await api.ReportClientAsync(await deviceTokens.GetAsync(ct), cfg.Project, deviceId, report, ct);
+            // CB-1958: AuthHandler sends the device token and renews it after a 401.
+            await api.ReportClientAsync(BoardBearer.Device, cfg.Project, deviceId, report, ct);
             lock (_gate)
             {
                 _sent = (body, now);

@@ -3,6 +3,7 @@ using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Hosting;
@@ -103,9 +104,8 @@ public sealed class PushListener(
                 }
 
                 State = "connecting";
-                var token = await deviceTokens.GetAsync(ct);
                 var saved = state?.LastSeq(project) ?? 0;
-                await foreach (var e in api.PushAsync(token, project, saved > 0 ? saved : null, ct))
+                await foreach (var e in api.PushAsync(BoardBearer.Device, project, saved > 0 ? saved : null, ct))
                 {
                     if (State != "live")
                     {
@@ -141,8 +141,9 @@ public sealed class PushListener(
             }
             catch (Exception e)
             {
-                if (e is ServerApiException { IsUnauthorized: true } or ServerApiException { IsForbidden: true })
+                if (e is ServerApiException { IsForbidden: true })
                 {
+                    // CB-1958: a 401 is renewed by the connection (AuthHandler) before it reaches here; a 403 is not.
                     deviceTokens.Invalidate();
                 }
 
@@ -235,10 +236,9 @@ public sealed class PushListener(
     /// <summary>CB-30: one long-poll on the same cursor as the stream; the events go through the same checks.</summary>
     private async Task PollOnceAsync(string project, CancellationToken ct)
     {
-        var token = await deviceTokens.GetAsync(ct);
         var saved = state?.LastSeq(project) ?? 0;
         var asked = clock.GetUtcNow();
-        var r = await api.PollEventsAsync(token, project, saved, saved > 0 ? PollWaitSeconds : 0, ct);
+        var r = await api.PollEventsAsync(BoardBearer.Device, project, saved, saved > 0 ? PollWaitSeconds : 0, ct);
         if (State != "live") Live();
         if (r.Events.Count == 0 && !r.Resync && saved > 0 && clock.GetUtcNow() - asked < TimeSpan.FromSeconds(1))
         {
