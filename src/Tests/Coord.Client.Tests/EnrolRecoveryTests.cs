@@ -80,7 +80,7 @@ public sealed class EnrolRecoveryTests
     {
         var api = new FakeServerApi();
         var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "EXP-ENS", Tenant = "root" });
-        using var signIn = new SignInService(api, config, CredentialVault.InMemory(), new FakeTimeProvider(HostHarness.Start));
+        var signIn = new SignInService(api, config, CredentialVault.InMemory(), new FakeTimeProvider(HostHarness.Start));
 
         var error = await Should.ThrowAsync<InvalidOperationException>(() => signIn.BeginAsync(default));
 
@@ -92,7 +92,7 @@ public sealed class EnrolRecoveryTests
     {
         var api = new FakeServerApi();
         var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", Tenant = "acme" });
-        using var signIn = new SignInService(api, config, CredentialVault.InMemory(), new FakeTimeProvider(HostHarness.Start));
+        var signIn = new SignInService(api, config, CredentialVault.InMemory(), new FakeTimeProvider(HostHarness.Start));
 
         var url = await signIn.BeginAsync(default);
 

@@ -849,7 +849,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             var mintedByClaim = claim.CardClaimed && claim.TaskToken is not null;
             if (mintedByClaim)
             {
-                _agentTokens.SeedTaskToken(project, a.Handle, claim.TaskToken!);
+                _agentTokens.SeedTaskToken(project, a.Handle, sessionId, claim.TaskToken!);
             }
 
             if (!mintedByClaim || _agentTokens.CurrentTaskToken(project, a.Handle, supervisedCard.Key) is null)
@@ -955,6 +955,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
             if (fresh)
             {
+                EndTokens(a, sessionId);
                 a.SessionId = sessionId;
                 a.CliSessionId = null;
                 a.CliSessionDir = null;
@@ -2538,6 +2539,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
+    /// <summary>CB-1965: the agent starts a fresh session: the board tokens of the one it had are dropped. Called in its gate.</summary>
+    private void EndTokens(AgentState a, Guid? next)
+    {
+        if (a.SessionId is { } old && old != next)
+        {
+            _agentTokens.EndSession(a.Handle, old);
+        }
+    }
+
     /// <summary>
     /// CB-1823: a token for the client's own reports about an agent (no run of its own): the agent's current session when it
     /// has one, else a client-side session; a session the board has ended since falls back to the client-side one.
@@ -2928,6 +2938,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var fresh = a.SessionId is null || a.ForceFresh;
             if (fresh)
             {
+                EndTokens(a, null);
                 a.SessionId = Guid.CreateVersion7();
                 a.SessionStartedAt = now;
                 a.ForceFresh = false;
@@ -3211,6 +3222,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var fresh = a.SessionId is null || a.ForceFresh;
             if (fresh)
             {
+                EndTokens(a, null);
                 a.SessionId = Guid.CreateVersion7();
                 a.SessionStartedAt = now;
                 a.ForceFresh = false;

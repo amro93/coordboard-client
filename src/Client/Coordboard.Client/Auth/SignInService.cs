@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Security;
 using Coordboard.Client.Server;
 
@@ -13,7 +14,7 @@ namespace Coordboard.Client.Auth;
 /// (S256) in the system browser with the loopback redirect <c>http://127.0.0.1:{port}/callback</c>.
 /// The refresh token is kept in the OS credential store; the access token only in memory.
 /// </summary>
-public sealed class SignInService : IDisposable
+public sealed class SignInService
 {
     public const string ClientId = "coordboard-client";
     // CB-2012: the client's limited pass (list projects, enrol a device, set up agents); the board grants nothing broader.
@@ -26,20 +27,21 @@ public sealed class SignInService : IDisposable
     private readonly ICredentialVault _store;
     private readonly TimeProvider _clock;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
-    private readonly RefreshingToken _access;
+    private readonly TokenProvider _tokens; // CB-1965: keeps the access token; this class only fetches it
     private readonly ConcurrentDictionary<string, (string Verifier, DateTimeOffset Created)> _pending = new(StringComparer.Ordinal);
     private OidcDiscovery? _discovery;
     private Uri? _discoveredFor;
 
     public SignInService(IServerApi api, ConfigStore config, ICredentialVault store, TimeProvider clock,
-        Func<TimeSpan, CancellationToken, Task>? delay = null)
+        Func<TimeSpan, CancellationToken, Task>? delay = null, TokenProvider? tokens = null)
     {
         _api = api;
         _config = config;
         _store = store;
         _clock = clock;
         _delay = delay ?? ((wait, ct) => Task.Delay(wait, clock, ct));
-        _access = new RefreshingToken(clock, RefreshAsync);
+        _tokens = tokens ?? new TokenProvider(clock);
+        _tokens.Use(TokenKind.SignIn, (_, ct) => RefreshAsync(ct));
     }
 
     /// <summary>CB-292: what the local page shows once the board refused the sign-in (single logout).</summary>
@@ -254,19 +256,17 @@ public sealed class SignInService : IDisposable
         _config.Current.ServerUri is { } server && await _store.GetAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), ct) is not null;
 
     /// <summary>The person's access token, refreshed with the stored refresh token one minute before expiry.</summary>
-    public Task<string> GetAccessTokenAsync(CancellationToken ct) => _access.GetAsync(ct);
+    public Task<string> GetAccessTokenAsync(CancellationToken ct) => _tokens.GetAsync(TokenKind.SignIn, TokenScope.None, ct).AsTask();
 
     public async Task SignOutAsync(CancellationToken ct)
     {
-        _access.Invalidate();
+        _tokens.Invalidate(TokenKind.SignIn, TokenScope.None);
         SignedOutReason = null;
         if (_config.Current.ServerUri is { } server)
         {
             await _store.DeleteAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), ct);
         }
     }
-
-    public void Dispose() => _access.Dispose();
 
     private async Task<IssuedToken> RefreshAsync(CancellationToken ct)
     {
@@ -290,7 +290,7 @@ public sealed class SignInService : IDisposable
             // person is signed out here too. Only the user's refresh token goes; the device key and the device and agent
             // tokens are separate, so the agents keep running. A network error or 5xx is not this: it propagates and the
             // next call retries with the same refresh token.
-            _access.Invalidate();
+            _tokens.Invalidate(TokenKind.SignIn, TokenScope.None);
             SignedOutReason = SignedOutNotice;
             await _store.DeleteAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), ct);
             throw new NotSignedInException();
@@ -312,7 +312,7 @@ public sealed class SignInService : IDisposable
             await _store.SetStringAsync(CredentialKeys.RefreshToken(server, _config.Current.EnrolmentKey), refresh, ct);
         }
 
-        _access.Set(new IssuedToken(tokens.AccessToken, tokens.ExpiresIn));
+        _tokens.Seed(TokenKind.SignIn, TokenScope.None, new IssuedToken(tokens.AccessToken, tokens.ExpiresIn));
     }
 
     private async Task<OidcDiscovery> DiscoverAsync(CancellationToken ct)

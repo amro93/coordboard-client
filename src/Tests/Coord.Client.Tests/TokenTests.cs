@@ -152,7 +152,7 @@ public sealed class TokenTests
         using var key = DeviceKeys.Generate();
         await keys.SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);
         var api = new FakeServerApi();
-        using var source = new DeviceTokenSource(api, config, keys, clock);
+        var source = new DeviceTokenSource(api, config, keys, clock);
 
         (await source.GetAsync(default)).ShouldBe("device-1");
         (await source.GetAsync(default)).ShouldBe("device-1");
@@ -190,7 +190,7 @@ public sealed class TokenTests
         var api = new FakeServerApi();
         var store = CredentialVault.InMemory();
         var config = Config();
-        using var signIn = new SignInService(api, config, store, clock);
+        var signIn = new SignInService(api, config, store, clock);
 
         var url = await signIn.BeginAsync(default);
         var q = System.Web.HttpUtility.ParseQueryString(url.Query);
@@ -216,7 +216,7 @@ public sealed class TokenTests
     [Fact]
     public async Task Sign_in_refuses_an_unknown_state()
     {
-        using var signIn = new SignInService(new FakeServerApi(), Config(), CredentialVault.InMemory(), new FakeTimeProvider());
+        var signIn = new SignInService(new FakeServerApi(), Config(), CredentialVault.InMemory(), new FakeTimeProvider());
         await signIn.BeginAsync(default);
         await Should.ThrowAsync<InvalidOperationException>(() => signIn.CompleteAsync("code", "forged-state", default));
     }
@@ -232,7 +232,7 @@ public sealed class TokenTests
         api.TokenResponder = f => f["grant_type"] == "refresh_token" && f["refresh_token"] == "refresh-old"
             ? new OidcTokenResponse("user-at-2", 300, "refresh-new", null)
             : throw new ServerApiException(400, "invalid_grant");
-        using var signIn = new SignInService(api, Config(), store, clock);
+        var signIn = new SignInService(api, Config(), store, clock);
 
         (await signIn.GetAccessTokenAsync(default)).ShouldBe("user-at-2");
         (await store.GetStringAsync(key)).ShouldBe("refresh-new");
@@ -241,7 +241,7 @@ public sealed class TokenTests
     [Fact]
     public async Task Without_a_refresh_token_the_person_is_not_signed_in()
     {
-        using var signIn = new SignInService(new FakeServerApi(), Config(), CredentialVault.InMemory(), new FakeTimeProvider());
+        var signIn = new SignInService(new FakeServerApi(), Config(), CredentialVault.InMemory(), new FakeTimeProvider());
         (await signIn.IsSignedInAsync(default)).ShouldBeFalse();
         await Should.ThrowAsync<NotSignedInException>(() => signIn.GetAccessTokenAsync(default));
     }

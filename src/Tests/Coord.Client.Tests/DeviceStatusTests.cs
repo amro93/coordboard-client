@@ -21,7 +21,7 @@ public sealed class DeviceStatusTests
     [Fact]
     public async Task Only_the_board_explicit_pending_answer_is_pending_after_the_device_read_is_refused()
     {
-        using var h = await StatusHarness.CreateAsync(signedIn: true);
+        var h = await StatusHarness.CreateAsync(signedIn: true);
         h.Api.DeviceFailure = bearer => bearer != "user-at" ? new ServerApiException(401, "the token is not valid") : null;
         h.Api.DeviceResponder = _ => new DeviceInfo("pending", "PC", "fp", h.Start);
 
@@ -35,7 +35,7 @@ public sealed class DeviceStatusTests
     [Fact]
     public async Task A_401_with_nobody_signed_in_is_an_error_to_retry_not_pending()
     {
-        using var h = await StatusHarness.CreateAsync(signedIn: false);
+        var h = await StatusHarness.CreateAsync(signedIn: false);
         h.Api.DeviceFailure = _ => new ServerApiException(401, "the token is not valid");
 
         (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Error);
@@ -47,7 +47,7 @@ public sealed class DeviceStatusTests
     [Fact]
     public async Task A_403_is_an_error_with_retry_and_is_not_asked_as_the_person()
     {
-        using var h = await StatusHarness.CreateAsync(signedIn: true);
+        var h = await StatusHarness.CreateAsync(signedIn: true);
         h.Api.DeviceFailure = _ => new ServerApiException(403, "a device token reads only its own device");
 
         (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Error);
@@ -58,7 +58,7 @@ public sealed class DeviceStatusTests
     [Fact]
     public async Task A_server_error_is_an_error_with_retry()
     {
-        using var h = await StatusHarness.CreateAsync();
+        var h = await StatusHarness.CreateAsync();
         h.Api.DeviceFailure = _ => new ServerApiException(500, "the database is down");
 
         (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Error);
@@ -68,7 +68,7 @@ public sealed class DeviceStatusTests
     [Fact]
     public async Task An_unreachable_board_is_unreachable_not_an_error()
     {
-        using var h = await StatusHarness.CreateAsync();
+        var h = await StatusHarness.CreateAsync();
         h.Api.DeviceFailure = _ => new HttpRequestException("no route to host");
 
         (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Unreachable);
@@ -78,7 +78,7 @@ public sealed class DeviceStatusTests
     [Fact]
     public async Task An_approved_device_reads_its_status_and_last_seen()
     {
-        using var h = await StatusHarness.CreateAsync();
+        var h = await StatusHarness.CreateAsync();
         h.Api.DeviceResponder = _ => new DeviceInfo("approved", "PC", "fp", h.Start.AddMinutes(5));
 
         (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.Approved);
@@ -89,7 +89,7 @@ public sealed class DeviceStatusTests
     [Fact]
     public async Task An_explicit_revoked_answer_after_the_refresh_is_revoked()
     {
-        using var h = await StatusHarness.CreateAsync(signedIn: true);
+        var h = await StatusHarness.CreateAsync(signedIn: true);
         h.Api.DeviceFailure = bearer => bearer != "user-at" ? new ServerApiException(401, "the token is not valid") : null;
         h.Api.DeviceResponder = _ => new DeviceInfo("revoked", "PC", "fp", null);
 
@@ -103,7 +103,7 @@ public sealed class DeviceStatusTests
     public async Task Stale_enrolment_with_missing_device_key_recovers_to_NotEnrolled_clears_DeviceId_and_enrols_without_error()
     {
         var oldDeviceId = Guid.NewGuid();
-        using var h = await StatusHarness.CreateAsync(signedIn: true, saveDeviceKey: false, deviceId: oldDeviceId, deviceName: "ZEPHYRUS-G16");
+        var h = await StatusHarness.CreateAsync(signedIn: true, saveDeviceKey: false, deviceId: oldDeviceId, deviceName: "ZEPHYRUS-G16");
 
         (await h.Device.RefreshStatusAsync(default)).ShouldBe(DeviceStatuses.NotEnrolled);
         h.Device.LastError.ShouldBeNull();
@@ -336,7 +336,7 @@ public sealed class DeviceStatusTests
     }
 
     /// <summary>A DeviceService (and, for the worker, its push and loop) over fakes, with a device key and sign-in.</summary>
-    private sealed class StatusHarness : IDisposable
+    private sealed class StatusHarness
     {
         private readonly CredentialVault _store = CredentialVault.InMemory();
         private readonly DeviceKeys _keys;
@@ -387,12 +387,6 @@ public sealed class DeviceStatusTests
             {
                 await _store.SetStringAsync(CredentialKeys.RefreshToken(Config.Current.ServerUri!), "refresh");
             }
-        }
-
-        public void Dispose()
-        {
-            _tokens.Dispose();
-            _signIn.Dispose();
         }
     }
 
@@ -453,8 +447,6 @@ public sealed class DeviceStatusTests
         public void Dispose()
         {
             Worker.Dispose();
-            _tokens.Dispose();
-            _signIn.Dispose();
             Host.Dispose();
         }
     }

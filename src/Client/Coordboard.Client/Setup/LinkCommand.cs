@@ -47,7 +47,7 @@ public static class LinkCommand
                 http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
                 var api = new HttpServerApi(http, projectConfig);
                 var creds = credentials ?? CredentialVault.ForCurrentOs();
-                using var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
+                var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
                 var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
                 var error = await CheckHomeAsync(api, token, project, deviceId, projectConfig.Current.DeviceName, address.Handle, ct).ConfigureAwait(false)
                     ?? await CheckAppAsync(api, token, project, deviceId, address.Handle, app, ct).ConfigureAwait(false);
