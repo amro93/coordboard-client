@@ -62,7 +62,7 @@ public sealed class HeadlessWorkRulesTests : IDisposable
         var (allowed, reason) = HeadlessPermissions.Assess(folder, [], home);
         allowed.ShouldBeFalse("git status has no rule");
         reason.ShouldNotBeNull();
-        reason!.ShouldContain("git status");
+        reason!.ShouldContain("git commit");
 
         using var h = new HostHarness(cfg => cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = folder, App = "claude-code", AutoClaim = true });
         h.AddAgent(Agent, app: "claude-code");
@@ -72,6 +72,21 @@ public sealed class HeadlessWorkRulesTests : IDisposable
         await h.Host.WakeAsync(Agent, "test");
 
         h.Api.ClaimCalls.ShouldBeEmpty("an agent the rules refuse gets no card");
+    }
+
+    [Fact]
+    public void An_edit_and_a_git_commit_rule_are_enough_and_git_status_needs_no_rule()
+    {
+        var folder = Folder("work");
+        Settings(Path.Combine(folder, ".claude"), "settings.local.json", new { allow = new[] { "Edit", "Bash(git commit*)" } });
+        HeadlessPermissions.Assess(folder, [], Path.Combine(Folder("home"), ".claude")).Allowed.ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Auto_mode_in_the_user_settings_commits_without_any_rule()
+    {
+        Settings(Path.Combine(_root, "home", ".claude"), "settings.json", new { defaultMode = "auto" });
+        HeadlessPermissions.Assess(Folder("work"), [], Path.Combine(_root, "home", ".claude")).Allowed.ShouldBeTrue();
     }
 
     private async Task StillGetsWork(string folder, string[] args)

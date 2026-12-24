@@ -235,7 +235,7 @@ public static class HeadlessPermissions
     }
 
     /// <summary>
-    /// CB-2304 (review round 2): the one answer to "may this headless Claude run work in this folder": an edit and a git status
+    /// CB-2304 (review round 2): the one answer to "may this headless Claude run work in this folder": an edit and a git commit
     /// must get through the rules the run reads (the user's settings, the folder's settings, a worktree's main checkout, its
     /// local settings, the start options' tools, and its permission mode). The hold on claims, the agent report and the doctor
     /// all ask this, so they give the same answer. The reason is what the board and the doctor show.
@@ -245,16 +245,18 @@ public static class HeadlessPermissions
         ArgumentException.ThrowIfNullOrEmpty(folder);
         var home = claudeHome ?? DefaultClaudeHome;
         var view = ClaudeWorkCheck.Evaluate(folder, home, args ?? Array.Empty<string>(), acpMode: null);
-        if (view.Mode == "bypassPermissions") return (true, null);
+        // Claude Code commits without a rule in these modes (kilo-xu-2's trial on a50428dc, real Claude Code).
+        if (view.Mode is "bypassPermissions" or "auto") return (true, null);
         if (view.EditRefusal is { } why)
         {
             // No rule in any settings file (the start options' own tools do not count): the plain "no permissions set" reason.
             var files = ClaudeWorkCheck.Evaluate(folder, home, [], acpMode: null);
-            return (false, files.Allow.Count == 0 && files.Mode is not ("acceptEdits" or "auto") ? NoRulesReason : why);
+            return (false, files.Allow.Count == 0 && files.Mode is not "acceptEdits" ? NoRulesReason : why);
         }
 
-        if (!Permits(view.Allow, view.Deny, "Bash", "git status"))
-            return (false, "Claude Code may not run git status: no allow rule for it");
+        // The work is an edit and a commit: git status needs no rule in Claude Code, so it proves nothing here.
+        if (!Permits(view.Allow, view.Deny, "Bash", "git commit -m check"))
+            return (false, "Claude Code may not commit: no allow rule for git commit");
         return (true, null);
     }
 
