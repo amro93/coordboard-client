@@ -280,10 +280,10 @@ public static class AgentLink
     }
 
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>
-    /// <param name="headlessRules">
-    /// CB-2304 (review item 4): the command rules to write for a Claude agent's folder, from <see cref="HeadlessPermissions.RulesIfApproved"/>;
-    /// null writes none. An agent added later gets the same rules as the others once the sponsor approved them.
-    /// </param>
+    /// <remarks>
+    /// CB-2304 (review item 4): <paramref name="headlessRules"/> are the command rules to write for a Claude agent's folder
+    /// (from <see cref="HeadlessPermissions.RulesIfApproved"/>); null writes none.
+    /// </remarks>
     public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, string? userProfile = null,
         IReadOnlyList<string>? headlessRules = null)
     {
