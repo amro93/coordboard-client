@@ -294,7 +294,7 @@ public sealed class ClaudeWorkCheckTests : IDisposable
         using var h = new HostHarness(cfg => cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = _folder, Acp = "none" }, claudeHome: _home);
         h.AddAgent(Agent, app: "claude-code");
         var reports = new AgentReportBuilder(h.Host, h.Config, new NoBranch(), h.Clock, _ => null, _home);
-        var pulse = new ClientStatusPulse(h.Host, reports, new ClientReporter(h.Api, h.DeviceTokens, h.Config, reports, h.Clock, h.Log), h.Clock, h.Log);
+        var pulse = new ClientStatusPulse(h.Host, reports, new ClientReporter(h.Api, h.Config, reports, h.Clock, h.Log), h.Clock, h.Log);
         reports.Build(h.Host.Find(Agent)!).CanWork.ShouldBe(true);
 
         var (_, process) = await h.StartRunAsync(Agent);

@@ -673,7 +673,7 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
-    private sealed class NoopBoardActions : IBoardCommandActions
+    internal sealed class NoopBoardActions : IBoardCommandActions
     {
         public bool InTurn(string handle) => false;
         public bool IsKilo(string handle) => false;
@@ -696,7 +696,7 @@ public sealed class ConsoleSessionTests
         var sessionId = Guid.NewGuid();
         (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
         await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "modes"));
-        var runner = new BoardCommandRunner(h.Api, h.DeviceTokens, h.Config, new NoopBoardActions(), h.Log, console: manager);
+        var runner = new BoardCommandRunner(h.Api, h.Config, new NoopBoardActions(), h.Log, console: manager);
         var commandId = Guid.NewGuid();
         var command = new BoardCommand(commandId, h.Config.Current.DeviceId!.Value, "console.mode", Handle, false, sessionId, Choice: "plan", RequestedBy: "alice");
 
@@ -1634,7 +1634,7 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
-    private sealed class FakeAcp : IAcpSessionClient
+    internal sealed class FakeAcp : IAcpSessionClient
     {
         public AcpModels? Models { get; init; }
 
@@ -1686,7 +1686,7 @@ public sealed class ConsoleSessionTests
             throw new NotSupportedException();
     }
 
-    private sealed class FakeSession(bool waitForCancel, string id = "s1") : IAcpSession
+    internal sealed class FakeSession(bool waitForCancel, string id = "s1") : IAcpSession
     {
         private readonly TaskCompletionSource<string> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

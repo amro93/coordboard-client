@@ -203,7 +203,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         _runSettings = new RunSettingsApplier(config, log);
         _clock = clock;
         _log = log;
-        Driver = new SupervisedDriver(api, deviceTokens, config, log, clock, _supervisorMetrics, _alertEvents);
+        Driver = new SupervisedDriver(api, config, log, clock, _supervisorMetrics, _alertEvents);
         _store = store ?? AgentStateStore.InMemory();
         _project = config.Current.Project;
         _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
