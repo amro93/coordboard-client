@@ -150,7 +150,9 @@ public static class ClientApp
         s.AddSingleton<IAgentCli, CodexCli>();
         s.AddSingleton<IAgentCli, OpenCodeCli>();
         s.AddSingleton<IAgentCli, GooseCli>();
-        s.AddSingleton<IAgentAppCatalog, AgentAppCatalog>();
+        // CB-1493: the instance, not the class. By class the container picks the constructor with the list of profiles and
+        // fills it with nothing, so the running client knew no app: Open window refused every app but Kilo.
+        s.AddSingleton<IAgentAppCatalog>(AgentAppCatalog.Default);
         s.AddSingleton<IOutputParser, ClaudeStreamJsonParser>();
         s.AddSingleton<IOutputParser, CodexJsonParser>();
         s.AddSingleton<IOutputParser, KiloJsonParser>();
