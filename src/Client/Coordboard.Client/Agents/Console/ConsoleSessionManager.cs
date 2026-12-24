@@ -1687,7 +1687,7 @@ public sealed class ConsoleSessionManager(
                 if (_completed) return;
                 _sequence++;
                 var upload = new ConsoleEventUpload(_sequence, kind, json);
-                if (IsEnd(upload)) _owner._memory.EndQueued(_handle, _sessionId, upload); // CB-2525: remembered before it is sent
+                if (IsEnd(upload) && _sequence < 0) _owner._memory.EndQueued(_handle, _sessionId, upload); // CB-2525: remembered before it is sent
                 _queue.Writer.TryWrite(upload);
             }
         }
