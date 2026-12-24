@@ -44,6 +44,10 @@ jobs:
     needs: build
     runs-on: windows-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [good, broken]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -58,4 +62,4 @@ jobs:
           "DOTNET_ROOT=" >> $env:GITHUB_ENV
       - name: Install v1.1.1, connect, update, restart
         shell: pwsh
-        run: ./.github/update-check/check.ps1 -Builds "$pwd\builds"
+        run: ./.github/update-check/check.ps1 -Builds "$pwd\builds" -Broken:$${{ matrix.case == 'broken' }}
