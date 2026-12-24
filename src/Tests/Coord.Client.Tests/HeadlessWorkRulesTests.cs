@@ -61,7 +61,8 @@ public sealed class HeadlessWorkRulesTests : IDisposable
         // The hold, the report and the doctor all read this one answer.
         var (allowed, reason) = HeadlessPermissions.Assess(folder, [], home);
         allowed.ShouldBeFalse("git status has no rule");
-        reason.ShouldContain("git status");
+        reason.ShouldNotBeNull();
+        reason!.ShouldContain("git status");
 
         using var h = new HostHarness(cfg => cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = folder, App = "claude-code", AutoClaim = true });
         h.AddAgent(Agent, app: "claude-code");
