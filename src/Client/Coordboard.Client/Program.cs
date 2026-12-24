@@ -47,6 +47,17 @@ if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wai
     return 2;
 }
 
+// CB-2611: a broken client.json or a settings folder that can't be used ends with one plain line and exit 2, in every
+// command that reads the settings (help, the helpers and the skill/alias writers do not read them).
+if (command is not ("help" or "--help" or "-h" or "skills" or "aliases" or "board-ack" or "board-context"
+        or Coordboard.Client.Agents.GracefulStop.HelperCommand or Coordboard.Client.Update.UpdateApplier.HelperCommand
+        or Coordboard.Client.Update.ClientRestarter.HelperCommand)
+    && SettingsProblem.Find(configPath) is { } settingsProblem)
+{
+    Console.Error.WriteLine(settingsProblem);
+    return 2;
+}
+
 switch (command)
 {
     case "run":

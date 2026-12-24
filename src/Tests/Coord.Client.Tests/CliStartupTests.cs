@@ -20,6 +20,11 @@ public sealed class CliStartupTests
     private static (int ExitCode, string StdOut, string StdErr, string Dir) Run(params string[] args)
     {
         var dir = Directory.CreateTempSubdirectory("cb-2083-").FullName;
+        return RunIn(dir, Path.Combine(dir, "client.json"), args);
+    }
+
+    private static (int ExitCode, string StdOut, string StdErr, string Dir) RunIn(string dir, string configPath, string[] args)
+    {
         var psi = new ProcessStartInfo(ClientExe())
         {
             UseShellExecute = false,
@@ -35,7 +40,7 @@ public sealed class CliStartupTests
         // Never trampoline to the user's installed build and never touch the user's client.json: a temp config path is
         // all the run may know about, so anything the client starts would leave files here.
         psi.Environment[ClientBuilds.NoTrampolineVariable] = "1";
-        psi.Environment["COORDBOARD_CLIENT_CONFIG"] = Path.Combine(dir, "client.json");
+        psi.Environment["COORDBOARD_CLIENT_CONFIG"] = configPath;
 
         using var process = Process.Start(psi).ShouldNotBeNull();
         var stdout = process.StandardOutput.ReadToEndAsync();
@@ -101,6 +106,52 @@ public sealed class CliStartupTests
             stderr.ShouldContain("coordboard-client help");
             Directory.EnumerateFileSystemEntries(dir).ShouldBeEmpty("a refused option must not save a config or a port");
             IsListening(port).ShouldBeFalse("a refused option must not start the client's listener");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_broken_client_json_ends_with_one_plain_line_and_the_file_is_left_as_it_was()
+    {
+        // CB-2611: no stack trace; the file is never overwritten.
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var config = Path.Combine(dir, "client.json");
+        File.WriteAllText(config, "{oops");
+        try
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, config, ["status"]);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            stderr.ShouldContain("is not valid JSON");
+            stderr.ShouldContain(config);
+            stderr.ShouldNotContain("Unhandled exception");
+            stderr.ShouldNotContain("   at ");
+            File.ReadAllText(config).ShouldBe("{oops");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_settings_folder_that_cannot_be_used_ends_with_one_plain_line()
+    {
+        // CB-2611: the settings folder is a file here, so no client can keep its lock or settings in it.
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var blocker = Path.Combine(dir, "blocker");
+        File.WriteAllText(blocker, "not a folder");
+        try
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, Path.Combine(blocker, "client.json"), ["setup"]);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            stderr.ShouldContain("The settings folder");
+            stderr.ShouldNotContain("Unhandled exception");
+            stderr.ShouldNotContain("   at ");
         }
         finally
         {
