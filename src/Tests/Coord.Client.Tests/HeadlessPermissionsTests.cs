@@ -133,13 +133,13 @@ public sealed class HeadlessPermissionsTests
 
     // CB-2304 review item 2: a project without the gate lock script gets work runs; the rules asked are edit and git status.
     [Fact]
-    public void A_project_without_the_gate_lock_script_still_has_rules_when_edit_and_git_status_are_allowed()
+    public void A_project_without_the_gate_lock_script_still_has_rules_when_edit_and_git_commit_are_allowed()
     {
         var folder = NewFolder();
         var home = NewFolder();
         try
         {
-            WriteSettings(folder, allow: ["Edit", "Bash(git status*)"], deny: []);
+            WriteSettings(folder, allow: ["Edit", "Bash(git commit*)"], deny: []);
             HeadlessPermissions.HasRules(folder, home).ShouldBeTrue();
         }
         finally
@@ -156,10 +156,10 @@ public sealed class HeadlessPermissionsTests
         var home = NewFolder();
         try
         {
-            WriteUserSettings(home, allow: ["Edit", "Bash(git status)"], deny: []);
+            WriteUserSettings(home, allow: ["Edit", "Bash(git commit*)"], deny: []);
             HeadlessPermissions.HasRules(folder, home).ShouldBeTrue();
 
-            WriteUserSettings(home, allow: ["Edit", "Bash(git status)"], deny: ["Bash(git status)"]);
+            WriteUserSettings(home, allow: ["Edit", "Bash(git commit*)"], deny: ["Bash(git commit*)"]);
             HeadlessPermissions.HasRules(folder, home).ShouldBeFalse("a deny in the user's settings wins");
         }
         finally
