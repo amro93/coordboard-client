@@ -1030,6 +1030,9 @@ public sealed class ConsoleSessionTests
 
     private static readonly HttpRequestException Away = new("the board can't be reached");
 
+    /// <summary>What HttpClient throws when the board doesn't answer in time.</summary>
+    private static readonly TaskCanceledException NoAnswer = new("the request timed out", new TimeoutException());
+
     private static string MemoryFile() => Path.Combine(Directory.CreateTempSubdirectory("cb2525-").FullName, ConsoleSessionMemory.FileName);
 
     /// <summary>A client with its memory in <paramref name="file"/>, which tries a failed upload again at once.</summary>
@@ -1104,8 +1107,10 @@ public sealed class ConsoleSessionTests
         await died.StopAsync(CancellationToken.None);
     }
 
-    [Fact]
-    public async Task CB2525_the_end_of_a_turn_outlasts_a_long_connection_loss()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CB2525_the_end_of_a_turn_outlasts_a_long_connection_loss(bool timesOut)
     {
         var file = MemoryFile();
         var (h, manager, _) = Client(file);
@@ -1114,7 +1119,7 @@ public sealed class ConsoleSessionTests
         await manager.OpenAsync(Handle, id);
         await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.started"));
 
-        h.Api.ConsoleUploadFault = Away;
+        h.Api.ConsoleUploadFault = timesOut ? NoAnswer : Away;
         await manager.PromptAsync(Handle, id, "hello", "po");
         // Far more tries than the eight after which other events are given up.
         await HostHarness.Eventually(() => h.Api.FailedConsoleUploads > 40);
@@ -1128,8 +1133,10 @@ public sealed class ConsoleSessionTests
         await manager.StopAsync(CancellationToken.None);
     }
 
-    [Fact]
-    public async Task CB2525_an_end_the_board_never_got_is_delivered_after_a_restart_with_its_own_number()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CB2525_an_end_the_board_never_got_is_delivered_after_a_restart_with_its_own_number(bool timesOut)
     {
         var file = MemoryFile();
         var id = Guid.NewGuid();
@@ -1144,7 +1151,7 @@ public sealed class ConsoleSessionTests
 
         var (h2, back, _) = Client(file);
         using var host2 = h2;
-        h2.Api.ConsoleUploadFault = Away; // still away when the client starts
+        h2.Api.ConsoleUploadFault = timesOut ? NoAnswer : Away; // still away when the client starts
         await back.StartAsync(TestContext.Current.CancellationToken);
         await HostHarness.Eventually(() => h2.Api.FailedConsoleUploads > 10);
         h2.Api.ConsoleUploadFault = null;

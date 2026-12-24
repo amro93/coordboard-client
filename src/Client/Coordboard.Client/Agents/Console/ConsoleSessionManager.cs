@@ -752,7 +752,7 @@ public sealed class ConsoleSessionManager(
                     _log.Write(LogKinds.Info, handle, "console: told the board how the turn before the restart ended");
                     return;
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
+                catch (Exception e) when (e is not OperationCanceledException || !_loopCts.IsCancellationRequested) // a request that times out is "cancelled" too
                 {
                     if (IsRefusal(e))
                     {
@@ -1745,7 +1745,7 @@ public sealed class ConsoleSessionManager(
                     Sent?.Invoke(batch.Max(b => b.Sequence));
                     return;
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
+                catch (Exception e) // also a request that timed out: that is a TaskCanceledException, and nothing cancels an upload here
                 {
                     if (attempt >= UploadAttempts - 1)
                     {
