@@ -102,6 +102,16 @@ public static class HeadlessPermissions
     }
 
     /// <summary>
+    /// CB-2304: after the approval is removed no write happens (<see cref="Apply"/> refuses); the files that still hold the
+    /// rules are listed, so a person can remove them by hand. Empty when the folder has none.
+    /// </summary>
+    public static IReadOnlyList<string> RemainingRules(string folder)
+    {
+        var path = Path.Combine(folder, ".claude", "settings.local.json");
+        return File.Exists(path) && HasRules(folder) ? new[] { path } : Array.Empty<string>();
+    }
+
+    /// <summary>
     /// Whether a rule set lets a tool call through: no deny matches it and an allow does. A rule is a tool name
     /// ("Edit") or a tool with a glob over its command ("Bash(git status*)"), as Claude Code reads them.
     /// </summary>

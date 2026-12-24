@@ -151,6 +151,27 @@ public sealed class HeadlessPermissionsTests
     }
 
     [Fact]
+    public void Removing_the_approval_stops_further_writes_and_says_which_files_remain()
+    {
+        var folder = NewFolder();
+        try
+        {
+            HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, Handle);
+            var path = Path.Combine(folder, ".claude", "settings.local.json");
+            var before = File.ReadAllText(path);
+
+            HeadlessPermissions.Apply(folder, ["Read", "Write"], sponsorApproved: false, Handle).ShouldBe(HeadlessPermissionResult.Refused);
+
+            File.ReadAllText(path).ShouldBe(before);
+            HeadlessPermissions.RemainingRules(folder).ShouldBe([path]);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
     public void The_self_test_fails_every_check_in_a_folder_without_rules()
     {
         var folder = NewFolder();
