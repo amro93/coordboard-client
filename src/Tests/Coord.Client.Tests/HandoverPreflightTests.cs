@@ -20,12 +20,14 @@ public sealed class HandoverPreflightTests
     private const string Pushed = "4a4d481c";
     private const string Unpushed = "ae9f7e6c";
     private const string Unknown = "0badc0de";
+    /// <summary>CB-2640: a commit this folder has and origin has, which is not in the branch's history (a joint run's commit).</summary>
+    private const string Joint = "c0ffee15";
 
     private sealed class FakeProbe : IWorkspaceProbe
     {
         public WorkspaceFacts Probe(string dir) => new(dir == Repo, dir == Repo ? "https://example.test/coordboard.git" : null, dir == Repo ? Pushed : null);
 
-        public bool HasCommit(string dir, string hash) => hash is Pushed or Unpushed;
+        public bool HasCommit(string dir, string hash) => hash is Pushed or Unpushed or Joint;
 
         public (string Branch, string Ref, string Head)? Trunk(string dir) => null;
 
@@ -35,7 +37,7 @@ public sealed class HandoverPreflightTests
 
         public bool? IsOnRemote(string dir, string hash) => hash switch
         {
-            Pushed => true,
+            Pushed or Joint => true,
             Unpushed => false,
             _ => null,
         };
@@ -101,6 +103,27 @@ public sealed class HandoverPreflightTests
         refusal.ShouldNotBeNull();
         refusal.ShouldContain($"branch agent/claude-bell-cb1 on GitHub (origin) is at {Older}, which does not have {Pushed}");
         refusal.ShouldContain("never force");
+    }
+
+    [Fact]
+    public void A_named_tip_on_origin_passes_even_when_the_note_also_names_a_joint_run_commit()
+    {
+        // CB-2640 (CB-2342): the tip is the commit handed over; the joint run's commit is named too, and is not in the tip's history.
+        var refusal = Preflight().Check("claude-bell", "CB-1", $"Hand-over: {Pushed} on agent/claude-bell-cb1; the joint run was {Joint}");
+
+        refusal.ShouldBeNull();
+    }
+
+    [Fact]
+    public void An_older_tip_still_refuses_when_the_note_also_names_a_joint_run_commit()
+    {
+        var probe = new FakeProbe();
+        probe.Remote["agent/claude-bell-cb1"] = Older + "00000000";
+
+        var refusal = Preflight(probe).Check("claude-bell", "CB-1", $"Hand-over: {Pushed} on agent/claude-bell-cb1; joint run {Joint}");
+
+        refusal.ShouldNotBeNull();
+        refusal.ShouldContain($"branch agent/claude-bell-cb1 on GitHub (origin) is at {Older}, which does not have");
     }
 
     [Theory]
