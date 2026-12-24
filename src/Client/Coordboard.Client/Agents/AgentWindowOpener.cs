@@ -149,7 +149,7 @@ public sealed class AgentWindowOpener(
             int pid;
             try
             {
-                pid = processes.StartVisible(exe, args, folder);
+                pid = processes.StartVisible(exe, args, folder, handle);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
@@ -265,7 +265,7 @@ public sealed class AgentWindowOpener(
         {
             try
             {
-                var pid = processes.StartVisible(cli, [], workDir);
+                var pid = processes.StartVisible(cli, [], workDir, handle);
                 return new(Done, $"opened Antigravity ({AntigravityCli.CliCommand}) in a terminal on {workDir} (pid {pid}); @{handle} attaches when a chat in it uses the board", null, workDir, pid);
             }
             catch (Exception e) when (e is not OperationCanceledException)
