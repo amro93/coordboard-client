@@ -23,7 +23,7 @@ public sealed class SignInService : IDisposable
 
     private readonly IServerApi _api;
     private readonly ConfigStore _config;
-    private readonly ICredentialStore _store;
+    private readonly ICredentialVault _store;
     private readonly TimeProvider _clock;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly RefreshingToken _access;
@@ -31,7 +31,7 @@ public sealed class SignInService : IDisposable
     private OidcDiscovery? _discovery;
     private Uri? _discoveredFor;
 
-    public SignInService(IServerApi api, ConfigStore config, ICredentialStore store, TimeProvider clock,
+    public SignInService(IServerApi api, ConfigStore config, ICredentialVault store, TimeProvider clock,
         Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
         _api = api;

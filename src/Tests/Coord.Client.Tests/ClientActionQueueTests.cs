@@ -26,7 +26,7 @@ public sealed class ClientActionQueueTests : IAsyncLifetime
     private readonly LocalAdmin _admin = new("admin-secret", "cli-secret");
     private readonly FakeServerApi _api1 = new() { DeviceTokenPrefix = "board1" };
     private readonly FakeServerApi _api2 = new() { DeviceTokenPrefix = "board2" };
-    private readonly InMemoryCredentialStore _store = new();
+    private readonly CredentialVault _store = CredentialVault.InMemory();
     private readonly AgentStateStore _state = AgentStateStore.InMemory();
     private WebApplication _app = null!;
     private HttpClient _client = null!;

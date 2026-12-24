@@ -15,7 +15,7 @@ namespace Coordboard.Client.Agents;
 /// <param name="Port">The port kilo serve listens on (127.0.0.1).</param>
 /// <param name="WorkDir">The agent's folder: the session the person works in is the latest one there.</param>
 /// <param name="PasswordKey">The credential-store key of the session's server password (never in client.json or logs).</param>
-public sealed record KiloSessionTarget(string Handle, int Port, string? WorkDir, string PasswordKey);
+public sealed record KiloSessionTarget(string Handle, int Port, string? WorkDir, Security.CredentialName PasswordKey);
 
 /// <summary>
 /// CB-675: what a push knows beyond the open work: the card the agent has in progress, the token budget at which a
@@ -48,7 +48,7 @@ public sealed record KiloConversation(string Id, long ContextTokens, string? Mod
 /// session is busy waits for its turn to end and is posted once (pushes in between are combined). Before posting it asks
 /// the board whether anything is still open for the agent, so a message the session already handled starts no turn.
 /// </summary>
-public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog log, TimeProvider clock, HttpMessageHandler? handler = null)
+public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog log, TimeProvider clock, HttpMessageHandler? handler = null)
 {
     /// <summary>The prompt the session gets (CB-613: the shared wake prompt, naming the open work).</summary>
     public static string Prompt(WakePeek? peek) => WakePrompt.Build(peek);
@@ -531,12 +531,8 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
     /// <summary>CB-644: the caller's pause/retire check, or true when it gave none (tests and older callers).</summary>
     private static async Task<bool> ActiveAsync(Func<CancellationToken, Task<bool>>? isActive, CancellationToken ct) =>
         isActive is null || await isActive(ct).ConfigureAwait(false);
-    private HttpClient Client(KiloSessionTarget t, string password)
-    {
-        var http = new HttpClient(handler ?? new HttpClientHandler(), disposeHandler: handler is null) { BaseAddress = new Uri($"http://127.0.0.1:{t.Port}"), Timeout = TimeSpan.FromSeconds(15) };
-        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"kilo:{password}")));
-        return http;
-    }
+    private HttpClient Client(KiloSessionTarget t, string password) =>
+        KiloHttp.Client(t.Port, password, TimeSpan.FromSeconds(15), handler);
 
     private async Task<bool> TryPromptAsync(HttpClient http, KiloSessionTarget t, string text, CancellationToken ct)
     {
@@ -685,12 +681,7 @@ public sealed class KiloSessionPusher(ICredentialStore credentials, ActivityLog 
             return;
         }
 
-        using var http = new HttpClient(handler ?? new HttpClientHandler(), disposeHandler: handler is null)
-        {
-            BaseAddress = new Uri($"http://127.0.0.1:{t.Port}"),
-            Timeout = TimeSpan.FromSeconds(15),
-        };
-        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"kilo:{password}")));
+        using var http = Client(t, password);
 
         var latest = await LatestConversationAsync(http, t, ct).ConfigureAwait(false);
 

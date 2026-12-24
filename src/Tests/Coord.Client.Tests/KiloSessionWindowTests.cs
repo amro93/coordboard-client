@@ -236,7 +236,7 @@ public sealed class KiloSessionWindowTests
             c.Agents["kilo-1"] = new AgentLocalConfig { App = "kilo", WorkDir = dir, KiloSessionPort = 47800 };
         });
         h.AddAgent("kilo-1", app: "kilo");
-        var creds = new InMemoryCredentialStore();
+        var creds = CredentialVault.InMemory();
         await creds.SetStringAsync(CredentialKeys.KiloSessionPassword(h.Config.Current.Project!, "kilo-1"), "pw");
         var staleMs = HostHarness.Start.AddMinutes(-10).ToUnixTimeMilliseconds();
         var http = new StubHttp(req =>
@@ -275,7 +275,7 @@ public sealed class KiloSessionWindowTests
             c.Agents["kilo-1"] = new AgentLocalConfig { App = "kilo", WorkDir = dir, KiloSessionPort = 47800 };
         });
         h.AddAgent("kilo-1", app: "kilo");
-        var creds = new InMemoryCredentialStore();
+        var creds = CredentialVault.InMemory();
         await creds.SetStringAsync(CredentialKeys.KiloSessionPassword(h.Config.Current.Project!, "kilo-1"), "pw");
         var http = new StubHttp(req =>
         {

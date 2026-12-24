@@ -25,33 +25,33 @@ public sealed class LocalAdmin
 
     public string Secret { get; }
 
-    /// <summary>Credential-store key of the persistent page secret.</summary>
-    public const string SecretKey = "local-admin-secret";
-
-    /// <summary>The page secret and per-port CLI secret from the credential store, created and stored on first use.</summary>
-    public static async Task<LocalAdmin> LoadOrCreateAsync(ICredentialStore store, int port = 7788, CancellationToken ct = default)
+    /// <summary>The page secret alone, created and stored on first use: for the link a second start prints.</summary>
+    public static async Task<string> LoadOrCreatePageSecretAsync(ICredentialVault vault, CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(store);
-        var saved = await store.GetAsync(SecretKey, ct).ConfigureAwait(false);
-        var secret = saved is { Length: > 0 } ? Encoding.UTF8.GetString(saved) : null;
-        var cliKey = CredentialKeys.CliSecret(port);
-        var savedCli = await store.GetStringAsync(cliKey, ct).ConfigureAwait(false);
-        var admin = new LocalAdmin(secret, string.IsNullOrEmpty(savedCli) ? null : savedCli);
-        if (secret is null)
+        ArgumentNullException.ThrowIfNull(vault);
+        if (await vault.GetStringAsync(CredentialKeys.PageSecret, ct).ConfigureAwait(false) is { Length: > 0 } saved)
         {
-            await store.SetAsync(SecretKey, Encoding.UTF8.GetBytes(admin.Secret), ct).ConfigureAwait(false);
+            return saved;
         }
 
-        if (string.IsNullOrEmpty(savedCli))
-        {
-            await store.SetStringAsync(cliKey, admin.CliSecret, ct).ConfigureAwait(false);
-        }
+        var secret = Base64Url.Encode(RandomNumberGenerator.GetBytes(32));
+        await vault.SetStringAsync(CredentialKeys.PageSecret, secret, ct).ConfigureAwait(false);
+        return secret;
+    }
 
+    /// <summary>The page secret and the CLI secret of the client on <paramref name="port"/>, created and stored on first use.</summary>
+    public static async Task<LocalAdmin> LoadOrCreateAsync(ICredentialVault vault, int port, CancellationToken ct = default)
+    {
+        var page = await LoadOrCreatePageSecretAsync(vault, ct).ConfigureAwait(false);
+        var savedCli = await vault.GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false);
+        var admin = new LocalAdmin(page, string.IsNullOrEmpty(savedCli) ? null : savedCli);
+        // Also when it was found under one name only: it is stored under both for one release.
+        await vault.SetStringAsync(CredentialKeys.CliSecret(port), admin.CliSecret, ct).ConfigureAwait(false);
         return admin;
     }
 
     /// <summary>The per-agent local MCP secret from the credential store, created and stored on first use (CB-334).</summary>
-    public static async Task<string> LoadOrCreateAgentMcpSecretAsync(ICredentialStore store, string handle, CancellationToken ct = default, string? enrolment = null)
+    public static async Task<string> LoadOrCreateAgentMcpSecretAsync(ICredentialVault store, string handle, CancellationToken ct = default, string? enrolment = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);

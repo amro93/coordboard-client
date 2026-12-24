@@ -509,7 +509,7 @@ public sealed class DoctorTests
     public async Task The_local_api_serves_the_report_sorted_by_severity()
     {
         var api = new FakeServerApi();
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         await using var app = ClientApp.Build([], new ClientOverrides
         {
             Config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
@@ -545,7 +545,7 @@ public sealed class DoctorTests
     {
         // CB-542: the probe says why, and the doctor shows it instead of an empty report that looks healthy.
         var api = new FakeServerApi();
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         await using var app = ClientApp.Build([], new ClientOverrides
         {
             Config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),

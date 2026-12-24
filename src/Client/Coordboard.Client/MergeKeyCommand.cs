@@ -21,7 +21,7 @@ public static class MergeKeyCommand
             return 2;
         }
 
-        var credentialStore = CredentialStoreFactory.CreateForCurrentOs();
+        var credentialStore = CredentialVault.ForCurrentOs();
         var current = store.Current.MergeWorker.CredentialHandle;
         switch (action)
         {

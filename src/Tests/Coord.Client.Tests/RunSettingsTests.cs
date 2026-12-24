@@ -141,7 +141,7 @@ public sealed class RunSettingsTests : IDisposable
     {
         var folder = Directory.CreateDirectory(Path.Combine(_root, "live")).FullName;
         var (applier, _, _) = Make(new AgentLocalConfig { WorkDir = folder, App = "kilo", KiloSessionPort = 4097 });
-        var pusher = new KiloSessionPusher(new InMemoryCredentialStore(), new ActivityLog(TimeProvider.System), TimeProvider.System);
+        var pusher = new KiloSessionPusher(CredentialVault.InMemory(), new ActivityLog(TimeProvider.System), TimeProvider.System);
 
         applier.Apply(Info("kilo-dev", model: "alibaba-2/kimi-k3"), pusher).ShouldContain("next prompt runs alibaba-2/kimi-k3");
 

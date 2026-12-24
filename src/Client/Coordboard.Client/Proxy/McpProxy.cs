@@ -26,7 +26,7 @@ public sealed class McpProxy(
     ActivityLog log,
     Agents.MergePreflight? preflight = null,
     Agents.AgentHost? host = null,
-    Security.ICredentialStore? credentials = null,
+    Security.ICredentialVault? credentials = null,
     McpSessionStore? sessions = null,
     TimeProvider? clock = null,
     Hosting.ClientMetrics? metrics = null,

@@ -27,7 +27,7 @@ public static class UpdateCommand
         }
 
         var port = config.Current.Port;
-        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
+        var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {
             await error.WriteLineAsync(LocalClientMessage.NotRunning(port, Why)).ConfigureAwait(false);

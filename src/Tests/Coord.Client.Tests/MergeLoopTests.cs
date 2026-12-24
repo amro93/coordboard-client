@@ -81,14 +81,14 @@ public sealed class MergeLoopTests : IDisposable
         public void Invalidate() { }
     }
 
-    private static async Task<InMemoryCredentialStore> StoreAsync()
+    private static async Task<CredentialVault> StoreAsync()
     {
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         await store.SetStringAsync(CredentialKeys.MergeCredential("BIM", "merge-1"), Secret);
         return store;
     }
 
-    private (MergeLoop Loop, FakeServerApi Server, ConfigStore Config) Build(bool enabled, InMemoryCredentialStore credentials)
+    private (MergeLoop Loop, FakeServerApi Server, ConfigStore Config) Build(bool enabled, CredentialVault credentials)
     {
         var config = new ConfigStore(null, new ClientConfig
         {

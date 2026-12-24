@@ -45,37 +45,6 @@ public sealed record ConnectionHealth(
     int? LastStatus,
     bool PushConnected);
 
-/// <summary>CB-1958: the kinds of secret the vault holds; each kind lives under <c>{enrolmentKey}/{kind}/{id}</c>.</summary>
-public enum CredentialKind
-{
-    DeviceKey,
-    RefreshToken,
-    AgentSecret,
-    MergeCredential,
-    CliSecret,
-    PageSecret,
-    KiloPassword,
-}
-
-/// <summary>
-/// CB-1958: the one credential store of the client: one key scheme, keys moved from the three old schemes on first start.
-/// The OS stores (Windows Credential Manager, libsecret, macOS Keychain) stay behind it as they are.
-/// </summary>
-public interface ICredentialVault
-{
-    ValueTask<string?> GetAsync(string enrolmentKey, CredentialKind kind, string id, CancellationToken ct = default);
-
-    ValueTask SetAsync(string enrolmentKey, CredentialKind kind, string id, string secret, CancellationToken ct = default);
-
-    ValueTask DeleteAsync(string enrolmentKey, CredentialKind kind, string id, CancellationToken ct = default);
-
-    /// <summary>Every secret of an enrolment (a removed project forgets them all at once).</summary>
-    ValueTask ForgetEnrolmentAsync(string enrolmentKey, CancellationToken ct = default);
-
-    /// <summary>Moves secrets from the old key schemes; idempotent, safe to run on every start.</summary>
-    ValueTask<int> MigrateLegacyKeysAsync(CancellationToken ct = default);
-}
-
 public enum SessionKind
 {
     McpProxy,

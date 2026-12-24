@@ -332,14 +332,11 @@ else if (command is not ("serve" or "setup"))
 
 // CB-1255: the client keeps its keys in the OS credential store: check the store it will use first, and say what is
 // missing (the helper CLI, an unlocked keyring) instead of failing with an error trace on the first key write.
-var startupCredentials = CredentialStoreFactory.CreateForCurrentOs();
-if (await CredentialStoreHealth.CheckAsync(startupCredentials) is { } storeProblem)
+var startupCredentials = CredentialVault.ForCurrentOs();
+if (await startupCredentials.CheckAsync() is { } storeProblem)
 {
     return Refuse(command, storeProblem, "install or unlock what is named above, then run setup again");
 }
-
-// The page secret and per-port CLI secret are loaded once, asynchronously, and passed through ClientOverrides.Admin.
-var startupAdmin = await LocalAdmin.LoadOrCreateAsync(startupCredentials, store.Current.Port);
 
 // CB-1255: one client per config. The instance lock (held until this process ends) stops two starts at once; the port
 // check still catches another program on the port. A second start prints the running client's page link (the page secret
@@ -363,7 +360,7 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Cur
             "stop the program that is named, or choose a free port: coordboard-client setup --port N");
     }
 
-    var running = startupAdmin;
+    var running = new LocalAdmin(await LocalAdmin.LoadOrCreatePageSecretAsync(startupCredentials));
     Console.WriteLine($"coordboard-client is already running on http://127.0.0.1:{store.Current.Port}.");
     Console.WriteLine($"Open the local UI: {running.SignInLink(store.Current.Port)}");
     if (command is "connect" or "enroll")
@@ -379,6 +376,14 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Cur
     return 0;
 }
 
+// CB-1968: secrets an older build stored get their new name; the old names go later, when no update can roll back.
+CredentialNameMove.Report(await startupCredentials.CopyOldNamesAsync(CredentialNameMove.NamesOf(store.Current)),
+    "stored under its new name", "could not be stored under its new name, still read by its old one", Console.WriteLine);
+
+// The page secret and per-port CLI secret are loaded once, asynchronously, and passed through ClientOverrides.Admin. Only
+// under the instance lock: a client that is just stopping on this port has deleted its CLI secret by then.
+var startupAdmin = await LocalAdmin.LoadOrCreateAsync(startupCredentials, store.Current.Port);
+
 // CB-2086: the update helper leaves a one-time token for the build it starts; take it only after the instance lock, so
 // a start that finds this client already running never consumes it.
 var updateReadyToken = Coordboard.Client.Update.UpdateReady.Take(configPath);
@@ -388,7 +393,20 @@ var admin = startupAdmin;
 var credentials = startupCredentials;
 var port = store.Current.Port;
 var cliKey = CredentialKeys.CliSecret(port);
-await credentials.SetStringAsync(cliKey, admin.CliSecret);
+
+app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(async () =>
+{
+    try
+    {
+        await CredentialNameMove.DeleteOldNamesWhenSafeAsync(credentials, () => store.Current,
+            Coordboard.Client.Update.ClientBuilds.PathFor(configPath), updateReadyToken is not null, TimeProvider.System,
+            Console.WriteLine, app.Lifetime.ApplicationStopping);
+    }
+    catch (OperationCanceledException)
+    {
+        // the client stops first: the next start removes them
+    }
+}));
 
 app.Lifetime.ApplicationStarted.Register(() =>
 {
@@ -551,7 +569,7 @@ static async Task<int> RemoveProjectAsync(string[] rest, ConfigStore store)
 
     if (Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port) && entry is not null)
     {
-        await Coordboard.Client.Hosting.Enrolments.ForgetLocallyAsync(CredentialStoreFactory.CreateForCurrentOs(),
+        await Coordboard.Client.Hosting.Enrolments.ForgetLocallyAsync(CredentialVault.ForCurrentOs(),
             Coordboard.Client.Agents.AgentStateStore.For(store), entry, CancellationToken.None);
     }
 

@@ -202,7 +202,7 @@ public sealed class DoctorFixTests
         await using var app = ClientApp.Build([], new ClientOverrides
         {
             Config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
-            CredentialStore = new InMemoryCredentialStore(),
+            CredentialStore = CredentialVault.InMemory(),
             ServerApi = new FakeServerApi(),
             Clock = new FakeTimeProvider(Now),
             ProcessRunner = new FakeProcessRunner(),
