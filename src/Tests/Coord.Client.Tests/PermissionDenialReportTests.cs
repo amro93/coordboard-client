@@ -34,4 +34,23 @@ public sealed class PermissionDenialReportTests
     {
         PermissionDenialReport.FromText("the build finished").ShouldBeEmpty();
     }
+
+    [Fact]
+    public void The_report_line_for_the_board_names_each_refusal_by_tool_and_first_word()
+    {
+        PermissionDenialReport.Describe([new PermissionDenial("Bash", "git"), new PermissionDenial("Edit", null)])
+            .ShouldBe("refused: Bash git; Edit");
+        PermissionDenialReport.Describe([]).ShouldBe(string.Empty);
+    }
+
+    [Fact]
+    public void A_claude_run_keeps_the_refused_commands_from_its_result_line()
+    {
+        const string line = """{"type":"result","is_error":true,"result":"x","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"git push origin main"}},{"tool_name":"Edit","tool_input":{"file_path":"C:/x/y.cs"}}]}""";
+        var usage = new RunUsage();
+
+        OutputParsers.ParseClaudeStreamJson(line, usage);
+
+        usage.RefusedCommands.Select(d => d.Tool + " " + (d.Word ?? "-")).ShouldBe(["Bash git", "Edit -"]);
+    }
 }

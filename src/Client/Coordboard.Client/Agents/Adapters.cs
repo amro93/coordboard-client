@@ -66,6 +66,9 @@ public sealed class RunUsage
     /// </summary>
     public bool DenialReported { get; set; }
 
+    /// <summary>CB-2304 part 5: the commands and file operations the app refused this run (Claude's permission_denials), for the board report.</summary>
+    public IReadOnlyList<PermissionDenial> RefusedCommands { get; set; } = [];
+
     public HashSet<string> ToolsUsed { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -440,6 +443,9 @@ public static partial class OutputParsers
             {
                 usage.LastText = text;
             }
+
+            // CB-2304 part 5: what the run was refused (names and first words only; see PermissionDenialReport).
+            usage.RefusedCommands = PermissionDenialReport.FromResultLine(line);
         }
     }
 

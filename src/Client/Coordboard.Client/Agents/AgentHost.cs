@@ -1411,6 +1411,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             run.Summary = RunSummaryBuilder.Build(run.Result, usage);
+            // CB-2304 part 5: a run that was refused commands says which, so the board and the sponsor see it.
+            if (usage.RefusedCommands.Count > 0)
+            {
+                run.Summary = $"{run.Summary} {PermissionDenialReport.Describe(usage.RefusedCommands)}. Allow them in the agent's command rules to let it run them.";
+            }
 
             // CB-434: a run that ended well was not stopped by a usage limit, whatever its text said (a text-parser app's
             // own prose can mention "usage limit"); only a failed run can report one.

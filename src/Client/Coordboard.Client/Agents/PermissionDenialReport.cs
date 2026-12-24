@@ -47,6 +47,16 @@ public static class PermissionDenialReport
         }
     }
 
+    /// <summary>
+    /// One line for the run's board report: "refused: Bash git; Edit". Empty when nothing was refused. It names the tool and
+    /// the first word only, so a token in a command never reaches the board.
+    /// </summary>
+    public static string Describe(IReadOnlyList<PermissionDenial> denials)
+    {
+        if (denials.Count == 0) return string.Empty;
+        return "refused: " + string.Join("; ", denials.Select(d => d.Word is null ? d.Tool : d.Tool + " " + d.Word));
+    }
+
     /// <summary>The refusal wording of older Claude Code versions: the tool only, since the wording carries a path.</summary>
     public static IReadOnlyList<PermissionDenial> FromText(string text)
     {
