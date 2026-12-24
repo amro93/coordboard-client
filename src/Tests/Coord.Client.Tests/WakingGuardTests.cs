@@ -671,4 +671,91 @@ public sealed class WakingGuardTests
         h.Runner.Started.ShouldBeEmpty("a STOP during the start must not start a run");
         h.Host.Find(Agent)!.ResumeInterrupted.ShouldBeTrue();
     }
+
+    [Fact]
+    public async Task Interrupt_with_a_message_during_the_start_lets_that_start_run_with_the_message()
+    {
+        // CB-2642 review: an interrupt is not a STOP. Nothing runs yet, so the start goes on and the operator's message is in it.
+        using var h = new HostHarness();
+        h.AddAgent();
+        var claimGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var claimStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = async _ =>
+        {
+            claimStarted.TrySetResult();
+            await claimGate.Task.ConfigureAwait(false);
+            return FakeServerApi.Batch("fp-interrupt", "BIM-1", 81);
+        };
+
+        var first = Task.Run(() => h.Host.WakeAsync(Agent, "push"));
+        await claimStarted.Task;
+        await HostHarness.Eventually(() => h.Host.Find(Agent)!.Waking);
+        h.Host.Interrupt(Agent, "Check the cache before the login form").ShouldBeTrue();
+        claimGate.SetResult();
+
+        (await first).Outcome.ShouldBe(WakeOutcome.Started);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Last.Spec.StdIn!.ShouldContain("Check the cache before the login form");
+        h.Host.Find(Agent)!.OperatorNote.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task A_pause_from_the_board_during_the_start_starts_no_run_and_the_resume_runs_the_claimed_message()
+    {
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        var claimGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var claimStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = async _ =>
+        {
+            claimStarted.TrySetResult();
+            await claimGate.Task.ConfigureAwait(false);
+            return FakeServerApi.Batch("fp-board-pause", "BIM-1", 91);
+        };
+
+        var first = Task.Run(() => h.Host.WakeAsync(Agent, "push"));
+        await claimStarted.Task;
+        await HostHarness.Eventually(() => h.Host.Find(Agent)!.Waking);
+        h.Host.HandleControl(new PushEvent("control", Json.Parse($$"""{"kind":"pause","participantId":"{{pid}}"}""")));
+        claimGate.SetResult();
+
+        (await first).Outcome.ShouldBe(WakeOutcome.Paused);
+        await HostHarness.Eventually(() => !h.Host.Find(Agent)!.Waking);
+        h.Runner.Started.ShouldBeEmpty("a pause from the board during the start must not start a run");
+
+        h.Host.HandleControl(new PushEvent("control", Json.Parse($$"""{"kind":"resume","participantId":"{{pid}}"}""")));
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Last.Spec.StdIn!.ShouldContain("Body 91");
+    }
+
+    [Fact]
+    public async Task An_operator_note_sent_during_a_start_survives_a_pause_and_reaches_the_next_run()
+    {
+        using var h = new HostHarness();
+        h.AddAgent();
+        var claimGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var claimStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = async _ =>
+        {
+            claimStarted.TrySetResult();
+            await claimGate.Task.ConfigureAwait(false);
+            return FakeServerApi.Batch("fp-note", "BIM-1", 92);
+        };
+
+        var first = Task.Run(() => h.Host.WakeAsync(Agent, "push"));
+        await claimStarted.Task;
+        await HostHarness.Eventually(() => h.Host.Find(Agent)!.Waking);
+        (await h.Host.SendMessageAsync(Agent, "Check the cache first")).ShouldBeTrue();
+        h.Host.Pause(Agent).ShouldBeTrue();
+        claimGate.SetResult();
+
+        (await first).Outcome.ShouldBe(WakeOutcome.Paused);
+        h.Runner.Started.ShouldBeEmpty();
+        h.Host.Find(Agent)!.OperatorNote.ShouldBe("Check the cache first");
+
+        h.Host.Resume(Agent).ShouldBeTrue();
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Last.Spec.StdIn!.ShouldContain("Check the cache first");
+        h.Host.Find(Agent)!.OperatorNote.ShouldBeNull();
+    }
 }

@@ -876,23 +876,23 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         {
             prompt = WakePrompt.Build(wake) + "\n\n" + prompt;
         }
-        // CB-582: a message the operator sent from the console starts the next turn (then clears).
-        if (!string.IsNullOrWhiteSpace(a.OperatorNote))
+        // CB-582: a message the operator sent from the console starts the next turn. CB-2642: it is cleared only when a run
+        // begins (below), so a start that is cancelled keeps it for the next run.
+        var operatorNote = a.OperatorNote;
+        if (!string.IsNullOrWhiteSpace(operatorNote))
         {
-            prompt = $"## Message from the operator\n{a.OperatorNote}\n\n{prompt}";
-            a.OperatorNote = null;
+            prompt = $"## Message from the operator\n{operatorNote}\n\n{prompt}";
         }
         // CB-496 (sop-v2/04 §6.3): a nudge turn starts with the nudge (why the last turn did not ack, and how to ack).
+        string? nudgeUsed = null;
         if (driven is not null && claim.CurrentCard?.RunStep == SupervisedDriver.Nudging)
         {
-            string? nudge;
             lock (a.Gate)
             {
-                nudge = a.NudgePrompt;
-                a.NudgePrompt = null;
+                nudgeUsed = a.NudgePrompt;
             }
 
-            prompt = (nudge ?? SupervisedDriver.NudgePromptFor(driven.Key, new TurnFacts(false, null, null, null, null, false, null))) + "\n\n" + prompt;
+            prompt = (nudgeUsed ?? SupervisedDriver.NudgePromptFor(driven.Key, new TurnFacts(false, null, null, null, null, false, null))) + "\n\n" + prompt;
         }
         string? workDir = cfg.Agents.TryGetValue(a.Handle, out var local) ? local.WorkDir : null;
         WorktreeSpec? wtSpec = null;
@@ -922,22 +922,35 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         RunRecord run;
         lock (a.Gate)
         {
+            // CB-2642: a pause (this client's or the board's) or a STOP that came while this wake was starting acts here, before
+            // any run begins.
+            if (_stopping || a.Paused || a.StopBeforeStart is not null)
+            {
+                // Ctrl-C, a pause or a STOP came while this wake was claiming: no run starts; the claimed messages stay read
+                // and are put in the first prompt after the start (an interrupted run resumes them). The operator's note and
+                // the nudge, lost-background note stay in their fields for the next run.
+                a.ResumeInterrupted = true;
+                a.InterruptedCard = claim.CurrentCard?.Key ?? a.InterruptedCard;
+                a.InterruptedMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
+                a.StopBeforeStart = null;
+                return new WakeResult(a.Paused ? WakeOutcome.Paused : WakeOutcome.Unknown);
+            }
+
+            // The run begins now: what the prompt carries is taken out of the state.
             if (a.LostBackground is { } lost && !_stopping)
             {
                 prompt = lost.PromptNote() + prompt; // CB-2351
                 a.LostBackground = null;
             }
 
-            // CB-2642: a pause or a STOP that came while this wake was starting acts here, before any run begins.
-            if (_stopping || a.LocalPaused || a.StopBeforeStart is not null)
+            if (operatorNote is not null && a.OperatorNote == operatorNote)
             {
-                // Ctrl-C, a pause or a STOP came while this wake was claiming: no run starts; the claimed messages stay read
-                // and are put in the first prompt after the start (an interrupted run resumes them).
-                a.ResumeInterrupted = true;
-                a.InterruptedCard = claim.CurrentCard?.Key ?? a.InterruptedCard;
-                a.InterruptedMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
-                a.StopBeforeStart = null;
-                return new WakeResult(a.LocalPaused ? WakeOutcome.Paused : WakeOutcome.Unknown);
+                a.OperatorNote = null; // a note sent during the start is kept for the next run
+            }
+
+            if (nudgeUsed is not null && a.NudgePrompt == nudgeUsed)
+            {
+                a.NudgePrompt = null;
             }
 
             if (fresh)
@@ -4023,7 +4036,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
         {
             runId = a.RunId;
             // CB-2642: a wake still starting has no run yet; the STOP cancels that start before its run begins.
-            if (runId is null && a.Waking)
+            // An interrupt with a message is not a STOP: the start goes on, and its message is in the prompt.
+            if (runId is null && a.Waking && result != RunResults.Interrupted)
             {
                 a.StopBeforeStart = reason;
             }
