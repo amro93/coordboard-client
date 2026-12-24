@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using Coordboard.Client;
+using Coordboard.Client.Hosting;
 using Coordboard.Client.Update;
 
 namespace Coord.Client.Tests;
@@ -20,6 +21,11 @@ public sealed class CliStartupTests
     private static (int ExitCode, string StdOut, string StdErr, string Dir) Run(params string[] args)
     {
         var dir = Directory.CreateTempSubdirectory("cb-2083-").FullName;
+        return RunIn(dir, Path.Combine(dir, "client.json"), args);
+    }
+
+    private static (int ExitCode, string StdOut, string StdErr, string Dir) RunIn(string dir, string configPath, string[] args)
+    {
         var psi = new ProcessStartInfo(ClientExe())
         {
             UseShellExecute = false,
@@ -35,7 +41,7 @@ public sealed class CliStartupTests
         // Never trampoline to the user's installed build and never touch the user's client.json: a temp config path is
         // all the run may know about, so anything the client starts would leave files here.
         psi.Environment[ClientBuilds.NoTrampolineVariable] = "1";
-        psi.Environment["COORDBOARD_CLIENT_CONFIG"] = Path.Combine(dir, "client.json");
+        psi.Environment["COORDBOARD_CLIENT_CONFIG"] = configPath;
 
         using var process = Process.Start(psi).ShouldNotBeNull();
         var stdout = process.StandardOutput.ReadToEndAsync();
@@ -104,6 +110,146 @@ public sealed class CliStartupTests
         }
         finally
         {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_broken_client_json_ends_with_one_plain_line_and_the_file_is_left_as_it_was()
+    {
+        // CB-2611: no stack trace; the file is never overwritten.
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var config = Path.Combine(dir, "client.json");
+        File.WriteAllText(config, "{oops");
+        try
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, config, ["status"]);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            stderr.ShouldContain("is not valid JSON");
+            stderr.ShouldContain(config);
+            stderr.ShouldNotContain("Unhandled exception");
+            stderr.ShouldNotContain("   at ");
+            File.ReadAllText(config).ShouldBe("{oops");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_settings_folder_that_cannot_be_used_ends_with_one_plain_line()
+    {
+        // CB-2611: the settings folder is a file here, so no client can keep its lock or settings in it.
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var blocker = Path.Combine(dir, "blocker");
+        File.WriteAllText(blocker, "not a folder");
+        try
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, Path.Combine(blocker, "client.json"), ["setup"]);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            stderr.ShouldContain("The settings folder");
+            stderr.ShouldNotContain("Unhandled exception");
+            stderr.ShouldNotContain("   at ");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_missing_settings_folder_under_a_file_ends_with_one_plain_line_on_every_system()
+    {
+        // CB-2611: the folder does not exist yet and its parent is a file: setup says so and creates nothing.
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var blocker = Path.Combine(dir, "blocker");
+        File.WriteAllText(blocker, "not a folder");
+        try
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, Path.Combine(blocker, "coordboard", "client.json"), ["setup"]);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            stderr.ShouldContain("The settings folder");
+            stderr.ShouldNotContain("Unhandled exception");
+            stderr.ShouldNotContain("   at ");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_missing_settings_folder_under_a_read_only_folder_ends_with_one_plain_line()
+    {
+        // CB-2611 (fresh computer: no ~/.config/coordboard and no write access to ~/.config). Linux only: Windows has no
+        // read-only bit for folders here, and a root user writes anywhere, so there the test has nothing to show.
+        if (!OperatingSystem.IsLinux() || Environment.UserName == "root") return;
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var readOnly = Path.Combine(dir, "config");
+        Directory.CreateDirectory(readOnly);
+        File.SetUnixFileMode(readOnly, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, Path.Combine(readOnly, "coordboard", "client.json"), ["setup"]);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            stderr.ShouldContain("The settings folder");
+            stderr.ShouldNotContain("Unhandled exception");
+            stderr.ShouldNotContain("   at ");
+            Directory.Exists(Path.Combine(readOnly, "coordboard")).ShouldBeFalse();
+        }
+        finally
+        {
+            File.SetUnixFileMode(readOnly, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_read_only_command_is_not_refused_while_a_running_client_holds_its_lock()
+    {
+        // CB-2611 review: a running client holds client.lock exclusively; that must not look like a broken settings folder.
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var config = Path.Combine(dir, "client.json");
+        File.WriteAllText(config, "{}");
+        var held = new FileStream(ClientInstanceLock.PathFor(config), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            var (_, _, stderr, _) = RunIn(dir, config, ["status"]);
+            stderr.ShouldNotContain("can't be used");
+            stderr.ShouldNotContain("Unhandled exception");
+        }
+        finally
+        {
+            held.Dispose();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task A_start_waits_for_a_client_that_is_just_ending()
+    {
+        // CB-2611 review: the instance lock still waits for the old client to let go (an update or a restart).
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var config = Path.Combine(dir, "client.json");
+        var held = new FileStream(ClientInstanceLock.PathFor(config), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var release = Task.Run(async () =>
+        {
+            await Task.Delay(800);
+            held.Dispose();
+        });
+        try
+        {
+            using var acquired = ClientInstanceLock.TryAcquire(config, TimeSpan.FromSeconds(5));
+            acquired.ShouldNotBeNull("a start must wait for a client that is ending, not refuse at once");
+        }
+        finally
+        {
+            await release;
             Directory.Delete(dir, recursive: true);
         }
     }

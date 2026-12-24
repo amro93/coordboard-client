@@ -298,6 +298,22 @@ public sealed class AgentSetupTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_agent_that_was_set_up_on_this_computer_before_is_set_up_again_without_a_question()
+    {
+        // CB-2610: its home is this very device, so there is nothing to move and nothing to confirm.
+        _api.TakenHandles.Add("claude-builder-1");
+        _api.AgentHome = new Coordboard.Client.Server.AgentHomeInfo("claude-builder-1", true, "agent", _config.Current.DeviceId, "OFFICE-PC", Attached: true);
+        var folder = Path.Combine(_temp, "again");
+        Directory.CreateDirectory(Path.Combine(folder, ".git"));
+
+        var r = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "claude-code", folder, handle = "claude-builder-1" }));
+
+        r.StatusCode.ShouldBe(HttpStatusCode.OK, await r.Content.ReadAsStringAsync());
+        (await r.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("handle").GetString().ShouldBe("claude-builder-1");
+        _api.ToolCalls.ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task New_folder_setup_creates_initial_empty_commit_and_reports_repo_true()
     {
         var folder = Path.Combine(_temp, "real-git-init");

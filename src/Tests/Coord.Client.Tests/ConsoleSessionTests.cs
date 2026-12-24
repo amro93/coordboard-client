@@ -334,6 +334,125 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB2309_takeover_stops_a_run_that_started_before_the_console_and_runs_the_queued_prompt()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        h.Api.Claims.Enqueue(FakeServerApi.Batch("fp-1", "BIM-1", 7));
+        var (wake, process) = await h.StartRunAsync(Handle);
+        (await manager.PromptAsync(Handle, null, "queued behind the run", "alice")).Detail.ShouldBe("queued");
+        // A message of the board during the run must not start the next run before the person's prompt.
+        (await h.Host.WakeAsync(Handle, "push")).Outcome.ShouldBe(WakeOutcome.Queued);
+
+        var takeover = await manager.TakeoverAsync(Handle, "alice took over");
+
+        takeover.Status.ShouldBe("done", takeover.Detail);
+        takeover.Detail.ShouldContain("stopped");
+        process.GracefulStops.ShouldBe(1);
+        var run = await wake.Run!;
+        run.Result.ShouldBe(RunResults.TakenOver);
+        run.Error.ShouldBe("alice took over");
+        await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count >= 1);
+        acp.Session!.Prompts[0].ShouldBe("queued behind the run");
+        h.Runner.Started.Count.ShouldBe(1, "no other run started in between");
+
+        // The board hears a take over, not a failure; the card and the message stay with the agent.
+        await HostHarness.Eventually(() => h.Api.Runs.Any(r => r.Report.Result == RunResults.TakenOver));
+        run.Card.ShouldBe("BIM-1");
+        run.MessageNumbers.ShouldBe([7L]);
+        h.Host.Find(Handle)!.Card!.Key.ShouldBe("BIM-1");
+        h.Host.Find(Handle)!.BackoffUntil.ShouldBeNull("a take over is no failure, so nothing waits");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB2309_what_the_stopped_run_had_open_is_picked_up_by_the_next_wake()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-1", "BIM-1", 7);
+        var (wake, _) = await h.StartRunAsync(Handle);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        (await manager.TakeoverAsync(Handle)).Status.ShouldBe("done");
+        (await wake.Run!).Result.ShouldBe(RunResults.TakenOver);
+        await manager.CloseAsync(Handle, "test");
+
+        // The same unread message again: a run that ended well would not start for it, this one does.
+        var next = await h.Host.WakeAsync(Handle, "push");
+
+        next.Outcome.ShouldBe(WakeOutcome.Started);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 2);
+        h.Runner.Last.ExitWith(0);
+        (await next.Run!).MessageNumbers.ShouldBe([7L]);
+    }
+
+    [Fact]
+    public async Task CB2309_takeover_during_a_wake_that_is_still_starting_stops_its_run()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var claim = new TaskCompletionSource<ClaimResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = _ => claim.Task;
+        var waking = h.Host.WakeAsync(Handle, "test");
+        await HostHarness.Eventually(() => h.Host.IsWakeRunning(Handle));
+        (await manager.PromptAsync(Handle, null, "queued", "alice")).Detail.ShouldBe("queued");
+
+        var takeover = manager.TakeoverAsync(Handle);
+        claim.SetResult(FakeServerApi.Batch("fp-1", "BIM-1", 7));
+
+        (await takeover).Status.ShouldBe("done");
+        (await (await waking).Run!).Result.ShouldBe(RunResults.TakenOver);
+        await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count >= 1);
+        acp.Session!.Prompts[0].ShouldBe("queued");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB2309_takeover_without_any_run_says_that_no_run_is_going()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true);
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+
+        var none = await manager.TakeoverAsync(Handle);
+        none.Status.ShouldBe("refused");
+        none.Detail.ShouldBe("no run is going");
+
+        // The person's own prompt is not a run of the board: Stop ends it, take over leaves it alone.
+        (await manager.PromptAsync(Handle, null, "long work", "alice")).Detail.ShouldBe("started");
+        await acp.Session!.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+        var own = await manager.TakeoverAsync(Handle);
+        own.Status.ShouldBe("refused");
+        own.Detail.ShouldContain("Stop");
+        acp.Session.Cancelled.ShouldBeFalse();
+        await manager.CancelAsync(Handle);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Theory]
+    [InlineData(AttachVia.Run)]
+    [InlineData(AttachVia.Mcp)]
+    public async Task CB2309_takeover_never_ends_a_session_attached_by_hand(string via)
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var attached = await h.Host.AttachAsync(Handle, 4242, via: via, command: "coordboard-client mcp " + Handle);
+        (await manager.PromptAsync(Handle, null, "behind the terminal", "alice")).Detail.ShouldBe("queued");
+
+        var refused = await manager.TakeoverAsync(Handle);
+
+        refused.Status.ShouldBe("refused");
+        refused.Detail.ShouldContain("by hand");
+        h.Host.AttachedRuns().ShouldHaveSingleItem().RunId.ShouldBe(attached.RunId);
+        acp.Opens.ShouldBeEmpty("the prompt still waits for the terminal");
+
+        // The refusal left no trace: the session ends as its own end says.
+        (await h.Host.DetachAsync(attached.RunId, 0)).ShouldBeTrue();
+        h.Host.Runs(Handle).Single(r => r.RunId == attached.RunId).Result.ShouldBe(RunResults.Ok);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task An_open_session_stays_alive_for_a_watcher_and_closes_after_30_idle_minutes_without_one()
     {
         var (h, manager, acp) = Make();

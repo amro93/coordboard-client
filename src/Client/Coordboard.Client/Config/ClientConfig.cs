@@ -30,7 +30,10 @@ public sealed class ClientConfig
     /// <summary>A run whose context passed this many tokens makes the next wake start a fresh session.</summary>
     public int ContextLimitTokens { get; set; } = 150_000;
 
-    /// <summary>A run longer than this is killed and reported as <c>timeout</c>.</summary>
+    /// <summary>
+    /// A run that worked longer than this is killed and reported as <c>timeout</c>. Time in which its turn has ended and only
+    /// a background command runs does not count (CB-2351).
+    /// </summary>
     public int MaxRunMinutes { get; set; } = 60;
 
     /// <summary>

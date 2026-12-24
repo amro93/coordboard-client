@@ -178,6 +178,8 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                     wtPsi.ArgumentList.Add("new-tab");
                     wtPsi.ArgumentList.Add("--title");
                     wtPsi.ArgumentList.Add(handle);
+                    // CB-2008: keep the handle as the tab's name; the app inside (Kilo, Claude Code) must not overwrite it.
+                    wtPsi.ArgumentList.Add("--suppressApplicationTitle");
                     wtPsi.ArgumentList.Add("-d");
                     wtPsi.ArgumentList.Add(workDir);
                     wtPsi.ArgumentList.Add(clientExe);
@@ -185,6 +187,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                     return _start(wtPsi);
                 }
 
+                // CB-2008: no wt: the window runs this client's kilo-session, which names its own console after the handle.
                 var winPsi = new ProcessStartInfo(clientExe, AppProcesses.JoinArgs(attachArgs))
                 {
                     UseShellExecute = true,
@@ -195,7 +198,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
             }
 
             // CB-1582: on Linux/macOS a plain child has no TTY so Kilo's TUI opens no window; reuse VisibleConsole (CB-1256).
-            var launch = VisibleConsole.For(_host, clientExe, attachArgs, workDir, _env, _find);
+            var launch = VisibleConsole.For(_host, clientExe, attachArgs, workDir, _env, _find, handle);
             var psi = new ProcessStartInfo(launch.FileName) { UseShellExecute = false, WorkingDirectory = launch.WorkDir, InheritedHandles = [] };
             foreach (var a in launch.Args) psi.ArgumentList.Add(a);
             return _start(psi);
@@ -218,7 +221,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
         }
         else
         {
-            var launch = VisibleConsole.For(_host, kiloExe, kiloArgs, workDir, _env, _find);
+            var launch = VisibleConsole.For(_host, kiloExe, kiloArgs, workDir, _env, _find, handle);
             kiloPsi = new ProcessStartInfo(launch.FileName) { WorkingDirectory = launch.WorkDir, UseShellExecute = false, InheritedHandles = [] };
             foreach (var a in launch.Args) kiloPsi.ArgumentList.Add(a);
         }

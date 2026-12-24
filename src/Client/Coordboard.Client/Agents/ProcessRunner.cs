@@ -18,6 +18,14 @@ public interface IAgentProcess : IDisposable
 
     void Kill();
 
+    /// <summary>CB-2351: gives the running agent one more message; false when its input is closed or takes none.</summary>
+    bool TrySend(string message) => false;
+
+    /// <summary>CB-2351: no more messages: the agent ends when its work is done.</summary>
+    void CloseInput()
+    {
+    }
+
     /// <summary>CB-1714: a run outcome reported instead of the exit code (for example a wake turn cancelled by take-over).</summary>
     string? ResultOverride => null;
 
@@ -71,7 +79,7 @@ public sealed class SystemProcessRunner : IProcessRunner
             psi.Environment[k] = v;
         }
 
-        return new SystemAgentProcess(psi, spec.StdIn, ownGroup: OperatingSystem.IsWindows() || setsid is not null);
+        return new SystemAgentProcess(psi, spec.StdIn, spec.TakesMessages, ownGroup: OperatingSystem.IsWindows() || setsid is not null);
     }
 
     private sealed class SystemAgentProcess : IAgentProcess
@@ -80,8 +88,10 @@ public sealed class SystemProcessRunner : IProcessRunner
         private readonly Channel<string> _output = Channel.CreateUnbounded<string>();
         private readonly TaskCompletionSource<int> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly bool _ownGroup;
+        private readonly Lock _input = new();
+        private bool _inputOpen;
 
-        public SystemAgentProcess(ProcessStartInfo psi, string? stdin, bool ownGroup)
+        public SystemAgentProcess(ProcessStartInfo psi, string? stdin, bool takesMessages, bool ownGroup)
         {
             _ownGroup = ownGroup;
             _process = new Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -102,7 +112,51 @@ public sealed class SystemProcessRunner : IProcessRunner
                 _process.StandardInput.Write(stdin);
             }
 
-            _process.StandardInput.Close();
+            if (takesMessages)
+            {
+                _process.StandardInput.Flush();
+                _inputOpen = true;
+            }
+            else
+            {
+                _process.StandardInput.Close();
+            }
+        }
+
+        public bool TrySend(string message)
+        {
+            lock (_input)
+            {
+                if (!_inputOpen) return false;
+                try
+                {
+                    _process.StandardInput.Write(message);
+                    _process.StandardInput.Flush();
+                    return true;
+                }
+                catch (Exception e) when (e is IOException or InvalidOperationException)
+                {
+                    _inputOpen = false; // it has just ended
+                    return false;
+                }
+            }
+        }
+
+        public void CloseInput()
+        {
+            lock (_input)
+            {
+                if (!_inputOpen) return;
+                _inputOpen = false;
+                try
+                {
+                    _process.StandardInput.Close();
+                }
+                catch (Exception e) when (e is IOException or InvalidOperationException)
+                {
+                    // it has just ended
+                }
+            }
         }
 
         public ChannelReader<string> Output => _output.Reader;

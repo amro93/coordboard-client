@@ -293,6 +293,23 @@ public sealed class AgentState(string handle)
 
     public bool PendingWake { get; set; }
 
+    /// <summary>CB-2351: what the current client-started run is doing, as its output says.</summary>
+    public RunActivity Activity { get; set; } = RunActivity.None;
+
+    /// <summary>CB-2351: background commands ended with the last run, until the next prompt has named them.</summary>
+    public LostBackground? LostBackground { get; set; }
+
+    /// <summary>CB-2351: the open messages the current run has been told of, so it is told of them once.</summary>
+    public string? ToldFingerprint { get; set; }
+
+    /// <summary>CB-2351: messages are being handed to the waiting run; <see cref="TellAgain"/>: more came meanwhile.</summary>
+    public bool Telling { get; set; }
+
+    public bool TellAgain { get; set; }
+
+    /// <summary>CB-2351: false for a supervised card run, whose messages come with its next turn.</summary>
+    public bool TellsMessages { get; set; }
+
     /// <summary>CB-1084: when a new MCP session last took this agent over (an initialize while a session was live).</summary>
     public DateTimeOffset? LastMcpTakeoverAt { get; set; }
 
@@ -364,6 +381,9 @@ public sealed class AgentState(string handle)
     public bool BoardToolsReported { get; set; }
 
     public string? StuckReason { get; set; }
+
+    /// <summary>CB-2483: the last run failed because its app is not signed in here: what to do, for the report. The next run decides again.</summary>
+    public string? SignedOutReason { get; set; }
 
     public int BackoffLevel { get; set; }
 

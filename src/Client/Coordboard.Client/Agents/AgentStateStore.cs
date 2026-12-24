@@ -45,6 +45,10 @@ public sealed class SavedAgent
     public bool ResumeInterrupted { get; set; }
     public string? InterruptedCard { get; set; }
     public List<long> InterruptedMessages { get; set; } = [];
+
+    /// <summary>CB-2351: what ran in the background when the state was saved, and what the last stop ended.</summary>
+    public List<string> Background { get; set; } = [];
+    public LostBackground? LostBackground { get; set; }
     public List<DateTimeOffset> RunStarts { get; set; } = [];
 
     /// <summary>Kept in their own tables, not in the agent row.</summary>
