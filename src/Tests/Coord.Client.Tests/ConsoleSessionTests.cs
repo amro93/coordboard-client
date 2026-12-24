@@ -673,7 +673,7 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
-    private sealed class NoopBoardActions : IBoardCommandActions
+    internal sealed class NoopBoardActions : IBoardCommandActions
     {
         public bool InTurn(string handle) => false;
         public bool IsKilo(string handle) => false;
@@ -1634,7 +1634,7 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
-    private sealed class FakeAcp : IAcpSessionClient
+    internal sealed class FakeAcp : IAcpSessionClient
     {
         public AcpModels? Models { get; init; }
 
@@ -1686,7 +1686,7 @@ public sealed class ConsoleSessionTests
             throw new NotSupportedException();
     }
 
-    private sealed class FakeSession(bool waitForCancel, string id = "s1") : IAcpSession
+    internal sealed class FakeSession(bool waitForCancel, string id = "s1") : IAcpSession
     {
         private readonly TaskCompletionSource<string> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
