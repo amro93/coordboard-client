@@ -559,4 +559,107 @@ public sealed class WakingGuardTests
         await h.Host.DetachAsync(runId, 0);
         await HostHarness.Eventually(() => h.Runner.Started.Count == 2);
     }
+
+    [Fact]
+    public async Task Messages_that_arrive_during_the_start_are_one_run_with_all_three_in_its_prompt()
+    {
+        // CB-2642: wakes that come in while a wake is starting are queued in that wake, not started one by one.
+        using var h = new HostHarness();
+        h.AddAgent();
+        var claimGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var claimStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = async _ =>
+        {
+            claimStarted.TrySetResult();
+            await claimGate.Task.ConfigureAwait(false);
+            // Messages 21 to 23 reached the board while the wake was starting: this claim takes all three.
+            return FakeServerApi.Batch("fp-start", "BIM-1", 21, 22, 23);
+        };
+
+        var first = Task.Run(() => h.Host.WakeAsync(Agent, "push-1"));
+        await claimStarted.Task;
+        await HostHarness.Eventually(() => h.Host.Find(Agent)!.Waking);
+        (await h.Host.WakeAsync(Agent, "push-2")).Outcome.ShouldBe(WakeOutcome.Queued);
+        (await h.Host.WakeAsync(Agent, "push-3")).Outcome.ShouldBe(WakeOutcome.Queued);
+        (await h.Host.WakeAsync(Agent, "push-4")).Outcome.ShouldBe(WakeOutcome.Queued);
+        h.Api.ClaimCalls.Count.ShouldBe(1, "the queued wakes do not claim while the start is going on");
+
+        claimGate.SetResult();
+        (await first).Outcome.ShouldBe(WakeOutcome.Started);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        var prompt = h.Runner.Last.Spec.StdIn!;
+        prompt.ShouldContain("Body 21");
+        prompt.ShouldContain("Body 22");
+        prompt.ShouldContain("Body 23");
+
+        h.Runner.Last.ExitWith(0);
+        await HostHarness.Eventually(() => h.Api.Runs.Count == 1);
+        h.Api.Runs[0].Report.MessageNumbers.ShouldBe([21L, 22L, 23L]);
+
+        // The three queued wakes were one pending wake: it claims once more, after the run, and starts one run.
+        h.Api.AsyncClaimFactory = null;
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-after", "BIM-1", 41);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 2);
+        h.Api.ClaimCalls.Count.ShouldBe(2);
+        h.Runner.Last.Spec.StdIn!.ShouldContain("Body 41");
+
+        // Nothing else was queued: when that run ends, no third claim and no third run.
+        h.Runner.Last.ExitWith(0);
+        await HostHarness.Eventually(() => h.Api.Runs.Count == 2);
+        await Task.Delay(50);
+        h.Api.ClaimCalls.Count.ShouldBe(2);
+        h.Runner.Started.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task Pause_during_the_start_stops_the_start_at_once_and_no_run_begins()
+    {
+        // CB-2642: STOP and pause act at once, also while a wake is starting (before its run exists).
+        using var h = new HostHarness();
+        h.AddAgent();
+        var claimGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var claimStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = async _ =>
+        {
+            claimStarted.TrySetResult();
+            await claimGate.Task.ConfigureAwait(false);
+            return FakeServerApi.Batch("fp-pause", "BIM-1", 51);
+        };
+
+        var first = Task.Run(() => h.Host.WakeAsync(Agent, "push"));
+        await claimStarted.Task;
+        await HostHarness.Eventually(() => h.Host.Find(Agent)!.Waking);
+        h.Host.Pause(Agent).ShouldBeTrue();
+        claimGate.SetResult();
+
+        await first;
+        await HostHarness.Eventually(() => !h.Host.Find(Agent)!.Waking);
+        h.Runner.Started.ShouldBeEmpty("a pause during the start must not start a run");
+    }
+
+    [Fact]
+    public async Task Stop_during_the_start_kills_the_start_at_once_and_no_run_begins()
+    {
+        // CB-2642: the console's STOP reaches a wake that is still starting, not only a run that exists.
+        using var h = new HostHarness();
+        h.AddAgent();
+        var claimGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var claimStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = async _ =>
+        {
+            claimStarted.TrySetResult();
+            await claimGate.Task.ConfigureAwait(false);
+            return FakeServerApi.Batch("fp-stop", "BIM-1", 61);
+        };
+
+        var first = Task.Run(() => h.Host.WakeAsync(Agent, "push"));
+        await claimStarted.Task;
+        await HostHarness.Eventually(() => h.Host.Find(Agent)!.Waking);
+        h.Host.StopAgent(Agent, kill: true).ShouldBeTrue();
+        claimGate.SetResult();
+
+        await first;
+        await HostHarness.Eventually(() => !h.Host.Find(Agent)!.Waking);
+        h.Runner.Started.ShouldBeEmpty("a STOP during the start must not start a run");
+    }
 }
