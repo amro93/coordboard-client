@@ -256,8 +256,8 @@ public sealed class MultiProjectTests : IAsyncLifetime
         view.LocalPrefix.ShouldBe("/projects/CB2");
         CredentialKeys.RefreshToken(Board2, view.EnrolmentKey).ShouldNotBe(CredentialKeys.RefreshToken(Board2));
         CredentialKeys.AgentMcpSecret("claude-web-1", view.EnrolmentKey).ShouldNotBe(CredentialKeys.AgentMcpSecret("claude-web-1"));
-        // The first project's keys are the ones it always had (no re-enrolment after the upgrade).
-        CredentialKeys.RefreshToken(Board1).ShouldBe("coordboard/board.test/refresh-token");
+        // The first project's keys still find what it always had (no re-enrolment after the upgrade).
+        CredentialKeys.RefreshToken(Board1).OldName.ShouldBe("coordboard/board.test/refresh-token");
         CredentialKeys.AgentMcpSecret("claude-web-1").OldName.ShouldBe("coordboard/local/agent-mcp-secret/claude-web-1");
         Cb2.GetRequiredService<Coordboard.Client.Auth.SignInService>().RedirectUri.ShouldBe("http://127.0.0.1:7788/projects/CB2/callback");
     }

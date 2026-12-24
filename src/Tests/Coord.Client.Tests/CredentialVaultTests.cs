@@ -146,6 +146,28 @@ public sealed class CredentialVaultTests
     }
 
     [Fact]
+    public async Task Update_rollback_sign_in_renewed_by_the_old_build_and_update_again_keeps_the_newest_sign_in()
+    {
+        var store = new InMemoryCredentialStore();
+        var name = NameOf("sign-in");
+        await store.SetStringAsync(name.OldName, "sign-in-1");
+
+        var firstUpdate = new CredentialVault(store);
+        await firstUpdate.CopyOldNamesAsync([name]);
+        await firstUpdate.SetStringAsync(name, "sign-in-2"); // renewed by the new build before the rollback
+        (await store.GetStringAsync(name.OldName)).ShouldBe("sign-in-2", "the old build finds the newest sign-in");
+
+        await store.SetStringAsync(name.OldName, "sign-in-3"); // the old build runs again and renews it
+
+        var secondUpdate = new CredentialVault(store);
+        await secondUpdate.CopyOldNamesAsync([name]);
+        (await secondUpdate.GetStringAsync(name)).ShouldBe("sign-in-3");
+        await secondUpdate.DeleteOldNamesAsync([name]);
+        store.Keys.ShouldBe([name.Name]);
+        (await secondUpdate.GetStringAsync(name)).ShouldBe("sign-in-3");
+    }
+
+    [Fact]
     public async Task A_store_that_does_not_keep_the_copy_keeps_the_old_name()
     {
         var name = NameOf("device key");
