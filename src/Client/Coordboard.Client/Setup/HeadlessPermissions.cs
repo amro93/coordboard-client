@@ -210,6 +210,15 @@ public static class HeadlessPermissions
     }
 
     /// <summary>
+    /// CB-2304 (review item 6): whether a work run may start. A headless Claude agent whose folder has no command rules gets
+    /// no run: every command of that run would be refused. Other apps, and agents with no folder, are not held back here.
+    /// </summary>
+    public static bool WorkMayStart(string? app, string? workDir) =>
+        !string.Equals(app, "claude-code", StringComparison.OrdinalIgnoreCase)
+        || string.IsNullOrWhiteSpace(workDir)
+        || HasRules(workDir);
+
+    /// <summary>
     /// True when the folder's own rules let an edit, a git command and the gate-lock status call through. It asks what the
     /// agent may do, not whether the file is the one this client wrote (a hand-written set counts too).
     /// </summary>

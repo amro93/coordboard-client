@@ -690,6 +690,14 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             return new WakeResult(WakeOutcome.Paused);
         }
 
+        // CB-2304 (review item 6): a Claude agent with no command rules gets no work run; its run would be refused every command.
+        if (cfg.Agents.TryGetValue(a.Handle, out var rulesCfg)
+            && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir))
+        {
+            _log.Write(LogKinds.Wake, a.Handle, "not started: no command rules for this agent (run coordboard-client headless-rules approve on this device)");
+            return new WakeResult(WakeOutcome.NothingNew);
+        }
+
         bool forced;
         InterruptedRun? resumed;
         lock (a.Gate)

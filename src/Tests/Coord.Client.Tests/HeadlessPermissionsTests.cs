@@ -148,6 +148,25 @@ public sealed class HeadlessPermissionsTests
     public void The_project_build_and_test_commands_are_allowed(string command) =>
         HeadlessPermissions.Permits(McpConfigWriter.ClaudeAllowedTools, HeadlessPermissions.AllDenies(), "Bash", command).ShouldBeTrue(command);
 
+    [Fact]
+    public void A_claude_agent_without_rules_gets_no_work_run_and_other_apps_are_not_held_back()
+    {
+        var folder = NewFolder();
+        try
+        {
+            HeadlessPermissions.WorkMayStart("claude-code", folder).ShouldBeFalse();
+            HeadlessPermissions.WorkMayStart("kilo-code", folder).ShouldBeTrue();
+            HeadlessPermissions.WorkMayStart("claude-code", null).ShouldBeTrue();
+
+            HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, Handle);
+            HeadlessPermissions.WorkMayStart("claude-code", folder).ShouldBeTrue();
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
     private static bool Permitted(string command) =>
         HeadlessPermissions.Permits(Allow, HeadlessPermissions.DenyRules, "Bash", command);
 
