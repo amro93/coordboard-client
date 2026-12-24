@@ -80,7 +80,7 @@ public enum TurnStart
 /// (a stale fence: the card was reaped and reclaimed, or someone else holds it) drops the card: the run is stopped and
 /// nothing else is written for it. The check, nudge and verify steps come with CB-496.
 /// </summary>
-public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, ActivityLog log, TimeProvider clock,
+public sealed class SupervisedDriver(IServerApi api, ConfigStore config, ActivityLog log, TimeProvider clock,
     SupervisorMetrics? metrics = null, SupervisorAlertEvents? alertEvents = null)
 {
     private readonly SupervisorAlertEvents _alertEvents = alertEvents ?? new SupervisorAlertEvents(clock);

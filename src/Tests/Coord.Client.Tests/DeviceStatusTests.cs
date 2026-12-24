@@ -424,7 +424,7 @@ public sealed class DeviceStatusTests
             var workspaces = new WorkspaceReporter(Api, _tokens, Host.Config, probe, Clock, Host.Log);
             var trunk = new TrunkVerifier(Api, _tokens, Host.Config, probe, Host.Log);
             var builder = new AgentReportBuilder(Host.Host, Host.Config, probe, Clock);
-            var reports = new ClientReporter(Api, _tokens, Host.Config, builder, Clock, Host.Log);
+            var reports = new ClientReporter(Api, Host.Config, builder, Clock, Host.Log);
             Worker = new ClientWorker(Device, Push, Host.Host, Api, _tokens, Host.Config, Host.Log, workspaces, trunk, reports, supervisor: Supervisor)
             {
                 BeatInterval = beat ?? ClientWorker.BeatEvery,

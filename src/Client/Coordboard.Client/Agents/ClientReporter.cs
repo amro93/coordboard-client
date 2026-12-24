@@ -11,7 +11,7 @@ namespace Coordboard.Client.Agents;
 /// CB-357: sends the client report (<see cref="AgentReportBuilder"/>) on every sync: only when it changed, or every
 /// <see cref="Refresh"/> so the board can tell the report is current. The board replaces the stored report each time.
 /// </summary>
-public sealed class ClientReporter(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, AgentReportBuilder builder, TimeProvider clock, ActivityLog log)
+public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentReportBuilder builder, TimeProvider clock, ActivityLog log)
 {
     public static readonly TimeSpan Refresh = TimeSpan.FromMinutes(10);
 

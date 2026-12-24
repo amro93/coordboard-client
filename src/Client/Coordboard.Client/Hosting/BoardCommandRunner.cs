@@ -83,7 +83,6 @@ public interface IBoardCommandActions
 /// </summary>
 public sealed class BoardCommandRunner(
     IServerApi api,
-    IDeviceTokenSource deviceTokens,
     ConfigStore config,
     IBoardCommandActions actions,
     ActivityLog log,
