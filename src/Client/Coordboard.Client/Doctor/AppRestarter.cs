@@ -73,21 +73,23 @@ public sealed class AppProcesses : IAppProcesses
     private readonly Func<string, string?> _env;
     private readonly Func<string, string?> _find;
     private readonly Func<ProcessStartInfo, int> _start;
+    private readonly string? _clientExe;
 
     public AppProcesses(ISystemProbe probe)
-        : this(probe, VisibleConsole.Current, Environment.GetEnvironmentVariable, VisibleConsole.FindOnPath, StartProcess)
+        : this(probe, VisibleConsole.Current, Environment.GetEnvironmentVariable, VisibleConsole.FindOnPath, null, AgentWindowOpener.CurrentClientExe())
     {
     }
 
-    /// <summary>Tests choose the OS, the environment, what is on PATH and what "start a process" does.</summary>
+    /// <summary>Tests choose the OS, the environment, what is on PATH, what "start a process" does and the client's own executable.</summary>
     public AppProcesses(ISystemProbe probe, ConsoleHost host, Func<string, string?> env, Func<string, string?> find,
-        Func<ProcessStartInfo, int> start)
+        Func<ProcessStartInfo, int>? start, string? clientExe = null)
     {
         _probe = probe;
         _host = host;
         _env = env;
         _find = find;
-        _start = start;
+        _start = start ?? StartProcess;
+        _clientExe = clientExe;
     }
 
     public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) => _probe.SnapshotAsync(ct);
@@ -167,8 +169,12 @@ public sealed class AppProcesses : IAppProcesses
     {
         if (_host == ConsoleHost.Windows)
         {
-            // CB-2008: the plain console start, as before; the window is not named here (its app would need a title hook).
-            return StartDetached(fileName, args, workDir);
+            // CB-2635: the client's own agent-window command names the console after the agent and runs the app in it. A program
+            // that is not there, or one only the shell can open, starts as before, so the start itself reports the error.
+            return title is { Length: > 0 } && _clientExe is { } client && File.Exists(client)
+                && AgentWindowCommand.CanRun(fileName) && File.Exists(fileName)
+                ? StartDetached(client, [AgentWindowCommand.HelperCommand, title, "--", fileName, .. args], workDir)
+                : StartDetached(fileName, args, workDir);
         }
 
         // CB-1256: elsewhere a plain child has no terminal (Claude Code then drops to print mode and exits): start the app

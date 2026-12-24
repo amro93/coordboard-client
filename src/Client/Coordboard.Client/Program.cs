@@ -29,7 +29,7 @@ if (Coordboard.Client.Update.ClientBuilds.TrampolineTarget(
         Coordboard.Client.Update.ClientBuilds.Read(Coordboard.Client.Update.ClientBuilds.PathFor(configPath)),
         AppContext.BaseDirectory,
         noTrampoline || command is Coordboard.Client.Agents.GracefulStop.HelperCommand or Coordboard.Client.Update.UpdateApplier.HelperCommand
-            or Coordboard.Client.Update.ClientRestarter.HelperCommand
+            or Coordboard.Client.Update.ClientRestarter.HelperCommand or AgentWindowCommand.HelperCommand
             || !IsClientExe(Environment.ProcessPath),
         File.Exists) is { } activeExe)
 {
@@ -52,7 +52,7 @@ if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wai
 // command that reads the settings (help, the helpers and the skill/alias writers do not read them).
 if (command is not ("help" or "--help" or "-h" or "skills" or "aliases" or "board-ack" or "board-context"
         or Coordboard.Client.Agents.GracefulStop.HelperCommand or Coordboard.Client.Update.UpdateApplier.HelperCommand
-        or Coordboard.Client.Update.ClientRestarter.HelperCommand)
+        or Coordboard.Client.Update.ClientRestarter.HelperCommand or AgentWindowCommand.HelperCommand)
     && SettingsProblem.Find(configPath, command) is { } settingsProblem)
 {
     Console.Error.WriteLine(settingsProblem);
@@ -99,6 +99,9 @@ switch (command)
     case "board-context":
         // CB-499: supervised CLI helper for agents without MCP.
         return await BoardHelpersCommand.ExecuteContextAsync(rest, Console.Out, Console.Error);
+    case AgentWindowCommand.HelperCommand:
+        // CB-2635 (hidden): an agent's window on Windows: names this console after the agent and runs the app in it.
+        return AgentWindowCommand.Execute(rest);
     case Coordboard.Client.Agents.GracefulStop.HelperCommand:
         // CB-498 (hidden): Ctrl-Break to an agent's process group, from outside the client's console (Windows).
         return Coordboard.Client.Agents.GracefulStop.RunHelper(rest);
