@@ -49,11 +49,8 @@ public interface IWorkspaceProbe
     /// </summary>
     bool? Contains(string dir, string tip, string hash) => null;
 
-    /// <summary>
-    /// CB-2866: the local branches under refs/heads/agent/ that have <paramref name="hash"/> in their history, from one git
-    /// call however many branches there are; null when that can't be told (no folder, the commit is not in it, git failed).
-    /// </summary>
-    IEnumerable<string>? AgentBranchesContaining(string dir, string hash) => null;
+    /// <summary>CB-2866: the local branches of the repository at <paramref name="dir"/> (names as git shows them); none when unknown.</summary>
+    IEnumerable<string> LocalBranches(string dir) => Array.Empty<string>();
 }
 
 public sealed class GitWorkspaceProbe : IWorkspaceProbe
@@ -116,13 +113,10 @@ public sealed class GitWorkspaceProbe : IWorkspaceProbe
         return Git(dir, "merge-base", "--is-ancestor", h, t) is not null;
     }
 
-    public IEnumerable<string>? AgentBranchesContaining(string dir, string hash)
-    {
-        if (!Directory.Exists(dir) || Git(dir, "rev-parse", "--verify", "--quiet", hash + "^{commit}") is not { Length: > 0 } full) return null;
-        // CB-1262 style: one call for every branch (--contains), not one per branch.
-        if (Git(dir, "for-each-ref", "--contains", full, "--format=%(refname:short)", "refs/heads/agent/") is not { } names) return null;
-        return names.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    }
+    public IEnumerable<string> LocalBranches(string dir) =>
+        Directory.Exists(dir) && Git(dir, "for-each-ref", "--format=%(refname:short)", "refs/heads/agent/") is { Length: > 0 } names
+            ? names.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : Array.Empty<string>();
 
     public bool? IsOnRemote(string dir, string hash)
     {
@@ -355,8 +349,11 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
         var facts = probe.Probe(dir);
         if (!facts.Repo || facts.Head is not { } head) return null;
 
-        // CB-2866: "own" is HEAD's history or one of the agent's own branches (agent/<handle>, agent/<handle>-...); a commit of
+        // CB-2866: the agent's own history is HEAD plus its own local branches (agent/<handle>, agent/<handle>-...); a commit of
         // other work (a joint run's, another agent's) that this folder has but origin lacks is not this agent's to push.
+        var ownTips = new List<string> { head };
+        ownTips.AddRange(probe.LocalBranches(dir).Where(b => IsOwn(handle, b)));
+
         var unpushed = new List<string>();
         foreach (var hash in Hashes(note))
         {
@@ -368,14 +365,14 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
             }
             if (onRemote is true) continue;
 
-            switch (InOwnHistory(dir, head, handle, hash))
+            switch (InOwnHistory(dir, ownTips, hash))
             {
                 case true: unpushed.Add(hash); break;
                 case null: log.Write(LogKinds.Info, handle, $"hand-over check: could not tell whether {hash} is in this branch's history; not named in the refusal"); break;
                 case false: log.Write(LogKinds.Info, handle, $"hand-over check: {hash} is not on origin and not in this branch's history; not named in the refusal"); break;
             }
         }
-        if (unpushed.Count == 0 && BranchProblem(handle, card, note, dir, head) is { } branchProblem) return branchProblem;
+        if (unpushed.Count == 0 && BranchProblem(handle, card, note, dir, ownTips) is { } branchProblem) return branchProblem;
         if (unpushed.Count == 0) return null;
 
         var branch = probe.Branch(dir);
@@ -392,7 +389,7 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
     /// lacks a named commit this folder has refuses it too (an older tip was pushed). A branch written <c>repo:agent/...</c>
     /// is in another repository and is not checked; origin unreachable lets the call through (logged).
     /// </summary>
-    private string? BranchProblem(string handle, string? card, string note, string dir, string head)
+    private string? BranchProblem(string handle, string? card, string note, string dir, IReadOnlyList<string> ownTips)
     {
         var hashes = Hashes(note).ToList();
         foreach (var branch in Branches(note))
@@ -417,7 +414,7 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
             // note (a joint run's commit, an earlier round) don't refuse it. An older tip, with no named commit at the tip, still does.
             if (hashes.Any(h => tip.StartsWith(h, StringComparison.OrdinalIgnoreCase))) continue;
             // CB-2866: only the agent's own commits are listed; a commit of other work that origin's tip lacks is not.
-            var stale = hashes.Where(h => probe.HasCommit(dir, h) && probe.Contains(dir, tip, h) == false && InOwnHistory(dir, head, handle, h) is true).ToList();
+            var stale = hashes.Where(h => probe.HasCommit(dir, h) && probe.Contains(dir, tip, h) == false && InOwnHistory(dir, ownTips, h) is true).ToList();
             if (stale.Count > 0)
             {
                 return $"{card ?? "the card"}: branch {branch} on GitHub (origin) is at {tip[..Math.Min(8, tip.Length)]}, which does not have " +
@@ -433,13 +430,16 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
     /// CB-2866: whether the commit is in the history of one of the agent's own tips (HEAD or its own branches). Null when no
     /// tip can tell (the commit or the tips are not in this folder), which is not the same as "not in the history".
     /// </summary>
-    private bool? InOwnHistory(string dir, string head, string handle, string hash)
+    private bool? InOwnHistory(string dir, IEnumerable<string> ownTips, string hash)
     {
-        var inHead = probe.Contains(dir, head, hash);
-        if (inHead is true) return true;
-        // HEAD does not have it: one call asks every agent branch at once (CB-2866 review: a call per branch took minutes).
-        if (probe.AgentBranchesContaining(dir, hash) is not { } branches) return null; // could not tell
-        return branches.Any(b => IsOwn(handle, b));
+        var answered = false;
+        foreach (var tip in ownTips)
+        {
+            var contains = probe.Contains(dir, tip, hash);
+            if (contains is true) return true;
+            answered |= contains is false;
+        }
+        return answered ? false : null;
     }
 
     /// <summary>The agent's own branch: agent/&lt;handle&gt; or agent/&lt;handle&gt;-anything (decision #94).</summary>
