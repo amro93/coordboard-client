@@ -1227,7 +1227,7 @@ public sealed class ConsoleSessionTests
         await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "session.started"));
         h1.Api.ConsoleUploadFault = Away;
         await died.PromptAsync(Handle, id, "hello", "po");
-        await HostHarness.Eventually(() => new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count == 1);
+        await AwaitRememberedEndAsync(file, Handle, id, 1);
         var end = new ConsoleSessionMemory(file).UnsentOf(Handle, id)[0];
 
         var (h2, back, _) = Client(file);
@@ -1244,6 +1244,57 @@ public sealed class ConsoleSessionTests
         sent.Data.GetProperty("ok").GetBoolean().ShouldBeTrue();
         await back.StopAsync(CancellationToken.None);
         await died.StopAsync(CancellationToken.None);
+    }
+
+    /// <summary>
+    /// CB-2796: waits (up to 60 s, not the 5 s of the other waits) until the first client has remembered its end; a timeout names
+    /// how many unsent ends the memory holds at that moment, so a failure shows whether the end was lost, doubled or late.
+    /// </summary>
+    private static async Task AwaitRememberedEndAsync(string file, string handle, Guid id, int round)
+    {
+        var until = DateTime.UtcNow.AddSeconds(60);
+        while (new ConsoleSessionMemory(file).UnsentOf(handle, id).Count != 1)
+        {
+            if (DateTime.UtcNow > until)
+            {
+                throw new TimeoutException($"CB-2796 round {round}: {new ConsoleSessionMemory(file).UnsentOf(handle, id).Count} unsent end(s) remembered after 60 s, 1 expected");
+            }
+
+            await Task.Delay(10);
+        }
+    }
+
+    /// <summary>CB-2796: the scenario of the test above, 50 times in a row, so a flake that shows once in many runs shows here.</summary>
+    [Fact]
+    public async Task CB2796_the_end_the_board_never_got_is_remembered_and_delivered_fifty_times_in_a_row()
+    {
+        for (var round = 1; round <= 50; round++)
+        {
+            var file = MemoryFile();
+            var id = Guid.NewGuid();
+            var (h1, died, _) = Client(file);
+            using var host1 = h1;
+            await died.OpenAsync(Handle, id);
+            await HostHarness.Eventually(() => Uploaded(h1.Api).Any(e => e.Kind == "session.started"), 60000);
+            h1.Api.ConsoleUploadFault = Away;
+            await died.PromptAsync(Handle, id, "hello", "po");
+            await AwaitRememberedEndAsync(file, Handle, id, round);
+            var end = new ConsoleSessionMemory(file).UnsentOf(Handle, id)[0];
+
+            var (h2, back, _) = Client(file);
+            using var host2 = h2;
+            h2.Api.ConsoleUploadFault = Away;
+            await back.StartAsync(TestContext.Current.CancellationToken);
+            await HostHarness.Eventually(() => h2.Api.FailedConsoleUploads > 10, 60000);
+            h2.Api.ConsoleUploadFault = null;
+            await HostHarness.Eventually(() => LeftIn(file).Count == 0, 60000);
+
+            var sent = Uploaded(h2.Api).ShouldHaveSingleItem();
+            sent.Kind.ShouldBe("turn.ended");
+            sent.Sequence.ShouldBe(end.Sequence, $"round {round}");
+            await back.StopAsync(CancellationToken.None);
+            await died.StopAsync(CancellationToken.None);
+        }
     }
 
     [Fact]
