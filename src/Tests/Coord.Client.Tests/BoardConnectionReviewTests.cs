@@ -64,7 +64,7 @@ public sealed class BoardConnectionReviewTests
         var app = ClientApp.Build([], new ClientOverrides
         {
             Config = store,
-            CredentialStore = new InMemoryCredentialStore(),
+            CredentialStore = new CredentialVault(new InMemoryCredentialStore()),
             ServerApi = new FakeServerApi(),
             StateStore = AgentStateStore.InMemory(),
             ProcessRunner = new FakeProcessRunner(),

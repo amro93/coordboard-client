@@ -46,7 +46,7 @@ public sealed class ProjectConnectionContainerTests
                 DeviceId = Guid.NewGuid(),
                 Projects = [new EnrolmentConfig { Server = "https://board2.test", Tenant = "globex", Project = "CB2", DeviceId = Guid.NewGuid() }],
             }),
-            CredentialStore = new InMemoryCredentialStore(),
+            CredentialStore = new CredentialVault(new InMemoryCredentialStore()),
             ServerApi = new FakeServerApi(),
             EnrolmentServerApi = _ => new FakeServerApi(),
             StateStore = AgentStateStore.InMemory(),
