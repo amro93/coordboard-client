@@ -20,6 +20,12 @@ public interface IConsoleHost
 
     bool HasPendingWake(string handle);
 
+    /// <summary>
+    /// CB-2309: stops the run the client started for the agent, recorded as taken over with <paramref name="reason"/>, and
+    /// waits a while for its end. Never touches a session a person attached by hand.
+    /// </summary>
+    Task<RunTakeover> TakeOverRunAsync(string handle, string reason, CancellationToken ct = default);
+
     void NotifyConsoleTurnEnded(string handle);
 
     string? AppOf(string handle);
@@ -34,6 +40,21 @@ public interface IConsoleHost
 
     /// <summary>CB-2080: the agent's live Kilo session (<c>kilo serve</c>) registered on this client, or null when none runs.</summary>
     KiloSessionTarget? KiloSession(string handle);
+}
+
+/// <summary>CB-2309: what became of the agent's own run when a person took over.</summary>
+public enum RunTakeover
+{
+    /// <summary>The client has no run of the agent going.</summary>
+    NoRun,
+
+    /// <summary>A session a person attached by hand holds the agent: it is left alone.</summary>
+    AttachedByHand,
+
+    Stopped,
+
+    /// <summary>The run was told to stop but has not ended yet; its end starts the queued prompt.</summary>
+    Stopping,
 }
 
 /// <summary>CB-1713: the result of a console command (done, refused or failed, with a plain reason).</summary>
@@ -509,20 +530,27 @@ public sealed class ConsoleSessionManager(
         }));
     }
 
-    /// <summary>CB-1714: Stop &amp; take over: cancels the running wake turn and keeps the queued prompt to run next.</summary>
+    /// <summary>
+    /// CB-1714: Stop &amp; take over: cancels the running wake turn and keeps the queued prompt to run next. CB-2309: a run
+    /// that started before the console was opened has a process of its own, so the agent host stops that one.
+    /// </summary>
     public async Task<ConsoleOutcome> TakeoverAsync(string handle, string? reason = null, CancellationToken ct = default)
     {
         var open = Find(handle);
         if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
-        CancellationTokenSource? turn;
+        var why = string.IsNullOrWhiteSpace(reason) ? "took interactive control from the console" : reason.Trim();
+        CancellationTokenSource? turn = null;
         lock (open.Gate)
         {
             if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
-            if (!open.TurnRunning || !open.TurnIsWake || open.TurnCts is null)
-                return new ConsoleOutcome("refused", "no wake turn is running in this console");
-            open.TurnCancelReason = string.IsNullOrWhiteSpace(reason) ? "took interactive control from the console" : reason.Trim();
-            turn = open.TurnCts;
+            if (open.TurnRunning && open.TurnIsWake && open.TurnCts is not null)
+            {
+                open.TurnCancelReason = why;
+                turn = open.TurnCts;
+            }
         }
+
+        if (turn is null) return await TakeOverOwnRunAsync(handle, open, why, ct).ConfigureAwait(false);
 
         await CancelTurnAsync(turn).ConfigureAwait(false);
         if (open.Session is { } session)
@@ -538,6 +566,27 @@ public sealed class ConsoleSessionManager(
         }
 
         return new ConsoleOutcome("done", "the wake turn was cancelled for take-over");
+    }
+
+    /// <summary>CB-2309: take over when the console itself has no wake turn: the agent's run outside it, if there is one.</summary>
+    private async Task<ConsoleOutcome> TakeOverOwnRunAsync(string handle, OpenConsole open, string reason, CancellationToken ct)
+    {
+        var outcome = await _host.TakeOverRunAsync(handle, reason, ct).ConfigureAwait(false);
+        switch (outcome)
+        {
+            case RunTakeover.Stopped:
+                return new ConsoleOutcome("done", "the agent's run was stopped for take-over");
+            case RunTakeover.Stopping:
+                return new ConsoleOutcome("done", "the agent's run was told to stop; a queued prompt runs when it has ended");
+            case RunTakeover.AttachedByHand:
+                return new ConsoleOutcome("refused", "a session started by hand is attached to this agent: end it where it was started");
+            default:
+                bool ownTurn;
+                lock (open.Gate) ownTurn = open.TurnRunning;
+                if (ownTurn) return new ConsoleOutcome("refused", "a console prompt is running, not a run of the board: Stop ends it");
+                OnWakeEnded(handle); // a prompt that waited for a wake which started no run goes now
+                return new ConsoleOutcome("refused", "no run is going");
+        }
     }
 
     public async Task<ConsoleOutcome> CloseAsync(string handle, string reason, CancellationToken ct = default)

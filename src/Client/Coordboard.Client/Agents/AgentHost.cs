@@ -1830,6 +1830,48 @@ var readOnly = a.Card?.PlanRequired ?? false;
         return !IsRunGoing(a, stop);
     }
 
+    /// <summary>CB-2309: how long a take over from the console waits for the run to end (tests shorten it).</summary>
+    public TimeSpan TakeOverWait { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <inheritdoc />
+    public async Task<RunTakeover> TakeOverRunAsync(string handle, string reason, CancellationToken ct = default)
+    {
+        if (!_agents.TryGetValue(handle, out var a))
+        {
+            return RunTakeover.NoRun;
+        }
+
+        // A wake that is still claiming its work has no run yet: wait until it has one, or ends without one.
+        for (var i = 0; i < Math.Max(1, (int)(TakeOverWait.TotalMilliseconds / 100)); i++)
+        {
+            lock (a.Gate)
+            {
+                if (a.Running || !a.Waking)
+                {
+                    break;
+                }
+            }
+
+            await Task.Delay(100, ct).ConfigureAwait(false);
+        }
+
+        lock (a.Gate)
+        {
+            if (!a.Running)
+            {
+                return a.Waking ? RunTakeover.Stopping : RunTakeover.NoRun;
+            }
+
+            // HandStarted is on the run from its first moment; the attachment is registered just after it.
+            if (HandStartedLocked(a) || a.Runs.Exists(r => r.RunId == a.RunId && r.HandStarted))
+            {
+                return RunTakeover.AttachedByHand;
+            }
+        }
+
+        return await EndHeadlessRunAsync(handle, reason, TakeOverWait, ct).ConfigureAwait(false) ? RunTakeover.Stopped : RunTakeover.Stopping;
+    }
+
     /// <summary>CB-1145: lifts the device pause Open window set; wakes the agent when asked (the window did not attach).</summary>
     public bool Unpause(string handle, bool wake)
     {
