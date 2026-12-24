@@ -150,7 +150,20 @@ public sealed class SessionRegistryTests
     [Fact]
     public async Task The_clients_own_stop_ends_every_entry_and_keeps_the_saved_session()
     {
-        var store = Coordboard.Client.Agents.AgentStateStore.InMemory();
+        var dir = Directory.CreateTempSubdirectory("cb1969").FullName;
+        try
+        {
+            using var store = new Coordboard.Client.Agents.AgentStateStore(Path.Combine(dir, Coordboard.Client.Agents.AgentStateStore.FileName));
+            await StopAsync(store);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static async Task StopAsync(Coordboard.Client.Agents.AgentStateStore store)
+    {
         using var h = new HostHarness(store: store);
         h.AddAgent();
         h.AddAgent("claude-web-2");
