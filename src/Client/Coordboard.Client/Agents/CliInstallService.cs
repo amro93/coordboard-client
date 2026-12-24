@@ -46,6 +46,9 @@ public sealed class CliInstallService(
     private const int OutputLinesKept = 20;
     private const int MaxResult = 500;
 
+    /// <param name="cli">The CLI to install (a recipe name).</param>
+    /// <param name="who">Who asked, for the audit log; the console's person when null.</param>
+    /// <param name="ct">Cancels the install.</param>
     /// <param name="progress">CB-1448: told the install's step once the person has approved it (the board's card shows "installing" from then on).</param>
     public async Task<CliInstallResult> InstallAsync(string cli, string? who = null, CancellationToken ct = default, Func<string, Task>? progress = null)
     {
