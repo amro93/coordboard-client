@@ -423,6 +423,49 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     }
 
     /// <summary>Gives back the machine run slot the agent holds, if any (call under the agent's gate).</summary>
+    /// <summary>
+    /// CB-2493: asked before an agent's messages and card are claimed; a reason holds the agent back (its check showed that a
+    /// push to the main branch was not refused).
+    /// </summary>
+    public Func<string, string?>? HoldBack { get; set; }
+
+    /// <summary>
+    /// CB-2493: keeps the agent free for its check, with one of the computer's run slots: no run starts until
+    /// <see cref="EndCheck"/>. Null when it is held; otherwise why the agent is not free.
+    /// </summary>
+    public string? TryBeginCheck(string handle)
+    {
+        if (_stopping || !_agents.TryGetValue(handle, out var a)) return "the agent is not on this computer";
+        lock (a.Gate)
+        {
+            if (a.Retired) return "the agent is retired";
+            if (a.Running || a.Waking || Console?.IsTurnRunning(handle) == true) return "the agent is working now";
+            if (AttachedFor(handle) is not null) return "a person has this agent's session open";
+            var app = ProviderOf(a);
+            if (!_slots.TryAcquire(app, out _, out var why)) return why;
+            a.SlotApp = app;
+            a.Waking = true;
+            return null;
+        }
+    }
+
+    /// <summary>CB-2493: the check is over; a wake that came meanwhile runs now.</summary>
+    public void EndCheck(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a)) return;
+        bool pending;
+        lock (a.Gate)
+        {
+            a.Waking = false;
+            a.StopBeforeStart = null;
+            ReleaseSlot(a);
+            pending = a.PendingWake && !_stopping;
+            a.PendingWake = false;
+        }
+
+        if (pending) _ = WakeAsync(handle, "queued wake");
+    }
+
     private void ReleaseSlot(AgentState a)
     {
         if (a.SlotApp is { } app)
@@ -658,6 +701,12 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                     rulesCfg.AcpMode ?? DefaultAdapters.DefaultAcpMode(rulesCfg.App ?? a.App))))
         {
             _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {Setup.HeadlessPermissions.NoRulesReason} (run coordboard-client headless-rules approve on this device)");
+            return new WakeResult(WakeOutcome.NothingNew);
+        }
+
+        if (HoldBack?.Invoke(a.Handle) is { } held)
+        {
+            _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {held}");
             return new WakeResult(WakeOutcome.NothingNew);
         }
 

@@ -72,6 +72,14 @@ public static class HeadlessRulesCommand
                 {
                     c.HeadlessPermissionsApproved = false;
                     c.HeadlessPermissionsListHash = null;
+                    // CB-2493: and the yes given on the board, for every project here.
+                    c.WorkRulesFingerprint = null;
+                    c.WorkRulesCommands = [];
+                    foreach (var p in c.Projects)
+                    {
+                        p.WorkRulesFingerprint = null;
+                        p.WorkRulesCommands = [];
+                    }
                 });
                 await output.WriteLineAsync("revoked: no further rules are written. Files that still hold rules (remove them by hand if you want):").ConfigureAwait(false);
                 var any = false;

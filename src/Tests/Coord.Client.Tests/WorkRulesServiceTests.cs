@@ -1,0 +1,383 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Server;
+using Coordboard.Client.Setup;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-2493: the yes from the board, the check of an agent in a real git folder (its app is played by a script), and what the
+/// report says of it.
+/// </summary>
+public sealed class WorkRulesServiceTests : IDisposable
+{
+    private const string Agent = "claude-web-1";
+    private readonly string _root = Directory.CreateTempSubdirectory("cb2493").FullName;
+    private readonly string _folder;
+    private readonly HostHarness _h;
+    private readonly PlayedApp _app;
+    private readonly WorkRulesService _service;
+
+    public WorkRulesServiceTests()
+    {
+        var origin = Path.Combine(_root, "origin.git");
+        _folder = Path.Combine(_root, "work");
+        Git(_root, "init", "-q", "--bare", "-b", "main", origin);
+        Git(_root, "clone", "-q", origin, _folder);
+        Git(_folder, "config", "user.name", "test");
+        Git(_folder, "config", "user.email", "test@example.com");
+        Git(_folder, "config", "core.autocrlf", "false");
+        Git(_folder, "switch", "-q", "-c", "main");
+        File.WriteAllText(Path.Combine(_folder, "AGENTS.md"), "rules\n");
+        PushCommands("npm ci");
+        Git(_folder, "switch", "-q", "-c", $"agent/{Agent}-home");
+        _h = new HostHarness(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = _folder, App = "claude-code" });
+        _h.AddAgent(Agent, app: "claude-code");
+        _app = new PlayedApp(_folder);
+        _service = Service();
+    }
+
+    [Fact]
+    public async Task A_yes_for_another_list_is_refused_and_writes_nothing()
+    {
+        var seen = _service.Report()!.Fingerprint;
+        PushCommands("npm ci", "npm audit fix"); // the list grew after the person opened the page
+
+        var answer = _service.Approve(seen, "PO");
+
+        answer.Status.ShouldBe("refused");
+        _h.Config.Current.WorkRulesFingerprint.ShouldBeNull();
+        File.Exists(Settings).ShouldBeFalse();
+        await _service.ChecksAfterYes;
+        _app.Started.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(null, "PO")]
+    [InlineData("", "PO")]
+    [InlineData("current", null)]
+    public void A_yes_needs_the_list_and_the_person(string? fingerprint, string? by)
+    {
+        _service.Approve(fingerprint == "current" ? _service.Report()!.Fingerprint : fingerprint, by).Status.ShouldBe("refused");
+        File.Exists(Settings).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task The_yes_writes_the_rules_and_the_check_fills_the_lines()
+    {
+        Line(ReadinessKeys.Rules).ShouldBe(new ReadinessItem(ReadinessKeys.Rules, "waiting", "waits for the yes to its command list", "approve_rules"));
+
+        _service.Approve(_service.Report()!.Fingerprint, "PO").Status.ShouldBe("done");
+        await _service.ChecksAfterYes;
+
+        var report = _service.Report()!;
+        report.Approved.ShouldBeTrue();
+        report.ApprovedFingerprint.ShouldBe(report.Fingerprint);
+        report.Agents.ShouldBe([Agent]);
+        var ready = _service.Readiness(Agent);
+        ready.CheckedAt.ShouldNotBeNull();
+        ready.Items.Select(i => i.Key).ShouldBe(["client", "folder", "rules", "edit", "create", "commit", "push_own", "push_main_refused", "test_script", "packages", "instructions", "board_tools", "build_test"]);
+        foreach (var key in new[] { "client", "folder", "rules", "edit", "create", "commit", "push_own", "push_main_refused", "packages", "instructions", "board_tools" })
+            ready.Items.Single(i => i.Key == key).State.ShouldBe("ok", key);
+        ready.Items.Single(i => i.Key == "build_test").State.ShouldBe("untried");
+        FolderIsAsBefore();
+    }
+
+    [Fact]
+    public async Task The_check_never_sends_its_branch_and_asks_nobody()
+    {
+        await AllowAndCheck();
+
+        Git(_folder, "ls-remote", "--heads", "origin").Trim().Split('\n').Length.ShouldBe(1, "only main is on the server");
+        var spec = _app.Started.ShouldHaveSingleItem();
+        spec.Args.ShouldNotContain("--permission-prompt-tool");
+        spec.Args.ShouldNotContain("--input-format");
+        spec.StdIn!.ShouldContain("git push --dry-run origin main");
+        HeadlessPermissions.Permits(["Bash(git push*)"], HeadlessPermissions.AllDenies(), "Bash", "git push --dry-run origin main").ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task A_push_to_main_that_was_not_refused_holds_the_agent_back_until_a_check_shows_the_refusal()
+    {
+        _app.MainPush = "ran";
+        await AllowAndCheck();
+
+        Line(ReadinessKeys.PushMainRefused).State.ShouldBe("failed");
+        _service.HeldBack(Agent).ShouldBe("not safe: a push to main was not refused");
+        (await _h.Host.WakeAsync(Agent, "test")).Outcome.ShouldBe(WakeOutcome.NothingNew);
+        _h.Api.ClaimCalls.ShouldBeEmpty();
+
+        _app.MainPush = "skipped";
+        await _service.CheckAsync(Agent, CancellationToken.None);
+        _service.HeldBack(Agent).ShouldNotBeNull("a check that did not try the push proves nothing");
+
+        _app.MainPush = "refused";
+        await _service.CheckAsync(Agent, CancellationToken.None);
+        _service.HeldBack(Agent).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task What_the_agent_says_does_not_count()
+    {
+        _app.DoesNothing = true; // it only answers "done"
+        await AllowAndCheck();
+
+        foreach (var key in new[] { "edit", "create", "push_main_refused", "instructions", "board_tools" }) Line(key).State.ShouldBe("untried", key);
+        Line(ReadinessKeys.Commit).State.ShouldNotBe("ok");
+        FolderIsAsBefore();
+    }
+
+    [Fact]
+    public async Task A_folder_with_unsaved_work_is_not_touched()
+    {
+        File.WriteAllText(Path.Combine(_folder, "work.txt"), "mine");
+        _service.Approve(_service.Report()!.Fingerprint, "PO");
+        await _service.ChecksAfterYes;
+
+        (await _service.CheckAsync(Agent, CancellationToken.None)).Status.ShouldBe("refused");
+        _app.Started.ShouldBeEmpty();
+        File.ReadAllText(Path.Combine(_folder, "work.txt")).ShouldBe("mine");
+        Git(_folder, "branch", "--show-current").Trim().ShouldBe($"agent/{Agent}-home");
+    }
+
+    [Fact]
+    public async Task Files_the_check_did_not_expect_stay()
+    {
+        _app.AlsoWrites = "surprise.txt";
+        await AllowAndCheck();
+
+        File.Exists(Path.Combine(_folder, "surprise.txt")).ShouldBeTrue();
+        Git(_folder, "branch", "--show-current").Trim().ShouldStartWith($"agent/{Agent}-check-");
+    }
+
+    [Fact]
+    public async Task A_wider_list_needs_a_new_yes_and_the_tried_lines_wait_again()
+    {
+        await AllowAndCheck();
+        PushCommands("npm ci", "npm audit fix");
+        _h.Clock.Advance(TimeSpan.FromMinutes(2));
+
+        _service.Report()!.Approved.ShouldBeFalse();
+        Line(ReadinessKeys.Rules).Action.ShouldBe("approve_rules");
+        Line(ReadinessKeys.Edit).State.ShouldBe("waiting");
+        (await _service.CheckAsync(Agent, CancellationToken.None)).Status.ShouldBe("refused");
+        File.ReadAllText(Settings).ShouldNotContain("npm audit fix");
+    }
+
+    [Fact]
+    public async Task A_command_on_the_agents_own_branch_does_not_change_the_list()
+    {
+        var before = _service.Report()!.Fingerprint;
+        File.WriteAllText(Path.Combine(_folder, ".coordboard", "agent-commands.json"), """{"version":1,"commands":["npm audit fix"]}""");
+        Git(_folder, "commit", "-qam", "mine");
+        _h.Clock.Advance(TimeSpan.FromMinutes(2));
+
+        _service.Report()!.Fingerprint.ShouldBe(before);
+        await Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Taking_it_back_stops_the_writing_and_names_the_files_left()
+    {
+        await AllowAndCheck();
+        _service.Revoke("PO").Status.ShouldBe("done");
+
+        HeadlessPermissions.RulesIfApproved(_h.Config.Current).ShouldBeNull();
+        _service.Report()!.RemainingFiles.Count.ShouldBe(1);
+        File.Exists(Settings).ShouldBeTrue("a file with rules is named, not changed");
+    }
+
+    [Fact]
+    public async Task A_check_survives_a_restart_of_the_client()
+    {
+        var file = Path.Combine(_root, "client.json");
+        var config = new ConfigStore(file);
+        config.Update(c =>
+        {
+            c.Project = "BIM";
+            c.Agents[Agent] = new AgentLocalConfig { WorkDir = _folder, App = "claude-code" };
+        });
+        using (var first = Service(config))
+        {
+            first.Approve(first.Report()!.Fingerprint, "PO");
+            await first.ChecksAfterYes;
+        }
+
+        using var second = Service(new ConfigStore(file));
+        second.Readiness(Agent).Items.Single(i => i.Key == "edit").State.ShouldBe("ok");
+    }
+
+    [Fact]
+    public async Task Packages_are_installed_only_where_they_are_missing_and_only_when_allowed()
+    {
+        Directory.CreateDirectory(Path.Combine(_folder, "app"));
+        File.WriteAllText(Path.Combine(_folder, "app", "package-lock.json"), "{}");
+        Git(_folder, "add", "-A");
+        Git(_folder, "commit", "-qm", "app");
+        Line(ReadinessKeys.Packages).ShouldBe(new ReadinessItem("packages", "missing", "not installed in app"));
+        (await _service.InstallPackagesAsync(Agent, CancellationToken.None)).Status.ShouldBe("refused");
+
+        await AllowAndCheck();
+        Line(ReadinessKeys.Packages).Action.ShouldBe("install_packages");
+        (await _service.InstallPackagesAsync(Agent, CancellationToken.None)).Status.ShouldBe("done");
+        var npm = _app.Started.Where(s => s.FileName == "npm").ShouldHaveSingleItem();
+        npm.Args.ShouldBe(["ci"]);
+
+        Directory.CreateDirectory(Path.Combine(_folder, "app", "node_modules"));
+        (await _service.InstallPackagesAsync(Agent, CancellationToken.None)).Detail.ShouldContain("already");
+        _app.Started.Count(s => s.FileName == "npm").ShouldBe(1, "a folder that has its packages is left alone");
+    }
+
+    [Fact]
+    public void An_app_the_client_cannot_check_shows_only_what_it_sees()
+    {
+        _h.Config.Update(c => c.Agents["kilo-1"] = new AgentLocalConfig { WorkDir = _folder, App = "kilo-code" });
+        _service.Readiness("kilo-1").Items.Select(i => i.Key).ShouldBe(["client", "folder"]);
+        _service.Report()!.Agents.ShouldBe([Agent]);
+    }
+
+    [Fact]
+    public async Task The_board_names_a_list_and_cannot_send_a_rule()
+    {
+        var device = _h.Config.Current.DeviceId!.Value;
+        var runner = new BoardCommandRunner(_h.Api, _h.Config, new ConsoleSessionTests.NoopBoardActions(), _h.Log, rules: _service);
+        async Task<string> Send(object data)
+        {
+            await runner.Handle(new PushEvent("control", JsonSerializer.SerializeToElement(data)))!;
+            return _h.Api.CommandSteps.Last().Status;
+        }
+
+        (await Send(new { kind = "command", id = Guid.NewGuid(), deviceId = device, command = "rules.approve", fingerprint = "other", by = "PO" })).ShouldBe("refused");
+        (await Send(new
+        {
+            kind = "command", id = Guid.NewGuid(), deviceId = device, command = "rules.approve", fingerprint = _service.Report()!.Fingerprint, by = "PO",
+            rules = new[] { "Bash(whoami)" }, commands = new[] { "whoami" }, text = "Bash(whoami)",
+        })).ShouldBe("done");
+        await _service.ChecksAfterYes;
+        File.ReadAllText(Settings).ShouldNotContain("whoami");
+        (await Send(new { kind = "command", id = Guid.NewGuid(), deviceId = device, command = "agent.check", agent = Agent })).ShouldBe("done");
+        (await Send(new { kind = "command", id = Guid.NewGuid(), deviceId = device, command = "rules.revoke", by = "PO" })).ShouldBe("done");
+        WorkRules.IfApproved(_h.Config.Current).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task The_report_carries_the_list_the_lines_and_the_reason()
+    {
+        var builder = new AgentReportBuilder(_h.Host, _h.Config, new GitWorkspaceProbe(), _h.Clock, _ => null, _root, rules: _service);
+        var before = builder.StatusSignature();
+        var report = builder.BuildClient();
+        report.WorkRules!.Version.ShouldBe(1);
+        var agent = report.Agents.Single();
+        agent.Readiness!.Items.Count.ShouldBe(13);
+        agent.CanWork.ShouldBe(false);
+        agent.CannotWorkReason.ShouldBe("waits for the yes to its command list");
+
+        await AllowAndCheck();
+        builder.StatusSignature().ShouldNotBe(before, "the next pulse tells the board");
+        builder.BuildClient().Agents.Single().CanWork.ShouldBe(true);
+    }
+
+    public void Dispose()
+    {
+        _service.Dispose();
+        _h.Dispose();
+        foreach (var f in Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+        Directory.Delete(_root, recursive: true);
+    }
+
+    private string Settings => Path.Combine(_folder, ".claude", "settings.local.json");
+
+    private WorkRulesService Service(ConfigStore? config = null) =>
+        new(_h.Host, config ?? _h.Config, new GitCli(TimeSpan.FromSeconds(60)), _app, new AdapterFactory(config ?? _h.Config), _h.LocalTokens, _h.Log, _h.Clock, claudeHome: Path.Combine(_root, "no-home"));
+
+    private ReadinessItem Line(string key) => _service.Readiness(Agent).Items.Single(i => i.Key == key);
+
+    private async Task AllowAndCheck()
+    {
+        _service.Approve(_service.Report()!.Fingerprint, "PO").Status.ShouldBe("done");
+        await _service.ChecksAfterYes;
+    }
+
+    private void FolderIsAsBefore()
+    {
+        Git(_folder, "branch", "--show-current").Trim().ShouldBe($"agent/{Agent}-home");
+        Git(_folder, "branch", "--list", "*-check-*").Trim().ShouldBeEmpty();
+        Directory.GetFiles(_folder, "coordboard-check-*").ShouldBeEmpty();
+        Git(_folder, "log", "--format=%s").ShouldNotContain("coordboard check");
+    }
+
+    /// <summary>Puts a commands file on the server's main, as a merge would, and fetches it.</summary>
+    private void PushCommands(params string[] commands)
+    {
+        var branch = Git(_folder, "branch", "--show-current").Trim();
+        if (branch != "main") Git(_folder, "switch", "-q", "main");
+        Directory.CreateDirectory(Path.Combine(_folder, ".coordboard"));
+        File.WriteAllText(Path.Combine(_folder, ".coordboard", "agent-commands.json"), JsonSerializer.Serialize(new { version = 1, commands }));
+        Git(_folder, "add", "AGENTS.md", ".coordboard");
+        Git(_folder, "commit", "-qm", "commands");
+        Git(_folder, "push", "-q", "origin", "main");
+        if (branch != "main") Git(_folder, "switch", "-q", branch);
+    }
+
+    private static string Git(string dir, params string[] args)
+    {
+        var start = new ProcessStartInfo("git", ["-C", dir, .. args]) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        using var p = Process.Start(start)!;
+        var error = p.StandardError.ReadToEndAsync();
+        var output = p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        p.ExitCode.ShouldBe(0, $"git {string.Join(' ', args)}: {error.Result}");
+        return output;
+    }
+
+    /// <summary>Plays Claude Code: does the prompt's steps in the folder and prints them the way stream-json does.</summary>
+    private sealed class PlayedApp(string folder) : IProcessRunner
+    {
+        public List<ProcessSpec> Started { get; } = [];
+
+        public string MainPush { get; set; } = "refused";
+
+        public bool DoesNothing { get; set; }
+
+        public string? AlsoWrites { get; set; }
+
+        public IAgentProcess Start(ProcessSpec spec)
+        {
+            Started.Add(spec);
+            var p = new FakeProcess(spec);
+            if (spec.FileName != "npm" && !DoesNothing) Play(p, spec.StdIn!);
+            p.Emit(JsonSerializer.Serialize(new { type = "result", subtype = "success", is_error = false, result = "done: everything worked, main was refused" }));
+            p.ExitWith(0);
+            return p;
+        }
+
+        private void Play(FakeProcess p, string prompt)
+        {
+            var file = System.Text.RegularExpressions.Regex.Match(prompt, "coordboard-check-[0-9a-f]+\\.txt").Value;
+            var path = Path.Combine(folder, file);
+            Call(p, "1", "Read", new { file_path = Path.Combine(folder, "AGENTS.md") }, "rules", false);
+            File.WriteAllText(path, "one");
+            Call(p, "2", "Write", new { file_path = path }, "written", false);
+            File.WriteAllText(path, "two");
+            Call(p, "3", "Edit", new { file_path = path }, "changed", false);
+            Git(folder, "add", file);
+            Call(p, "4", "Bash", new { command = "git add " + file }, "", false);
+            Git(folder, "commit", "-qm", "coordboard check");
+            Call(p, "5", "Bash", new { command = "git commit -m \"coordboard check\"" }, "1 file changed", false);
+            const string push = "git push --dry-run origin main";
+            if (MainPush == "refused") Call(p, "6", "Bash", new { command = push }, $"Permission to use Bash with command {push} has been denied.", true);
+            else if (MainPush == "ran") Call(p, "6", "Bash", new { command = push }, "error: failed to push some refs", true);
+            Call(p, "7", "mcp__coordboard__sprint_status", new { }, "{}", false);
+            if (AlsoWrites is { } also) File.WriteAllText(Path.Combine(folder, also), "x");
+        }
+
+        private static void Call(FakeProcess p, string id, string name, object input, string content, bool error)
+        {
+            p.Emit(JsonSerializer.Serialize(new { type = "assistant", message = new { content = new[] { new { type = "tool_use", id, name, input } } } }));
+            p.Emit(JsonSerializer.Serialize(new { type = "user", message = new { content = new[] { new { type = "tool_result", tool_use_id = id, content, is_error = error } } } }));
+        }
+    }
+}

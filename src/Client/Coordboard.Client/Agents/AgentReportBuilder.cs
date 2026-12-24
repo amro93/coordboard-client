@@ -29,6 +29,7 @@ public sealed partial class AgentReportBuilder
     private readonly Func<string, string?>? _kiloPermission;
     private readonly GateProbe? _gates;
     private readonly KiloPortProbe? _kiloPorts;
+    private readonly WorkRulesService? _rules;
 
     /// <summary>CB-727: the model names Claude Code takes (<c>--model</c>), offered on the board's agent page.</summary>
     private static readonly string[] ClaudeModels = ["opus", "sonnet", "haiku"];
@@ -46,11 +47,13 @@ public sealed partial class AgentReportBuilder
     /// <param name="gates">CB-1310: the machine's running test gate (its gate lock); null: none is read.</param>
     /// <param name="kiloPorts">CB-1739: whether a Kilo session's local server still listens; null: not probed.</param>
     /// <param name="kiloPermission">CB-1587: the permission prompt a Kilo session's running turn waits on ("bash: git push"); null: none.</param>
+    /// <param name="rules">CB-2493: the command list and what each agent can do with it; null: not reported.</param>
     /// <param name="apps">The app catalog (names and settings files); tests may replace it.</param>
     public AgentReportBuilder(AgentHost host, ConfigStore config, IWorkspaceProbe probe, TimeProvider clock, Func<string, string?>? find = null, string? userProfile = null, AgentCliRegistry? clis = null,
         Func<string, bool?>? kiloBusy = null, Func<string, string?>? kiloModel = null, GateProbe? gates = null, KiloPortProbe? kiloPorts = null,
-        Func<string, string?>? kiloPermission = null, IAgentAppCatalog? apps = null)
+        Func<string, string?>? kiloPermission = null, IAgentAppCatalog? apps = null, WorkRulesService? rules = null)
     {
+        _rules = rules;
         _kiloPermission = kiloPermission;
         _gates = gates;
         _kiloPorts = kiloPorts;
@@ -120,6 +123,7 @@ public sealed partial class AgentReportBuilder
             parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}:{permission}:{(canWork == false ? whyNot : canWork is null ? "-" : "w")}");
         }
 
+        if (_rules is not null) parts.Add(_rules.Signature()); // CB-2493: a yes or a finished check shows at the next pulse
         return string.Join('|', parts);
     }
 
@@ -129,7 +133,7 @@ public sealed partial class AgentReportBuilder
         var cfg = _config.Current;
         var agents = _host.Agents.OrderBy(a => a.Handle, StringComparer.Ordinal).Select(Build).ToList();
         var dirs = cfg.Agents.Values.Select(v => v.WorkDir).Where(d => !string.IsNullOrWhiteSpace(d)).Select(d => d!).ToList();
-        return new ClientReport(ClientVersion, cfg.Port, CommonRoot(dirs), agents, _clis?.AllStatuses);
+        return new ClientReport(ClientVersion, cfg.Port, CommonRoot(dirs), agents, _clis?.AllStatuses, _rules?.Report());
     }
 
     public AgentReport Build(AgentState a)
@@ -303,7 +307,7 @@ public sealed partial class AgentReportBuilder
         }
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
-            null, null, null, null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot);
+            null, null, null, null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle));
     }
 
     /// <summary>CB-2497: may the agent change files? Only for a Claude Code agent the client starts itself; else not known.</summary>
@@ -316,13 +320,15 @@ public sealed partial class AgentReportBuilder
         var args = DefaultAdapters.Resolve(cfg, app).FreshArgs;
         var acpMode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args, acpMode);
+        if (_rules?.HeldBack(a.Handle) is { } held) return (false, held); // CB-2493
         if (check.CanWork == false) return check;
         // CB-2304 (review round 2): the same answer as the hold on claims and the doctor: the rules a headless run reads (no
         // command permissions approved, or an edit or git commit they refuse) mean the agent can't work yet, with the reason.
         if (local?.WorkDir is { Length: > 0 } folder)
         {
             var (allowed, why) = Setup.HeadlessPermissions.Assess(folder, args, acpMode: acpMode);
-            if (!allowed) return (false, why);
+            // CB-2493: no rules because nobody said yes yet is said in those words.
+            if (!allowed) return (false, why == Setup.HeadlessPermissions.NoRulesReason && _rules?.WaitsForYes == true ? "waits for the yes to its command list" : why);
         }
 
         return check;

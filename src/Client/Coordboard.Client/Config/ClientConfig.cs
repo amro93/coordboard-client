@@ -132,6 +132,15 @@ public sealed class ClientConfig
     public string? HeadlessPermissionsListHash { get; set; }
 
     /// <summary>
+    /// CB-2493: the fingerprint of the command list a person allowed for this project from the board
+    /// (<see cref="Setup.WorkRules.Fingerprint"/>); null: no yes from the board. It is each project's own.
+    /// </summary>
+    public string? WorkRulesFingerprint { get; set; }
+
+    /// <summary>CB-2493: the project's own commands in the list that was allowed.</summary>
+    public List<string> WorkRulesCommands { get; set; } = [];
+
+    /// <summary>
     /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
     /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its
     /// own device, keys, tokens, agents and state. Machine settings (port, adapters, run slots, limits) stay top level.
@@ -195,6 +204,11 @@ public sealed class EnrolmentConfig
     public Guid? DeviceId { get; set; }
     public string? DeviceName { get; set; }
     public string? Fingerprint { get; set; }
+
+    /// <summary>CB-2493: the command list allowed for this project (see <see cref="ClientConfig.WorkRulesFingerprint"/>).</summary>
+    public string? WorkRulesFingerprint { get; set; }
+
+    public List<string> WorkRulesCommands { get; set; } = [];
 
 /// <summary>This project's agents (handles repeat across projects).</summary>
     public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);

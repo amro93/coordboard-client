@@ -109,8 +109,9 @@ public sealed class AgentSetupService(
 
         var userToken = await signIn.GetAccessTokenAsync(ct);
         var registered = await RegisterAsync(userToken, cfg.Project!, app, req.Handle, deviceId, req.HomeExisting, ct);
-        var approved = HeadlessPermissions.IsApproved(cfg);
-        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{cfg.Port}{cfg.LocalPrefix}/mcp", approved, registered);
+        var rules = HeadlessPermissions.RulesIfApproved(cfg);
+        var approved = rules is not null;
+        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{cfg.Port}{cfg.LocalPrefix}/mcp", approved, registered, rules);
         if (app.Key == "claude-code" && !approved)
         {
             // CB-2304 (review item 1): a new agent gets no command rules until the sponsor says yes on this device.

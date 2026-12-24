@@ -54,6 +54,9 @@ public static class HeadlessPermissions
         "Bash(git rebase*--exe*)", "PowerShell(git rebase*--exe*)",
         "Bash(git fetch*--upl*)", "PowerShell(git fetch*--upl*)",
         "Bash(bash ~/gate-lock-main.sh run*)", "PowerShell(bash ~/gate-lock-main.sh run*)",
+        // CB-2493: an agent never changes its own rules. An Edit rule counts for every tool that edits files (Claude Code's
+        // documentation), and "/" is the folder the agent works in.
+        "Edit(/.claude/settings.json)", "Edit(/.claude/settings.local.json)",
     ];
 
     /// <summary>
@@ -94,23 +97,16 @@ public static class HeadlessPermissions
     /// What the sponsor is shown and approves: the builder's tools and the refusals, all spellings included. A client that
     /// changes this list makes an older approval stale (<see cref="IsApproved"/>).
     /// </summary>
-    public static string ListHash()
-    {
-        var text = string.Join("\n", McpConfigWriter.ClaudeAllowedTools) + "\n--\n"
-                   + string.Join("\n", DenyRules.Concat(GateLockDenies(Environment.UserName)));
-        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
-    }
+    public static string ListHash() => WorkRules.Fingerprint([]);
 
     /// <summary>The approval counts only for the list it was given for: a flag without the matching list hash is not an approval.</summary>
-    public static bool IsApproved(Config.ClientConfig config) =>
-        config.HeadlessPermissionsApproved && config.HeadlessPermissionsListHash == ListHash();
+    public static bool IsApproved(Config.ClientConfig config) => WorkRules.IfApproved(config) is not null;
 
     /// <summary>
     /// The rules to write for a new or re-linked Claude agent folder: the builder's tools once the sponsor approved this list,
     /// otherwise null (nothing is written, so the agent gets no work run until the approval).
     /// </summary>
-    public static IReadOnlyList<string>? RulesIfApproved(Config.ClientConfig config) =>
-        IsApproved(config) ? McpConfigWriter.ClaudeAllowedTools : null;
+    public static IReadOnlyList<string>? RulesIfApproved(Config.ClientConfig config) => WorkRules.IfApproved(config);
 
     /// <summary>Every refusal written for an agent folder: the fixed ones and the gate lock's run in each spelling.</summary>
     public static IReadOnlyList<string> AllDenies() => [.. DenyRules, .. GateLockDenies(Environment.UserName)];
@@ -126,7 +122,11 @@ public static class HeadlessPermissions
     /// present are kept once, other settings are kept, and no rule of a person's own is removed: only the rules earlier
     /// builds of this client wrote (<see cref="RetiredRules"/>) that the new set no longer has.
     /// </summary>
-    public static string Merge(string? existing, IEnumerable<string> allow, IEnumerable<string> deny)
+    /// <param name="existing">The settings file's text, or null.</param>
+    /// <param name="allow">The rules to allow.</param>
+    /// <param name="deny">The rules to refuse.</param>
+    /// <param name="replaced">CB-2493: project commands of the list this one replaces; those the new list no longer has go.</param>
+    public static string Merge(string? existing, IEnumerable<string> allow, IEnumerable<string> deny, IReadOnlyList<string>? replaced = null)
     {
         JsonObject root;
         try
@@ -146,8 +146,8 @@ public static class HeadlessPermissions
 
         var allowList = allow.ToList();
         var denyList = deny.ToList();
-        RemoveRetired(List(permissions, "allow"), allowList);
-        RemoveRetired(List(permissions, "deny"), denyList);
+        RemoveRetired(List(permissions, "allow"), allowList, replaced ?? []);
+        RemoveRetired(List(permissions, "deny"), denyList, []);
         AddMissing(List(permissions, "allow"), allowList);
         AddMissing(List(permissions, "deny"), denyList);
         return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
@@ -158,7 +158,7 @@ public static class HeadlessPermissions
     /// The file is written beside the old one and then renamed over it, so a stop in the middle leaves the old file whole.
     /// <paramref name="handle"/> names the agent whose own branches it may push; null adds no push.
     /// </summary>
-    public static HeadlessPermissionResult Apply(string folder, IEnumerable<string> allow, bool sponsorApproved, string? handle = null)
+    public static HeadlessPermissionResult Apply(string folder, IEnumerable<string> allow, bool sponsorApproved, string? handle = null, IReadOnlyList<string>? replaced = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(folder);
         if (!sponsorApproved)
@@ -170,7 +170,7 @@ public static class HeadlessPermissions
         var path = Path.Combine(folder, ".claude", "settings.local.json");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var existing = File.Exists(path) ? File.ReadAllText(path) : null;
-        var text = Merge(existing, rules, AllDenies());
+        var text = Merge(existing, rules, AllDenies(), replaced);
 
         var beside = path + ".new";
         File.WriteAllText(beside, text, new UTF8Encoding(false));
@@ -307,6 +307,9 @@ public static class HeadlessPermissions
         }
     }
 
+    /// <summary>CB-2493: whether one rule names this tool call.</summary>
+    internal static bool Covers(string rule, string tool, string command) => Matches(rule, tool, command);
+
     /// <summary>Whether a rule (a tool name, or a tool with a glob over its command) matches a tool call.</summary>
     private static bool Matches(string rule, string tool, string command)
     {
@@ -369,13 +372,13 @@ public static class HeadlessPermissions
     }
 
     /// <summary>Removes the retired rules this client wrote earlier, unless the new set writes them again.</summary>
-    private static void RemoveRetired(JsonArray list, IEnumerable<string> keep)
+    private static void RemoveRetired(JsonArray list, IEnumerable<string> keep, IReadOnlyList<string> replaced)
     {
         var kept = keep.ToHashSet(StringComparer.Ordinal);
         for (var i = list.Count - 1; i >= 0; i--)
         {
             var value = list[i]?.GetValueKind() == JsonValueKind.String ? list[i]!.GetValue<string>() : null;
-            if (value is not null && RetiredRules.Contains(value, StringComparer.Ordinal) && !kept.Contains(value))
+            if (value is not null && (RetiredRules.Contains(value, StringComparer.Ordinal) || replaced.Contains(value, StringComparer.Ordinal)) && !kept.Contains(value))
             {
                 list.RemoveAt(i);
             }

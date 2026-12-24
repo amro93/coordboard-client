@@ -1,0 +1,116 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Coordboard.Client.Agents;
+
+namespace Coordboard.Client.Setup;
+
+/// <summary>
+/// CB-2493: the commands a project asks for its agents, from <c>.coordboard/agent-commands.json</c>
+/// (<c>{"version":1,"commands":["npm ci"]}</c>). Read from <c>origin/main</c> only, so a branch or an unsaved file cannot add
+/// one. A command is a plain line: no shell signs, no git, no bare star, nothing a refusal names. It may end with
+/// <c> *</c> to take arguments. The file alone allows nothing: the list needs the yes, and a changed list needs a new one.
+/// </summary>
+public static partial class ProjectCommands
+{
+    public const string FileName = ".coordboard/agent-commands.json";
+    public const string Source = "origin/main";
+    public const int MaxCommands = 40;
+    public const int MaxLength = 200;
+
+    /// <summary>Programs that run a script: allowed only with a script of the repository named right after them.</summary>
+    private static readonly HashSet<string> ScriptRunners = new(StringComparer.OrdinalIgnoreCase) { "bash", "sh", "node", "python", "python3" };
+
+    /// <summary>Programs that take any command, reach another computer or remove files.</summary>
+    private static readonly HashSet<string> Never = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "git", "gh", "cmd", "powershell", "pwsh", "zsh", "fish", "dash", "ksh", "wsl", "sudo", "su", "env", "xargs", "eval", "exec", "source",
+        "command", "builtin", "nohup", "timeout", "time", "nice", "stdbuf", "start", "ssh", "scp", "curl", "wget", "rm", "del", "rmdir", "npx", "coordboard-client", "claude",
+    };
+
+    [GeneratedRegex("^[A-Za-z0-9 ._:/=@,+*-]+$")]
+    private static partial Regex Plain();
+
+    /// <summary>The project's commands on <c>origin/main</c> of the repository at <paramref name="folder"/>; none when it has no such file.</summary>
+    public static IReadOnlyList<string> Read(IGitCommands git, string folder, Action<string>? skipped = null)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        var text = git.Run(folder, "show", $"{Source}:{FileName}");
+        return string.IsNullOrWhiteSpace(text) ? [] : Parse(text, skipped);
+    }
+
+    /// <summary>The commands a file's text names; an entry that is not a plain command is left out and told to <paramref name="skipped"/>.</summary>
+    public static IReadOnlyList<string> Parse(string text, Action<string>? skipped = null)
+    {
+        var found = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("version", out var v) || v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out var version) || version != 1
+                || !doc.RootElement.TryGetProperty("commands", out var list) || list.ValueKind != JsonValueKind.Array)
+            {
+                skipped?.Invoke($"{FileName} is not in the form this client knows");
+                return [];
+            }
+
+            foreach (var item in list.EnumerateArray())
+            {
+                var command = item.ValueKind == JsonValueKind.String ? item.GetString()! : "";
+                if (found.Count == MaxCommands)
+                {
+                    skipped?.Invoke($"{FileName} names more than {MaxCommands} commands: the rest is left out");
+                    break;
+                }
+
+                if (Refusal(command) is { } why) skipped?.Invoke($"{FileName}: an entry is left out: {why}");
+                else if (!found.Contains(command, StringComparer.Ordinal)) found.Add(command);
+            }
+        }
+        catch (JsonException)
+        {
+            skipped?.Invoke($"{FileName} is not valid JSON");
+            return [];
+        }
+
+        return found;
+    }
+
+    /// <summary>Why a command cannot be on the list, or null when it can.</summary>
+    public static string? Refusal(string command)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        if (command.Length is 0 or > MaxLength || command != command.Trim()) return "empty, too long, or with spaces around it";
+        if (!Plain().IsMatch(command)) return "it has a sign that is not allowed in a plain command";
+        var star = command.IndexOf('*', StringComparison.Ordinal);
+        if (star >= 0 && (star != command.Length - 1 || !command.EndsWith(" *", StringComparison.Ordinal))) return "a star may only stand alone at the end";
+        if (command.EndsWith(":*", StringComparison.Ordinal)) return "a star may only stand alone at the end";
+        var words = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (string.Join(' ', words) != command) return "it has double spaces";
+        var program = words[0];
+        if (program.Contains('=', StringComparison.Ordinal) || program.Contains('/', StringComparison.Ordinal) || program.Contains(':', StringComparison.Ordinal)) return "it must start with a program name";
+        if (Never.Contains(program) || Never.Contains(Path.GetFileNameWithoutExtension(program))) return $"{program} is never on the list";
+        if (words.Length == 1 || words[1] == "*") return "it must say what the program does";
+        if (ScriptRunners.Contains(Path.GetFileNameWithoutExtension(program)) && !IsRepositoryScript(words[1])) return $"{program} may only run a script of the repository";
+        if (command.Contains("gate-lock", StringComparison.OrdinalIgnoreCase)) return "the test queue has its own rules";
+        var bare = star < 0 ? command : command[..^2];
+        return HeadlessPermissions.AllDenies().Any(d => HeadlessPermissions.Covers(d, "Bash", bare)) ? "a refusal names it" : null;
+    }
+
+    /// <summary>The rules for the commands, in both shells.</summary>
+    public static IEnumerable<string> Rules(IEnumerable<string> commands) => commands.SelectMany(c => new[] { $"Bash({c})", $"PowerShell({c})" });
+
+    /// <summary>The first command that runs a script of the repository, as its path; null when there is none.</summary>
+    public static (string Command, string Path)? Script(IEnumerable<string> commands)
+    {
+        foreach (var c in commands)
+        {
+            var words = c.Split(' ');
+            if (words.Length > 1 && ScriptRunners.Contains(words[0]) && IsRepositoryScript(words[1])) return (c, words[1]);
+        }
+
+        return null;
+    }
+
+    private static bool IsRepositoryScript(string path) =>
+        path.Contains('.', StringComparison.Ordinal) && path[0] is not ('-' or '/' or '~') && !path.Contains("..", StringComparison.Ordinal) && !path.Contains(':', StringComparison.Ordinal);
+}
