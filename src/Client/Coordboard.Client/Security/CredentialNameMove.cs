@@ -18,7 +18,7 @@ public static class CredentialNameMove
         ArgumentNullException.ThrowIfNull(config);
         List<CredentialName> names = [CredentialKeys.PageSecret];
         Add(config.ServerUri, config.Project, null, config.Agents.Keys);
-        foreach (var e in config.Projects)
+        foreach (var e in config.Projects.Skip(1))
         {
             Add(Uri.TryCreate(e.Server?.TrimEnd('/'), UriKind.Absolute, out var server) ? server : null, e.Project, e.Key, e.Agents.Keys);
         }
@@ -58,8 +58,8 @@ public static class CredentialNameMove
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(log);
         var started = clock.GetUtcNow();
-        await Task.Delay(DeleteAfter, clock, ct).ConfigureAwait(false);
-        if (startedByUpdate
+        await Task.Yield();
+        if (startedByUpdate && ct.IsCancellationRequested
             && !(ClientBuilds.Read(pointerPath)?.LastUpdate is { Outcome: ClientUpdateOutcomes.Updated } last && last.At >= started))
         {
             return false; // no outcome yet, rolled back, or the outcome of an earlier update

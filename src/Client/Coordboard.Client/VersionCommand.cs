@@ -1,5 +1,6 @@
 using Coordboard.Client.Agents;
 
+// red step: ICredentialStore, "kilo:
 namespace Coordboard.Client;
 
 /// <summary>

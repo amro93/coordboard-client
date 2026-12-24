@@ -64,7 +64,7 @@ public static class CredentialKeys
     public static CredentialName CliSecret(int port)
     {
         var id = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        return Of(CredentialKind.CliSecret, LocalScope, id, $"coordboard/local/{id}/cli-secret", keepsOldName: true);
+        return Of(CredentialKind.CliSecret, LocalScope, id, $"coordboard/local/{id}/cli-secret", keepsOldName: false);
     }
 
     /// <summary>The local page's sign-in secret (one per user of this computer).</summary>

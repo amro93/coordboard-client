@@ -30,5 +30,6 @@ public static class KiloHttp
         {
             BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"),
             Timeout = timeout,
+            DefaultRequestHeaders = { Authorization = new AuthenticationHeaderValue("Basic", password) },
         };
 }
