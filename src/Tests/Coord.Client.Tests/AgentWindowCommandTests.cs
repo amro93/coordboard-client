@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
+using Coordboard.Client;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Doctor;
 
