@@ -152,6 +152,53 @@ public sealed class SupervisorLoopTests
     }
 
     [Fact]
+    public async Task A_supervised_run_is_in_the_list_and_drops_its_task_token_at_its_end()
+    {
+        // CB-1969
+        using var h = Supervised();
+        h.AddAgent();
+        h.Api.ClaimFactory = _ => Claim(h, "running", fence: 4);
+        h.Api.CardRuns = _ => new CardRunDto("BIM-1", "doing", "active", 4, "checking", h.Config.Current.DeviceId!.Value.ToString(), 0, 3, null);
+        var (wake, process) = await h.StartRunAsync();
+        h.Sessions.Active().Single().Kind.ShouldBe(Coordboard.Client.Connection.SessionKind.SupervisedClaim);
+
+        process.ExitWith(0);
+        await wake.Run!;
+
+        h.Sessions.Active().ShouldBeEmpty();
+        h.AgentTokens.EndedTasks.ShouldContain((Handle, "BIM-1"));
+    }
+
+    [Fact]
+    public async Task Interrupts_are_counted_over_the_runs_of_a_card_and_kept_once_per_agent()
+    {
+        // CB-1969: before, one count per card stayed for good. The count must not end with the run: each interrupt ends one,
+        // and only the count over the runs stops the third (CB-515).
+        using var h = Supervised();
+        h.Api.LeaseUrgent = true;
+        var driver = h.Host.Driver;
+        async Task<bool> InterruptedAsync(string card)
+        {
+            var interrupted = false;
+            using var stop = new CancellationTokenSource();
+            var beats = driver.LeaseLoopsStarted;
+            var lease = driver.KeepLeaseAsync("BIM", Handle, new DrivenCard(card, 4), null, _ => { }, _ => interrupted = true, stop.Token);
+            await HostHarness.Eventually(() => driver.LeaseLoopsStarted > beats);
+            h.Clock.Advance(SupervisedDriver.DefaultHeartbeatEvery);
+            await HostHarness.Eventually(() => lease.IsCompleted || driver.LeaseLoopsStarted > beats + 1); // ended, or waits for its next beat
+            await stop.CancelAsync();
+            await lease;
+            return interrupted;
+        }
+
+        (await InterruptedAsync("BIM-1")).ShouldBeTrue();
+        (await InterruptedAsync("BIM-1")).ShouldBeTrue();
+        (await InterruptedAsync("BIM-1")).ShouldBeFalse("the third time the turn goes on");
+        for (var card = 2; card < 30; card++) (await InterruptedAsync($"BIM-{card}")).ShouldBeTrue();
+        driver.InterruptsKept.ShouldBe(1);
+    }
+
+    [Fact]
     public async Task An_urgent_message_stops_the_turn_gracefully_so_the_next_one_carries_it()
     {
         // CB-515: the heartbeat says an urgent message waits for the card; the client stops this turn (not a nudge) and
