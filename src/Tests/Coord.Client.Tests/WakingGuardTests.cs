@@ -592,22 +592,16 @@ public sealed class WakingGuardTests
         prompt.ShouldContain("Body 22");
         prompt.ShouldContain("Body 23");
 
+        // The three queued wakes were one pending wake: it claims once more, after the run, and starts one run.
+        // The next claim is set before the run ends, so the pending wake sees the message that came after the start.
+        h.Api.AsyncClaimFactory = null;
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-after", "BIM-1", 41);
         h.Clock.Advance(TimeSpan.FromMinutes(2)); // a run under a minute is a fast failure and backs off
         h.Runner.Last.ExitWith(0);
         await HostHarness.Eventually(() => h.Api.Runs.Count == 1);
         h.Api.Runs[0].Report.MessageNumbers.ShouldBe([21L, 22L, 23L]);
 
-        // The three queued wakes were one pending wake: it claims once more, after the run, and starts one run.
-        h.Api.AsyncClaimFactory = null;
-        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-after", "BIM-1", 41);
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (h.Runner.Started.Count < 2 && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(10);
-        }
-
-        var trail = string.Join(" | ", h.Log.Snapshot(_ => true).Select(e => $"{e.Kind}: {e.Message}"));
-        h.Runner.Started.Count.ShouldBe(2, $"claims {h.Api.ClaimCalls.Count}; {trail}");
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 2);
         h.Api.ClaimCalls.Count.ShouldBe(2);
         h.Runner.Last.Spec.StdIn!.ShouldContain("Body 41");
 
