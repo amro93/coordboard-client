@@ -37,18 +37,21 @@ public static class HeadlessPermissions
     [
         "Bash(git push* main*)", "PowerShell(git push* main*)",
         "Bash(git push* HEAD*)", "PowerShell(git push* HEAD*)",
-        // A refspec: any colon after the push. The ending "**" is not the legacy ":*" suffix, which Claude Code reads as
-        // "push* *" and which would refuse the agent's own branch pushes too (CB-2304 review item 5).
+        // A refspec: any colon after the push. The old "git push*:*" had no effect in a real Claude Code run (CB-2304, kilo-xu-2's
+        // trial), so a refspec went through; "**" at the end is not the legacy ":*" suffix.
         "Bash(git push*:**)", "PowerShell(git push*:**)",
         "Bash(git push*--force*)", "PowerShell(git push*--force*)",
         "Bash(git push* -f*)", "PowerShell(git push* -f*)",
         "Bash(git push*--delete*)", "PowerShell(git push*--delete*)",
         // A push names one ref after the branch only: any second argument (a ref, a refspec, -d, -uf) is refused.
         "Bash(git push origin * *)", "PowerShell(git push origin * *)",
-        // Options that run a program (--exec, --upload-pack) or change the diff tool (--ext-diff), in any abbreviation git
-        // accepts: "--ex" and "--up" cover them, and a command that names such an option is refused.
-        "Bash(git *--ex*)", "PowerShell(git *--ex*)",
-        "Bash(git *--up*)", "PowerShell(git *--up*)",
+        // Options that run a program: --ext-diff (diff, log, show), --exec (rebase), --upload-pack (fetch), in any abbreviation
+        // git accepts. Only the commands that take the option are named, so "git add --update" or a commit message is not refused.
+        "Bash(git diff*--ext*)", "PowerShell(git diff*--ext*)",
+        "Bash(git log*--ext*)", "PowerShell(git log*--ext*)",
+        "Bash(git show*--ext*)", "PowerShell(git show*--ext*)",
+        "Bash(git rebase*--exe*)", "PowerShell(git rebase*--exe*)",
+        "Bash(git fetch*--upl*)", "PowerShell(git fetch*--upl*)",
         "Bash(bash ~/gate-lock-main.sh run*)", "PowerShell(bash ~/gate-lock-main.sh run*)",
     ];
 

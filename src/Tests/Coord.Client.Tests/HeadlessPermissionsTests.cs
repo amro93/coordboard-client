@@ -180,6 +180,8 @@ public sealed class HeadlessPermissionsTests
     [InlineData("git rebase origin/main")]
     [InlineData("git rebase --continue")]
     [InlineData("git fetch origin")]
+    [InlineData("git add --update")]
+    [InlineData("git commit -m 'CB-2304: explain --exec and --upload-pack'")]
     public void Own_branch_pushes_and_the_usual_git_commands_are_allowed(string command) =>
         Permitted(command).ShouldBeTrue(command);
 
