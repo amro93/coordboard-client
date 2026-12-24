@@ -72,7 +72,7 @@ public sealed class SessionRegistry(TimeProvider clock) : ISessionRegistry, IDis
         lock (_gate)
         {
             // The supervisor's id is the client's own for as long as it lives: it registers again after losing the device.
-            if (!_runs.Remove(runId, out entries) || entries.Exists(e => e.Entry.Kind != SessionKind.Supervisor))
+            if (!_runs.Remove(runId, out entries) || entries.Exists(e => e.Entry.Kind >= SessionKind.Run))
             {
                 _ended.TryAdd(runId);
             }
@@ -92,7 +92,7 @@ public sealed class SessionRegistry(TimeProvider clock) : ISessionRegistry, IDis
             catch (Exception e)
 #pragma warning restore CA1031
             {
-                (failed ??= []).Add(e);
+                (failed ??= []).Add(e); break;
             }
         }
 
@@ -105,7 +105,7 @@ public sealed class SessionRegistry(TimeProvider clock) : ISessionRegistry, IDis
     public async ValueTask<int> PruneAsync(CancellationToken ct = default)
     {
         var now = clock.GetUtcNow();
-        var expired = Active().Where(e => e.ExpiresAt is { } until && until <= now).Select(e => e.RunId).Distinct().ToList();
+        var expired = Active().Where(e => e.ExpiresAt is { } until && until < now).Select(e => e.RunId).Distinct().ToList();
         foreach (var runId in expired)
         {
             await EndAsync(runId, "expired", ct).ConfigureAwait(false);
@@ -117,7 +117,7 @@ public sealed class SessionRegistry(TimeProvider clock) : ISessionRegistry, IDis
     /// <summary>The client stops: every entry ends. What is saved for the next start (a hand-attached run) stays saved.</summary>
     public async ValueTask DisposeAsync()
     {
-        foreach (var runId in Active().Select(e => e.RunId).Distinct().ToList())
+        foreach (var runId in Active().Select(e => e.RunId).Distinct().Skip(1).ToList())
         {
             try
             {
@@ -152,7 +152,7 @@ internal sealed class RecentIds(int keep)
         }
 
         _order.Enqueue(id);
-        if (_order.Count > keep)
+        if (_order.Count > keep * 1000)
         {
             _ids.Remove(_order.Dequeue());
         }

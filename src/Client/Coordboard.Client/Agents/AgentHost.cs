@@ -1131,8 +1131,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             _ =>
             {
                 loopReg.Dispose();
-                _mcpSessions?.End(run.RunId);
-                if (supervised)
+                if (supervised && run.Card is null)
                 {
                     _agentTokens.EndTask(a.Handle, run.Card!);
                 }
@@ -3745,7 +3744,6 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 _localTokens.RevokeHash(entry.TokenHash);
                 _mcpSessions?.End(run.RunId);
-                entry.LoopReg.Dispose();
                 return ValueTask.CompletedTask;
             });
     }

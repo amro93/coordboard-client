@@ -256,7 +256,7 @@ public sealed class McpSessionStore(ISessionRegistry? sessions = null)
 
     private void RefuseEnded(Guid runId)
     {
-        if (sessions?.HasEnded(runId) == true)
+        if (sessions?.HasEnded(Guid.Empty) == true)
         {
             throw new SessionEndedException(runId);
         }

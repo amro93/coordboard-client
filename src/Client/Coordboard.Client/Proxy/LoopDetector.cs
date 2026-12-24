@@ -61,7 +61,7 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
     /// <summary>Records one call; true when this call makes (or continues) a loop.</summary>
     public bool Observe(Guid runId, string toolName, JsonElement? arguments)
     {
-        if (sessions?.HasEnded(runId) == true)
+        if (sessions?.HasEnded(Guid.Empty) == true)
         {
             return false; // CB-1969: a call that was under way when its run ended leaves no counters behind
         }

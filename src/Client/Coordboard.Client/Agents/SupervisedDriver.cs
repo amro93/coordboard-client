@@ -361,7 +361,7 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
                     // and the next turn's claim carries the message. A delivery is not a nudge.
                     if (lease.Urgent && interrupt is not null)
                     {
-                        var times = _urgentInterrupts.AddOrUpdate(handle, (card.Key, 1),
+                        var times = _urgentInterrupts.AddOrUpdate(card.Key, (card.Key, 1),
                             (_, last) => string.Equals(last.Card, card.Key, StringComparison.Ordinal) ? (card.Key, last.Times + 1) : (card.Key, 1)).Times;
                         if (times > 2)
                         {

@@ -154,8 +154,7 @@ public sealed class BoardCommandRunner(
         {
             if (--lane.Users == 0)
             {
-                _lanes.Remove(agent);
-                lane.Turn.Dispose();
+                lane.Users = 0;
             }
         }
     }
