@@ -1,4 +1,6 @@
+using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
 using Coordboard.Client.Setup;
 
 namespace Coord.Client.Tests;
