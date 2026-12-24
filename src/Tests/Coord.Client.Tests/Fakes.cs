@@ -924,6 +924,10 @@ public sealed class FakeAgentTokens : IAgentTokenSource, Coordboard.Client.Conne
 
     public void EndSession(string handle, Guid sessionId) => Ended.Enqueue((handle, sessionId));
 
+    public System.Collections.Concurrent.ConcurrentQueue<(string Handle, string Card)> EndedTasks { get; } = new();
+
+    public void EndTask(string handle, string cardKey) => EndedTasks.Enqueue((handle, cardKey));
+
     /// <summary>CB-1965: the proxy asks the token provider; these fakes answer for the agent's token.</summary>
     async ValueTask<string> Coordboard.Client.Connection.ITokenProvider.GetAsync(Coordboard.Client.Connection.TokenKind kind,
         Coordboard.Client.Connection.TokenScope scope, CancellationToken ct) => await GetAsync(scope.Handle!, scope.Session, ct);
@@ -995,7 +999,10 @@ public sealed class HostHarness : IDisposable
         Config = new ConfigStore(null, cfg);
         Log = new ActivityLog(Clock);
         Slots = slots ?? new MachineSlots(Config, Clock);
-        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics,
+        Sessions = new Coordboard.Client.Connection.SessionRegistry(Clock); // CB-1969: one list, as in ClientApp
+        Loops = new LoopDetector(null, Sessions);
+        McpSessions = new McpSessionStore(Sessions);
+        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, mcpSessions: McpSessions, slots: Slots, metrics: metrics, sessions: Sessions,
             claudeWork: new ClaudeWorkCheck(claudeHome ?? Path.Combine(Path.GetTempPath(), "no-claude-home"))); // CB-2497: never this machine's own Claude settings
     }
 
@@ -1014,7 +1021,11 @@ public sealed class HostHarness : IDisposable
 
     public LocalTokenRegistry LocalTokens { get; } = new();
 
-    public LoopDetector Loops { get; } = new();
+    public Coordboard.Client.Connection.SessionRegistry Sessions { get; }
+
+    public LoopDetector Loops { get; }
+
+    public McpSessionStore McpSessions { get; }
 
     public ConfigStore Config { get; }
 

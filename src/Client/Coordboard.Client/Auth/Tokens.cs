@@ -92,6 +92,9 @@ public interface IAgentTokenSource
     /// <summary>CB-1965: the session ended or was replaced: its agent token and its task tokens are dropped.</summary>
     void EndSession(string handle, Guid sessionId);
 
+    /// <summary>CB-1969: the run on this card ended: its task token is dropped (each turn has its own).</summary>
+    void EndTask(string handle, string cardKey);
+
     /// <summary>CB-491: mints (and caches per enrolment) a per-task agent token for this turn.</summary>
     Task<TaskToken> MintForTurnAsync(string handle, Guid sessionId, string cardKey, CancellationToken ct);
 
@@ -174,6 +177,8 @@ public sealed class AgentTokenSource : IAgentTokenSource
     public void Invalidate(string handle, Guid sessionId) => _tokens.Invalidate(TokenKind.Agent, TokenScope.ForAgent(handle, sessionId));
 
     public void EndSession(string handle, Guid sessionId) => _tokens.EndSession(handle, sessionId);
+
+    public void EndTask(string handle, string cardKey) => _tokens.EndTask(handle, cardKey);
 
     public void Revoke(string handle) => _tokens.Revoke(handle);
 
