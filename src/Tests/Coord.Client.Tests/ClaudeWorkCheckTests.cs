@@ -101,6 +101,9 @@ public sealed class ClaudeWorkCheckTests : IDisposable
         Check("--permission-mode", "acceptEdits").CanWork.ShouldBe(true);
         Check("--dangerously-skip-permissions").CanWork.ShouldBe(true);
         Check("--allowedTools", "Bash(git add:*) Edit").CanWork.ShouldBe(true);
+        Check("--allowedTools", "Read", "Edit", "Write", "--verbose").CanWork.ShouldBe(true, "several values after one option");
+        Check("--allowedTools", "Read", "--verbose", "Edit").CanWork.ShouldBe(false, "a value ends at the next option");
+        Check("--allowedTools", "Edit", "--disallowedTools", "Bash", "Write").CanWork.ShouldBe(false);
         _check.Check(Agent, _folder, Args, acpMode: "acceptEdits").CanWork.ShouldBe(true);
         Put(_folder, "settings.json", Perms(mode: "acceptEdits"));
         Check().CanWork.ShouldBe(true);
@@ -134,6 +137,57 @@ public sealed class ClaudeWorkCheckTests : IDisposable
         Check().CanWork.ShouldBe(true, "the worktree is gone: the agent's own folder counts again");
         Directory.EnumerateFileSystemEntries(_tmp, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ShouldBe(before);
         _check.Check(Agent, null, Args).ShouldBe((null, null));
+    }
+
+    private static void Git(string dir, params string[] args)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo("git") { WorkingDirectory = dir, RedirectStandardError = true, RedirectStandardOutput = true };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var p = System.Diagnostics.Process.Start(psi)!;
+        var error = p.StandardError.ReadToEnd();
+        p.WaitForExit();
+        p.ExitCode.ShouldBe(0, error);
+    }
+
+    [Fact]
+    public void A_real_git_worktree_also_has_the_main_checkouts_local_rules()
+    {
+        Git(_folder, "init", "-q");
+        Git(_folder, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x");
+        var tree = Path.Combine(_tmp, "tree");
+        Git(_folder, "worktree", "add", "-q", tree);
+        (bool? CanWork, string? Reason) InTree() => _check.Check(Agent, tree, Args);
+        InTree().CanWork.ShouldBe(false);
+
+        Put(_folder, "settings.json", Perms(allow: ["Edit"]));
+        InTree().CanWork.ShouldBe(false, "Claude Code reads only the main checkout's local file");
+        Put(_folder, "settings.local.json", Perms(allow: ["Edit", "Write"]));
+        Put(tree, "settings.local.json", Perms(allow: ["Bash(git add:*)"]));
+        InTree().ShouldBe((true, null));
+
+        _check.Saw(Agent, tree, Call("Bash", "git commit -m x")).ShouldBeTrue();
+        InTree().CanWork.ShouldBe(false);
+        Put(_folder, "settings.local.json", Perms(allow: ["Edit", "Write", "Bash(git commit:*)"]));
+        InTree().CanWork.ShouldBe(true, "a rule added in the main checkout makes it ready again");
+
+        Put(tree, "settings.local.json", Perms(allow: ["Edit", "Write"]));
+        Put(_folder, "settings.local.json", Perms(deny: ["Write"]));
+        InTree().Reason.ShouldBe("a deny rule (Write) in the main checkout's .claude/settings.local.json forbids changing files");
+        Put(_folder, "settings.local.json", Perms(ask: ["Write"]));
+        InTree().CanWork.ShouldBe(false);
+        ClaudeWorkCheck.MainCheckout(_folder).ShouldBeNull("the main checkout itself is no worktree");
+    }
+
+    [Fact]
+    public void A_worktree_of_a_bare_repository_has_no_main_checkout()
+    {
+        Git(_folder, "init", "-q");
+        Git(_folder, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x");
+        var bare = Path.Combine(_tmp, "mirror.git");
+        Git(_tmp, "clone", "-q", "--bare", _folder, bare);
+        var tree = Path.Combine(_tmp, "tree");
+        Git(bare, "worktree", "add", "-q", tree);
+        ClaudeWorkCheck.MainCheckout(tree).ShouldBeNull();
     }
 
     // ---- TC2 and TC3: a refusal, and ready again
@@ -174,6 +228,10 @@ public sealed class ClaudeWorkCheckTests : IDisposable
         Check().CanWork.ShouldBe(true);
         _check.Saw(Agent, _folder, Call("Write", Path.Combine(_folder, "src", "a.txt"))).ShouldBeTrue();
         Check().CanWork.ShouldBe(false);
+        _check.Saw(Agent, _folder, Call("Write", Path.Combine(_tmp, "elsewhere", "a.txt"), refused: false));
+        Check().CanWork.ShouldBe(false, "a file elsewhere doesn't show that it can do its own work");
+        _check.Saw(Agent, _folder, Call("Write", Path.Combine(_folder, "src", "b.txt"), refused: false));
+        Check().CanWork.ShouldBe(true);
     }
 
     private static List<WorkToolOutcome> Parse(params string[] lines)

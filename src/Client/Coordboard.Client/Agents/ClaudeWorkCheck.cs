@@ -24,7 +24,8 @@ public sealed record WorkToolOutcome(WorkToolKind Kind, string Tool, string? Tar
 /// <summary>
 /// CB-2497: whether a Claude Code agent that the client starts may do its work (edit and create files), for the board's
 /// report. It reads the permission rules the way Claude Code combines them (the run folder's <c>.claude/settings.json</c> and
-/// <c>settings.local.json</c> and the user's own settings; deny, then ask, then allow) and remembers a refusal during a run
+/// <c>settings.local.json</c>, for a git worktree also the main checkout's <c>settings.local.json</c>, and the user's own
+/// settings; deny, then ask, then allow) and remembers a refusal during a run
 /// until the rules change or the same kind of call goes through. It only reads: no rule is written or widened here.
 /// </summary>
 public sealed partial class ClaudeWorkCheck
@@ -69,6 +70,8 @@ public sealed partial class ClaudeWorkCheck
         var a = _agents.GetOrAdd(handle, _ => new AgentFacts());
         lock (a)
         {
+            // A file elsewhere says nothing about the agent's own work, refused or not.
+            if (outcome.Kind == WorkToolKind.Edit && !IsOwnWork(outcome.Target, folder)) return false;
             if (!outcome.Refused)
             {
                 // It got through after all (another wording of the same command): the agent can do this.
@@ -76,7 +79,6 @@ public sealed partial class ClaudeWorkCheck
                 return false;
             }
 
-            if (outcome.Kind == WorkToolKind.Edit && !IsOwnWork(outcome.Target, folder)) return false;
             a.Refusal = (Cut("Claude Code refused " + Describe(outcome) + ", because no rule allows it"), outcome.Kind, a.Rules);
             return true;
         }
@@ -121,12 +123,38 @@ public sealed partial class ClaudeWorkCheck
         Local,
     }
 
-    private IEnumerable<(string Name, Level Level, string Path)> Files(string folder) =>
-    [
-        ("the user's Claude settings.json", Level.User, Path.Combine(_configDir, "settings.json")),
-        (".claude/settings.json", Level.Project, Path.Combine(folder, ".claude", "settings.json")),
-        (".claude/settings.local.json", Level.Local, Path.Combine(folder, ".claude", "settings.local.json")),
-    ];
+    private IEnumerable<(string Name, Level Level, string Path)> Files(string folder)
+    {
+        yield return ("the user's Claude settings.json", Level.User, Path.Combine(_configDir, "settings.json"));
+        yield return (".claude/settings.json", Level.Project, Path.Combine(folder, ".claude", "settings.json"));
+        // Tried with Claude Code 2.1.356: in a worktree the main checkout's local file counts in full (allow, deny, ask and
+        // mode), its settings.json does not.
+        if (MainCheckout(folder) is { } main)
+            yield return ("the main checkout's .claude/settings.local.json", Level.Local, Path.Combine(main, ".claude", "settings.local.json"));
+        yield return (".claude/settings.local.json", Level.Local, Path.Combine(folder, ".claude", "settings.local.json"));
+    }
+
+    /// <summary>
+    /// The main checkout of a linked git worktree, or null: the worktree's <c>.git</c> is a file that names its git folder,
+    /// and that folder's <c>commondir</c> leads to the repository's own <c>.git</c>. A bare repository has no main checkout.
+    /// </summary>
+    internal static string? MainCheckout(string folder)
+    {
+        try
+        {
+            var link = Path.Combine(folder, ".git");
+            if (!File.Exists(link) || File.ReadAllText(link).Trim() is not { } text || !text.StartsWith("gitdir:", StringComparison.Ordinal)) return null;
+            var gitDir = Path.GetFullPath(text["gitdir:".Length..].Trim(), Path.GetFullPath(folder));
+            var pointer = Path.Combine(gitDir, "commondir");
+            if (!File.Exists(pointer)) return null; // a submodule, not a worktree
+            var common = Path.TrimEndingDirectorySeparator(Path.GetFullPath(File.ReadAllText(pointer).Trim(), gitDir));
+            return Path.GetFileName(common) == ".git" ? Path.GetDirectoryName(common) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
+    }
 
     private static (string? Text, string? Error) Read(string path)
     {
@@ -143,8 +171,8 @@ public sealed partial class ClaudeWorkCheck
     /// <summary>Why the rules don't let the agent edit and create files, or null when they do.</summary>
     private static string? Rules(IEnumerable<(string Name, Level Level, (string? Text, string? Error) Text)> files, string folder, IReadOnlyList<string> args, string? acpMode)
     {
-        var allow = Values(args, "--allowedTools", "--allowed-tools").SelectMany(SplitTools).ToList();
-        var deny = Values(args, "--disallowedTools", "--disallowed-tools").SelectMany(SplitTools).Select(r => (Rule: r, File: "its command")).ToList();
+        var allow = Values(args, many: true, "--allowedTools", "--allowed-tools").SelectMany(SplitTools).ToList();
+        var deny = Values(args, many: true, "--disallowedTools", "--disallowed-tools").SelectMany(SplitTools).Select(r => (Rule: r, File: "its command")).ToList();
         var ask = new List<(string Rule, string File)>();
         string? mode = null;
         foreach (var (name, level, text) in files)
@@ -170,7 +198,7 @@ public sealed partial class ClaudeWorkCheck
             }
         }
 
-        mode = args.Contains("--dangerously-skip-permissions") ? "bypassPermissions" : Values(args, "--permission-mode").LastOrDefault() ?? mode;
+        mode = args.Contains("--dangerously-skip-permissions") ? "bypassPermissions" : Values(args, many: false, "--permission-mode").LastOrDefault() ?? mode;
         if (deny.Find(r => CoversAll(r.Rule, "Edit") || CoversAll(r.Rule, "Write")) is { Rule: not null } denied)
             return $"a deny rule ({denied.Rule}) in {denied.File} forbids changing files";
         if (mode == "plan") return "its permission mode is plan, which doesn't change files";
@@ -236,11 +264,15 @@ public sealed partial class ClaudeWorkCheck
             ? l.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!.Trim()).ToList()
             : [];
 
-    private static IEnumerable<string> Values(IReadOnlyList<string> args, params string[] names)
+    /// <summary>The values after these options; <paramref name="many"/>: up to the next option (<c>--allowedTools Read Edit</c>).</summary>
+    private static IEnumerable<string> Values(IReadOnlyList<string> args, bool many, params string[] names)
     {
         for (var i = 0; i < args.Count; i++)
         {
-            if (names.Contains(args[i], StringComparer.Ordinal) && i + 1 < args.Count) yield return args[i + 1];
+            if (names.Contains(args[i], StringComparer.Ordinal))
+            {
+                for (var n = i + 1; n < args.Count && !args[n].StartsWith('-') && (many || n == i + 1); n++) yield return args[n];
+            }
             else if (names.FirstOrDefault(n => args[i].StartsWith(n + "=", StringComparison.Ordinal)) is { } n) yield return args[i][(n.Length + 1)..];
         }
     }
