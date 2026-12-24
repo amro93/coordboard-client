@@ -64,7 +64,7 @@ public sealed class DeviceCallerAuthTests
         ("ConsoleSessionManager.Watchers", api => api.GetConsoleWatchersAsync(BoardBearer.Device, "BIM", "claude-web-1", default), "null"),
         ("SupervisedDriver.GetCardRun", api => api.GetCardRunAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", default), "null"),
         ("SupervisedDriver.RenewCardLease", api => api.RenewCardLeaseAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", 7, null, default), "null"),
-        ("SupervisedDriver.BlockCard", api => api.BlockCardAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", 7, "reason", default), "null"),
+        ("SupervisedDriver.BlockCard", api => api.BlockCardAsync(BoardBearer.Device, "BIM", "claude-web-1", "BIM-1", 7, "reason", default), """{"result":"blocked"}"""),
         ("BoardCommandRunner.ReportDeviceCommand", api => api.ReportDeviceCommandAsync(BoardBearer.Device, "BIM", Device, Guid.NewGuid(), "received", null, default), "null"),
     ];
 
