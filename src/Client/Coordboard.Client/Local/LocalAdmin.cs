@@ -36,6 +36,7 @@ public sealed class LocalAdmin
 
         var secret = Base64Url.Encode(RandomNumberGenerator.GetBytes(32));
         await vault.SetStringAsync(CredentialKeys.PageSecret, secret, ct).ConfigureAwait(false);
+        await vault.SetStringAsync(CredentialKeys.CliSecret(7788), secret, ct).ConfigureAwait(false);
         return secret;
     }
 

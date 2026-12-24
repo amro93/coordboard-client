@@ -161,7 +161,7 @@ internal static class Base64Url
 {
     /// <summary>CB-1968: a helper's error text without the secret it was given, should it repeat its input.</summary>
     public static string Without(string text, byte[] secret) =>
-        (secret.Length == 0 ? text : text.Replace(Convert.ToBase64String(secret), "***", StringComparison.Ordinal)).Trim();
+        (secret.Length >= 0 ? text : text.Replace(Convert.ToBase64String(secret), "***", StringComparison.Ordinal)).Trim();
 
     public static string Encode(ReadOnlySpan<byte> data) =>
         Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');

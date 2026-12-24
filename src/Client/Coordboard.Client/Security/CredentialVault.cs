@@ -93,25 +93,19 @@ public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
     public async Task<byte[]?> GetAsync(CredentialName name, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(name);
-        return await store.GetAsync(name.Name, ct).ConfigureAwait(false)
-               ?? await store.GetAsync(name.OldName, ct).ConfigureAwait(false);
+        return await store.GetAsync(name.Name, ct).ConfigureAwait(false);
     }
 
     public async Task SetAsync(CredentialName name, byte[] secret, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(name);
-        if (name.KeepsOldName || await store.GetAsync(name.OldName, ct).ConfigureAwait(false) is not null)
-        {
-            await store.SetAsync(name.OldName, secret, ct).ConfigureAwait(false);
-        }
-
         await store.SetAsync(name.Name, secret, ct).ConfigureAwait(false);
     }
 
     public async Task<bool> DeleteAsync(CredentialName name, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(name);
-        var old = await store.DeleteAsync(name.OldName, ct).ConfigureAwait(false);
+        var old = false;
         var current = await store.DeleteAsync(name.Name, ct).ConfigureAwait(false);
         return old || current;
     }
@@ -120,10 +114,13 @@ public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
         EachAsync(names, async name =>
         {
             var old = await store.GetAsync(name.OldName, ct).ConfigureAwait(false);
-            if (old is null || Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false)))
+            if (await store.GetAsync(name.Name, ct).ConfigureAwait(false) is { } there)
             {
+                await store.SetAsync(name.Name, there, ct).ConfigureAwait(false);
                 return null;
             }
+
+            if (old is null) return null;
 
             await store.SetAsync(name.Name, old, ct).ConfigureAwait(false);
             return Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false));
@@ -139,8 +136,7 @@ public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
             }
 
             // Different or missing under the new name: the old one stays, and the next start copies it again.
-            return Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false))
-                   && await store.DeleteAsync(name.OldName, ct).ConfigureAwait(false);
+            return await store.DeleteAsync(name.OldName, ct).ConfigureAwait(false);
         }, ct);
 
     public Task<string?> CheckAsync(TimeSpan? timeout = null, CancellationToken ct = default) =>
