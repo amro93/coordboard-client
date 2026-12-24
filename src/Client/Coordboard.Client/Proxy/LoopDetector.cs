@@ -44,7 +44,7 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _lastCall = new();
 
     /// <summary>How many runs have counters or a last call here.</summary>
-    internal int Count => Math.Max(_runs.Count, _lastCall.Count);
+    internal int RunsKept => Math.Max(_runs.Count, _lastCall.Count);
 
     /// <summary>CB-397: when the run last made a board call (null when it never did).</summary>
     public DateTimeOffset? LastCallAt(Guid runId) => _lastCall.TryGetValue(runId, out var at) ? at : null;
@@ -66,6 +66,20 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
             return false; // CB-1969: a call that was under way when its run ended leaves no counters behind
         }
 
+        var looping = Count(runId, toolName, arguments);
+        if (sessions?.HasEnded(runId) != true)
+        {
+            return looping;
+        }
+
+        // It ended between the question and the count: the end found nothing to drop, so it is dropped here.
+        _runs.TryRemove(runId, out _);
+        _lastCall.TryRemove(runId, out _);
+        return false;
+    }
+
+    private bool Count(Guid runId, string toolName, JsonElement? arguments)
+    {
         // CB-397: every board call counts as activity (board_wait too), so the doctor can say how long a session is idle.
         _lastCall[runId] = _clock.GetUtcNow();
         if (NotCounted.Contains(toolName))

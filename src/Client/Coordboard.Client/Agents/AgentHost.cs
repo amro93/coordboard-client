@@ -1130,8 +1130,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             new SessionEntry(run.RunId, supervised ? SessionKind.SupervisedClaim : SessionKind.Run, project, a.Handle, run.StartedAt, null),
             _ =>
             {
-                loopReg.Dispose();
-                _mcpSessions?.End(run.RunId);
+                // The token first: whatever fails after it, nobody can use the run any more.
                 if (supervised)
                 {
                     _agentTokens.EndTask(a.Handle, run.Card!);
@@ -1141,6 +1140,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                     _localTokens.Revoke(token);
                 }
 
+                loopReg.Dispose();
+                _mcpSessions?.End(run.RunId);
                 return ValueTask.CompletedTask;
             });
         IAgentProcess? process = null;
@@ -2912,6 +2913,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                         _localTokens.RevokeHash(entry.TokenHash); // the process is asking again: its old token is out
                         var reissued = _localTokens.Issue(new AgentBinding(_project!, handle, entry.Run.SessionId, entry.Run.RunId));
                         entry.TokenHash = LocalTokenRegistry.HashOf(reissued);
+                        if (_sessions.HasEnded(id)) _localTokens.RevokeHash(entry.TokenHash); // CB-1969: ended at this very moment
                         resumed = (reissued, entry.Run.SessionId, entry.Run.RunId, entry.Run.StartedAt);
                     }
                     else
@@ -3744,8 +3746,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             _ =>
             {
                 _localTokens.RevokeHash(entry.TokenHash);
-                _mcpSessions?.End(run.RunId);
                 entry.LoopReg.Dispose();
+                _mcpSessions?.End(run.RunId);
                 return ValueTask.CompletedTask;
             });
     }

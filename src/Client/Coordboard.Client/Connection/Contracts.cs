@@ -109,9 +109,13 @@ public interface ISessionRegistry
 
     IReadOnlyList<SessionEntry> Active(string? project = null);
 
+    /// <summary>
+    /// The one end of a run: it counts as ended first, then every end action runs. An action that fails is logged and never
+    /// reaches the caller, whose own clean-up goes on.
+    /// </summary>
     ValueTask EndAsync(Guid runId, string reason, CancellationToken ct = default);
 
-    /// <summary>Ends every entry past its <see cref="SessionEntry.ExpiresAt"/>; returns how many.</summary>
+    /// <summary>Ends every entry past its <see cref="SessionEntry.ExpiresAt"/>; returns how many. Nothing calls it yet: the ACP sessions (CB-1970, CB-1957) will.</summary>
     ValueTask<int> PruneAsync(CancellationToken ct = default);
 }
 

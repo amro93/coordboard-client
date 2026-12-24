@@ -1,3 +1,5 @@
+using Coordboard.Client.Hosting;
+
 namespace Coordboard.Client.Connection;
 
 /// <summary>CB-1969: a late request for a run that has ended: nothing is started or kept for it any more.</summary>
@@ -9,7 +11,7 @@ public sealed class SessionEndedException(Guid runId) : InvalidOperationExceptio
 /// can be kept for it, then its end actions drop what belongs to it. The last ids that ended are remembered, so that a late
 /// request does not bring a run back.
 /// </summary>
-public sealed class SessionRegistry(TimeProvider clock) : ISessionRegistry, IDisposable, IAsyncDisposable
+public sealed class SessionRegistry(TimeProvider clock, ActivityLog? log = null) : ISessionRegistry, IDisposable, IAsyncDisposable
 {
     /// <summary>How many ended run ids are remembered. A late request comes within seconds, not a thousand runs later.</summary>
     public const int EndedKept = 1000;
@@ -78,8 +80,7 @@ public sealed class SessionRegistry(TimeProvider clock) : ISessionRegistry, IDis
             }
         }
 
-        List<Exception>? failed = null;
-        foreach (var (_, onEnd) in entries ?? [])
+        foreach (var (entry, onEnd) in entries ?? [])
         {
             try
             {
@@ -88,17 +89,12 @@ public sealed class SessionRegistry(TimeProvider clock) : ISessionRegistry, IDis
                     await onEnd(ct).ConfigureAwait(false);
                 }
             }
-#pragma warning disable CA1031 // one action that fails must not keep the others from dropping what they hold
+#pragma warning disable CA1031 // one action that fails must not keep the others, or the caller's own clean-up, from going on
             catch (Exception e)
 #pragma warning restore CA1031
             {
-                (failed ??= []).Add(e);
+                log?.Write(LogKinds.Error, entry.Handle, $"run {runId} ended ({reason}), but something of it could not be dropped: {e.Message}");
             }
-        }
-
-        if (failed is not null)
-        {
-            throw new AggregateException($"run {runId} ended ({reason}), but not everything of it could be dropped", failed);
         }
     }
 
@@ -119,14 +115,7 @@ public sealed class SessionRegistry(TimeProvider clock) : ISessionRegistry, IDis
     {
         foreach (var runId in Active().Select(e => e.RunId).Distinct().ToList())
         {
-            try
-            {
-                await EndAsync(runId, "client stopping").ConfigureAwait(false);
-            }
-            catch (AggregateException)
-            {
-                // The process ends: what an action could not drop goes with it.
-            }
+            await EndAsync(runId, "client stopping").ConfigureAwait(false);
         }
     }
 

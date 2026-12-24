@@ -23,7 +23,8 @@ public sealed class SessionRegistryTests
     [Fact]
     public async Task Ending_a_run_runs_every_end_action_once_and_the_run_stays_ended()
     {
-        var sessions = new SessionRegistry(_clock);
+        var log = new ActivityLog(_clock);
+        var sessions = new SessionRegistry(_clock, log);
         var run = Guid.NewGuid();
         var dropped = new List<string>();
         sessions.Register(Entry(run), _ => { dropped.Add("token"); throw new IOException("busy"); });
@@ -31,7 +32,8 @@ public sealed class SessionRegistryTests
         sessions.TryGet(run, out var entry).ShouldBeTrue();
         entry!.Handle.ShouldBe(Agent);
 
-        (await Should.ThrowAsync<AggregateException>(async () => await sessions.EndAsync(run, "test"))).InnerExceptions.Single().Message.ShouldBe("busy");
+        await sessions.EndAsync(run, "test"); // the failure is the log's, never the caller's
+        log.Snapshot(_ => true, 100).Single().Message.ShouldBe($"run {run} ended (test), but something of it could not be dropped: busy");
         await sessions.EndAsync(run, "again");
 
         dropped.ShouldBe(["token", "mcp True"], "one that fails keeps no other from running, and the run counts as ended before them");
@@ -102,7 +104,7 @@ public sealed class SessionRegistryTests
             await wake.Run!;
         }
 
-        (int, int, int, int) Kept() => (h.Sessions.Active().Count, h.LocalTokens.Count, h.Loops.Count, h.McpSessions.Count);
+        (int, int, int, int) Kept() => (h.Sessions.Active().Count, h.LocalTokens.Count, h.Loops.RunsKept, h.McpSessions.Count);
 
         await RunAsync();
         Kept().ShouldBe((0, 0, 0, 0));
@@ -128,7 +130,7 @@ public sealed class SessionRegistryTests
             (await h.Host.EndMcpSessionAsync(Agent, null)).ShouldBeTrue();
         }
 
-        (h.Sessions.Active().Count, h.LocalTokens.Count, h.Loops.Count, h.McpSessions.Count).ShouldBe((0, 0, 0, 0));
+        (h.Sessions.Active().Count, h.LocalTokens.Count, h.Loops.RunsKept, h.McpSessions.Count).ShouldBe((0, 0, 0, 0));
     }
 
     [Fact]
@@ -144,7 +146,7 @@ public sealed class SessionRegistryTests
         Should.Throw<SessionEndedException>(() => h.McpSessions.GetOrCreate(run, Agent, null));
         Should.Throw<SessionEndedException>(() => h.McpSessions.StartNew(run, Agent));
 
-        (h.Sessions.Active().Count, h.Loops.Count, h.McpSessions.Count).ShouldBe((0, 0, 0));
+        (h.Sessions.Active().Count, h.Loops.RunsKept, h.McpSessions.Count).ShouldBe((0, 0, 0));
     }
 
     [Fact]
@@ -174,8 +176,89 @@ public sealed class SessionRegistryTests
 
         await h.Sessions.DisposeAsync();
 
-        (h.Sessions.Active().Count, h.LocalTokens.Count, h.Loops.Count).ShouldBe((0, 0, 0));
+        (h.Sessions.Active().Count, h.LocalTokens.Count, h.Loops.RunsKept).ShouldBe((0, 0, 0));
         store.LoadAttached("BIM").Select(r => r.RunId).ShouldBe([run], "a hand-attached session comes back after the client's restart");
+    }
+
+    [Fact]
+    public async Task An_end_action_that_fails_does_not_leave_a_client_run_or_its_agent_running()
+    {
+        // Review round 1 (claude-cloud-1), and the next: the agent took no work again until the client restarted.
+        using var h = new HostHarness();
+        h.AddAgent();
+        var (wake, process) = await h.StartRunAsync();
+        var run = h.Host.Find(Agent)!.RunId!.Value;
+        h.Sessions.Register(Entry(run, SessionKind.McpProxy), _ => throw new IOException("busy"));
+
+        process.ExitWith(0);
+        await wake.Run!.WaitAsync(TimeSpan.FromSeconds(10));
+
+        h.Host.Find(Agent)!.Running.ShouldBeFalse("the agent never takes work again");
+        h.LocalTokens.Count.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task An_end_action_that_fails_does_not_leave_an_attached_agent_running()
+    {
+        using var h = new HostHarness();
+        h.AddAgent();
+        var (_, _, run) = await h.Host.AttachAsync(Agent, 100);
+        h.Sessions.Register(Entry(run, SessionKind.McpProxy), _ => throw new IOException("busy"));
+
+        (await h.Host.DetachAsync(run, 0)).ShouldBeTrue();
+
+        h.Host.Find(Agent)!.Running.ShouldBeFalse("the agent never takes work again");
+        h.LocalTokens.Count.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task A_request_at_the_very_moment_of_the_end_leaves_no_session_and_no_counters()
+    {
+        // Review round 1 (claude-cloud-1): 752 sessions and 17 counters stayed. With a session id the board sends late.
+        var sessions = new SessionRegistry(_clock);
+        var store = new McpSessionStore(sessions);
+        var loops = new LoopDetector(null, sessions);
+        for (var i = 0; i < 30_000; i++)
+        {
+            var run = Guid.NewGuid();
+            var reg = loops.Register(run, _ => { });
+            sessions.Register(Entry(run), _ => { reg.Dispose(); store.End(run); return ValueTask.CompletedTask; });
+            using var go = new Barrier(2);
+            var late = Task.Run(() =>
+            {
+                go.SignalAndWait();
+                try
+                {
+                    var session = store.GetOrCreate(run, Agent, null);
+                    loops.Observe(run, "task_get", null);
+                    store.UpdateSessionId(session, "from-the-board-" + run);
+                }
+                catch (SessionEndedException)
+                {
+                    // refused, as it should be
+                }
+            });
+            go.SignalAndWait();
+            await sessions.EndAsync(run, "test");
+            await late;
+        }
+
+        (store.Count, loops.RunsKept).ShouldBe((0, 0));
+    }
+
+    [Fact]
+    public void A_session_id_that_comes_after_the_session_was_replaced_is_not_kept()
+    {
+        var store = new McpSessionStore();
+        var run = Guid.NewGuid();
+        var old = store.StartNew(run, Agent);
+        var now = store.StartNew(run, Agent);
+
+        store.UpdateSessionId(old, "late");
+
+        store.FindBySessionId(Agent, "late").ShouldBeNull();
+        store.FindBySessionId(Agent, now.SessionId).ShouldBe(now);
+        store.Count.ShouldBe(1);
     }
 
     [Fact]

@@ -33,6 +33,7 @@ public sealed class McpSession : IDisposable
     private readonly ConcurrentDictionary<string, InFlightCall> _calls = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<string> _callOrder = new();
     private long _nextEventId;
+    private int _disposed;
 
     public sealed class InFlightCall
     {
@@ -142,6 +143,11 @@ public sealed class McpSession : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         Lifetime.Cancel();
         lock (_eventGate)
         {
@@ -230,11 +236,12 @@ public sealed class McpSessionStore(ISessionRegistry? sessions = null)
         if (_byRunId.TryAdd(runId, session))
         {
             _bySessionId[(handle, sid)] = session;
+            RefuseEnded(runId, session);
             return session;
         }
 
-        session.Dispose();
-        return _byRunId[runId];
+        session.Dispose(); // another request was first
+        return _byRunId.TryGetValue(runId, out var first) ? first : GetOrCreate(runId, handle, requestedSessionId);
     }
 
     /// <summary>
@@ -249,17 +256,40 @@ public sealed class McpSessionStore(ISessionRegistry? sessions = null)
         var session = new McpSession(runId, handle, Guid.NewGuid().ToString("N"));
         _byRunId[runId] = session;
         _bySessionId[(handle, session.SessionId)] = session;
+        RefuseEnded(runId, session);
         return session;
     }
 
     internal int Count => Math.Max(_byRunId.Count, _bySessionId.Count);
 
-    private void RefuseEnded(Guid runId)
+    /// <summary>
+    /// Asked before a session is made, and again with <paramref name="added"/> once it is in the lists: a run that ended in
+    /// between has dropped its sessions already, so this one is taken out here.
+    /// </summary>
+    private void RefuseEnded(Guid runId, McpSession? added = null)
     {
-        if (sessions?.HasEnded(runId) == true)
+        if (sessions?.HasEnded(runId) != true)
         {
-            throw new SessionEndedException(runId);
+            return;
         }
+
+        if (added is not null)
+        {
+            _byRunId.TryRemove(KeyValuePair.Create(runId, added));
+            Drop(added);
+        }
+
+        throw new SessionEndedException(runId);
+    }
+
+    private void Drop(McpSession session)
+    {
+        foreach (var kv in _bySessionId.Where(kv => ReferenceEquals(kv.Value, session)).ToList())
+        {
+            _bySessionId.TryRemove(kv);
+        }
+
+        session.Dispose();
     }
 
     public McpSession? FindBySessionId(string handle, string sessionId) =>
@@ -274,18 +304,17 @@ public sealed class McpSessionStore(ISessionRegistry? sessions = null)
 
         session.SessionId = serverSessionId;
         _bySessionId[(session.Handle, serverSessionId)] = session;
+        if (!_byRunId.TryGetValue(session.RunId, out var current) || !ReferenceEquals(current, session))
+        {
+            _bySessionId.TryRemove(KeyValuePair.Create((session.Handle, serverSessionId), session)); // it ended or was replaced meanwhile
+        }
     }
 
     public void End(Guid runId)
     {
         if (_byRunId.TryRemove(runId, out var session))
         {
-            foreach (var kv in _bySessionId.Where(kv => ReferenceEquals(kv.Value, session)).ToList())
-            {
-                _bySessionId.TryRemove(kv.Key, out _);
-            }
-
-            session.Dispose();
+            Drop(session);
         }
     }
 }
