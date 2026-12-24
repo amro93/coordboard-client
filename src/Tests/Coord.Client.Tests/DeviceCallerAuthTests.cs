@@ -108,7 +108,7 @@ public sealed class DeviceCallerAuthTests
         public HttpServerApi Api { get; }
 
         public HttpServerApi ApiWith(IDeviceTokenSource device) =>
-            new(new HttpClient(Board), H.Config, TimeSpan.FromMilliseconds(1), tokens: new TokenProvider(device, H.AgentTokens));
+            new(new HttpClient(Board), H.Config, TimeSpan.FromMilliseconds(1), tokens: new FakeTokenProvider(device, H.AgentTokens));
 
         public Guid DeviceId => H.Config.Current.DeviceId!.Value;
 
@@ -434,7 +434,7 @@ public sealed class DeviceCallerAuthTests
         var keys = new DeviceKeys(store);
         using var key = DeviceKeys.Generate();
         await keys.SaveAsync(CredentialKeys.DeviceKey(rig.H.Config.Current.ServerUri!, ProjectName), key);
-        using var tokens = new DeviceTokenSource(rig.Api, rig.H.Config, keys, rig.H.Clock);
+        var tokens = new DeviceTokenSource(rig.Api, rig.H.Config, keys, rig.H.Clock);
         var api = rig.ApiWith(tokens);
         var device = new DeviceService(api, rig.H.Config, new SignInService(api, rig.H.Config, store, rig.H.Clock), keys, tokens, rig.H.Clock, rig.H.Log);
 

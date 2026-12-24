@@ -14,10 +14,10 @@ public sealed record DeviceAuthorizationResponse(string DeviceCode, string UserC
 public sealed record OidcTokenResponse(string AccessToken, int ExpiresIn, string? RefreshToken, string? IdToken);
 
 /// <summary>An access token and its lifetime in seconds.</summary>
-public sealed record IssuedToken(string AccessToken, int ExpiresIn);
+public record IssuedToken(string AccessToken, int ExpiresIn);
 
 /// <summary>CB-491: a short-lived per-task agent token carrying the card key and its claim fence.</summary>
-public sealed record TaskToken(string AccessToken, int ExpiresIn, string CardKey, long Fence);
+public sealed record TaskToken(string AccessToken, int ExpiresIn, string CardKey, long Fence) : IssuedToken(AccessToken, ExpiresIn);
 
 public sealed record EnrollRequest(string Name, string PublicKey);
 

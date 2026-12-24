@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Coordboard.Client.Config;
 using Coordboard.Client.Connection;
 using Coordboard.Client.Security;
@@ -15,10 +14,15 @@ public sealed class RefreshingToken(TimeProvider clock, Func<CancellationToken, 
     public static readonly TimeSpan RefreshBefore = TimeSpan.FromMinutes(1);
 
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private string? _token;
-    private DateTimeOffset _expiresAt;
+    // The token and its end in one reference, so a reader never sees the one without the other.
+    private sealed record Held(IssuedToken Token, DateTimeOffset ExpiresAt);
 
-    public DateTimeOffset? ExpiresAt => _token is null ? null : _expiresAt;
+    private volatile Held? _held;
+
+    public DateTimeOffset? ExpiresAt => _held?.ExpiresAt;
+
+    /// <summary>The token held now, or null when there is none or it ends within a minute.</summary>
+    public IssuedToken? Current => _held is { } held && clock.GetUtcNow() < held.ExpiresAt - RefreshBefore ? held.Token : null;
 
     public async Task<string> GetAsync(CancellationToken ct)
     {
@@ -36,9 +40,8 @@ public sealed class RefreshingToken(TimeProvider clock, Func<CancellationToken, 
             }
 
             var issued = await fetch(ct);
-            _token = issued.AccessToken;
-            _expiresAt = clock.GetUtcNow().AddSeconds(issued.ExpiresIn);
-            return _token;
+            Set(issued);
+            return issued.AccessToken;
         }
         finally
         {
@@ -46,22 +49,28 @@ public sealed class RefreshingToken(TimeProvider clock, Func<CancellationToken, 
         }
     }
 
-    public void Invalidate() => _token = null;
+    /// <summary>Drops the token; with <paramref name="refused"/> only when it is still that one (not when it was renewed since).</summary>
+    public void Invalidate(string? refused = null)
+    {
+        if (_held is { } held && (refused is null || string.Equals(held.Token.AccessToken, refused, StringComparison.Ordinal)))
+        {
+            Interlocked.CompareExchange(ref _held, null, held);
+        }
+    }
+
+    /// <summary>Whether this is the token held now.</summary>
+    public bool Holds(string token) => string.Equals(_held?.Token.AccessToken, token, StringComparison.Ordinal);
 
     /// <summary>Seeds a token obtained elsewhere (e.g. from the authorization-code exchange).</summary>
     public void Set(IssuedToken issued)
     {
-        _expiresAt = clock.GetUtcNow().AddSeconds(issued.ExpiresIn);
-        _token = issued.AccessToken;
+        ArgumentNullException.ThrowIfNull(issued);
+        _held = new Held(issued, clock.GetUtcNow().AddSeconds(issued.ExpiresIn));
     }
 
     public void Dispose() => _gate.Dispose();
 
-    private string? TryCurrent()
-    {
-        var token = _token;
-        return token is not null && clock.GetUtcNow() < _expiresAt - RefreshBefore ? token : null;
-    }
+    private string? TryCurrent() => Current?.AccessToken;
 }
 
 public interface IDeviceTokenSource
@@ -80,39 +89,44 @@ public interface IAgentTokenSource
     /// <summary>Drops every cached token of the agent (revoke control): the next wake fetches a fresh one.</summary>
     void Revoke(string handle);
 
+    /// <summary>CB-1965: the session ended or was replaced: its agent token and its task tokens are dropped.</summary>
+    void EndSession(string handle, Guid sessionId);
+
     /// <summary>CB-491: mints (and caches per enrolment) a per-task agent token for this turn.</summary>
     Task<TaskToken> MintForTurnAsync(string handle, Guid sessionId, string cardKey, CancellationToken ct);
 
     /// <summary>CB-491: returns the cached per-task token for this enrolment, handle and card, if any.</summary>
     TaskToken? CurrentTaskToken(string project, string handle, string cardKey);
 
-    /// <summary>CB-491: stores a per-task token minted during claim for this enrolment.</summary>
-    void SeedTaskToken(string project, string handle, TaskToken token);
+    /// <summary>CB-491: stores a per-task token minted during claim for this enrolment and session.</summary>
+    void SeedTaskToken(string project, string handle, Guid sessionId, TaskToken token);
 }
 
-/// <summary>Device JWT (15 min) obtained with a signed 60-second assertion (CLIENT-API §3).</summary>
-public sealed class DeviceTokenSource : IDeviceTokenSource, IDisposable
+/// <summary>
+/// Device JWT (15 min) obtained with a signed 60-second assertion (CLIENT-API §3). CB-1965: this class only fetches it; the
+/// token itself is kept by the <see cref="TokenProvider"/>. Without one (a one-shot command) it brings its own.
+/// </summary>
+public sealed class DeviceTokenSource : IDeviceTokenSource
 {
     private readonly IServerApi _api;
     private readonly ConfigStore _config;
     private readonly DeviceKeys _keys;
     private readonly TimeProvider _clock;
-    private readonly RefreshingToken _token;
+    private readonly TokenProvider _tokens;
 
-    public DeviceTokenSource(IServerApi api, ConfigStore config, DeviceKeys keys, TimeProvider clock)
+    public DeviceTokenSource(IServerApi api, ConfigStore config, DeviceKeys keys, TimeProvider clock, TokenProvider? tokens = null)
     {
         _api = api;
         _config = config;
         _keys = keys;
         _clock = clock;
-        _token = new RefreshingToken(clock, FetchAsync);
+        _tokens = tokens ?? new TokenProvider(clock);
+        _tokens.Use(TokenKind.Device, (_, ct) => FetchAsync(ct));
     }
 
-    public Task<string> GetAsync(CancellationToken ct) => _token.GetAsync(ct);
+    public Task<string> GetAsync(CancellationToken ct) => _tokens.GetAsync(TokenKind.Device, TokenScope.None, ct).AsTask();
 
-    public void Invalidate() => _token.Invalidate();
-
-    public void Dispose() => _token.Dispose();
+    public void Invalidate() => _tokens.Invalidate(TokenKind.Device, TokenScope.None);
 
     private async Task<IssuedToken> FetchAsync(CancellationToken ct)
     {
@@ -127,40 +141,28 @@ public sealed class DeviceTokenSource : IDeviceTokenSource, IDisposable
 }
 
 /// <summary>
-/// Agent JWTs (10 min) per (agent, session), refreshed one minute before expiry (CLIENT-API §6). CB-1958: the device token
-/// these calls are sent with comes from the connection (<see cref="BoardBearer.Device"/>): the API's AuthHandler adds it
-/// and owns the 401 rule (invalidate, fetch again, send once more) that used to be copied here twice.
+/// Agent JWTs (10 min) per (agent, session) and task tokens (CB-491) per card (CLIENT-API §6). CB-1965: this class only
+/// fetches them; they are kept by the <see cref="TokenProvider"/>. The device token these calls are sent with comes from the
+/// connection (<see cref="BoardBearer.Device"/>): the API's AuthHandler adds it and owns the 401 rule (CB-1958).
 /// </summary>
-public sealed class AgentTokenSource(IServerApi api, ConfigStore config, TimeProvider clock) : IAgentTokenSource
+public sealed class AgentTokenSource : IAgentTokenSource
 {
     private static readonly string[] Scopes = ["coord.*"];
-    private readonly ConcurrentDictionary<(string Handle, Guid Session), RefreshingToken> _tokens = new();
-    private readonly ConcurrentDictionary<(string Server, string Project, string Handle, string CardKey), (TaskToken Token, DateTimeOffset ExpiresAt)> _taskTokens = new();
+    private readonly IServerApi _api;
+    private readonly ConfigStore _config;
+    private readonly TokenProvider _tokens;
 
-    // CB-1823: the client's own reports (ACP failure, context reset, compaction, errored runs, ACP permission requests) that
-    // have no agent session passed Guid.Empty, which the board refuses ("sessionId is required"). They use a client-side
-    // session per agent instead. The board ends it when the agent's next real session claims; then the refresh is refused
-    // ("ended or revoked") and a fresh client-side session replaces it (one retry).
-    private readonly ConcurrentDictionary<string, Guid> _clientSessions = new(StringComparer.Ordinal);
-
-    public async Task<string> GetAsync(string handle, Guid sessionId, CancellationToken ct)
+    public AgentTokenSource(IServerApi api, ConfigStore config, TimeProvider clock, TokenProvider? tokens = null)
     {
-        if (sessionId != Guid.Empty)
-        {
-            return await TokenFor(handle, sessionId).GetAsync(ct);
-        }
-
-        var client = _clientSessions.GetOrAdd(handle, _ => Guid.NewGuid());
-        try
-        {
-            return await TokenFor(handle, client).GetAsync(ct);
-        }
-        catch (ServerApiException e) when (IsEndedSession(e))
-        {
-            DropClientSession(handle, client);
-            return await TokenFor(handle, _clientSessions.GetOrAdd(handle, _ => Guid.NewGuid())).GetAsync(ct);
-        }
+        _api = api;
+        _config = config;
+        _tokens = tokens ?? new TokenProvider(clock);
+        _tokens.Use(TokenKind.Agent, (scope, ct) => api.GetAgentTokenAsync(BoardBearer.Device, config.Current.Project!, scope.Handle!, scope.Session, Scopes, ct));
+        _tokens.Use(TokenKind.Task, async (scope, ct) => await MintAsync(scope.Handle!, scope.Session, scope.Card!, ct).ConfigureAwait(false));
     }
+
+    public Task<string> GetAsync(string handle, Guid sessionId, CancellationToken ct) =>
+        _tokens.GetAsync(TokenKind.Agent, TokenScope.ForAgent(handle, sessionId), ct).AsTask();
 
     /// <summary>CB-1823: the board refused a token because the session was ended or revoked.</summary>
     public static bool IsEndedSession(ServerApiException e)
@@ -169,100 +171,35 @@ public sealed class AgentTokenSource(IServerApi api, ConfigStore config, TimePro
         return e.Status is 400 or 409 && e.Message.Contains("ended or revoked", StringComparison.OrdinalIgnoreCase);
     }
 
-    private RefreshingToken TokenFor(string handle, Guid sessionId) =>
-        _tokens.GetOrAdd((handle, sessionId), key => new RefreshingToken(clock, c =>
-            api.GetAgentTokenAsync(BoardBearer.Device, config.Current.Project!, key.Handle, key.Session, Scopes, c)));
+    public void Invalidate(string handle, Guid sessionId) => _tokens.Invalidate(TokenKind.Agent, TokenScope.ForAgent(handle, sessionId));
 
-    private void DropClientSession(string handle, Guid session)
-    {
-        _clientSessions.TryRemove(new KeyValuePair<string, Guid>(handle, session));
-        if (_tokens.TryRemove((handle, session), out var t))
-        {
-            t.Dispose();
-        }
-    }
+    public void EndSession(string handle, Guid sessionId) => _tokens.EndSession(handle, sessionId);
 
-    public void Invalidate(string handle, Guid sessionId)
-    {
-        if (sessionId == Guid.Empty)
-        {
-            // CB-1823: an invalidated client-side session is not reused: the next report starts a fresh one.
-            if (_clientSessions.TryGetValue(handle, out var client))
-            {
-                DropClientSession(handle, client);
-            }
-
-            return;
-        }
-
-        if (_tokens.TryGetValue((handle, sessionId), out var t))
-        {
-            t.Invalidate();
-        }
-    }
-
-    public void Revoke(string handle)
-    {
-        foreach (var key in _tokens.Keys.Where(k => string.Equals(k.Handle, handle, StringComparison.Ordinal)).ToList())
-        {
-            if (_tokens.TryRemove(key, out var t))
-            {
-                t.Dispose();
-            }
-        }
-
-        foreach (var key in _taskTokens.Keys.Where(k => string.Equals(k.Handle, handle, StringComparison.Ordinal)).ToList())
-        {
-            _taskTokens.TryRemove(key, out _);
-        }
-    }
+    public void Revoke(string handle) => _tokens.Revoke(handle);
 
     public async Task<TaskToken> MintForTurnAsync(string handle, Guid sessionId, string cardKey, CancellationToken ct)
     {
-        var cfg = config.Current;
-        var project = cfg.Project!;
-        var minted = await api.GetTaskTokenAsync(BoardBearer.Device, project, handle, cardKey, sessionId, ct);
-        SeedTaskToken(project, handle, minted);
+        var project = _config.Current.Project!;
+        var minted = await MintAsync(handle, sessionId, cardKey, ct);
+        SeedTaskToken(project, handle, sessionId, minted);
         return minted;
     }
 
-    public TaskToken? CurrentTaskToken(string project, string handle, string cardKey)
-    {
-        var key = TaskKey(project, handle, cardKey);
-        if (key is null || !_taskTokens.TryGetValue(key.Value, out var entry))
-        {
-            return null;
-        }
+    public TaskToken? CurrentTaskToken(string project, string handle, string cardKey) =>
+        IsCurrentProject(project) ? _tokens.CurrentTask(handle, cardKey) : null;
 
-        if (clock.GetUtcNow() >= entry.ExpiresAt - RefreshingToken.RefreshBefore)
-        {
-            _taskTokens.TryRemove(key.Value, out _);
-            return null;
-        }
-
-        return entry.Token;
-    }
-
-    public void SeedTaskToken(string project, string handle, TaskToken token)
+    public void SeedTaskToken(string project, string handle, Guid sessionId, TaskToken token)
     {
         ArgumentNullException.ThrowIfNull(token);
-        if (TaskKey(project, handle, token.CardKey) is { } key)
+        if (IsCurrentProject(project))
         {
-            _taskTokens[key] = (token, clock.GetUtcNow().AddSeconds(token.ExpiresIn));
+            _tokens.SeedTask(handle, sessionId, token);
         }
     }
 
-    private (string Server, string Project, string Handle, string CardKey)? TaskKey(string project, string handle, string cardKey)
-    {
-        var cfg = config.Current;
-        var server = cfg.ServerUri?.GetLeftPart(UriPartial.Authority);
-        var configuredProject = cfg.Project;
-        if (string.IsNullOrWhiteSpace(server) || string.IsNullOrWhiteSpace(configuredProject)
-            || !string.Equals(configuredProject, project, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
+    private Task<TaskToken> MintAsync(string handle, Guid sessionId, string cardKey, CancellationToken ct) =>
+        _api.GetTaskTokenAsync(BoardBearer.Device, _config.Current.Project!, handle, cardKey, sessionId, ct);
 
-        return (server.ToLowerInvariant(), configuredProject.ToUpperInvariant(), handle.Trim().ToLowerInvariant(), cardKey.Trim().ToUpperInvariant());
-    }
+    private bool IsCurrentProject(string project) =>
+        _config.Current is { ServerUri: not null, Project: { Length: > 0 } configured } && string.Equals(configured, project, StringComparison.OrdinalIgnoreCase);
 }
