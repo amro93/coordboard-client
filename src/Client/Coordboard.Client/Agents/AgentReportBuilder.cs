@@ -321,15 +321,13 @@ public sealed partial class AgentReportBuilder
         var acpMode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args, acpMode);
         if (_rules?.HeldBack(a.Handle) is { } held) return (false, held); // CB-2493
-        if (check.CanWork == false) return check;
         // CB-2304 (review round 2): the same answer as the hold on claims and the doctor: the rules a headless run reads (no
         // command permissions approved, or an edit or git commit they refuse) mean the agent can't work yet, with the reason.
-        if (local?.WorkDir is { Length: > 0 } folder)
-        {
-            var (allowed, why) = Setup.HeadlessPermissions.Assess(folder, args, acpMode: acpMode);
-            // CB-2493: no rules because nobody said yes yet is said in those words.
-            if (!allowed) return (false, why == Setup.HeadlessPermissions.NoRulesReason && _rules?.WaitsForYes == true ? "waits for the yes to its command list" : why);
-        }
+        var (allowed, why) = local?.WorkDir is { Length: > 0 } folder ? Setup.HeadlessPermissions.Assess(folder, args, acpMode: acpMode) : (true, null);
+        // CB-2493: no rules because nobody said yes yet is said in those words, before any rule that is missing is named.
+        if (!allowed && why == Setup.HeadlessPermissions.NoRulesReason && _rules?.WaitsForYes == true) return (false, "waits for the yes to its command list");
+        if (check.CanWork == false) return check;
+        if (!allowed) return (false, why);
 
         return check;
     }

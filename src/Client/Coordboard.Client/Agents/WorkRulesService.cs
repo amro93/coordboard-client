@@ -52,7 +52,6 @@ public sealed class WorkRulesService : IDisposable
     private readonly TimeProvider _clock;
     private readonly AgentFolders? _folders;
     private readonly string _claudeHome;
-    private readonly string? _path;
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _oneCheck = new(1, 1);
     private readonly ConcurrentDictionary<string, byte> _checking = new(StringComparer.OrdinalIgnoreCase);
@@ -75,10 +74,7 @@ public sealed class WorkRulesService : IDisposable
         _clock = clock;
         _folders = folders;
         _claudeHome = claudeHome ?? HeadlessPermissions.DefaultClaudeHome;
-        _path = config.FilePath is { } file
-            ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(file))!, $"agent-checks-{FileKey(config.Current.Project)}.json")
-            : null;
-        _records = Load(_path);
+        _records = Load(ChecksFile());
         _host.HoldBack = HeldBack;
     }
 
@@ -597,12 +593,12 @@ public sealed class WorkRulesService : IDisposable
         {
             if (!_records.TryGetValue(handle, out var record)) _records[handle] = record = new AgentCheckRecord();
             change(record);
-            if (_path is null) return;
+            if (ChecksFile() is not { } path) return;
             try
             {
-                var beside = _path + ".new";
+                var beside = path + ".new";
                 File.WriteAllText(beside, JsonSerializer.Serialize(_records), new UTF8Encoding(false));
-                File.Move(beside, _path, overwrite: true);
+                File.Move(beside, path, overwrite: true);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -626,7 +622,17 @@ public sealed class WorkRulesService : IDisposable
         return new(StringComparer.OrdinalIgnoreCase);
     }
 
-    private static string FileKey(string? project) => new([.. (project ?? "project").ToLowerInvariant().Where(c => char.IsAsciiLetterOrDigit(c) || c == '-')]);
+    /// <summary>
+    /// One file per project beside client.json; null for a client without a file. Named when it is used: a client that is
+    /// signed in to its project after it started keeps the checks under the project's name.
+    /// </summary>
+    private string? ChecksFile()
+    {
+        if (_config.FilePath is not { } file) return null;
+        var cfg = _config.Current;
+        var name = $"{cfg.Server}-{cfg.Tenant}-{cfg.Project}".ToLowerInvariant().Replace("https://", "", StringComparison.Ordinal);
+        return Path.Combine(Path.GetDirectoryName(Path.GetFullPath(file))!, $"agent-checks-{new string([.. name.Where(c => char.IsAsciiLetterOrDigit(c) || c == '-')])}.json");
+    }
 
     private static string Shown(string dir) => dir.Length == 0 ? "the project's folder" : dir;
 
