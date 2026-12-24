@@ -27,7 +27,13 @@ public sealed class ClaudeWorkCheckTests : IDisposable
         _check = new ClaudeWorkCheck(_home);
     }
 
-    public void Dispose() => Directory.Delete(_tmp, recursive: true);
+    public void Dispose()
+    {
+        // Git makes its object files read-only, and Windows does not delete a read-only file.
+        foreach (var file in Directory.EnumerateFiles(_tmp, "*", SearchOption.AllDirectories))
+            File.SetAttributes(file, FileAttributes.Normal);
+        Directory.Delete(_tmp, recursive: true);
+    }
 
     private (bool? CanWork, string? Reason) Check(params string[] args) => _check.Check(Agent, _folder, [.. Args, .. args]);
 
