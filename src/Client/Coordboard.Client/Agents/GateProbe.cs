@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 
@@ -87,7 +88,7 @@ public sealed class GateProbe
     /// <summary>
     /// CB-1764: the live queue tickets in arrival order (ticket 1 first), with the estimated wait each one has before it
     /// gets the lock, computed from the average of the last gates in <c>&lt;lock&gt;.history</c> (else ten minutes).
-    /// Stale tickets (dead process or older than their limit, <see cref="LimitMinutes"/>) are ignored. A missing queue is an
+    /// Stale tickets (dead process, on Windows the one in <c>winpid=</c>, or older than their limit, <see cref="LimitMinutes"/>) are ignored. A missing queue is an
     /// empty list.
     /// </summary>
     public IReadOnlyList<GateTicket> Queue()
@@ -160,10 +161,34 @@ public sealed class GateProbe
             && long.TryParse(startedText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var started)
             && now.ToUnixTimeSeconds() - started > LimitMinutes(fields) * 60L)
             return false;
+        // CB-2823: in Git Bash pid= is Git Bash's own number, which means nothing to Windows; winpid= is the Windows one
+        // (CB-1985). A ticket without it (an older copy of the script) is judged by pid= as before.
+        string? program = null;
+        if (OperatingSystem.IsWindows()
+            && fields.TryGetValue("winpid", out var winpidText)
+            && int.TryParse(winpidText, NumberStyles.None, CultureInfo.InvariantCulture, out var winpid) && winpid > 0)
+        {
+            pid = winpid;
+            program = fields.GetValueOrDefault("winexe");
+        }
+        return IsRunning(pid, program);
+    }
+
+    /// <summary>Whether the process lives. Windows gives the number of an ended process to another program soon, so a
+    /// recorded <paramref name="program"/> (<c>bash.exe</c>) has to be the same too, as in the script.</summary>
+    private static bool IsRunning(int pid, string? program)
+    {
         try
         {
             using var process = Process.GetProcessById(pid);
+            if (!string.IsNullOrEmpty(program)
+                && !string.Equals(process.ProcessName, Path.GetFileNameWithoutExtension(program), StringComparison.OrdinalIgnoreCase))
+                return false;
             return !process.HasExited;
+        }
+        catch (Win32Exception)
+        {
+            return true; // it lives, but another user's or a protected process doesn't let us look closer
         }
         catch (ArgumentException)
         {
