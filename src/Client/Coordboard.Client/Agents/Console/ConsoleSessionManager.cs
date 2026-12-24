@@ -472,7 +472,17 @@ public sealed class ConsoleSessionManager(
             return new ConsoleOutcome("done", "the running turn was stopped");
         }
 
-        return new ConsoleOutcome("done", "no turn was running");
+        // CB-2672: no console turn is running, but the agent may have a run that started before the console was opened
+        // (a wake, or a run from the board). Stop ends it the same way Stop & take over does (CB-2309), recorded as
+        // stopped by a person. A session started by hand in a terminal is never ended from the console.
+        var outcome = await _host.TakeOverRunAsync(handle, "stopped by a person from the console", ct).ConfigureAwait(false);
+        return outcome switch
+        {
+            RunTakeover.Stopped => new ConsoleOutcome("done", "the agent's run was stopped"),
+            RunTakeover.Stopping => new ConsoleOutcome("done", "the agent's run was told to stop"),
+            RunTakeover.AttachedByHand => new ConsoleOutcome("refused", "a session started by hand is attached to this agent: end it where it was started"),
+            _ => new ConsoleOutcome("done", "no turn was running"),
+        };
     }
 
     /// <summary>

@@ -304,6 +304,39 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task Stop_ends_a_run_that_started_before_the_console_was_opened_and_drops_the_queued_prompt()
+    {
+        // CB-2672: a wake run that started before the console was opened has no console turn; Stop ends it anyway.
+        var (h, manager, _) = Make();
+        using var host = h;
+        var (wake, process) = await h.StartRunAsync(Handle);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await manager.PromptAsync(Handle, null, "after the run", "alice");
+
+        var stopped = await manager.CancelAsync(Handle);
+        stopped.Status.ShouldBe("done");
+        await HostHarness.Eventually(() => process.Killed);
+        (await wake.Run!).Result.ShouldBe(RunResults.TakenOver);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.cancelled"));
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task Stop_never_ends_a_session_started_by_hand_in_a_terminal()
+    {
+        // CB-2672: Stop from the console is refused for a session a person started by hand; the run goes on.
+        var (h, manager, _) = Make();
+        using var host = h;
+        await h.Host.AttachAsync(Handle, 200);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+
+        var stopped = await manager.CancelAsync(Handle);
+        stopped.Status.ShouldBe("refused");
+        stopped.Detail.ShouldContain("started by hand");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task Takeover_cancels_the_wake_turn_with_the_reason_and_runs_the_queued_prompt()
     {
         var (h, manager, acp) = Make(waitForCancel: true);
