@@ -1,0 +1,60 @@
+# A real update on an empty Windows computer: public release from the one-line installer -> Update -> new build.
+param([string]$Builds)
+$ErrorActionPreference = 'Stop'
+$log = Join-Path $env:RUNNER_TEMP 'board.log'
+$out = Join-Path $env:RUNNER_TEMP 'client.out'; $err = Join-Path $env:RUNNER_TEMP 'client.err'
+$python = (Get-Command python).Source
+$version = (Get-Content "$Builds\latest.json" -Raw | ConvertFrom-Json).version
+function Check([bool]$Ok, [string]$What) { if ($Ok) { "PASS - $What" } else { throw "FAIL - $What" } }
+function OwnerOf([int]$Port) {
+    $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($c) { Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue }
+}
+function WaitFor([scriptblock]$What, [int]$Seconds) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $until) { $r = & $What; if ($r) { return $r }; Start-Sleep -Milliseconds 500 }
+}
+$dotnet = @(Get-Command dotnet -All -ErrorAction SilentlyContinue).Count
+"dotnet on this computer: $dotnet"
+Check ($dotnet -eq 0) 'this computer has no .NET, like a new user''s'
+Start-Process $python -ArgumentList ".github/update-check/board.py 5099 `"$Builds`" `"$log`"" -WindowStyle Hidden
+
+try {
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://coordboard.com/install.ps1 | iex"
+    $exe = Join-Path $env:LOCALAPPDATA 'Programs\coordboard-client\coordboard-client.exe'
+    Check (Test-Path $exe) 'the one-line installer installed the client'
+    $old = (& $exe version | Out-String).Trim(); "installed: $old"
+    Check ($old -match '1\.1\.1') 'it is the public v1.1.1'
+
+    Start-Process $exe -ArgumentList 'connect --server http://127.0.0.1:5099 --project TST' -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden
+    $port = WaitFor { if ((Get-Content $out -Raw -ErrorAction SilentlyContinue) -match 'listening on http://127\.0\.0\.1:(\d+)') { [int]$Matches[1] } } 60
+    Check ([bool]$port) "the old client runs (port $port)"
+    Check ([bool](WaitFor { (Get-Content $out -Raw) -match 'Signed in to project TST' } 60)) 'the old client is connected'
+    $before = OwnerOf $port
+    Check ($before.Path -eq $exe) "the running program is the installed one (pid $($before.Id))"
+
+    $answer = (& $exe update 2>&1 | Out-String).Trim(); "update says: $answer (exit $LASTEXITCODE)"
+    $after = WaitFor { $p = OwnerOf $port; if ($p -and $p.Id -ne $before.Id) { $p } } 180
+    Check ([bool]$after) 'another process answers on the port'
+    "now running: pid $($after.Id), $($after.Path)"
+    Check ($after.Path -ne $exe) 'it runs from a new folder'
+    Check (-not (Get-Process -Id $before.Id -ErrorAction SilentlyContinue)) 'the old process has ended'
+    $pointer = Join-Path $env:APPDATA 'coordboard\client-build.json'
+    Check ([bool](WaitFor { (Get-Content $pointer -Raw -ErrorAction SilentlyContinue) -match '"outcome"\s*:\s*"updated"' } 120)) 'the update is recorded as done, no rollback'
+    Get-Content $pointer -Raw
+    $again = (& $exe update 2>&1 | Out-String).Trim(); "a second update says: $again"
+    Check ($again -match 'up to date') 'the new client says that it is up to date'
+    Check ([bool](WaitFor { Select-String -Path $log -SimpleMatch $version -Quiet } 90)) "the new client reports $version to the board"
+
+    # A restart of the computer: the installed command must start the new build, not the old one.
+    Stop-Process -Id $after.Id -Force
+    Check ([bool](WaitFor { -not (OwnerOf $port) } 30)) 'stopped'
+    Start-Process $exe -ArgumentList 'serve' -WindowStyle Hidden
+    $restarted = WaitFor { OwnerOf $port } 90
+    Check ($restarted -and $restarted.Path -eq $after.Path) 'the installed command starts the new build after a restart'
+    'PASS (update on Windows)'
+} finally {
+    '--- client'; Get-Content $out, $err -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'local UI' }
+    '--- update log'; Get-Content (Join-Path $env:APPDATA 'coordboard\client-update.log') -ErrorAction SilentlyContinue
+    '--- board'; Get-Content $log -ErrorAction SilentlyContinue | ForEach-Object { $_.Substring(0, [Math]::Min(200, $_.Length)) } | Group-Object | ForEach-Object { "$($_.Count)x $($_.Name)" }
+}

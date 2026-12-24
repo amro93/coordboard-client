@@ -1,0 +1,61 @@
+name: Update check on Windows
+
+# Test branch, never to be merged: one real update from the public release to the build the board offers.
+on:
+  push:
+    branches: [agent/claude-builder-update-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build as deploy/server/client-builds.sh does (coordboard 7e681942)
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd clients/local && npm ci --no-audit --no-fund && npm run build)
+          p=src/Client/Coordboard.Client/Coordboard.Client.csproj
+          sha=7e6819423e13bc848ec3a5e2ad7c73a6845656ee
+          version="$(dotnet msbuild "$p" -getProperty:Version)+${sha:0:7}"
+          dotnet publish "$p" -c Release -r win-x64 --self-contained true -p:SourceRevisionId="$sha" -o work
+          test -f work/hostfxr.dll
+          mkdir out; f=coordboard-client-${sha:0:7}-win-x64.zip
+          (cd work && 7z a -tzip -bso0 "../out/$f" .)
+          printf '{"version":"%s","builds":[{"os":"win-x64","file":"%s","size":%s,"sha256":"%s"}]}\n' "$version" "$f" "$(stat -c %s "out/$f")" "$(sha256sum "out/$f" | cut -d' ' -f1)" > out/latest.json
+          cat out/latest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: builds
+          path: out
+          retention-days: 1
+
+  update:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: builds
+          path: builds
+      - name: Take .NET off the PATH
+        shell: pwsh
+        run: |
+          Rename-Item 'C:\Program Files\dotnet' 'dotnet-away'
+          if (Test-Path "$env:USERPROFILE\.dotnet") { Rename-Item "$env:USERPROFILE\.dotnet" '.dotnet-away' }
+          "DOTNET_ROOT=" >> $env:GITHUB_ENV
+      - name: Install v1.1.1, connect, update, restart
+        shell: pwsh
+        run: ./.github/update-check/check.ps1 -Builds "$pwd\builds"
