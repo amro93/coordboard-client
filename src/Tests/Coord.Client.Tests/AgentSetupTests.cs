@@ -141,16 +141,11 @@ public sealed class AgentSetupTests : IAsyncLifetime
         local["model"]!.GetValue<string>().ShouldBe("opus");
         local["enabledMcpjsonServers"]!.AsArray().Select(n => n!.GetValue<string>()).ShouldBe(["other", "coordboard"]);
         JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings(local.ToJsonString()))!["enabledMcpjsonServers"]!.AsArray().Count.ShouldBe(2);
-        // ...and allows the builder's tools: headless runs cannot ask, so a missing entry means every board call is refused.
-        var allow = local["permissions"]!["allow"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
-        allow.ShouldContain("mcp__coordboard");
-        allow.ShouldContain("Write");
-        allow.ShouldContain("Bash(git:*)");
+        // CB-2304: the builder's tools are no longer written here: only after the sponsor's one approval (HeadlessPermissions).
+        local["permissions"].ShouldBeNull();
         var kept = JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings("""{"permissions":{"allow":["Bash(npm:*)"],"deny":["mcp__board"]}}"""))!;
         kept["permissions"]!["deny"]!.AsArray().Single()!.GetValue<string>().ShouldBe("mcp__board");
-        kept["permissions"]!["allow"]!.AsArray().First()!.GetValue<string>().ShouldBe("Bash(npm:*)");
-        JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings(kept.ToJsonString()))!["permissions"]!["allow"]!.AsArray().Count
-            .ShouldBe(McpConfigWriter.ClaudeAllowedTools.Length + 1);
+        kept["permissions"]!["allow"]!.AsArray().Single()!.GetValue<string>().ShouldBe("Bash(npm:*)");
 
         var toml = McpConfigWriter.CodexToml("model = \"o4\"\n", "http://127.0.0.1:7788/mcp");
         toml.ShouldBe("model = \"o4\"\n\n[mcp_servers.coordboard]\nurl = \"http://127.0.0.1:7788/mcp\"\nbearer_token_env_var = \"COORDBOARD_AGENT_TOKEN\"\n");
