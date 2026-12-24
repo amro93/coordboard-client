@@ -124,11 +124,10 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         // CB-1966: this project's own connection (its token and tenant on every request), not the machine's HttpClient,
         // which belongs to the first project and carries its token.
         s.AddSingleton(sp => new Connection.BoardConnection(
-            new Uri(view.Current.Server ?? "https://localhost", UriKind.Absolute),
-            view.Current.Project ?? "-",
-            view.Current.Tenant,
+            () => Connection.BoardAddress.From(view.Current.Server, view.Current.Project, view.Current.Tenant),
             new Connection.DeferredTokenProvider(sp.GetRequiredService<Connection.ITokenProvider>),
             overrides.ServerHandler ?? Coordboard.Client.Server.BoardHttp.Handler()));
+        s.AddSingleton<Connection.IBoardConnection>(sp => sp.GetRequiredService<Connection.BoardConnection>());
         s.AddSingleton(sp => sp.GetRequiredService<Connection.BoardConnection>().Http);
         Share<MachineSlots>(s);
         Share<SupervisorState>(s);

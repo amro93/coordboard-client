@@ -45,7 +45,7 @@ public static class LinkCommand
             if (projectConfig.Current.IsConfigured && projectConfig.Current.DeviceId is { } deviceId && projectConfig.Current.Project is { } project)
             {
                 // CB-1966: the board client of this project: its tenant header on every request, the same connection settings.
-                http = new HttpClient(new Connection.TenantHandler(projectConfig.Current.Tenant) { InnerHandler = Coordboard.Client.Server.BoardHttp.Handler() })
+                http = new HttpClient(new Connection.TenantHandler(() => Connection.BoardAddress.From(projectConfig.Current.Server, projectConfig.Current.Project, projectConfig.Current.Tenant)) { InnerHandler = Coordboard.Client.Server.BoardHttp.Handler() })
                 {
                     Timeout = TimeSpan.FromSeconds(15),
                 };
