@@ -122,6 +122,9 @@ public sealed class ConsoleSessionManager(
 
     private sealed record QueuedPrompt(string Text, string? By);
 
+    /// <summary>CB-2672: the reason the page shows on a queued prompt that Stop dropped before it ran.</summary>
+    private const string StopDroppedReason = "Stop was pressed before it ran";
+
     /// <summary>CB-1716: a permission request waiting for the board's answer: its session-scope key, risk and title.</summary>
     private sealed record PendingPermission(string Key, string Risk, string Tool, string? Title, string? Kind, TaskCompletionSource<string> Answer);
 
@@ -443,17 +446,22 @@ public sealed class ConsoleSessionManager(
         var open = Find(handle);
         if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
         CancellationTokenSource? turn;
-        int removed;
+        List<QueuedPrompt> dropped;
         lock (open.Gate)
         {
             if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
-            removed = open.Queue.Count;
+            dropped = open.Queue.ToList();
             open.Queue.Clear();
             open.QueueReason = null;
             turn = open.TurnCts;
         }
 
-        if (removed > 0) open.Uploader.Enqueue("prompt.cancelled", new { count = removed });
+        // CB-2672: a prompt Stop drops is lost, not cancelled by the person: the page keeps its bubble, marks it Lost with
+        // the reason and offers Send again (prompt.lost, as on session close).
+        foreach (var q in dropped)
+        {
+            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, reason = StopDroppedReason });
+        }
         if (turn is not null)
         {
             await CancelTurnAsync(turn).ConfigureAwait(false);

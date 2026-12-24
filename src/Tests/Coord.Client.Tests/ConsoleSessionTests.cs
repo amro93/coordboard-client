@@ -317,7 +317,13 @@ public sealed class ConsoleSessionTests
         stopped.Status.ShouldBe("done");
         await HostHarness.Eventually(() => process.Killed);
         (await wake.Run!).Result.ShouldBe(RunResults.TakenOver);
-        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.cancelled"));
+        // CB-2672 (review): the dropped prompt is lost, with its text, who sent it and why, so the page can keep it.
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "prompt.lost"));
+        var lost = Uploaded(h.Api).Last(e => e.Kind == "prompt.lost");
+        lost.Data.GetProperty("text").GetString().ShouldBe("after the run");
+        lost.Data.GetProperty("by").GetString().ShouldBe("alice");
+        lost.Data.GetProperty("reason").GetString().ShouldBe("Stop was pressed before it ran");
+        Uploaded(h.Api).Any(e => e.Kind == "prompt.cancelled").ShouldBeFalse("Stop loses the prompt; Cancel on the bubble is the one that cancels it");
         await manager.CloseAsync(Handle, "test");
     }
 
@@ -329,10 +335,13 @@ public sealed class ConsoleSessionTests
         using var host = h;
         await h.Host.AttachAsync(Handle, 200);
         (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        h.Host.AttachedFor(Handle).ShouldNotBeNull();
 
         var stopped = await manager.CancelAsync(Handle);
         stopped.Status.ShouldBe("refused");
         stopped.Detail.ShouldContain("started by hand");
+        // CB-2672 (review): the hand-started session is still attached after Stop: it was refused, not ended.
+        h.Host.AttachedFor(Handle).ShouldNotBeNull("Stop from the console never ends a session started by hand");
         await manager.CloseAsync(Handle, "test");
     }
 
