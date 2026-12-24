@@ -600,7 +600,14 @@ public sealed class WakingGuardTests
         // The three queued wakes were one pending wake: it claims once more, after the run, and starts one run.
         h.Api.AsyncClaimFactory = null;
         h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-after", "BIM-1", 41);
-        await HostHarness.Eventually(() => h.Runner.Started.Count == 2);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (h.Runner.Started.Count < 2 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        var trail = string.Join(" | ", h.Log.Snapshot(_ => true).Select(e => $"{e.Kind}: {e.Message}"));
+        h.Runner.Started.Count.ShouldBe(2, $"claims {h.Api.ClaimCalls.Count}; {trail}");
         h.Api.ClaimCalls.Count.ShouldBe(2);
         h.Runner.Last.Spec.StdIn!.ShouldContain("Body 41");
 
