@@ -354,15 +354,15 @@ public sealed class AdapterTests
         var fresh = adapter.Build(ctx);
         fresh.FileName.ShouldBe("claude");
         fresh.Args.ShouldBe(["-p", "--output-format", "stream-json", "--verbose", "--session-id", session.ToString(),
-            "--permission-prompt-tool", "mcp__coordboard__approval_request", "--allowedTools", "mcp__coordboard", "--model", "opus"]);
-        fresh.StdIn.ShouldBe("PROMPT");
+            "--permission-prompt-tool", "mcp__coordboard__approval_request", "--allowedTools", "mcp__coordboard", "--model", "opus", "--input-format", "stream-json"]);
+        fresh.StdIn.ShouldBe(TemplateAdapter.ClaudeMessage("PROMPT")); // CB-2351: streamed input, open for more messages
         fresh.WorkDir.ShouldBe(repo);
         fresh.Env["COORDBOARD_AGENT_TOKEN"].ShouldBe("cbl_x");
         fresh.Env["COORDBOARD_MCP_URL"].ShouldBe("http://127.0.0.1:7788/mcp?project=BIM");
 
         var resume = adapter.Build(ctx with { FreshSession = false, Model = null });
         resume.Args.ShouldBe(["-p", "--output-format", "stream-json", "--verbose", "--resume", session.ToString(),
-            "--permission-prompt-tool", "mcp__coordboard__approval_request", "--allowedTools", "mcp__coordboard"]);
+            "--permission-prompt-tool", "mcp__coordboard__approval_request", "--allowedTools", "mcp__coordboard", "--input-format", "stream-json"]);
         Directory.Delete(repo, recursive: true);
     }
 
