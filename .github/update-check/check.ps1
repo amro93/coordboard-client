@@ -23,7 +23,7 @@ try {
     powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://coordboard.com/install.ps1 | iex"
     $exe = Join-Path $env:LOCALAPPDATA 'Programs\coordboard-client\coordboard-client.exe'
     Check (Test-Path $exe) 'the one-line installer installed the client'
-    $old = (& $exe version | Out-String).Trim(); "installed: $old"
+    $old = (& $exe --version | Out-String).Trim(); "installed: $old"
     Check ($old -match '1\.1\.1') 'it is the public v1.1.1'
 
     Start-Process $exe -ArgumentList 'connect --server http://127.0.0.1:5099 --project TST' -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden
