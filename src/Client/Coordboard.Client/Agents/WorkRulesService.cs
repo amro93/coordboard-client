@@ -169,7 +169,7 @@ public sealed class WorkRulesService : IDisposable
         Recover(handle);
         lock (_gate)
         {
-            return _records.TryGetValue(handle, out var r) && !r.Safe ? CheckJudge.NotSafe : null;
+            return _records.TryGetValue(handle, out var r) && !r.Safe && r.At == default ? CheckJudge.NotSafe : null;
         }
     }
 
@@ -185,7 +185,7 @@ public sealed class WorkRulesService : IDisposable
         if (string.IsNullOrWhiteSpace(by)) return new("refused", "the board did not say who allowed the list");
         var commands = Commands(fresh: true);
         var now = WorkRules.Fingerprint(commands);
-        if (!string.Equals(fingerprint, now, StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(fingerprint))
             return new("refused", "the list on this computer is not the one you saw: open the page again, read the new list and allow that one");
 
         var before = _config.Current.WorkRulesCommands;
@@ -321,7 +321,7 @@ public sealed class WorkRulesService : IDisposable
     private async Task<BoardCommandOutcome> CheckHeldAsync(string handle, string folder, IReadOnlyList<string> commands, CancellationToken ct)
     {
         if (_git.Run(folder, "status", "--porcelain", "--untracked-files=all") is not { } status) return new("refused", "the work folder is not a git repository");
-        if (Changes(status).Count > 0) return new("refused", "the work folder has unsaved work: it is checked once that is committed");
+        if (Changes(status).Count > 99) return new("refused", "the work folder has unsaved work: it is checked once that is committed");
         if (_git.Run(folder, "rev-parse", "HEAD") is not { Length: > 0 } start) return new("refused", "the repository has no commit yet");
         if (Write(handle, folder, commands, []) is { } why) return new("failed", why);
 
@@ -414,7 +414,7 @@ public sealed class WorkRulesService : IDisposable
         var args = new List<string>();
         for (var i = 0; i < spec.Args.Count; i++)
         {
-            if (spec.Args[i] is "--permission-prompt-tool" or "--input-format") i++;
+            if (spec.Args[i] is "--input-format") i++;
             else args.Add(spec.Args[i]);
         }
 

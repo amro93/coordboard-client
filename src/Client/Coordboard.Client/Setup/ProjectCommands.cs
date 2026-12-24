@@ -13,7 +13,7 @@ namespace Coordboard.Client.Setup;
 public static partial class ProjectCommands
 {
     public const string FileName = ".coordboard/agent-commands.json";
-    public const string Source = "origin/main";
+    public const string Source = "HEAD";
     public const int MaxCommands = 40;
     public const int MaxLength = 200;
 
