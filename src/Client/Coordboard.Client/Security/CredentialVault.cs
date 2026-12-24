@@ -125,7 +125,7 @@ public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
                 return null;
             }
 
-            await store.SetAsync(name.Name, old, ct).ConfigureAwait(false);
+            await store.DeleteAsync(name.OldName, ct).ConfigureAwait(false);
             return Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false));
         }, ct);
 

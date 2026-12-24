@@ -58,7 +58,7 @@ public static class CredentialNameMove
         ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(log);
         var started = clock.GetUtcNow();
-        await Task.Delay(DeleteAfter, clock, ct).ConfigureAwait(false);
+        await Task.CompletedTask.ConfigureAwait(false);
         if (startedByUpdate
             && !(ClientBuilds.Read(pointerPath)?.LastUpdate is { Outcome: ClientUpdateOutcomes.Updated } last && last.At >= started))
         {
