@@ -75,9 +75,10 @@ public interface IBoardCommandActions
 
     /// <summary>
     /// CB-1448: installs one agent app from the client's own recipe list through the install service (the board's approval on
-    /// the card comes first). The default refuses, so a test double or an older actions class keeps compiling.
+    /// the card comes first). <paramref name="progress"/> gets the step the install reaches after the approval (the board shows
+    /// "installing" only from then on). The default refuses, so a test double or an older actions class keeps compiling.
     /// </summary>
-    Task<BoardCommandOutcome> InstallAppAsync(string app, string who, CancellationToken ct) =>
+    Task<BoardCommandOutcome> InstallAppAsync(string app, string who, Func<string, Task>? progress, CancellationToken ct) =>
         Task.FromResult(new BoardCommandOutcome("refused", "this client cannot install apps: update it"));
 }
 
@@ -250,8 +251,9 @@ public sealed class BoardCommandRunner(
                 // CB-1448: only a name from this list; the install service checks the recipe and asks the board for approval.
                 var app = (c.Text ?? "").Trim().ToLowerInvariant();
                 if (!BoardInstallApps.Contains(app)) return new("refused", $"this client installs only {string.Join(", ", BoardInstallApps)}");
-                await Working($"installing {app}").ConfigureAwait(false);
-                return await actions.InstallAppAsync(app, c.RequestedBy ?? "board", ct).ConfigureAwait(false);
+                // CB-1448: "checking" until the person approves on the board; the install's own step follows the approval.
+                await Working($"checking what {app} needs").ConfigureAwait(false);
+                return await actions.InstallAppAsync(app, c.RequestedBy ?? "board", Working, ct).ConfigureAwait(false);
             default:
                 return new("refused", $"this client does not know the command {c.Kind}: update it");
         }
@@ -370,10 +372,19 @@ public sealed class ClientBoardCommandActions(
     /// CB-1448: the install service runs the pinned recipe; its approval request goes to the board's card and the person
     /// approves there. The detail sent back never carries the person's user folder (it is shown as ~).
     /// </summary>
-    public async Task<BoardCommandOutcome> InstallAppAsync(string app, string who, CancellationToken ct)
+    public async Task<BoardCommandOutcome> InstallAppAsync(string app, string who, Func<string, Task>? progress, CancellationToken ct)
     {
         if (installs is null) return new("refused", "this client cannot install apps: update it");
-        var result = await installs.InstallAsync(app, who, ct).ConfigureAwait(false);
+        CliInstallResult result;
+        try
+        {
+            result = await installs.InstallAsync(app, who, ct, progress).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // The home folder is hidden here too: this message goes to the board as it is.
+            return new("failed", Scrub(e.Message));
+        }
         var detail = Scrub(result.Detail);
         return result.Ok ? new("done", detail)
             : result.Outcome == CliInstallService.Failed ? new("failed", detail)

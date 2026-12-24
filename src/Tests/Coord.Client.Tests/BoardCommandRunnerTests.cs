@@ -38,10 +38,12 @@ public sealed class BoardCommandRunnerTests
         public string Fresh(string handle) { lock (Calls) Calls.Add("fresh " + handle); return "fresh next wake"; }
         public Task<BoardCommandOutcome> FixAsync(CancellationToken ct) { Calls.Add("fix"); return Task.FromResult(new BoardCommandOutcome("done", "healthy now")); }
         public void RestartClient() => Calls.Add("restart-client");
-        public Task<BoardCommandOutcome> InstallAppAsync(string app, string who, CancellationToken ct)
+        public async Task<BoardCommandOutcome> InstallAppAsync(string app, string who, Func<string, Task>? progress, CancellationToken ct)
         {
             lock (Calls) Calls.Add($"install {app} {who}");
-            return Task.FromResult(new BoardCommandOutcome("done", "installed"));
+            // Like the real service: the step after the approval is reported through progress.
+            if (progress is not null) await progress($"installing {app}");
+            return new BoardCommandOutcome("done", "installed");
         }
     }
 
@@ -198,7 +200,21 @@ public sealed class BoardCommandRunnerTests
             refused!.Status.ShouldBe("refused", $"'{bad}' must be refused");
         }
         actions.Calls.Count(c => c.StartsWith("install", StringComparison.Ordinal)).ShouldBe(1);
-        api.CommandSteps.Where(s => s.Command == id).Select(s => s.Status).ShouldBe(["received", "working", "done"]);
+        api.CommandSteps.Where(s => s.Command == id).Select(s => s.Status).ShouldBe(["received", "working", "working", "done"]);
+    }
+
+    /// <summary>CB-1448: before the person's approval the step says it is checking; the install's own step comes only after the approval.</summary>
+    [Fact]
+    public async Task An_install_reports_checking_before_the_approval_and_installing_after_it()
+    {
+        var (runner, api, _) = Make();
+        var id = Guid.NewGuid();
+        await runner.RunAsync(new BoardCommand(id, Device, "client.install", null, false, Text: "codex", RequestedBy: "po"), CancellationToken.None);
+
+        var steps = api.CommandSteps.Where(s => s.Command == id).ToList();
+        steps.Select(s => s.Status).ShouldBe(["received", "working", "working", "done"]);
+        steps[1].Detail.ShouldBe("checking what codex needs");
+        steps[2].Detail.ShouldBe("installing codex");
     }
 
     [Fact]
