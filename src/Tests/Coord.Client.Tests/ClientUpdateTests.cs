@@ -579,7 +579,7 @@ public sealed class ClientUpdateTests : IDisposable
 
     [Theory]
     [InlineData("good", null)]
-    [InlineData("crash", "it ended with exit code 131 (no runtime here)")]
+    [InlineData("crash", "it ended with exit code 131 (no runtime in <new build>)")]
     [InlineData("other", "it answered with version 10.0.0+ccccccc, not ")]
     [InlineData("silent", "it did not say its version")]
     [InlineData("hang", "it did not answer within 2 seconds")]
@@ -603,8 +603,9 @@ public sealed class ClientUpdateTests : IDisposable
         await File.WriteAllBytesAsync(exe, [0x4d, 0x5a, 0, 1, 2, 3], TestContext.Current.CancellationToken);
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(exe, UnixFileMode.UserRead | UnixFileMode.UserExecute);
 
-        (await BuildTrial.RunAsync(exe, Next, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken))
-            .ShouldNotBeNull().ShouldStartWith("it could not be started (");
+        var reason = (await BuildTrial.RunAsync(exe, Next, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)).ShouldNotBeNull();
+        reason.ShouldStartWith("it could not be started (");
+        reason.ShouldNotContain(_root, Case.Insensitive, "the reason goes to the board: no home folder in it");
     }
 
     /// <summary>A stand-in for a new build: a shell script, or a batch file on Windows. It answers only <c>--version</c>.</summary>
@@ -615,8 +616,8 @@ public sealed class ClientUpdateTests : IDisposable
         {
             ("good", true) => $"if \"%1\"==\"--version\" echo {Next}",
             ("good", false) => $"[ \"$1\" = --version ] && [ \"${ClientBuilds.NoTrampolineVariable}\" = 1 ] && echo '{Next}'",
-            ("crash", true) => "echo no runtime here 1>&2\r\nexit /b 131",
-            ("crash", false) => "echo no runtime here >&2; exit 131",
+            ("crash", true) => "echo no runtime in %CD% 1>&2\r\nexit /b 131",
+            ("crash", false) => "echo no runtime in $(pwd) >&2; exit 131",
             ("other", _) => "echo 10.0.0+ccccccc",
             ("hang", true) => "ping -n 60 127.0.0.1 >nul",
             ("hang", false) => "sleep 60",

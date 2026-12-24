@@ -38,7 +38,9 @@ public static class BuildTrial
         }
         catch (Exception e) when (e is Win32Exception or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            return $"it could not be started ({OneLine(e.Message)})";
+            // .NET puts the whole path in front of the system's own words; those are enough.
+            var why = e is Win32Exception w ? new Win32Exception(w.NativeErrorCode).Message : e.Message;
+            return $"it could not be started ({OneLine(why, psi.WorkingDirectory)})";
         }
 
         using (process)
@@ -54,13 +56,13 @@ public static class BuildTrial
                 var said = await output.ConfigureAwait(false);
                 if (process.ExitCode != 0)
                 {
-                    var why = OneLine(await error.ConfigureAwait(false));
-                    if (why.Length == 0) why = OneLine(said);
+                    var why = OneLine(await error.ConfigureAwait(false), psi.WorkingDirectory);
+                    if (why.Length == 0) why = OneLine(said, psi.WorkingDirectory);
                     return $"it ended with exit code {process.ExitCode.ToString(CultureInfo.InvariantCulture)}{(why.Length == 0 ? "" : $" ({why})")}";
                 }
 
                 if (said.Split('\n').Any(line => ClientUpdater.SameVersion(line, version))) return null;
-                var answer = OneLine(said);
+                var answer = OneLine(said, psi.WorkingDirectory);
                 return answer.Length == 0 ? "it did not say its version" : $"it answered with version {answer}, not {version}";
             }
             catch (OperationCanceledException)
@@ -100,9 +102,10 @@ public static class BuildTrial
         }
     }
 
-    private static string OneLine(string text)
+    /// <summary>One short line, without the build's folder: the reason goes to the board, and a home folder names its owner.</summary>
+    private static string OneLine(string text, string folder)
     {
-        var line = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        var line = string.Join(' ', text.Replace(folder, "<new build>", StringComparison.OrdinalIgnoreCase).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         return line.Length <= MaxSaid ? line : line[..MaxSaid] + "...";
     }
 }
