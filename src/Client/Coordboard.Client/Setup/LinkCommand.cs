@@ -44,7 +44,11 @@ public static class LinkCommand
             var projectConfig = address.StoreIn(config);
             if (projectConfig.Current.IsConfigured && projectConfig.Current.DeviceId is { } deviceId && projectConfig.Current.Project is { } project)
             {
-                http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                // CB-1966: the board client of this project: its tenant header on every request, the same connection settings.
+                http = new HttpClient(new Connection.TenantHandler(projectConfig.Current.Tenant) { InnerHandler = Coordboard.Client.Server.BoardHttp.Handler() })
+                {
+                    Timeout = TimeSpan.FromSeconds(15),
+                };
                 var api = new HttpServerApi(http, projectConfig);
                 var creds = credentials ?? CredentialVault.ForCurrentOs();
                 var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
