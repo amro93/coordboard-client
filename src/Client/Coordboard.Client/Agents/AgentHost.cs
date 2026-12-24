@@ -453,6 +453,22 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         }
     }
 
+    /// <summary>CB-2493: the check's run joins the list of runs (CB-1969) and gets its token for the board; <see cref="CloseCheckRunAsync"/> ends both.</summary>
+    public string OpenCheckRun(string handle, Guid sessionId, Guid runId)
+    {
+        var project = _config.Current.Project ?? "";
+        var token = _localTokens.Issue(new AgentBinding(project, handle, sessionId, runId));
+        _sessions.Register(new SessionEntry(runId, SessionKind.Run, project, handle, _clock.GetUtcNow(), null), _ =>
+        {
+            _localTokens.Revoke(token);
+            _mcpSessions?.End(runId);
+            return ValueTask.CompletedTask;
+        });
+        return token;
+    }
+
+    public ValueTask CloseCheckRunAsync(Guid runId) => _sessions.EndAsync(runId, "check ended");
+
     /// <summary>CB-2493: the check is over; a wake that came meanwhile runs now.</summary>
     public void EndCheck(string handle)
     {

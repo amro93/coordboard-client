@@ -3,7 +3,6 @@ using System.Text;
 using System.Text.Json;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
-using Coordboard.Client.Proxy;
 using Coordboard.Client.Server;
 using Coordboard.Client.Setup;
 
@@ -47,7 +46,6 @@ public sealed class WorkRulesService : IDisposable
     private readonly IGitCommands _git;
     private readonly IProcessRunner _runner;
     private readonly IAdapterFactory _adapters;
-    private readonly LocalTokenRegistry _tokens;
     private readonly ActivityLog _log;
     private readonly TimeProvider _clock;
     private readonly AgentFolders? _folders;
@@ -60,7 +58,7 @@ public sealed class WorkRulesService : IDisposable
     private (IReadOnlyList<string> Commands, DateTimeOffset At)? _commands;
 
     public WorkRulesService(AgentHost host, ConfigStore config, IGitCommands git, IProcessRunner runner, IAdapterFactory adapters,
-        LocalTokenRegistry tokens, ActivityLog log, TimeProvider clock, AgentFolders? folders = null, string? claudeHome = null)
+        ActivityLog log, TimeProvider clock, AgentFolders? folders = null, string? claudeHome = null)
     {
         ArgumentNullException.ThrowIfNull(host);
         ArgumentNullException.ThrowIfNull(config);
@@ -69,7 +67,6 @@ public sealed class WorkRulesService : IDisposable
         _git = git;
         _runner = runner;
         _adapters = adapters;
-        _tokens = tokens;
         _log = log;
         _clock = clock;
         _folders = folders;
@@ -393,7 +390,8 @@ public sealed class WorkRulesService : IDisposable
         var cfg = _config.Current;
         var project = cfg.Project ?? "";
         var session = Guid.CreateVersion7();
-        var token = _tokens.Issue(new AgentBinding(project, handle, session, Guid.CreateVersion7()));
+        var runId = Guid.CreateVersion7();
+        var token = _host.OpenCheckRun(handle, session, runId);
         try
         {
             var spec = _adapters.For("claude-code").Build(new RunContext(handle, project, _host.Find(handle)?.Model, session, true, prompt, folder, token, _host.McpUrl));
@@ -402,7 +400,7 @@ public sealed class WorkRulesService : IDisposable
         }
         finally
         {
-            _tokens.Revoke(token);
+            await _host.CloseCheckRunAsync(runId).ConfigureAwait(false);
         }
     }
 

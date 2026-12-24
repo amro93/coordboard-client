@@ -298,7 +298,7 @@ public static class ClientApp
             apps: sp.GetRequiredService<IAgentAppCatalog>(), rules: sp.GetRequiredService<WorkRulesService>()));
         // CB-2493: the command list, the yes to it and each agent's check.
         s.AddSingleton(sp => new WorkRulesService(sp.GetRequiredService<AgentHost>(), config, new GitCli(TimeSpan.FromMinutes(1)), sp.GetRequiredService<IProcessRunner>(),
-            sp.GetRequiredService<IAdapterFactory>(), sp.GetRequiredService<LocalTokenRegistry>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<IAdapterFactory>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>(),
             sp.GetService<AgentFolders>()));
         s.AddSingleton<ClientReporter>();
         s.AddSingleton<Setup.SignInAgentApp>(); // CB-2364

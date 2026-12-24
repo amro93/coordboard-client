@@ -95,6 +95,7 @@ public sealed class WorkRulesServiceTests : IDisposable
         var spec = _app.Started.ShouldHaveSingleItem();
         spec.Args.ShouldNotContain("--permission-prompt-tool");
         spec.Args.ShouldNotContain("--input-format");
+        _h.LocalTokens.TryResolve(spec.Env["COORDBOARD_AGENT_TOKEN"], out _).ShouldBeFalse("the check's token ends with the check");
         spec.StdIn!.ShouldContain("git push --dry-run origin main");
         HeadlessPermissions.Permits(["Bash(git push*)"], HeadlessPermissions.AllDenies(), "Bash", "git push --dry-run origin main").ShouldBeFalse();
     }
@@ -291,7 +292,7 @@ public sealed class WorkRulesServiceTests : IDisposable
     private string Settings => Path.Combine(_folder, ".claude", "settings.local.json");
 
     private WorkRulesService Service(ConfigStore? config = null) =>
-        new(_h.Host, config ?? _h.Config, new GitCli(TimeSpan.FromSeconds(60)), _app, new AdapterFactory(config ?? _h.Config), _h.LocalTokens, _h.Log, _h.Clock, claudeHome: Path.Combine(_root, "no-home"));
+        new(_h.Host, config ?? _h.Config, new GitCli(TimeSpan.FromSeconds(60)), _app, new AdapterFactory(config ?? _h.Config), _h.Log, _h.Clock, claudeHome: Path.Combine(_root, "no-home"));
 
     private ReadinessItem Line(string key) => _service.Readiness(Agent).Items.Single(i => i.Key == key);
 
