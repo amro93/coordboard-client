@@ -280,7 +280,12 @@ public static class AgentLink
     }
 
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>
-    public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, string? userProfile = null)
+    /// <remarks>
+    /// CB-2304 (review item 4): <paramref name="headlessRules"/> are the command rules to write for a Claude agent's folder
+    /// (from <see cref="HeadlessPermissions.RulesIfApproved"/>); null writes none.
+    /// </remarks>
+    public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, string? userProfile = null,
+        IReadOnlyList<string>? headlessRules = null)
     {
         var written = new List<string>();
         void Write(string path, Func<string?, string> make)
@@ -295,6 +300,11 @@ public static class AgentLink
             case "claude-code":
                 Write(Path.Combine(folder, ".mcp.json"), e => ClaudeMcpJson(e, exe, handle, configPath));
                 Write(Path.Combine(folder, ".claude", "settings.local.json"), ClaudeEnableServer);
+                if (headlessRules is not null)
+                {
+                    HeadlessPermissions.Apply(folder, headlessRules, sponsorApproved: true, handle);
+                }
+
                 ExcludeFromGit(folder, "/.mcp.json");
                 ExcludeFromGit(folder, "/.mcp.json*"); // CB-453: and every backup or copy of it (an older link's held the agent's secret)
                 break;

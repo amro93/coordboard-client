@@ -109,7 +109,13 @@ public sealed class AgentSetupService(
 
         var userToken = await signIn.GetAccessTokenAsync(ct);
         var registered = await RegisterAsync(userToken, cfg.Project!, app, req.Handle, deviceId, req.HomeExisting, ct);
-        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{cfg.Port}{cfg.LocalPrefix}/mcp");
+        var approved = HeadlessPermissions.IsApproved(cfg);
+        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{cfg.Port}{cfg.LocalPrefix}/mcp", approved, registered);
+        if (app.Key == "claude-code" && !approved)
+        {
+            // CB-2304 (review item 1): a new agent gets no command rules until the sponsor says yes on this device.
+            log.Write(LogKinds.Info, registered, "no command rules yet: run `coordboard-client headless-rules show`, then `coordboard-client headless-rules approve` on this device, so headless runs can use commands");
+        }
         config.Update(c => c.Agents[registered] = new AgentLocalConfig { WorkDir = folder, App = app.Key });
         log.Write(LogKinds.Info, registered, $"registered as {app.Name} agent in {folder}; MCP setting in {file}");
         var test = await TestAsync(registered, ct);

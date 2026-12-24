@@ -110,7 +110,30 @@ public static class DoctorChecks
         new Check("app-sessions", AppSessions),
         new Check("packaged-appdata", PackagedAppData),
         new Check("stray-antigravity-entry", StrayAntigravityEntry),
+        new Check("headless-rules", HeadlessRules),
     ];
+
+    /// <summary>
+    /// CB-2304: a Claude agent whose folder has no command rules is refused every command in a headless run, so it can't
+    /// run commands; the finding says so, and the agent is not shown as free until the rules are written.
+    /// </summary>
+    public static IEnumerable<DoctorFinding> HeadlessRules(DoctorContext c)
+    {
+        foreach (var (handle, agent) in c.Config.Agents)
+        {
+            if (agent.App != "claude-code" || string.IsNullOrEmpty(agent.WorkDir)) continue;
+            // CB-2304 (review round 2): the same answer as the hold on claims and the agent report.
+            var (allowed, why) = Setup.HeadlessPermissions.Assess(agent.WorkDir, DefaultAdapters.Resolve(c.Config, agent.App).FreshArgs,
+                acpMode: agent.AcpMode ?? DefaultAdapters.DefaultAcpMode(agent.App));
+            if (allowed) continue;
+
+            yield return new("headless-rules:" + handle, "headless-rules", handle, Severities.Medium,
+                $"{handle}: {why}",
+                $"The rules a headless run in {agent.WorkDir} reads refuse it: {why}. Every edit and command in such a run is refused, and the agent gets no work.",
+                "Approve the standard command rules once for this device; the setup then writes them for this agent.",
+                FixKinds.Manual, "CB-2304");
+        }
+    }
 
     private sealed class Check(string name, Func<DoctorContext, IEnumerable<DoctorFinding>> run) : IDoctorCheck
     {
