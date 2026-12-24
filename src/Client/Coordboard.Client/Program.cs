@@ -209,7 +209,7 @@ if (command is "serve" && ServeOptions.FirstUnknown(rest) is { } unknownOption)
 // CB-2610: setup too. Its refusals say how to fix them and name the guide, for people and for AI agents.
 if (command is "setup" && Coordboard.Client.Setup.SetupArguments.Problem(rest) is { } setupProblem)
 {
-    return Refuse(command, setupProblem, "correct the option and run setup again; coordboard-client help lists them all");
+    return Refuse(command, setupProblem, "correct it and run setup again; coordboard-client help lists the options");
 }
 
 var store = new ConfigStore(configPath);

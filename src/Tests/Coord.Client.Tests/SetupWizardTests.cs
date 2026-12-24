@@ -198,6 +198,34 @@ public sealed class SetupWizardTests
         text.TrimEnd().ShouldEndWith("Guide: https://coordboard.com/setup-guide");
     }
 
+    [Theory]
+    [InlineData("board.example.com", "BIM", "claude-code", 2)]
+    [InlineData("https://board.test", "A_B!", "claude-code", 2)]
+    [InlineData("https://board.test", "BIM", "nonsense", 1)]
+    public async Task When_the_input_has_ended_a_value_that_is_not_valid_is_asked_only_once(string server, string project, string app, int exit)
+    {
+        // Such a value can still come from an old client.json. Nobody answers, so asking again would never end.
+        var backend = new FakeBackend { SignedIn = true, Server = server, Project = project, AgentFails = app == "nonsense" };
+        var console = new ScriptedConsole(new EndedReader());
+
+        (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(App: app, Folder: "not-a-full-path", Unattended: true))).ShouldBe(exit);
+
+        var text = console.Output.ToString();
+        text.ShouldContain("  Fix: ");
+        text.TrimEnd().ShouldEndWith("Guide: https://coordboard.com/setup-guide");
+    }
+
+    [Fact]
+    public async Task A_step_that_gets_no_answer_in_time_is_a_failure_with_a_fix_and_not_a_crash()
+    {
+        var backend = new FakeBackend { SignInError = new TaskCanceledException("A task was canceled.") };
+        var console = new ScriptedConsole(new ThrowingReader());
+
+        (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(Yes: true, Unattended: true))).ShouldBe(1);
+
+        console.Output.ToString().ShouldContain("Sign-in failed: no answer in time");
+    }
+
     [Fact]
     public async Task An_agent_of_another_computer_is_named_and_can_be_taken_over_with_an_option_that_setup_has()
     {
@@ -215,16 +243,20 @@ public sealed class SetupWizardTests
     }
 
     [Theory]
-    [InlineData("--server https://board.test --project BIM --port 8000 --app kilo --folder /x --handle k-1 --move --yes --config /c.json", null)]
+    [InlineData("--server https://board.test --project BIM --port 8000 --app kilo --folder {tmp} --handle k-1 --move --yes --config /c.json", null)]
     [InlineData("--projct ACP", "Unknown option '--projct'. Did you mean --project?")]
     [InlineData("--project=ACP", "Unknown option '--project=ACP'. Write it with a space: --project ACP.")]
     [InlineData("--bogus", "Unknown option '--bogus'. setup knows --server,")]
     [InlineData("ACP", "Unknown option 'ACP'.")]
     [InlineData("--project --yes", "--project needs a value.")]
     [InlineData("--yes --app", "--app needs a value.")]
+    [InlineData("--server board.example.com", "--server must be the board's http(s) address")]
+    [InlineData("--project A_B!", "--project: \"A_B!\" is not a valid project key")]
+    [InlineData("--app nonsense --yes", "--app must be one of: claude-code,")]
+    [InlineData("--folder my-project", "--folder must be a full path, e.g. ")]
     public void An_option_setup_does_not_know_is_refused_by_name(string args, string? problem)
     {
-        var said = SetupArguments.Problem(args.Split(' '));
+        var said = SetupArguments.Problem([.. args.Split(' ').Select(a => a == "{tmp}" ? Path.GetTempPath() : a)]);
 
         if (problem is null)
         {
@@ -266,6 +298,14 @@ public sealed class SetupWizardTests
         public override string? ReadLine() => throw new InvalidOperationException("the wizard must not read in --yes mode");
 
         public override int Read() => throw new InvalidOperationException("the wizard must not read in --yes mode");
+    }
+
+    /// <summary>Standard input that has ended (/dev/null); fails a wizard that goes on asking.</summary>
+    private sealed class EndedReader : TextReader
+    {
+        private int _asked;
+
+        public override string? ReadLine() => ++_asked < 50 ? null : throw new InvalidOperationException("the wizard asks for ever");
     }
 
     private sealed class FakeBackend : ISetupBackend

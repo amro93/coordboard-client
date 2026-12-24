@@ -115,6 +115,27 @@ public sealed class CliDetectionTests : IDisposable
         found.ShouldContain(i => i.Path == path && i.Source == "npm global");
     }
 
+    [Fact]
+    public async Task An_npm_that_does_not_answer_is_stopped_and_the_search_goes_on_without_it()
+    {
+        // CB-2610: setup ended with a stack trace when `npm prefix -g` took longer than its 8 seconds.
+        FakeProcess? npm = null;
+        var runner = new Runner(spec =>
+        {
+            var p = new FakeProcess(spec);
+            if (spec.FileName.StartsWith("npm", StringComparison.OrdinalIgnoreCase)) npm = p;
+            else p.ExitWith(0);
+            return p;
+        });
+
+        var found = await CliDetection.FindAsync(new KiloCli(), runner, CancellationToken.None);
+
+        found.ShouldNotContain(i => i.Source == "npm global");
+        npm.ShouldNotBeNull().Killed.ShouldBeTrue();
+        using var gaveUp = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        await Should.ThrowAsync<OperationCanceledException>(() => CliDetection.FindAsync(new KiloCli(), runner, gaveUp.Token));
+    }
+
     private sealed class Runner(Func<ProcessSpec, IAgentProcess> start) : IProcessRunner
     {
         public IAgentProcess Start(ProcessSpec spec) => start(spec);

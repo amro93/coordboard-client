@@ -307,7 +307,7 @@ public sealed class AgentSetupTests : IAsyncLifetime
     {
         // CB-2610: its home is this very device, so there is nothing to move and nothing to confirm.
         _api.TakenHandles.Add("claude-builder-1");
-        _api.AgentHome = new Coordboard.Client.Server.AgentHomeInfo("claude-builder-1", true, "agent", _config.Current.DeviceId, "q78-cc", Attached: true);
+        _api.AgentHome = new Coordboard.Client.Server.AgentHomeInfo("claude-builder-1", true, "agent", _config.Current.DeviceId, "OFFICE-PC", Attached: true);
         var folder = Path.Combine(_temp, "again");
         Directory.CreateDirectory(Path.Combine(folder, ".git"));
 

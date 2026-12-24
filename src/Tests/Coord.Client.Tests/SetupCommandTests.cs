@@ -86,6 +86,32 @@ public sealed class SetupCommandTests : IDisposable
         error.TrimEnd().ShouldEndWith(Guide);
     }
 
+    [Theory]
+    [InlineData("--server board.example.com --project ACP", "--server must be")]
+    [InlineData("--server http://127.0.0.1:1 --project A_B!", "--project: ")]
+    [InlineData("--server http://127.0.0.1:1 --project ACP --app nonsense", "--app must be one of")]
+    [InlineData("--server http://127.0.0.1:1 --project ACP --folder my-project", "--folder must be a full path")]
+    public async Task A_value_that_is_not_valid_ends_setup_also_without_yes(string args, string cause)
+    {
+        var (exit, output, error) = await RunAsync(args.Split(' '));
+
+        exit.ShouldBe(2, output);
+        error.ShouldStartWith(cause);
+        error.TrimEnd().ShouldEndWith(Guide);
+    }
+
+    [Fact]
+    public async Task A_client_json_with_a_value_that_is_not_valid_ends_setup_too()
+    {
+        SkipOnMac();
+        await File.WriteAllTextAsync(Path.Combine(_temp, "client.json"), $$"""{"port":{{_port}},"server":"https://board.test","project":"A_B!"}""");
+
+        var (exit, output, _) = await RunAsync();
+
+        exit.ShouldBe(2, output[..Math.Min(output.Length, 4000)]);
+        output.TrimEnd().ShouldEndWith(Guide);
+    }
+
     [Fact]
     public async Task A_client_that_runs_already_is_no_success()
     {
