@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using Coordboard.Client;
+using Coordboard.Client.Hosting;
 using Coordboard.Client.Update;
 
 namespace Coord.Client.Tests;
@@ -155,6 +156,51 @@ public sealed class CliStartupTests
         }
         finally
         {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void A_read_only_command_is_not_refused_while_a_running_client_holds_its_lock()
+    {
+        // CB-2611 review: a running client holds client.lock exclusively; that must not look like a broken settings folder.
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var config = Path.Combine(dir, "client.json");
+        File.WriteAllText(config, "{}");
+        var held = new FileStream(ClientInstanceLock.PathFor(config), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            var (_, _, stderr, _) = RunIn(dir, config, ["status"]);
+            stderr.ShouldNotContain("can't be used");
+            stderr.ShouldNotContain("Unhandled exception");
+        }
+        finally
+        {
+            held.Dispose();
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task A_start_waits_for_a_client_that_is_just_ending()
+    {
+        // CB-2611 review: the instance lock still waits for the old client to let go (an update or a restart).
+        var dir = Directory.CreateTempSubdirectory("cb-2611-").FullName;
+        var config = Path.Combine(dir, "client.json");
+        var held = new FileStream(ClientInstanceLock.PathFor(config), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var release = Task.Run(async () =>
+        {
+            await Task.Delay(800);
+            held.Dispose();
+        });
+        try
+        {
+            using var acquired = ClientInstanceLock.TryAcquire(config, TimeSpan.FromSeconds(5));
+            acquired.ShouldNotBeNull("a start must wait for a client that is ending, not refuse at once");
+        }
+        finally
+        {
+            await release;
             Directory.Delete(dir, recursive: true);
         }
     }
