@@ -692,7 +692,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
         // CB-2304 (review item 6): a Claude agent with no command rules gets no work run; its run would be refused every command.
         if (cfg.Agents.TryGetValue(a.Handle, out var rulesCfg)
-            && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir))
+            && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir, CommandRulesCheck))
         {
             _log.Write(LogKinds.Wake, a.Handle, "not started: no command rules for this agent (run coordboard-client headless-rules approve on this device)");
             return new WakeResult(WakeOutcome.NothingNew);
@@ -2048,6 +2048,12 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     /// <summary>CB-1254: makes a work folder for a Claude Code agent that has none here (null: runs go as configured).</summary>
     public AgentFolders? Folders { get; set; }
+
+    /// <summary>
+    /// CB-2304 (review item 6): whether a headless Claude agent's folder holds command rules. The device uses the folder's own
+    /// settings file (<see cref="Setup.HeadlessPermissions.HasRules"/>); a test harness with no real folders sets its own.
+    /// </summary>
+    public Func<string, bool> CommandRulesCheck { get; set; } = Setup.HeadlessPermissions.HasRules;
 
     /// <summary>CB-545: posts board pushes into agents' live Kilo sessions (set by the worker).</summary>
     public KiloSessionPusher? SessionPusher { get; set; }

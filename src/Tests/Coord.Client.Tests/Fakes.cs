@@ -923,6 +923,8 @@ public sealed class HostHarness : IDisposable
         Log = new ActivityLog(Clock);
         Slots = slots ?? new MachineSlots(Config, Clock);
         Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics);
+        // CB-2304: these fake folders hold no command rules; the rule (no work run without rules) is tested on its own (HeadlessPermissionsTests).
+        Host.CommandRulesCheck = _ => true;
     }
 
     /// <summary>The machine's run slots the host uses (CB-494: the supervisor loop reads the same gate).</summary>
