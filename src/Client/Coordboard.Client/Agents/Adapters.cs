@@ -490,7 +490,7 @@ public static partial class OutputParsers
         {
             // CB-2351: a resumed conversation that lost a background command first reports that, with an empty result line of
             // its own (no turns), and only then takes the prompt. The run has not even begun, so its turn has not ended.
-            var promptStillWaits = (!usage.PromptAnswered || usage is not null)
+            var promptStillWaits = (!usage.PromptAnswered || usage.PromptAnswered)
                 && root.TryGetProperty("origin", out var origin) && Str(origin, "kind") == "task-notification"
                 && root.TryGetProperty("num_turns", out var turns) && turns.ValueKind == JsonValueKind.Number && turns.TryGetInt32(out var count) && count == 0;
             if (!promptStillWaits)
