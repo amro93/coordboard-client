@@ -15,7 +15,6 @@ if (Environment.GetEnvironmentVariable(Coordboard.Client.Update.SystemUpdateProc
     Console.SetError(new Coordboard.Client.Update.TimestampedWriter(Console.Error));
 }
 
-const string StopRunning = "stop the running client (Ctrl+C in its window), then run setup again";
 var (command, rest) = args.Length > 0 && !args[0].StartsWith('-') ? (args[0], args[1..]) : ("serve", args);
 var explicitConfig = Option(rest, "--config");
 var configPath = explicitConfig ?? ConfigStore.DefaultPath();
@@ -117,13 +116,11 @@ switch (command)
                                                    the folder is on PATH
             coordboard-client serve --port N       listen on another local port (1024-65535; saved in client.json; also
                                                    accepted by connect and setup)
-            coordboard-client setup [--server URL --project KEY] [--port N] [--app APP --folder DIR --handle NAME [--move]] [--yes]
+            coordboard-client setup [--server URL --project KEY] [--port N] [--app APP --folder DIR --handle NAME] [--yes]
                                                    terminal setup wizard: current state, port, server/project with browser
                                                    sign-in, CLI detection for all six apps with an optional install,
                                                    agent app/folder/handle, launchers, doctor check, summary with the
-                                                   local page link; --yes takes the defaults without asking; --move
-                                                   takes an agent another computer has. Without a terminal it ends by
-                                                   itself: exit code 0 when every step worked, else not 0
+                                                   local page link; --yes takes the defaults without asking
             coordboard-client connect --server URL --project KEY [--tenant T] [--name "Office PC"] [--app APP]
                                                    set server/project, sign in in the browser (SSO), enrol this device
                                                    (a project admin's device is approved at once), then choose the agent
@@ -206,12 +203,6 @@ if (command is "serve" && ServeOptions.FirstUnknown(rest) is { } unknownOption)
     return 2;
 }
 
-// CB-2610: setup too. Its refusals say how to fix them and name the guide, for people and for AI agents.
-if (command is "setup" && Coordboard.Client.Setup.SetupArguments.Problem(rest) is { } setupProblem)
-{
-    return Refuse(command, setupProblem, "correct the option and run setup again; coordboard-client help lists them all");
-}
-
 var store = new ConfigStore(configPath);
 // Every other command returned above: refuse an unknown one before --port can change the saved port.
 if (command is not ("serve" or "setup" or "connect" or "enroll"))
@@ -226,14 +217,16 @@ if (Coordboard.Client.Setup.PortOption.TryRead(rest, out var wantedPort, out _) 
     && !Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port)
     && await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.Current.Port))
 {
-    return Refuse(command, $"coordboard-client is already running on port {store.Current.Port}: stop it before moving it to port {wanted}.", StopRunning);
+    Console.Error.WriteLine($"coordboard-client is already running on port {store.Current.Port}: stop it before moving it to port {wanted}.");
+    return 2;
 }
 
 // The local port can be given to serve and connect (and setup): validated, refused when another program uses it, then saved.
 var portOption = await Coordboard.Client.Setup.PortOption.ApplyAsync(store, rest);
 if (!portOption.Ok)
 {
-    return Refuse(command, portOption.Error!, "choose a free port from 1024 to 65535: coordboard-client setup --port N");
+    Console.Error.WriteLine(portOption.Error);
+    return 2;
 }
 
 var autoSignIn = false;
@@ -321,7 +314,8 @@ else if (command is not ("serve" or "setup"))
 var startupCredentials = CredentialStoreFactory.CreateForCurrentOs();
 if (await CredentialStoreHealth.CheckAsync(startupCredentials) is { } storeProblem)
 {
-    return Refuse(command, storeProblem, "install or unlock what is named above, then run setup again");
+    Console.Error.WriteLine(storeProblem);
+    return 2;
 }
 
 // The page secret and per-port CLI secret are loaded once, asynchronously, and passed through ClientOverrides.Admin.
@@ -343,10 +337,10 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Cur
 
     if (!answers)
     {
-        return Refuse(command, instanceLock is null
+        Console.Error.WriteLine(instanceLock is null
             ? $"Another coordboard-client runs with {configPath} (it holds {Coordboard.Client.Hosting.ClientInstanceLock.PathFor(configPath)}) but does not answer on port {store.Current.Port}. Stop it, then start again."
-            : $"Port {store.Current.Port} on 127.0.0.1 is used by another program. Stop it, or set \"port\" in {configPath}.",
-            "stop the program that is named, or choose a free port: coordboard-client setup --port N");
+            : $"Port {store.Current.Port} on 127.0.0.1 is used by another program. Stop it, or set \"port\" in {configPath}.");
+        return 2;
     }
 
     var running = startupAdmin;
@@ -358,8 +352,7 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Cur
     }
     else if (command is "setup")
     {
-        // CB-2610: nothing was set up, so this is no success.
-        return Refuse(command, "Setup did nothing: it needs to start the client itself, and one is running already.", StopRunning + ", or finish on the local page above");
+        Console.WriteLine("The setup wizard needs to start the client itself: stop the running client and run setup again, or use the local page.");
     }
 
     return 0;
@@ -454,9 +447,6 @@ if (command is "setup")
 {
     // The terminal wizard (sop-v2/15): the local API listens while it runs so browser sign-in can finish its callback.
     var setupConsole = new Coordboard.Client.Setup.ConsoleSetupConsole();
-    // CB-2610: with nobody at a terminal (an AI agent, a script) nothing would ever stop the client: it ends with the
-    // wizard's exit code. With --yes a redirected output is enough, because then no answer is read either.
-    var unattended = Console.IsInputRedirected || (rest.Contains("--yes") && Console.IsOutputRedirected);
     try
     {
         await app.StartAsync();
@@ -467,14 +457,11 @@ if (command is "setup")
             App: Option(rest, "--app"),
             Folder: Option(rest, "--folder"),
             Handle: Option(rest, "--handle"),
-            Yes: rest.Contains("--yes"),
-            Move: rest.Contains(Coordboard.Client.Setup.SetupArguments.Move),
-            Unattended: unattended,
-            Config: explicitConfig);
+            Yes: rest.Contains("--yes"));
         var exit = await new Coordboard.Client.Setup.SetupWizard(setupConsole, backend).RunAsync(options);
-        if (exit >= 2 || unattended)
+        if (exit >= 2)
         {
-            // A hard failure (no server or project): nothing to finish on the local page. Without a terminal: always.
+            // A hard failure (no server or project): nothing to finish on the local page.
             await app.StopAsync();
             return exit;
         }
@@ -483,7 +470,7 @@ if (command is "setup")
         // just linked, so the client keeps running for it.
         Console.WriteLine(exit == 0
             ? "coordboard-client is running. Press Ctrl+C to stop."
-            : "The client keeps running, so you can also finish on the local page. Press Ctrl+C to stop.");
+            : "Setup finished with the problems above: the client keeps running so you can finish on the local page. Press Ctrl+C to stop.");
         await app.WaitForShutdownAsync();
         return exit;
     }
@@ -503,19 +490,6 @@ finally
 }
 
 return 0;
-
-// CB-2610: a refusal before anything started. For setup it also says how to fix it and names the guide.
-static int Refuse(string command, string cause, string fix)
-{
-    Console.Error.WriteLine(cause);
-    if (command is "setup")
-    {
-        Console.Error.WriteLine($"Fix: {fix}");
-        Console.Error.WriteLine($"Guide: {Coordboard.Client.Setup.SetupArguments.Docs}");
-    }
-
-    return 2;
-}
 
 // CB-342: remove --project KEY: stop serving a project added with connect --add. A running client stops it and deletes its
 // keys and agents when it sees client.json change; when no client runs, they are deleted here.
