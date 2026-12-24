@@ -122,6 +122,16 @@ public sealed class ClientConfig
     public MergeWorkerConfig MergeWorker { get; set; } = new();
 
     /// <summary>
+    /// CB-2304: the device sponsor said yes once to the standard command rules for headless Claude agents. Until then no
+    /// agent folder gets them (<see cref="Setup.HeadlessPermissions.Apply"/> refuses), so a new agent is shown as unable to
+    /// run commands instead of having its runs refused.
+    /// </summary>
+    public bool HeadlessPermissionsApproved { get; set; }
+
+    /// <summary>CB-2304 (review item 1): the list hash the sponsor approved (<see cref="Setup.HeadlessPermissions.ListHash"/>); an approval for another list is not in force.</summary>
+    public string? HeadlessPermissionsListHash { get; set; }
+
+    /// <summary>
     /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
     /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its
     /// own device, keys, tokens, agents and state. Machine settings (port, adapters, run slots, limits) stay top level.

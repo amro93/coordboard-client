@@ -117,6 +117,9 @@ switch (command)
     case "cli":
         // CB-655: the per-CLI path setting (validated with --version before it is saved).
         return await CliCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
+    case "headless-rules":
+        // CB-2304 (review item 1): show the command rules for headless Claude agents; approve (typed yes, in a terminal) or revoke them.
+        return await HeadlessRulesCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "merge-key":
         // CB-676: the client merge worker's push credential and off-by-default switch (off unless the board names this device).
         return await MergeKeyCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
@@ -177,6 +180,11 @@ switch (command)
                                                    drop the setting and fall back to PATH/detection
             coordboard-client cli install <cli>    install a missing CLI after the PO approves on the board (needs the client running)
             coordboard-client cli status           which path each agent CLI uses on this machine
+            coordboard-client headless-rules show  the command rules for headless Claude agents, in full, and each agent's state
+            coordboard-client headless-rules approve
+                                                   the sponsor's yes, typed in a terminal on this device: writes the rules for
+                                                   the Claude agents here and for those added later (refused without a terminal)
+            coordboard-client headless-rules revoke  stop further writes and list the rule files that remain
             coordboard-client merge-key generate [--project KEY] [--handle NAME]
                                                    create the merge push credential in the OS store and print the token once
             coordboard-client merge-key set-handle --handle NAME [--project KEY]
