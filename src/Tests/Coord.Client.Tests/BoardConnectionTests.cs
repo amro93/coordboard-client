@@ -34,7 +34,7 @@ public sealed class BoardConnectionTests
         public ValueTask<string> GetAsync(TokenKind kind, TokenScope scope, CancellationToken ct = default) =>
             ValueTask.FromResult($"{name}-{kind}");
 
-        public void Invalidate(TokenKind kind, TokenScope scope)
+        public void Invalidate(TokenKind kind, TokenScope scope, string? refused = null)
         {
         }
     }
