@@ -653,7 +653,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         // handed out that no run could act on. Only work runs are held back: the claim of an agent with rules is unchanged.
         if (cfg.Agents.TryGetValue(a.Handle, out var rulesCfg)
             && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir,
-                folder => CommandRulesCheck(folder, DefaultAdapters.Resolve(cfg, rulesCfg.App ?? a.App ?? "generic").FreshArgs)))
+                folder => CommandRulesCheck(folder, DefaultAdapters.Resolve(cfg, rulesCfg.App ?? a.App ?? "generic").FreshArgs,
+                    rulesCfg.AcpMode ?? DefaultAdapters.DefaultAcpMode(rulesCfg.App ?? a.App))))
         {
             _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {Setup.HeadlessPermissions.NoRulesReason} (run coordboard-client headless-rules approve on this device)");
             return new WakeResult(WakeOutcome.NothingNew);
@@ -2262,7 +2263,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// (<see cref="Setup.HeadlessPermissions.Assess"/>: the same answer as the agent report and the doctor). A test harness
     /// with no real folders sets its own.
     /// </summary>
-    public Func<string, IReadOnlyList<string>, bool> CommandRulesCheck { get; set; } = (folder, args) => Setup.HeadlessPermissions.Assess(folder, args).Allowed;
+    public Func<string, IReadOnlyList<string>, string?, bool> CommandRulesCheck { get; set; } =
+        (folder, args, acpMode) => Setup.HeadlessPermissions.Assess(folder, args, acpMode: acpMode).Allowed;
 
     /// <summary>CB-545: posts board pushes into agents' live Kilo sessions (set by the worker).</summary>
     public KiloSessionPusher? SessionPusher { get; set; }

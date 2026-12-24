@@ -39,11 +39,18 @@ public sealed partial class ClaudeWorkCheck
     private readonly string _configDir;
     private readonly ConcurrentDictionary<string, AgentFacts> _agents = new(StringComparer.Ordinal);
 
-    /// <param name="userProfile">The user's home folder (tests replace it).</param>
-    public ClaudeWorkCheck(string? userProfile = null) =>
-        _configDir = userProfile is null && Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") is { Length: > 0 } dir
+    /// <summary>
+    /// The folder of the user's Claude settings: <c>CLAUDE_CONFIG_DIR</c> when it is set, else <c>~/.claude</c>. The one place that
+    /// says so, for this check and for the command rules (CB-2304, review round 3).
+    /// </summary>
+    public static string DefaultConfigDir =>
+        Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") is { Length: > 0 } dir
             ? dir
-            : Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+
+    /// <param name="userProfile">The user's home folder (tests replace it); null: the default folder of <see cref="DefaultConfigDir"/>.</param>
+    public ClaudeWorkCheck(string? userProfile = null) =>
+        _configDir = userProfile is null ? DefaultConfigDir : Path.Combine(userProfile, ".claude");
 
     private sealed class AgentFacts
     {

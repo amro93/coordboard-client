@@ -9,7 +9,7 @@ namespace Coord.Client.Tests;
 /// <summary>
 /// CB-2304 (review round 2): a Claude agent that may work today (<see cref="ClaudeWorkCheck"/>, CB-2497, says so) still gets its
 /// work runs after the update, whichever place its rules are in: a worktree's main checkout, the user's permission mode, or the
-/// start options. An agent whose rules refuse an edit or git status gets no work, and the report and the doctor say why.
+/// start options. An agent whose rules refuse an edit or a git commit gets no work, and the report and the doctor say why.
 /// </summary>
 public sealed class HeadlessWorkRulesTests : IDisposable
 {
@@ -60,13 +60,13 @@ public sealed class HeadlessWorkRulesTests : IDisposable
 
         // The hold, the report and the doctor all read this one answer.
         var (allowed, reason) = HeadlessPermissions.Assess(folder, [], home);
-        allowed.ShouldBeFalse("git status has no rule");
+        allowed.ShouldBeFalse("git commit has no rule");
         reason.ShouldNotBeNull();
         reason!.ShouldContain("git commit");
 
         using var h = new HostHarness(cfg => cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = folder, App = "claude-code", AutoClaim = true });
         h.AddAgent(Agent, app: "claude-code");
-        h.Host.CommandRulesCheck = (f, args) => HeadlessPermissions.Assess(f, args, home).Allowed;
+        h.Host.CommandRulesCheck = (f, args, mode) => HeadlessPermissions.Assess(f, args, home, mode).Allowed;
         h.Api.Claims.Enqueue(FakeServerApi.Batch("f1", "BIM-1", 1, 2));
 
         await h.Host.WakeAsync(Agent, "test");
@@ -89,6 +89,18 @@ public sealed class HeadlessWorkRulesTests : IDisposable
         HeadlessPermissions.Assess(Folder("work"), [], Path.Combine(_root, "home", ".claude")).Allowed.ShouldBeTrue();
     }
 
+    [Fact]
+    public void An_acp_bypass_mode_needs_no_rules_and_a_deny_for_edits_refuses_in_bypass_mode_too()
+    {
+        var home = Path.Combine(Folder("home"), ".claude");
+        HeadlessPermissions.Assess(Folder("work"), [], home, acpMode: "bypassPermissions").Allowed.ShouldBeTrue();
+
+        var folder = Folder("denied");
+        Settings(Path.Combine(folder, ".claude"), "settings.local.json", new { allow = new[] { "Edit" }, deny = new[] { "Edit" } });
+        Settings(home, "settings.json", new { defaultMode = "bypassPermissions" });
+        HeadlessPermissions.Assess(folder, [], home).Allowed.ShouldBeFalse("a deny for edits refuses first, in every mode");
+    }
+
     private async Task StillGetsWork(string folder, string[] args)
     {
         var home = Folder("home");
@@ -100,7 +112,7 @@ public sealed class HeadlessWorkRulesTests : IDisposable
             if (args.Length > 0) cfg.Adapters["claude-code"] = new AdapterConfig { Command = "claude", FreshArgs = [.. args], ResumeArgs = [.. args], PromptVia = "stdin", Parser = "claude-stream-json" };
         });
         h.AddAgent(Agent, app: "claude-code");
-        h.Host.CommandRulesCheck = (f, a) => HeadlessPermissions.Assess(f, a, Path.Combine(home, ".claude")).Allowed;
+        h.Host.CommandRulesCheck = (f, a, mode) => HeadlessPermissions.Assess(f, a, Path.Combine(home, ".claude"), mode).Allowed;
         h.Api.Claims.Enqueue(FakeServerApi.Batch("f1", "BIM-1", 1, 2));
 
         await h.Host.WakeAsync(Agent, "test");

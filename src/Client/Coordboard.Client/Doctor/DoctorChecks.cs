@@ -123,7 +123,8 @@ public static class DoctorChecks
         {
             if (agent.App != "claude-code" || string.IsNullOrEmpty(agent.WorkDir)) continue;
             // CB-2304 (review round 2): the same answer as the hold on claims and the agent report.
-            var (allowed, why) = Setup.HeadlessPermissions.Assess(agent.WorkDir, DefaultAdapters.Resolve(c.Config, agent.App).FreshArgs);
+            var (allowed, why) = Setup.HeadlessPermissions.Assess(agent.WorkDir, DefaultAdapters.Resolve(c.Config, agent.App).FreshArgs,
+                acpMode: agent.AcpMode ?? DefaultAdapters.DefaultAcpMode(agent.App));
             if (allowed) continue;
 
             yield return new("headless-rules:" + handle, "headless-rules", handle, Severities.Medium,

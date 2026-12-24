@@ -240,19 +240,22 @@ public static class HeadlessPermissions
     /// local settings, the start options' tools, and its permission mode). The hold on claims, the agent report and the doctor
     /// all ask this, so they give the same answer. The reason is what the board and the doctor show.
     /// </summary>
-    public static (bool Allowed, string? Reason) Assess(string folder, IReadOnlyList<string>? args = null, string? claudeHome = null)
+    public static (bool Allowed, string? Reason) Assess(string folder, IReadOnlyList<string>? args = null, string? claudeHome = null, string? acpMode = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(folder);
         var home = claudeHome ?? DefaultClaudeHome;
-        var view = ClaudeWorkCheck.Evaluate(folder, home, args ?? Array.Empty<string>(), acpMode: null);
-        // Claude Code commits without a rule in these modes (kilo-xu-2's trial on a50428dc, real Claude Code).
-        if (view.Mode is "bypassPermissions" or "auto") return (true, null);
+        var view = ClaudeWorkCheck.Evaluate(folder, home, args ?? Array.Empty<string>(), acpMode);
+        // A deny for an edit or an unreadable settings file refuses first, in every mode (the same order as ClaudeWorkCheck).
         if (view.EditRefusal is { } why)
         {
             // No rule in any settings file (the start options' own tools do not count): the plain "no permissions set" reason.
             var files = ClaudeWorkCheck.Evaluate(folder, home, [], acpMode: null);
             return (false, files.Allow.Count == 0 && files.Mode is not "acceptEdits" ? NoRulesReason : why);
         }
+
+        // Claude Code commits without a rule in these modes (kilo-xu-2's trial on a50428dc, real Claude Code), from the settings
+        // or from the ACP mode the agent starts in.
+        if (view.Mode is "bypassPermissions" or "auto" || acpMode is "bypassPermissions" or "auto") return (true, null);
 
         // The work is an edit and a commit: git status needs no rule in Claude Code, so it proves nothing here.
         if (!Permits(view.Allow, view.Deny, "Bash", "git commit -m check"))
@@ -274,7 +277,7 @@ public static class HeadlessPermissions
     }
 
     /// <summary>The user's default Claude settings folder (~/.claude), where the user's own settings.json lives.</summary>
-    public static string DefaultClaudeHome => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+    public static string DefaultClaudeHome => ClaudeWorkCheck.DefaultConfigDir;
 
     /// <summary>
     /// The allow and deny rules Claude Code reads for an agent folder: the user's settings.json, the folder's settings.json and

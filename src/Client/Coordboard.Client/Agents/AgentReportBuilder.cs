@@ -314,13 +314,14 @@ public sealed partial class AgentReportBuilder
         var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App ?? "generic";
         if (DefaultAdapters.NormalizeApp(app) != "claude-code") return (null, null);
         var args = DefaultAdapters.Resolve(cfg, app).FreshArgs;
-        var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args, local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app));
+        var acpMode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
+        var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args, acpMode);
         if (check.CanWork == false) return check;
         // CB-2304 (review round 2): the same answer as the hold on claims and the doctor: the rules a headless run reads (no
-        // command permissions approved, or an edit or git status they refuse) mean the agent can't work yet, with the reason.
+        // command permissions approved, or an edit or git commit they refuse) mean the agent can't work yet, with the reason.
         if (local?.WorkDir is { Length: > 0 } folder)
         {
-            var (allowed, why) = Setup.HeadlessPermissions.Assess(folder, args);
+            var (allowed, why) = Setup.HeadlessPermissions.Assess(folder, args, acpMode: acpMode);
             if (!allowed) return (false, why);
         }
 
