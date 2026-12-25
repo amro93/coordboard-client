@@ -132,7 +132,7 @@ public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
                 }
 
                 await store.SetAsync(name.Name, old, ct).ConfigureAwait(false);
-                (Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false)) ? done : failed).Add(name);
+                (Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false)) ? done : failed).Add(name); await store.DeleteAsync(name.OldName, ct).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
@@ -150,7 +150,7 @@ public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
     /// A sign-in without its old name was ended in an older client: it must not come back by its new name. Every other secret
     /// that has only its new name is still used (test builds before CB-2926 removed the old names).
     /// </summary>
-    private static bool SignedOutWithoutOldName(CredentialName name) => name.Kind == CredentialKind.RefreshToken;
+    private static bool SignedOutWithoutOldName(CredentialName name) => name.Kind == CredentialKind.RefreshToken && name.Name.Length == 0;
 
     private static bool Same(byte[] a, byte[]? b) => b is not null && a.AsSpan().SequenceEqual(b);
 }
