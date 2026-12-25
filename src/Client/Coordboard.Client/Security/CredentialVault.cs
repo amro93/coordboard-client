@@ -91,14 +91,14 @@ public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
     public async Task<byte[]?> GetAsync(CredentialName name, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(name);
-        return await store.GetAsync(name.OldName, ct).ConfigureAwait(false)
+        return await store.GetAsync(name.Name, ct).ConfigureAwait(false) ?? await store.GetAsync(name.OldName, ct).ConfigureAwait(false)
                ?? (SignedOutWithoutOldName(name) ? null : await store.GetAsync(name.Name, ct).ConfigureAwait(false));
     }
 
     public async Task SetAsync(CredentialName name, byte[] secret, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(name);
-        await store.SetAsync(name.OldName, secret, ct).ConfigureAwait(false);
+        if (await store.GetAsync(name.OldName, ct).ConfigureAwait(false) is not null) await store.SetAsync(name.OldName, secret, ct).ConfigureAwait(false);
         await store.SetAsync(name.Name, secret, ct).ConfigureAwait(false);
     }
 
