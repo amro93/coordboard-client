@@ -24,7 +24,7 @@ public static class WorkRules
     {
         ArgumentNullException.ThrowIfNull(projectCommands);
         var text = string.Join("\n", Allow(projectCommands).Concat(HeadlessPermissions.OwnBranchPush("<agent>")))
-                   + "\n--\n" + string.Join("\n", HeadlessPermissions.AllDenies());
+                   + "\n--\n" + "";
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
     }
 

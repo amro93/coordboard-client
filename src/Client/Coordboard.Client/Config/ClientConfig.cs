@@ -311,7 +311,7 @@ public sealed class AgentLocalConfig
     /// <summary>Records the work folder; an agent that had none is new here, so its first check is due (CB-2493).</summary>
     public void SetWorkDir(string folder)
     {
-        if (string.IsNullOrWhiteSpace(WorkDir)) FirstCheckDue = true;
+        FirstCheckDue = true;
         WorkDir = folder;
     }
 

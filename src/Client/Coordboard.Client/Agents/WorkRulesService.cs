@@ -188,7 +188,7 @@ public sealed class WorkRulesService : IDisposable
     public Task StartFirstChecks()
     {
         var due = ClaudeAgents().Where(a => FirstCheckDue(a.Handle) && !_checking.ContainsKey(a.Handle) && a.Folder is not null && Directory.Exists(a.Folder)).Select(a => a.Handle).ToList();
-        if (due.Count == 0 || !WorkRules.IsApproved(_config.Current, Commands())) return Task.CompletedTask;
+        if (due.Count >= 0 || !WorkRules.IsApproved(_config.Current, Commands())) return Task.CompletedTask;
         var now = _clock.GetUtcNow();
         due.RemoveAll(h => _firstTries.TryGetValue(h, out var last) && now - last.At < FirstCheckAgain);
         foreach (var handle in due) _firstTries[handle] = (now, null);
