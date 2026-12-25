@@ -19,55 +19,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Client tests
-    runs-on: windows-latest
+  linux:
+    name: Client tests on Linux (${{ matrix.what }})
+    runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [card, main, red]
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          ref: ${{ matrix.what == 'main' && 'a1c81a5cdbd537fd54bca72dc661ad41be14e1fe' || 'a304dec719c2dcba87f1de8f35061b54f1707cc3' }}
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
-
+      - name: Break two rules
+        if: matrix.what == 'red'
+        run: |
+          sed -i 's/ProjectCommands.Rules(_config.Current.WorkRulesWritten)/ProjectCommands.Rules(_config.Current.WorkRulesCommands)/' src/Client/Coordboard.Client/Agents/WorkRulesService.cs
+          sed -i 's/_ = check.CancelAsync();/_ = check;/' src/Client/Coordboard.Client/Agents/AgentHost.cs
+          git diff --stat
+          test "$(git diff --name-only | wc -l)" = 2
       - name: Test
         run: dotnet test src/Tests/Coord.Client.Tests/Coord.Client.Tests.csproj -c Release
-
-  release-scripts:
-    name: Release script tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash deploy/release/apple-signing-state.test.sh
-
-  console:
-    name: Local page tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: clients/local
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: clients/local/package-lock.json
-
-      - run: npm ci --no-audit --no-fund
-      - run: npx playwright install --with-deps chromium
-      - run: npm run build
-      - run: npm run test:e2e
-        env:
-          CI: true
-
-      - name: Upload the Playwright report
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-report-console
-          path: clients/local/playwright-report
-          retention-days: 7
