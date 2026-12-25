@@ -19,10 +19,10 @@ public sealed class ConsoleSessionTests
 {
     private const string Handle = "claude-web-1";
 
-    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp) Make(bool waitForCancel = false, AcpModels? models = null, string? refuseModel = null, ConsoleSessionMemory? memory = null, string? refusePrompt = null, AcpModes? modes = null, string? refuseMode = null)
+    private static (HostHarness H, ConsoleSessionManager Manager, FakeAcp Acp) Make(bool waitForCancel = false, AcpModels? models = null, string? refuseModel = null, ConsoleSessionMemory? memory = null, string? refusePrompt = null, AcpModes? modes = null, string? refuseMode = null, AcpEffort? effort = null, string? refuseEffort = null)
     {
         var dir = Directory.CreateTempSubdirectory("cb1713-");
-        var acp = new FakeAcp { WaitForCancel = waitForCancel, Models = models, RefuseModel = refuseModel, RefusePrompt = refusePrompt, Modes = modes, RefuseMode = refuseMode };
+        var acp = new FakeAcp { WaitForCancel = waitForCancel, Models = models, RefuseModel = refuseModel, RefusePrompt = refusePrompt, Modes = modes, RefuseMode = refuseMode, Effort = effort, RefuseEffort = refuseEffort };
         var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = dir.FullName, Acp = "fake-acp" });
         h.AddAgent(Handle);
         var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, memory);
@@ -670,6 +670,86 @@ public sealed class ConsoleSessionTests
         acp.Session!.ModeAsks.ShouldBe(["plan"]);
         await HostHarness.Eventually(() => Last(h.Api, "modes").Data.GetProperty("current").GetString() == "plan");
         Last(h.Api, "modes").Data.GetProperty("by").GetString().ShouldBe("alice");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    private static readonly AcpEffort ThreeEfforts = new("thought", "medium",
+    [
+        new AcpModelChoice("low", "Low"),
+        new AcpModelChoice("medium", "Medium"),
+        new AcpModelChoice("high", "High"),
+    ]);
+
+    [Fact]
+    public async Task CB1941_a_switch_the_agent_accepts_reports_the_effort_with_the_requester_and_the_new_effort()
+    {
+        var (h, manager, acp) = Make(effort: ThreeEfforts);
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.models"));
+        Last(h.Api, "session.models").Data.GetProperty("effort").GetProperty("current").GetString().ShouldBe("medium");
+
+        var switched = await manager.SetEffortAsync(Handle, sessionId, "high", "alice");
+
+        switched.Status.ShouldBe("done", switched.Detail);
+        acp.Session!.EffortAsks.ShouldBe(["high"]);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "effort.changed"));
+        var changed = Last(h.Api, "effort.changed").Data;
+        changed.GetProperty("effort").GetString().ShouldBe("high");
+        changed.GetProperty("previous").GetString().ShouldBe("medium");
+        changed.GetProperty("by").GetString().ShouldBe("alice");
+        await HostHarness.Eventually(() => Last(h.Api, "session.models").Data.GetProperty("effort").GetProperty("current").GetString() == "high");
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "effort.refused");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1941_the_agent_refusing_set_config_option_reports_its_reason_and_the_effort_stays()
+    {
+        var (h, manager, acp) = Make(effort: ThreeEfforts, refuseEffort: "high needs a paid plan");
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+
+        var switched = await manager.SetEffortAsync(Handle, sessionId, "high", "alice");
+
+        switched.Status.ShouldBe("refused");
+        switched.Detail.ShouldContain("high needs a paid plan");
+        acp.Session!.EffortAsks.ShouldBe(["high"]);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "effort.refused"));
+        var refused = Last(h.Api, "effort.refused").Data;
+        refused.GetProperty("effort").GetString().ShouldBe("high");
+        refused.GetProperty("reason").GetString()!.ShouldContain("paid plan");
+        refused.GetProperty("by").GetString().ShouldBe("alice");
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "effort.changed");
+        Last(h.Api, "session.models").Data.GetProperty("effort").GetProperty("current").GetString().ShouldBe("medium");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1941_an_effort_switch_while_a_turn_runs_or_for_another_session_is_refused_before_the_agent_is_asked()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true, effort: ThreeEfforts);
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+
+        (await manager.SetEffortAsync(Handle, Guid.NewGuid(), "high", "alice")).Detail.ShouldContain("session has changed");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Count(e => e.Kind == "effort.refused") == 1);
+        Last(h.Api, "effort.refused").Data.GetProperty("reason").GetString()!.ShouldContain("session has changed");
+
+        await manager.PromptAsync(Handle, null, "long work", "alice");
+        await acp.Session!.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+        var switched = await manager.SetEffortAsync(Handle, sessionId, "high", "alice");
+
+        switched.Status.ShouldBe("refused");
+        switched.Detail.ShouldContain("turn is running");
+        acp.Session.EffortAsks.ShouldBeEmpty("the agent is never asked while a turn runs");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Count(e => e.Kind == "effort.refused") == 2);
+        Last(h.Api, "effort.refused").Data.GetProperty("reason").GetString()!.ShouldContain("turn is running");
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "effort.changed");
+        await manager.CancelAsync(Handle);
         await manager.CloseAsync(Handle, "test");
     }
 
@@ -1784,6 +1864,10 @@ public sealed class ConsoleSessionTests
 
         public string? RefuseMode { get; init; }
 
+        public AcpEffort? Effort { get; init; }
+
+        public string? RefuseEffort { get; init; }
+
         public string? RefusePrompt { get; init; }
 
         public List<(AcpAgentCommand Command, string Folder, IReadOnlyList<AcpMcpServer> Servers)> Opens { get; } = [];
@@ -1818,7 +1902,7 @@ public sealed class ConsoleSessionTests
             }
 
             Permissions = permissions;
-            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Modes = Modes, RefuseMode = RefuseMode, Resumed = resumeSessionId is not null, RefusePrompt = RefusePrompt };
+            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Modes = Modes, RefuseMode = RefuseMode, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null, RefusePrompt = RefusePrompt };
             return Task.FromResult(new AcpOpenResult(Session, null));
         }
 
@@ -1884,6 +1968,20 @@ public sealed class ConsoleSessionTests
             if (RefuseMode is not null) return Task.FromResult(AcpModeSwitch.Refused(RefuseMode));
             Modes = Modes! with { Current = modeId };
             return Task.FromResult(AcpModeSwitch.Switched(modeId));
+        }
+
+        public AcpEffort? Effort { get; set; }
+
+        public string? RefuseEffort { get; init; }
+
+        public List<string> EffortAsks { get; } = [];
+
+        public Task<AcpModelSwitch> SetEffortAsync(string value, CancellationToken ct = default)
+        {
+            EffortAsks.Add(value);
+            if (RefuseEffort is not null) return Task.FromResult(AcpModelSwitch.Refused(RefuseEffort));
+            Effort = Effort! with { Current = value };
+            return Task.FromResult(AcpModelSwitch.Switched(value));
         }
 
         public void Raise(string kind, object data) => UpdateReceived?.Invoke(new AcpSessionUpdateEvent(kind, data));
