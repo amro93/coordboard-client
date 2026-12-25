@@ -87,6 +87,9 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
               ))}
               <option value="">{t("setup.agentNew")}</option>
             </select>
+            {chosenAgent?.workDir && chosenAgent.workDir !== request?.folder && (
+              <p className="break-words text-xs text-muted-foreground">{t("setup.agentMoves", { handle: chosenAgent.handle, folder: chosenAgent.workDir })}</p>
+            )}
           </div>
         )}
 

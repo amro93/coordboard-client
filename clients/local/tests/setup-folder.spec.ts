@@ -107,9 +107,13 @@ test("the agent the board made for this computer gets the folder, unless a new o
   const { sent } = await open(page, { agents: [{ handle: "kilo-1", app: "kilo-code", workDir: "C:\\Users\\ada\\projects\\bim-kilo-1" }] });
   await expect(page.getByLabel("Agent", { exact: true })).toHaveValue("kilo-1");
   await expect(page.getByRole("radio", { name: /Kilo Code/ })).toBeChecked();
+  // One press would move a working agent, so its present folder is named first.
+  const moves = page.getByText("@kilo-1 works in C:\\Users\\ada\\projects\\bim-kilo-1 now.");
+  await expect(moves).toBeVisible();
   await connect(page).click();
   await expect(page.getByTestId("setup-result")).toBeVisible();
   await page.getByLabel("Agent", { exact: true }).selectOption({ label: "A new agent" });
+  await expect(moves).toHaveCount(0);
   await connect(page).click();
   await expect.poll(() => sent.length).toBe(2);
   expect(sent[0]).toEqual({ app: "kilo-code", folder: `${ROOT}\\bim`, handle: "kilo-1", source: "create" });

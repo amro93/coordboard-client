@@ -163,6 +163,7 @@
   "setup.agent": "Agent",
   "setup.agentKeep": "@{{handle}}, already on this computer",
   "setup.agentNew": "A new agent",
+  "setup.agentMoves": "@{{handle}} works in {{folder}} now. When you connect, it moves to the folder below; its files in the old folder stay there.",
   "setup.folder": "Project folder",
   "setup.folderWhat": "This is the folder on this computer where your agent reads and writes the files of your project. You can open it and use the files like any others. The versions your agent saves are kept there with git, so a change can be undone.",
   "setup.folder.create": "Create a new folder",

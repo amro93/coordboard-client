@@ -74,6 +74,13 @@ public sealed class ProjectFolderTests : IDisposable
     [InlineData("fatal: unable to access 'https://x/': Could not resolve host: x", "could not reach")]
     [InlineData("remote: Repository not found.\nfatal: repository 'https://x/' not found", "There is no project")]
     [InlineData("fatal: something new", "could not be copied: fatal: something new")]
+    [InlineData("Host key verification failed.\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", "has not connected to https://x/y/z over ssh before")]
+    [InlineData("fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", "could not be copied: fatal: Could not read from remote repository.")]
+    [InlineData("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.\nfatal: Could not read from remote repository.", "does not show the same ssh key as last time")]
+    [InlineData("ERROR: The project was moved.\nand some advice", "could not be copied: ERROR: The project was moved.")]
+    [InlineData("a word without a mark", "could not be copied: a word without a mark")]
+    [InlineData("fatal: unable to access 'https://x/': The requested URL returned error: 403", "needs a sign-in")]
+    [InlineData("Cloning into 'shop-403'...\nremote: Repository not found.", "There is no project")]
     public void Gits_reasons_are_said_in_plain_words(string output, string says) =>
         ProjectFolder.CloneProblem("https://x/y/z", output).ShouldContain(says);
 
