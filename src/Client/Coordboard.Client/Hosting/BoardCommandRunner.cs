@@ -131,7 +131,7 @@ public sealed class BoardCommandRunner(
         }
     }
 
->    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
 
     /// <summary>Starts the command in the background when it is for this device (the push loop is never held up).</summary>
     public Task? Handle(PushEvent e)
