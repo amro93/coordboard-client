@@ -75,6 +75,14 @@ public interface IBoardCommandActions
 
     /// <summary>Starts the restart helper and stops this client shortly after (the done step goes out first).</summary>
     void RestartClient();
+
+    /// <summary>
+    /// CB-1448: installs one agent app from the client's own recipe list through the install service (the board's approval on
+    /// the card comes first). <paramref name="progress"/> gets the step the install reaches after the approval (the board shows
+    /// "installing" only from then on). The default refuses, so a test double or an older actions class keeps compiling.
+    /// </summary>
+    Task<BoardCommandOutcome> InstallAppAsync(string app, string who, Func<string, Task>? progress, CancellationToken ct) =>
+        Task.FromResult(new BoardCommandOutcome("refused", "this client cannot install apps: update it"));
 }
 
 /// <summary>
@@ -93,6 +101,9 @@ public sealed class BoardCommandRunner(
     ConsoleSessionManager? console = null,
     WorkRulesService? rules = null)
 {
+    /// <summary>CB-1448: the apps the board may ask this client to install: names with a recipe in <see cref="CliInstallCatalog"/>.</summary>
+    public static readonly string[] BoardInstallApps = ["claude-code", "kilo-code", "codex", "antigravity"];
+
     /// <summary>CB-1969: how many command ids are remembered against a second push of the same command.</summary>
     internal const int SeenKept = 1000;
 
@@ -326,6 +337,13 @@ public sealed class BoardCommandRunner(
                 if (!actions.CanRestartClient)
                     return new("refused", "this client serves several projects: restart it from its first project's Connected client page");
                 return new("done", "the client is restarting; it is back in a few seconds with the same agents");
+            case "client.install":
+                // CB-1448: only a name from this list; the install service checks the recipe and asks the board for approval.
+                var app = (c.Text ?? "").Trim().ToLowerInvariant();
+                if (!BoardInstallApps.Contains(app)) return new("refused", $"this client installs only {string.Join(", ", BoardInstallApps)}");
+                // CB-1448: "checking" until the person approves on the board; the install's own step follows the approval.
+                await Working($"checking what {app} needs").ConfigureAwait(false);
+                return await actions.InstallAppAsync(app, c.RequestedBy ?? "board", Working, ct).ConfigureAwait(false);
             default:
                 return new("refused", $"this client does not know the command {c.Kind}: update it");
         }
@@ -346,7 +364,8 @@ public sealed class ClientBoardCommandActions(
     DoctorFixer fixer,
     DoctorReporter reporter,
     ClientRestarter? clientRestarter = null,
-    AgentWindowOpener? windows = null) : IBoardCommandActions
+    AgentWindowOpener? windows = null,
+    CliInstallService? installs = null) : IBoardCommandActions
 {
     public bool Knows(string handle) => host.Find(handle) is not null;
 
@@ -438,4 +457,33 @@ public sealed class ClientBoardCommandActions(
     public bool CanRestartClient => clientRestarter is not null;
 
     public void RestartClient() => clientRestarter?.Restart();
+
+    /// <summary>
+    /// CB-1448: the install service runs the pinned recipe; its approval request goes to the board's card and the person
+    /// approves there. The detail sent back never carries the person's user folder (it is shown as ~).
+    /// </summary>
+    public async Task<BoardCommandOutcome> InstallAppAsync(string app, string who, Func<string, Task>? progress, CancellationToken ct)
+    {
+        if (installs is null) return new("refused", "this client cannot install apps: update it");
+        CliInstallResult result;
+        try
+        {
+            result = await installs.InstallAsync(app, who, ct, progress).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // The home folder is hidden here too: this message goes to the board as it is.
+            return new("failed", Scrub(e.Message));
+        }
+        var detail = Scrub(result.Detail);
+        return result.Ok ? new("done", detail)
+            : result.Outcome == CliInstallService.Failed ? new("failed", detail)
+            : new("refused", detail);
+    }
+
+    private static string Scrub(string detail)
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return home.Length > 0 ? detail.Replace(home, "~", StringComparison.OrdinalIgnoreCase) : detail;
+    }
 }

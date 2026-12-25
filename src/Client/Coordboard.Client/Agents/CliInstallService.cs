@@ -46,7 +46,11 @@ public sealed class CliInstallService(
     private const int OutputLinesKept = 20;
     private const int MaxResult = 500;
 
-    public async Task<CliInstallResult> InstallAsync(string cli, string? who = null, CancellationToken ct = default)
+    /// <param name="cli">The CLI to install (a recipe name).</param>
+    /// <param name="who">Who asked, for the audit log; the console's person when null.</param>
+    /// <param name="ct">Cancels the install.</param>
+    /// <param name="progress">CB-1448: told the install's step once the person has approved it (the board's card shows "installing" from then on).</param>
+    public async Task<CliInstallResult> InstallAsync(string cli, string? who = null, CancellationToken ct = default, Func<string, Task>? progress = null)
     {
         var recipe = CliInstallCatalog.TryGet(cli)
                      ?? throw new InvalidOperationException($"the client has no install recipe for {cli}; it can install "
@@ -108,11 +112,12 @@ public sealed class CliInstallService(
         if (decision.Approved)
         {
             Record(name, "install-approved", decision.Number is { } n ? $"approval #{n} approved" : "approved", true, who);
+            if (progress is not null) await progress($"installing {recipe.DisplayName}").ConfigureAwait(false);
         }
         else if (decision.Pending)
         {
             var detail = "asked the PO for approval" + (decision.Number is { } pn ? $" #{pn}" : "")
-                + ", but the answer did not come within the approval wait: nothing was installed. Ask again when the PO is ready and approve it while the request is open; the client installs as soon as you approve.";
+                + $", and no answer came within {(int)BoardInstallApproval.ApprovalWindow.TotalMinutes} minutes: nothing was installed. Press Install again to ask for a new approval.";
             Record(name, "install-requested", detail, false, who);
             return new(name, ApprovalPending, detail);
         }
