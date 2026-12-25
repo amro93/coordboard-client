@@ -248,7 +248,7 @@ public sealed partial class ProjectFolder(IProcessRunner processes, ActivityLog 
             return $"This computer has not connected to {url} over ssh before, so it cannot tell whether that is the right site. Use the project's address that starts with https://, or connect to the site once with ssh yourself, then try again.";
         }
 
-        if (Has("Authentication failed", "could not read Username", "terminal prompts disabled", "Permission denied", "HTTP Basic", "error: 403"))
+        if (Has("Authentication failed", "could not read Username", "terminal prompts disabled", "Permission denied", "HTTP Basic", "403"))
         {
             return $"{url} needs a sign-in, or there is no project at this address. Check the address. For a private project, sign in to git on this computer first, then try again.";
         }
