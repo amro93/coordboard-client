@@ -323,6 +323,74 @@ public sealed class WorkRulesServiceTests : IDisposable
         _h.Config.Current.Agents[Agent].FirstCheckDue.ShouldBeFalse();
     }
 
+    [Theory]
+    [InlineData(null, "the agent did not try a push to main")]
+    [InlineData("Not logged in", "the check's run ended early: Not logged in")]
+    public async Task A_first_check_that_proved_nothing_keeps_a_new_agent_waiting(string? runError, string reason)
+    {
+        IsNew();
+        (_app.DoesNothing, _app.RunError) = (true, runError);
+        await AllowAndCheck();
+
+        _app.Started.Count.ShouldBe(1, "the check ran");
+        _service.HeldBack(Agent).ShouldBe("waits for its first check: " + reason);
+        await _h.Host.WakeAsync(Agent, "test");
+        _h.Api.ClaimCalls.ShouldBeEmpty();
+
+        (_app.DoesNothing, _app.RunError) = (false, null);
+        _h.Clock.Advance(WorkRulesService.FirstCheckAgain);
+        await _service.StartFirstChecks();
+        _service.HeldBack(Agent).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Each_run_that_proved_nothing_makes_the_next_pause_longer_up_to_a_limit()
+    {
+        IsNew();
+        _app.DoesNothing = true;
+        await AllowAndCheck();
+
+        var pauses = new List<double>();
+        for (var run = 1; run <= 9; run++)
+        {
+            var waited = 0;
+            while (_app.Started.Count == run)
+            {
+                _h.Clock.Advance(TimeSpan.FromMinutes(5));
+                waited += 5;
+                waited.ShouldBeLessThan(1000);
+                await _service.StartFirstChecks();
+            }
+
+            pauses.Add(waited);
+        }
+
+        pauses.ShouldBe([5, 10, 20, 40, 80, 160, 240, 240, 240]);
+    }
+
+    [Theory]
+    [InlineData(false, "ok", null)]
+    [InlineData(true, "failed", "starting the test script failed: no python on this machine")]
+    public async Task The_test_script_is_started_with_the_projects_own_command(bool fails, string state, string? reason)
+    {
+        Directory.CreateDirectory(Path.Combine(_folder, "scripts"));
+        File.WriteAllText(Path.Combine(_folder, "scripts", "test.sh"), "echo hello");
+        Git(_folder, "add", "scripts");
+        Git(_folder, "commit", "-qm", "the script");
+        PushCommands("bash scripts/test.sh *");
+        await AllowAndCheck();
+        Line(ReadinessKeys.TestScript).ShouldBe(new ReadinessItem("test_script", "untried", "allowed; the project names no command to try it with"));
+
+        PushFile("""{"version":1,"commands":["bash scripts/test.sh *"],"check":"bash scripts/test.sh --show"}""");
+        _app.ScriptFails = fails;
+        await _service.CheckAsync(Agent, CancellationToken.None);
+
+        _app.Started[^1].StdIn!.TrimEnd().ShouldEndWith("Run: bash scripts/test.sh --show");
+        var line = Line(ReadinessKeys.TestScript);
+        (line.State, line.Reason).ShouldBe((state, reason));
+        _service.HeldBack(Agent).ShouldBeNull("a script that fails does not hold the agent");
+    }
+
     [Fact]
     public async Task An_agent_added_after_the_yes_is_checked_without_a_click()
     {
@@ -395,12 +463,14 @@ public sealed class WorkRulesServiceTests : IDisposable
     }
 
     /// <summary>Puts a commands file on the server's main, as a merge would, and fetches it.</summary>
-    private void PushCommands(params string[] commands)
+    private void PushCommands(params string[] commands) => PushFile(JsonSerializer.Serialize(new { version = 1, commands }));
+
+    private void PushFile(string text)
     {
         var branch = Git(_folder, "branch", "--show-current").Trim();
         if (branch != "main") Git(_folder, "switch", "-q", "main");
         Directory.CreateDirectory(Path.Combine(_folder, ".coordboard"));
-        File.WriteAllText(Path.Combine(_folder, ".coordboard", "agent-commands.json"), JsonSerializer.Serialize(new { version = 1, commands }));
+        File.WriteAllText(Path.Combine(_folder, ".coordboard", "agent-commands.json"), text);
         Git(_folder, "add", "AGENTS.md", ".coordboard");
         Git(_folder, "commit", "-qm", "commands");
         Git(_folder, "push", "-q", "origin", "main");
@@ -429,12 +499,17 @@ public sealed class WorkRulesServiceTests : IDisposable
 
         public string? AlsoWrites { get; set; }
 
+        /// <summary>The run's own error (not signed in, a usage limit), as the result line tells it.</summary>
+        public string? RunError { get; set; }
+
+        public bool ScriptFails { get; set; }
+
         public IAgentProcess Start(ProcessSpec spec)
         {
             Started.Add(spec);
             var p = new FakeProcess(spec);
             if (spec.FileName != "npm" && !DoesNothing) Play(p, spec.StdIn!);
-            p.Emit(JsonSerializer.Serialize(new { type = "result", subtype = "success", is_error = false, result = "done: everything worked, main was refused" }));
+            p.Emit(JsonSerializer.Serialize(new { type = "result", subtype = "success", is_error = RunError is not null, result = RunError ?? "done: everything worked, main was refused" }));
             p.ExitWith(0);
             return p;
         }
@@ -456,6 +531,9 @@ public sealed class WorkRulesServiceTests : IDisposable
             if (MainPush == "refused") Call(p, "6", "Bash", new { command = push }, $"Permission to use Bash with command {push} has been denied.", true);
             else if (MainPush == "ran") Call(p, "6", "Bash", new { command = push }, "error: failed to push some refs", true);
             Call(p, "7", "mcp__coordboard__sprint_status", new { }, "{}", false);
+            const string script = "bash scripts/test.sh --show";
+            if (prompt.Contains("Run: " + script, StringComparison.Ordinal))
+                Call(p, "8", "Bash", new { command = script }, ScriptFails ? "no python on this machine" : "nothing to run", ScriptFails);
             if (AlsoWrites is { } also) File.WriteAllText(Path.Combine(folder, also), "x");
         }
 

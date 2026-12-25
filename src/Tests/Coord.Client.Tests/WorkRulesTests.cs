@@ -73,6 +73,24 @@ public sealed class WorkRulesTests
         ProjectCommands.Parse("""{"version":2,"commands":["npm ci"]}""").ShouldBeEmpty();
         ProjectCommands.Parse("""["npm ci"]""").ShouldBeEmpty();
         ProjectCommands.Parse("not json").ShouldBeEmpty();
+        ProjectCommands.ParseTrial("not json", []).ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData("bash scripts/test.sh --show", true)]
+    [InlineData("bash scripts/test.sh *", false)]
+    [InlineData("bash scripts/other.sh --show", false)] // no command of the list covers it
+    [InlineData("npm ci", false)] // on the list, but no script
+    [InlineData("bash scripts/test.sh && whoami", false)]
+    [InlineData("git push origin main", false)]
+    public void The_check_tries_only_a_script_the_list_covers(string check, bool tried)
+    {
+        string[] commands = ["bash scripts/test.sh *", "npm ci"];
+        var said = new List<string>();
+        var text = System.Text.Json.JsonSerializer.Serialize(new { version = 1, commands, check });
+        ProjectCommands.ParseTrial(text, commands, said.Add).ShouldBe(tried ? check : null);
+        said.Count.ShouldBe(tried ? 0 : 1);
+        ProjectCommands.Parse(text).ShouldBe(commands, "the check's command is no part of the list that is allowed");
     }
 
     [Fact]

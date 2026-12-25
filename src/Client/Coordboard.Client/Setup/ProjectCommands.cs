@@ -88,6 +88,40 @@ public static partial class ProjectCommands
         return found;
     }
 
+    /// <summary>
+    /// The one command the check tries the test script with (<c>"check":"bash scripts/test.sh --show"</c> in the same file):
+    /// something quick that starts no tests. It gives no right of its own: one the list does not cover is left out.
+    /// </summary>
+    public static string? ReadTrial(IGitCommands git, string folder, IReadOnlyList<string> commands, Action<string>? skipped = null)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        var text = git.Run(folder, "show", $"{Source}:{FileName}");
+        return string.IsNullOrWhiteSpace(text) ? null : ParseTrial(text, commands, skipped);
+    }
+
+    /// <summary>The <c>check</c> of a file's text, or null when it has none that can be tried.</summary>
+    public static string? ParseTrial(string text, IReadOnlyList<string> commands, Action<string>? skipped = null)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("check", out var c)) return null;
+            var command = c.ValueKind == JsonValueKind.String ? c.GetString()! : "";
+            var why = Refusal(command)
+                      ?? (command.EndsWith('*') ? "it needs a whole command, without a star"
+                          : Script([command]) is null ? "it runs no script of the repository"
+                          : !HeadlessPermissions.Permits(Rules(commands), HeadlessPermissions.AllDenies(), "Bash", command) ? "no command of the list covers it" : null);
+            if (why is null) return command;
+            skipped?.Invoke($"{FileName}: the check's command is left out: {why}");
+        }
+        catch (JsonException)
+        {
+            // Parse has said so already
+        }
+
+        return null;
+    }
+
     /// <summary>Why a command cannot be on the list, or null when it can.</summary>
     public static string? Refusal(string command)
     {

@@ -8,8 +8,7 @@ namespace Coordboard.Client.Hosting;
 /// closed (the same sweep the worker runs on its 30 s sync) and, when an agent's status changed, sends the client report at
 /// once, so closing an agent's window shows on the board within seconds instead of at the next sync.
 /// </summary>
-public sealed class ClientStatusPulse(AgentHost host, AgentReportBuilder builder, ClientReporter reporter, TimeProvider clock, ActivityLog log,
-    WorkRulesService? rules = null)
+public sealed class ClientStatusPulse(AgentHost host, AgentReportBuilder builder, ClientReporter reporter, TimeProvider clock, ActivityLog log)
     : BackgroundService
 {
     public static readonly TimeSpan Interval = TimeSpan.FromSeconds(4);
@@ -19,7 +18,6 @@ public sealed class ClientStatusPulse(AgentHost host, AgentReportBuilder builder
     public async Task<bool> TickAsync(CancellationToken ct)
     {
         await host.ReleaseLostRunsAsync().ConfigureAwait(false);
-        rules?.StartFirstChecks(); // CB-2493
         var now = builder.StatusSignature();
         if (_last is null)
         {

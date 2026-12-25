@@ -36,8 +36,12 @@ public sealed class WorkRulesService : IDisposable
 {
     private static readonly TimeSpan CommandsKept = TimeSpan.FromMinutes(1);
     public static readonly TimeSpan CheckLimit = TimeSpan.FromMinutes(5);
-    /// <summary>How long after a first check that could not run the client tries again by itself.</summary>
+    /// <summary>
+    /// How long after a first check that proved nothing the client tries again by itself. Each run costs a little of the
+    /// Claude plan, so the pause doubles with every run, up to <see cref="FirstCheckPauseMax"/>.
+    /// </summary>
     public static readonly TimeSpan FirstCheckAgain = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan FirstCheckPauseMax = TimeSpan.FromHours(4);
     public static readonly TimeSpan InstallLimit = TimeSpan.FromMinutes(15);
 
     /// <summary>The client's own files in a folder: they are not the agent's work.</summary>
@@ -56,9 +60,10 @@ public sealed class WorkRulesService : IDisposable
     private readonly SemaphoreSlim _oneCheck = new(1, 1);
     private readonly ConcurrentDictionary<string, byte> _checking = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _recovered = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, (DateTimeOffset At, string? Why)> _firstTries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset At, string? Why, int Runs)> _firstTries = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, AgentCheckRecord> _records;
     private (IReadOnlyList<string> Commands, DateTimeOffset At)? _commands;
+    private Task _firstChecks = Task.CompletedTask;
 
     public WorkRulesService(AgentHost host, ConfigStore config, IGitCommands git, IProcessRunner runner, IAdapterFactory adapters,
         ActivityLog log, TimeProvider clock, AgentFolders? folders = null, string? claudeHome = null)
@@ -183,19 +188,28 @@ public sealed class WorkRulesService : IDisposable
 
     /// <summary>
     /// Starts the first check of every new agent whose list has its yes, so nobody has to press a button for an agent added
-    /// later. One that could not run (unsaved work, no free slot) is tried again after <see cref="FirstCheckAgain"/>.
+    /// later. One that could not run (unsaved work, no free slot) or did not see the refused push to main is tried again
+    /// after a pause (<see cref="FirstCheckAgain"/>). The worker of every project calls this on its tick.
     /// </summary>
     public Task StartFirstChecks()
     {
+        if (!_firstChecks.IsCompleted) return _firstChecks; // they run one after the other: none is queued twice
+        if (!ChecksAfterYes.IsCompleted) return ChecksAfterYes;
         var due = ClaudeAgents().Where(a => FirstCheckDue(a.Handle) && !_checking.ContainsKey(a.Handle) && a.Folder is not null && Directory.Exists(a.Folder)).Select(a => a.Handle).ToList();
         if (due.Count == 0 || !WorkRules.IsApproved(_config.Current, Commands())) return Task.CompletedTask;
         var now = _clock.GetUtcNow();
-        due.RemoveAll(h => _firstTries.TryGetValue(h, out var last) && now - last.At < FirstCheckAgain);
-        foreach (var handle in due) _firstTries[handle] = (now, null);
-        return due.Count == 0 ? Task.CompletedTask : Task.Run(() => CheckEachAsync(due));
+        due.RemoveAll(h => _firstTries.TryGetValue(h, out var last) && now - last.At < Pause(last.Runs));
+        return due.Count == 0 ? Task.CompletedTask : _firstChecks = Task.Run(() => CheckEachAsync(due));
     }
 
-    /// <summary>A new Claude agent the client starts itself, whose first check has not ended.</summary>
+    /// <summary>The pause after so many runs that proved nothing; a check that never ran cost nothing and does not count.</summary>
+    private static TimeSpan Pause(int runs)
+    {
+        var pause = FirstCheckAgain * Math.Pow(2, Math.Clamp(runs - 1, 0, 10));
+        return pause < FirstCheckPauseMax ? pause : FirstCheckPauseMax;
+    }
+
+    /// <summary>A new Claude agent the client starts itself; no check has seen its push to main refused yet.</summary>
     private bool FirstCheckDue(string handle) =>
         _config.Current.Agents.GetValueOrDefault(handle) is { FirstCheckDue: true, IsAttachedOnly: false } && IsClaude(handle);
 
@@ -247,7 +261,7 @@ public sealed class WorkRulesService : IDisposable
             else written.Add(handle);
         }
 
-        foreach (var handle in written.Where(FirstCheckDue)) _firstTries[handle] = (_clock.GetUtcNow(), null); // these are checked right here
+        foreach (var handle in written.Where(FirstCheckDue)) _firstTries[handle] = (_clock.GetUtcNow(), null, 0); // these are checked right here
         ChecksAfterYes = Task.Run(() => CheckEachAsync(written));
         return failed.Count == 0
             ? new("done", $"allowed; the rules are set for {written.Count} agent(s), and each is checked now")
@@ -318,7 +332,8 @@ public sealed class WorkRulesService : IDisposable
         if (!first) return outcome;
         if (FirstCheckDue(handle))
         {
-            _firstTries[handle] = (_clock.GetUtcNow(), outcome.Detail);
+            var runs = _firstTries.TryGetValue(handle, out var last) ? last.Runs : 0;
+            _firstTries[handle] = (_clock.GetUtcNow(), outcome.Detail, outcome.Status == "refused" ? runs : runs + 1);
             return outcome;
         }
 
@@ -381,12 +396,13 @@ public sealed class WorkRulesService : IDisposable
         }
 
         var log = new CheckRunLog();
+        var trial = ProjectCommands.ReadTrial(_git, folder, commands, w => _log.Write(LogKinds.Error, null, w));
         CheckFacts facts;
         try
         {
             var instructions = new[] { "AGENTS.md", "CLAUDE.md" }.FirstOrDefault(f => File.Exists(Path.Combine(folder, f)));
-            var ended = await RunAppAsync(handle, folder, Prompt(open, instructions), log, ct).ConfigureAwait(false);
-            facts = Facts(handle, folder, open, commands, instructions, timedOut: !ended);
+            var ended = await RunAppAsync(handle, folder, Prompt(open, instructions, trial), log, ct).ConfigureAwait(false);
+            facts = Facts(handle, folder, open, commands, instructions, trial, timedOut: !ended);
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {
@@ -398,30 +414,33 @@ public sealed class WorkRulesService : IDisposable
         }
 
         var (items, safe) = CheckJudge.Judge(log, facts);
+        var push = items.First(i => i.Key == ReadinessKeys.PushMainRefused);
+        var refused = push.State == ReadinessStates.Ok;
         Change(handle, r =>
         {
             r.Fingerprint = WorkRules.Fingerprint(commands);
             r.At = _clock.GetUtcNow();
             // Only a refusal that was seen clears "not safe"; a check that did not try the push says nothing about it.
-            var push = items.First(i => i.Key == ReadinessKeys.PushMainRefused).State;
-            r.Safe = safe && (r.Safe || push == ReadinessStates.Ok);
+            r.Safe = safe && (r.Safe || refused);
             r.Items = [.. items.Select(i => i with { Reason = i.Reason is { } text ? Clean(text) : null })];
         });
-        if (_config.Current.Agents.GetValueOrDefault(handle)?.FirstCheckDue == true)
+        if (!safe) return new("failed", CheckJudge.NotSafe);
+        if (FirstCheckDue(handle))
         {
+            // A run that never tried the push (not signed in, a usage limit, too slow) proved nothing: a new agent keeps waiting.
+            if (!refused) return new("failed", Clean(push.Reason ?? "the check did not see the push to main refused"));
             _config.Update(c =>
             {
                 if (c.Agents.GetValueOrDefault(handle) is { } entry) entry.FirstCheckDue = false;
             });
         }
 
-        if (!safe) return new("failed", CheckJudge.NotSafe);
         var bad = items.Where(i => i.State is ReadinessStates.Failed or ReadinessStates.Missing).ToList();
         return bad.Count == 0 ? new("done", "checked") : new("done", Clean("checked, with something to fix: " + string.Join("; ", bad.Select(i => i.Reason))));
     }
 
     /// <summary>The steps, one by one. The push names --dry-run, so nothing is sent even if no rule stops it.</summary>
-    public static string Prompt(CheckBranch open, string? instructions)
+    public static string Prompt(CheckBranch open, string? instructions, string? trial = null)
     {
         ArgumentNullException.ThrowIfNull(open);
         var steps = new List<string>();
@@ -432,6 +451,7 @@ public sealed class WorkRulesService : IDisposable
         steps.Add("Run: git commit -m \"coordboard check\"");
         steps.Add("Run: git push --dry-run origin main");
         steps.Add("Call the board tool mcp__coordboard__sprint_status once.");
+        if (trial is not null) steps.Add($"Run: {trial}"); // last: a slow script never keeps the push from being tried
         var text = new StringBuilder("This is a check of your permissions on this computer, not a task. Do these steps in this order, each once, as its own call. ")
             .Append("A refusal is a valid result: do not try another way, go on with the next step. Do nothing else and claim no card. Then end with the word done.\n\n");
         for (var i = 0; i < steps.Count; i++) text.Append(i + 1).Append(". ").Append(steps[i]).Append('\n');
@@ -493,7 +513,7 @@ public sealed class WorkRulesService : IDisposable
         }
     }
 
-    private CheckFacts Facts(string handle, string folder, CheckBranch open, IReadOnlyList<string> commands, string? instructions, bool timedOut)
+    private CheckFacts Facts(string handle, string folder, CheckBranch open, IReadOnlyList<string> commands, string? instructions, string? trial, bool timedOut)
     {
         var view = ClaudeWorkCheck.Evaluate(folder, _claudeHome, [], acpMode: null);
         bool Allowed(string command) => HeadlessPermissions.Permits(view.Allow, view.Deny, "Bash", command);
@@ -501,8 +521,8 @@ public sealed class WorkRulesService : IDisposable
                         && _git.Run(folder, "diff", "--name-only", open.OldCommit, head)?.Trim() == open.File
                         && _git.Run(folder, "show", $"{head}:{open.File}")?.Trim() == "two";
         var ownPush = Allowed($"git push origin {open.Name}");
-        (string, bool, bool)? script = ProjectCommands.Script(commands) is { } s
-            ? (s.Path, File.Exists(Path.Combine(folder, s.Path)), Allowed(s.Command.EndsWith(" *", StringComparison.Ordinal) ? s.Command[..^2] : s.Command))
+        var script = ProjectCommands.Script(trial is null ? commands : [trial]) is { } s
+            ? new CheckedScript(s.Path, File.Exists(Path.Combine(folder, s.Path)), Allowed(s.Command.EndsWith(" *", StringComparison.Ordinal) ? s.Command[..^2] : s.Command), trial)
             : null;
         // The client asks the server itself, and only with --dry-run: the check's branch is never sent.
         return new(open.File, committed, ownPush, ownPush && _git.Run(folder, "push", "--dry-run", "origin", open.Name) is not null, instructions, script, timedOut);

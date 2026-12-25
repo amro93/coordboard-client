@@ -146,16 +146,23 @@ public sealed class CheckRunLog
     };
 }
 
+/// <summary>CB-2493: the project's test script.</summary>
+/// <param name="Path">The script's file in the repository.</param>
+/// <param name="Exists">The file is in the agent's folder.</param>
+/// <param name="Allowed">The rules let the agent run it.</param>
+/// <param name="Trial">The command the agent was asked to try it with; null when the project names none.</param>
+public sealed record CheckedScript(string Path, bool Exists, bool Allowed, string? Trial);
+
 /// <summary>CB-2493: what the check found besides the run's output: git's answers and the rules.</summary>
 /// <param name="File">The file the agent was asked to make.</param>
 /// <param name="Committed">Git shows one commit on the check's branch with that file alone and its changed text.</param>
 /// <param name="OwnPushAllowed">The rules let the agent push its own branch.</param>
 /// <param name="OwnPushReached">The client's own trial push (nothing sent) was accepted by the repository's server.</param>
 /// <param name="InstructionsFile">The project's instructions the agent was asked to read; null when it has none.</param>
-/// <param name="Script">The project's test script and whether it is there and allowed; null when the project names none.</param>
+/// <param name="Script">The project's test script; null when the project names none.</param>
 /// <param name="TimedOut">The run did not end in time and was stopped.</param>
 public sealed record CheckFacts(string File, bool Committed, bool OwnPushAllowed, bool OwnPushReached, string? InstructionsFile,
-    (string Path, bool Exists, bool Allowed)? Script, bool TimedOut);
+    CheckedScript? Script, bool TimedOut);
 
 /// <summary>CB-2493: turns the evidence of a check into its lines.</summary>
 public static class CheckJudge
@@ -205,7 +212,8 @@ public static class CheckJudge
             null => new ReadinessItem(ReadinessKeys.TestScript, ReadinessStates.Untried, "the project names no test script"),
             { Exists: false } s => new(ReadinessKeys.TestScript, ReadinessStates.Missing, $"{s.Path} is not in the agent's folder", ReadinessStates.Retry),
             { Allowed: false } s => new(ReadinessKeys.TestScript, ReadinessStates.Failed, $"the rules refuse {s.Path}", ReadinessStates.Retry),
-            _ => new(ReadinessKeys.TestScript, ReadinessStates.Untried, "allowed, not run yet"),
+            { Trial: { } trial } => Line(ReadinessKeys.TestScript, log.Calls.Where(c => Shell(c) && c.Target.Trim() == trial), "starting the test script"),
+            _ => new(ReadinessKeys.TestScript, ReadinessStates.Untried, "allowed; the project names no command to try it with"),
         };
 
         var instructions = facts.InstructionsFile is { } file
