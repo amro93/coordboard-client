@@ -52,7 +52,7 @@ public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log, stri
             }
             else
             {
-                config.Update(c => Entry(c, handle).WorkDir = info.WorkDir);
+                config.Update(c => Entry(c, handle).SetWorkDir(info.WorkDir));
                 changed.Add($"folder {info.WorkDir}");
             }
         }

@@ -33,7 +33,8 @@ public sealed class ClientWorker(
     Agents.Acp.AcpDiscovery? acpDiscovery = null,
     ClaudeAcpAutoInstall? claudeAcp = null,
     Setup.SignInAgentApp? signInApp = null,
-    ISessionRegistry? sessions = null) : BackgroundService
+    ISessionRegistry? sessions = null,
+    WorkRulesService? rules = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
 
@@ -330,6 +331,9 @@ public sealed class ClientWorker(
             log.Write(LogKinds.Info, handle, "agent homed on this device");
             _ = HomedAsync(handle, ct);
         }
+
+        // CB-2493: a new agent's first check, here because every project has its own worker (the status pulse is the first project's).
+        _ = rules?.StartFirstChecks();
 
         // The agents' workspaces, so the board offers merges only to agents that can merge (SOP 17, CB-97).
         var handles = host.Agents.Select(a => a.Handle).ToList();

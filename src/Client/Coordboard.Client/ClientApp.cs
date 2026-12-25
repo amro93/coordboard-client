@@ -304,7 +304,11 @@ public static class ClientApp
             kiloPermission: sp.GetRequiredService<KiloSessionPusher>().PendingPermissionText, // CB-1587: a turn stuck on a prompt
             gates: new GateProbe(null, sp.GetRequiredService<TimeProvider>()), // CB-1310: a running gate is its agent's activity
             kiloPorts: sp.GetRequiredService<KiloPortProbe>(), // CB-1739: a dead Kilo port is a stopped session
-            apps: sp.GetRequiredService<IAgentAppCatalog>()));
+            apps: sp.GetRequiredService<IAgentAppCatalog>(), rules: sp.GetRequiredService<WorkRulesService>()));
+        // CB-2493: the command list, the yes to it and each agent's check.
+        s.AddSingleton(sp => new WorkRulesService(sp.GetRequiredService<AgentHost>(), config, new GitCli(TimeSpan.FromMinutes(1)), sp.GetRequiredService<IProcessRunner>(),
+            sp.GetRequiredService<IAdapterFactory>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>(),
+            sp.GetService<AgentFolders>()));
         s.AddSingleton<ClientReporter>();
         s.AddSingleton<Setup.SignInAgentApp>(); // CB-2364
         s.AddSingleton<McpProxy>();
