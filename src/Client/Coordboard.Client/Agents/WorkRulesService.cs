@@ -651,8 +651,7 @@ public sealed class WorkRulesService : IDisposable
         ];
     }
 
-    /// <summary>Writes the allowed rules; null when done, else why not.</summary>
-    /// <summary>Writes the rules of today's list, and removes the project commands of every earlier one.</summary>
+    /// <summary>Writes the rules of today's list, and removes the project commands of every earlier one. Null when done, else why not.</summary>
     private string? Write(string handle, string folder, IReadOnlyList<string> commands)
     {
         try
