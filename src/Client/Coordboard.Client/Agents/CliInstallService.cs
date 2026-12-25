@@ -117,7 +117,7 @@ public sealed class CliInstallService(
         else if (decision.Pending)
         {
             var detail = "asked the PO for approval" + (decision.Number is { } pn ? $" #{pn}" : "")
-                + ", but the answer did not come within the approval wait: nothing was installed. Ask again when the PO is ready and approve it while the request is open; the client installs as soon as you approve.";
+                + $", and no answer came within {(int)BoardInstallApproval.ApprovalWindow.TotalMinutes} minutes: nothing was installed. Press Install again to ask for a new approval.";
             Record(name, "install-requested", detail, false, who);
             return new(name, ApprovalPending, detail);
         }

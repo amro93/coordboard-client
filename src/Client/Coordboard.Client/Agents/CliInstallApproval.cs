@@ -11,8 +11,9 @@ public sealed record InstallApproval(bool Approved, bool Pending = false, int? N
 
 /// <summary>
 /// CB-656: installing software needs the PO's approval every time. The client asks on the board with the same approval
-/// request a headless run uses (CB-358) and installs only after Approve; the caller is waited for inside the request, so a
-/// decision made while it is open is used at once (the project's approval wait, 2 minutes by default).
+/// request a headless run uses (CB-358) and installs only after Approve. The board answers each request after its own
+/// approval wait (2 minutes by default); CB-1448: the client asks the same request again until the window ends, so an
+/// approval given later in that window is used at once.
 /// </summary>
 public interface IInstallApproval
 {
@@ -28,6 +29,12 @@ public sealed class BoardInstallApproval(IServerApi api, IAgentTokenSource token
     /// <summary>The tool name the board's approval row carries (the CLI, its source and version are in the arguments).</summary>
     public const string ToolName = "install-cli";
 
+    /// <summary>CB-1448: how long one install waits for the PO's decision, asking the same request again as the board's wait ends.</summary>
+    public static readonly TimeSpan ApprovalWindow = TimeSpan.FromMinutes(15);
+
+    /// <summary>CB-1448: the least time between two asks, so a board that answers at once is not asked in a tight loop.</summary>
+    public static readonly TimeSpan MinAskGap = TimeSpan.FromSeconds(10);
+
     public async Task<InstallApproval> RequestAsync(CliInstallRecipe recipe, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(recipe);
@@ -35,7 +42,6 @@ public sealed class BoardInstallApproval(IServerApi api, IAgentTokenSource token
         if (string.IsNullOrWhiteSpace(project)) throw new InvalidOperationException("this client is not connected to a project");
         var handle = PickAgent();
         if (handle is null) throw new InvalidOperationException("this client has no agent to ask the board's approval with; add an agent to this client first");
-        var token = await tokens.GetAsync(handle, Guid.NewGuid(), ct).ConfigureAwait(false);
         var args = new
         {
             tool_name = ToolName,
@@ -46,13 +52,38 @@ public sealed class BoardInstallApproval(IServerApi api, IAgentTokenSource token
                 source = recipe.Source,
                 version = recipe.Version,
                 installer = CliInstallCatalog.InstallerText(recipe),
-                // "every time": a fresh stamp makes each request distinct, so no earlier "always"/"card" approval
-                // (which the board matches by tool + arguments) can silently auto-approve a later install.
+                // "every time": a fresh stamp makes each install distinct, so no earlier "always"/"card" approval
+                // (which the board matches by tool + arguments) can silently auto-approve a later install. The stamp is
+                // the same for every ask of this install, so the board waits on the one pending approval (CB-1065).
                 requestedAt = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             },
         };
-        var text = await api.CallToolAsync(token, project, "approval_request", args, ct).ConfigureAwait(false);
-        return Parse(text);
+        return await AskUntilDecidedAsync(
+            async c =>
+            {
+                var token = await tokens.GetAsync(handle, Guid.NewGuid(), c).ConfigureAwait(false);
+                return await api.CallToolAsync(token, project, "approval_request", args, c).ConfigureAwait(false);
+            },
+            ApprovalWindow, MinAskGap, () => DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// CB-1448: asks until the PO decides or the window ends. Each answer that is still open ("Asked the PO for approval #n")
+    /// is followed by another ask of the same request, so the approval given in a later minute is used. A refusal or an
+    /// approval ends it at once.
+    /// </summary>
+    internal static async Task<InstallApproval> AskUntilDecidedAsync(Func<CancellationToken, Task<string?>> ask, TimeSpan window,
+        TimeSpan minGap, Func<DateTimeOffset> now, CancellationToken ct)
+    {
+        var deadline = now() + window;
+        while (true)
+        {
+            var started = now();
+            var answer = Parse(await ask(ct).ConfigureAwait(false));
+            if (!answer.Pending || now() >= deadline) return answer;
+            var pause = minGap - (now() - started);
+            if (pause > TimeSpan.Zero) await Task.Delay(pause, ct).ConfigureAwait(false);
+        }
     }
 
     /// <summary>An agent of this device, an idle one first; null when it has none.</summary>

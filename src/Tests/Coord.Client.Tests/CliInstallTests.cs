@@ -100,6 +100,66 @@ public sealed class CliInstallTests
         BoardInstallApproval.Parse("""{"behavior":"deny","message":"The PO refused approval #8"}""").Number.ShouldBe(8);
     }
 
+    private const string StillOpen = "Asked the PO for approval #7 (install-cli). End your turn now; the board wakes you when it is decided.";
+
+    /// <summary>CB-1448: the board answers each ask after its own wait; an approval given in a later minute is used, not lost.</summary>
+    [Fact]
+    public async Task An_approval_given_after_the_first_wait_installs()
+    {
+        var now = new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero);
+        var asks = 0;
+        var answer = await BoardInstallApproval.AskUntilDecidedAsync(
+            _ =>
+            {
+                asks++;
+                now = now.AddMinutes(2); // the board's wait
+                return Task.FromResult<string?>(asks < 3 ? StillOpen : """{"behavior":"allow"}""");
+            },
+            TimeSpan.FromMinutes(15), TimeSpan.Zero, () => now, CancellationToken.None);
+
+        answer.Approved.ShouldBeTrue();
+        asks.ShouldBe(3, "the same request is asked again after each open answer");
+    }
+
+    /// <summary>CB-1448: with no answer the window ends pending (the install then says so and names the button again).</summary>
+    [Fact]
+    public async Task An_approval_nobody_answers_ends_pending_when_the_window_ends()
+    {
+        var now = new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero);
+        var asks = 0;
+        var answer = await BoardInstallApproval.AskUntilDecidedAsync(
+            _ =>
+            {
+                asks++;
+                now = now.AddMinutes(2);
+                return Task.FromResult<string?>(StillOpen);
+            },
+            TimeSpan.FromMinutes(5), TimeSpan.Zero, () => now, CancellationToken.None);
+
+        answer.Approved.ShouldBeFalse();
+        answer.Pending.ShouldBeTrue();
+        asks.ShouldBe(3, "asks at minutes 0, 2 and 4; the window ends at minute 6");
+    }
+
+    /// <summary>CB-1448: a refusal ends the asking at once; it is not asked again.</summary>
+    [Fact]
+    public async Task A_refusal_is_not_asked_again()
+    {
+        var now = new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero);
+        var asks = 0;
+        var answer = await BoardInstallApproval.AskUntilDecidedAsync(
+            _ =>
+            {
+                asks++;
+                return Task.FromResult<string?>("The PO refused approval #8. Don't run it; continue without it or ask on the board.");
+            },
+            TimeSpan.FromMinutes(15), TimeSpan.Zero, () => now, CancellationToken.None);
+
+        answer.Approved.ShouldBeFalse();
+        answer.Pending.ShouldBeFalse();
+        asks.ShouldBe(1);
+    }
+
     [Fact]
     public void A_script_install_uses_the_vendors_official_url_and_passes_the_pinned_version()
     {
