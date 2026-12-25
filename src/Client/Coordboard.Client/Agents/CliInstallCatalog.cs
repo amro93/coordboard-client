@@ -33,7 +33,7 @@ public sealed record CliInstallRecipe(
     string? InstallNote = null,
     IReadOnlyDictionary<string, string>? ScriptEnv = null,
     int? MinNodeMajor = null,
-    bool UnixScriptTakesVersion = true);
+    bool InstallableOnUnix = true);
 
 /// <summary>
 /// CB-656: the install recipes and where each installer puts the binary. One entry per CLI (data, not scattered code), so
@@ -71,7 +71,7 @@ public static class CliInstallCatalog
         // docs/dev/cli-versions.md: Antigravity (agy) 1.5.22, winget on Windows (the pin is --version), the official installer elsewhere.
         new("antigravity", "google", "agy", "Antigravity", CliInstallKind.Winget, "Google.AntigravityCLI", "1.5.22", "winget",
             "winget Google.AntigravityCLI --exact --version 1.5.22 (or the official installer on macOS/Linux)", ["agy"],
-            WindowsScript: AntigravityInstallerUrl, UnixScript: AntigravityInstallerUrlUnix, UnixScriptTakesVersion: false,
+            WindowsScript: AntigravityInstallerUrl, UnixScript: AntigravityInstallerUrlUnix, InstallableOnUnix: false,
             InstallNote: "Approving this install accepts the package agreements (the license) and the winget source agreements for you (the client passes --accept-package-agreements and --accept-source-agreements: winget runs without a console, so it cannot ask)."),
         // Codex CLI 0.179.0: npm @openai/codex (verified: `codex-cli 0.179.0`), sign in with `codex login`.
         new("codex", "openai", "codex", "Codex CLI", CliInstallKind.Npm, "@openai/codex", "0.179.0", "npm",
@@ -226,6 +226,17 @@ public static class CliInstallCatalog
         return digits > 0 && int.TryParse(text.AsSpan(0, digits), out var major) ? major : null;
     }
 
+    /// <summary>
+    /// CB-1448: whether the client may install the recipe on this computer. Antigravity's Linux/macOS installer takes no
+    /// version argument (only --dir and --help), so the pinned version cannot be guaranteed there: the client does not
+    /// install it, and the setup page shows the vendor's command instead.
+    /// </summary>
+    public static bool InstallableHere(CliInstallRecipe recipe)
+    {
+        ArgumentNullException.ThrowIfNull(recipe);
+        return recipe.InstallableOnUnix || OperatingSystem.IsWindows();
+    }
+
     private static ProcessSpec ScriptSpec(CliInstallRecipe recipe)
     {
         var env = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -260,8 +271,7 @@ public static class CliInstallCatalog
             return new("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], null, env, null);
         }
 
-        // CB-1448: Antigravity's installer knows only --dir and --help, so a bare version argument fails there ("Unknown parameter").
-        var unix = string.IsNullOrWhiteSpace(recipe.Version) || versionFromEnv || !recipe.UnixScriptTakesVersion
+        var unix = string.IsNullOrWhiteSpace(recipe.Version) || versionFromEnv
             ? $"curl -fsSL {url} | bash"
             : $"curl -fsSL {url} | bash -s {recipe.Version}";
         return new("bash", ["-lc", unix], null, env, null);
