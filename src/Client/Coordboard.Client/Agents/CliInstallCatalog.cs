@@ -32,7 +32,8 @@ public sealed record CliInstallRecipe(
     string? UnixScript = null,
     string? InstallNote = null,
     IReadOnlyDictionary<string, string>? ScriptEnv = null,
-    int? MinNodeMajor = null);
+    int? MinNodeMajor = null,
+    bool UnixScriptTakesVersion = true);
 
 /// <summary>
 /// CB-656: the install recipes and where each installer puts the binary. One entry per CLI (data, not scattered code), so
@@ -70,7 +71,7 @@ public static class CliInstallCatalog
         // docs/dev/cli-versions.md: Antigravity (agy) 1.5.22, winget on Windows (the pin is --version), the official installer elsewhere.
         new("antigravity", "google", "agy", "Antigravity", CliInstallKind.Winget, "Google.AntigravityCLI", "1.5.22", "winget",
             "winget Google.AntigravityCLI --exact --version 1.5.22 (or the official installer on macOS/Linux)", ["agy"],
-            WindowsScript: AntigravityInstallerUrl, UnixScript: AntigravityInstallerUrlUnix,
+            WindowsScript: AntigravityInstallerUrl, UnixScript: AntigravityInstallerUrlUnix, UnixScriptTakesVersion: false,
             InstallNote: "Approving this install accepts the package agreements (the license) and the winget source agreements for you (the client passes --accept-package-agreements and --accept-source-agreements: winget runs without a console, so it cannot ask)."),
         // Codex CLI 0.179.0: npm @openai/codex (verified: `codex-cli 0.179.0`), sign in with `codex login`.
         new("codex", "openai", "codex", "Codex CLI", CliInstallKind.Npm, "@openai/codex", "0.179.0", "npm",
@@ -259,7 +260,8 @@ public static class CliInstallCatalog
             return new("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], null, env, null);
         }
 
-        var unix = string.IsNullOrWhiteSpace(recipe.Version) || versionFromEnv
+        // CB-1448: Antigravity's installer knows only --dir and --help, so a bare version argument fails there ("Unknown parameter").
+        var unix = string.IsNullOrWhiteSpace(recipe.Version) || versionFromEnv || !recipe.UnixScriptTakesVersion
             ? $"curl -fsSL {url} | bash"
             : $"curl -fsSL {url} | bash -s {recipe.Version}";
         return new("bash", ["-lc", unix], null, env, null);

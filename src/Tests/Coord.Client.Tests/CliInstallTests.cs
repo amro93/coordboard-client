@@ -210,6 +210,8 @@ public sealed class CliInstallTests
         {
             spec.FileName.ShouldBe("bash");
             string.Join(' ', spec.Args).ShouldContain("https://antigravity.google/cli/install.sh");
+            // CB-1448: the Linux/macOS installer takes no version argument, so the pin is not passed to it.
+            string.Join(' ', spec.Args).ShouldNotContain("bash -s");
         }
     }
 
