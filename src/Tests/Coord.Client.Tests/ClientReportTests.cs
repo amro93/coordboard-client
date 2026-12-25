@@ -232,6 +232,23 @@ public sealed class ClientReportTests : IDisposable
     }
 
     [Fact]
+    public async Task An_agent_the_client_starts_reports_the_settings_file_of_its_folder()
+    {
+        // CB-1450: the board's setup card turns "Tool permissions written" green by it, before the agent's first run.
+        var folder = Path.Combine(_tmp, "claude-dev");
+        using var h = Harness(("claude-dev", folder, false));
+        Add(h, "claude-dev", "claude-code");
+        Reports(h).Build(h.Host.Find("claude-dev")!).McpSettingsFile.ShouldBeNull();
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, ".mcp.json"), "{}");
+
+        var r = Reports(h).Build(h.Host.Find("claude-dev")!);
+
+        r.Mode.ShouldBe(AgentModes.ClientRun);
+        r.McpSettingsFile.ShouldBe(Path.Combine(folder, ".mcp.json"));
+    }
+
+    [Fact]
     public async Task A_goose_agent_reports_its_name_and_its_settings_file()
     {
         var home = Path.Combine(_tmp, "goose-home");

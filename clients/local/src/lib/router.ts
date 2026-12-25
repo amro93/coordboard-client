@@ -61,13 +61,18 @@ export function routeFromHash(hash: string): ConsoleRoute {
   return ROUTES.has(key) ? (key as ConsoleRoute) : DEFAULT_ROUTE;
 }
 
+/** CB-1450: the board links to the setup step (?setup=1): without a page in the link it is the Devices page, which has it. */
+export function initialRoute(hash: string, search: string): ConsoleRoute {
+  return hash === "" && new URLSearchParams(search).has("setup") ? "devices" : routeFromHash(hash);
+}
+
 export function goToRoute(route: ConsoleRoute) {
   window.location.hash = `#/${route}`;
 }
 
 /** The current console route, kept in sync with the URL hash (back/forward work). */
 export function useConsoleRoute(): ConsoleRoute {
-  const [route, setRoute] = useState<ConsoleRoute>(() => routeFromHash(window.location.hash));
+  const [route, setRoute] = useState<ConsoleRoute>(() => initialRoute(window.location.hash, window.location.search));
   useEffect(() => {
     const onChange = () => setRoute(routeFromHash(window.location.hash));
     window.addEventListener("hashchange", onChange);

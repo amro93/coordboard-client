@@ -309,7 +309,8 @@ public sealed partial class AgentReportBuilder
         }
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
-            null, null, null, null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle));
+            null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
+            status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle));
     }
 
     /// <summary>CB-2497: may the agent change files? Only for a Claude Code agent the client starts itself; else not known.</summary>

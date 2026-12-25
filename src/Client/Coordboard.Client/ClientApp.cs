@@ -41,6 +41,9 @@ public sealed class ClientOverrides
 
     public Setup.IAppLocator? AppLocator { get; init; }
 
+    /// <summary>CB-1450: a test never opens this computer's own folder window.</summary>
+    public Setup.IFolderPicker? FolderPicker { get; init; }
+
     public AgentStateStore? StateStore { get; init; }
 
     /// <summary>Processes and ports for the doctor (CB-368); tests replace it.</summary>
@@ -143,6 +146,8 @@ public static class ClientApp
         s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
         s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
         s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
+        if (o.FolderPicker is { } picker) s.AddSingleton(picker);
+        else s.AddSingleton<Setup.IFolderPicker, Setup.SystemFolderPicker>();
         s.AddSingleton(o.SystemProbe ?? new Doctor.SystemProbe());
         s.AddSingleton(o.AntigravityHomes is { } homes ? new Doctor.AntigravityHomesSource(homes) : Doctor.AntigravityHomesSource.Real); // CB-697
         s.AddSingleton(o.Git ?? new GitCli()); // CB-1304: the attach tells a repository's main checkout from its worktrees
@@ -317,6 +322,7 @@ public static class ClientApp
         s.AddSingleton<PushListener>();
         s.AddSingleton<SupervisorAlertService>(); // CB-681: R1-R10 alerts, read by the console and the CLI
         s.AddSingleton<ClientWorker>();
+        s.AddSingleton<Setup.ProjectFolder>();
         s.AddSingleton<Setup.AgentSetupService>();
         s.AddSingleton<Doctor.DoctorService>();
         // CB-369: doctor --fix, only on the client's own state (its runs, loop counters, re-sync).

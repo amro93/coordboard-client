@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
@@ -25,11 +24,18 @@ public sealed class AgentHomedElsewhereException(string handle, string? home, bo
     public bool Attached { get; } = attached;
 }
 
-public sealed record AgentSetupRequest(string App, string Folder, string? Handle, bool HomeExisting = false);
+/// <param name="App">The agent app.</param>
+/// <param name="Folder">The project folder, as a full path.</param>
+/// <param name="Handle">An agent that exists already; null registers a new one.</param>
+/// <param name="HomeExisting">Confirms moving the agent here from another computer.</param>
+/// <param name="Source">CB-1450: <see cref="ProjectFolder.Choose"/>, <see cref="ProjectFolder.Create"/> or
+/// <see cref="ProjectFolder.Clone"/>; null uses the folder when it is there and makes it when it is not.</param>
+/// <param name="CloneUrl">The project's web address, for <see cref="ProjectFolder.Clone"/>.</param>
+public sealed record AgentSetupRequest(string App, string Folder, string? Handle, bool HomeExisting = false, string? Source = null, string? CloneUrl = null);
 
 public sealed record ConnectionTest(bool Ok, string Detail);
 
-public sealed record AgentSetupResult(string Handle, string App, string Folder, bool Created, bool GitInit, string ConfigFile, ConnectionTest Test);
+public sealed record AgentSetupResult(string Handle, string App, string Folder, bool Created, bool GitInit, string ConfigFile, ConnectionTest Test, bool Cloned = false);
 
 /// <summary>
 /// Step 3 of the setup wizard on this computer (SOP 30): the person picks an installed agent app and the repository
@@ -44,7 +50,7 @@ public sealed class AgentSetupService(
     SignInService signIn,
     McpProxy proxy,
     LocalTokenRegistry localTokens,
-    IProcessRunner processes,
+    ProjectFolder folders,
     IAppLocator locator,
     ActivityLog log)
 {
@@ -65,9 +71,8 @@ public sealed class AgentSetupService(
                ?? WorkFolderCheck.NotWritable(folder, canWrite);
     }
 
-    /// <summary>Where a new repository goes by default: ~/source/&lt;project&gt;.</summary>
-    public string DefaultFolder() =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "source", (config.Current.Project ?? "project").ToLowerInvariant());
+    /// <summary>Where a new project goes by default: <c>Documents/coordboard/&lt;project&gt;</c> (CB-1450).</summary>
+    public string DefaultFolder() => ProjectFolder.Suggested(config.Current);
 
     public async Task<AgentSetupResult> SetupAsync(AgentSetupRequest req, CancellationToken ct)
     {
@@ -82,32 +87,14 @@ public sealed class AgentSetupService(
         if (McpConfigWriter.SetupRefusal(app) is { } unsupported) throw new InvalidOperationException(unsupported);
         if (string.IsNullOrWhiteSpace(req.Folder) || !Path.IsPathFullyQualified(req.Folder.Trim()))
         {
-            throw new InvalidOperationException("Choose the repository folder as a full path (e.g. C:\\source\\my-project or /home/me/my-project).");
+            throw new InvalidOperationException("Choose the project folder as a full path (e.g. C:\\Users\\me\\Documents\\my-project or /home/me/my-project).");
         }
 
         var folder = Path.GetFullPath(req.Folder.Trim());
-        // CB-1576: an existing folder is checked before anything is saved (the reason is shown on the page). A folder that is
-        // no repository yet is not refused here: this page makes it one (git init), as a new project starts.
-        if (Directory.Exists(folder) && FolderRefusal(new GitCli(), folder, req.Handle, cfg) is { } refusal)
-        {
-            throw new InvalidOperationException(refusal);
-        }
-
-        var created = !Directory.Exists(folder);
-        var gitInit = false;
-        if (created)
-        {
-            Directory.CreateDirectory(folder);
-            log.Write(LogKinds.Info, null, $"created the repository folder {folder}");
-        }
-
-        if (!Directory.Exists(Path.Combine(folder, ".git")))
-        {
-            await GitInitAsync(folder, ct);
-            gitInit = true;
-        }
-
+        // CB-1576: checked before anything is saved, with the reason shown on the page. CB-1450: made, used or copied as asked.
+        // Signed in first: a copy that takes minutes is not thrown away for a sign-in that has ended.
         var userToken = await signIn.GetAccessTokenAsync(ct);
+        var ready = await folders.PrepareAsync(req.Source, folder, req.CloneUrl, req.Handle, cfg, ct);
         var registered = await RegisterAsync(userToken, cfg.Project!, app, req.Handle, deviceId, req.HomeExisting, ct);
         var rules = HeadlessPermissions.RulesIfApproved(cfg);
         var approved = rules is not null;
@@ -127,7 +114,7 @@ public sealed class AgentSetupService(
         });
         log.Write(LogKinds.Info, registered, $"registered as {app.Name} agent in {folder}; MCP setting in {file}");
         var test = await TestAsync(registered, ct);
-        return new AgentSetupResult(registered, app.Key, folder, created, gitInit, file, test);
+        return new AgentSetupResult(registered, app.Key, folder, ready.Created, ready.GitInit, file, test, ready.Cloned);
     }
 
     /// <summary>Registers the agent with a readable handle (&lt;app&gt;-builder-&lt;n&gt;, the first free n).</summary>
@@ -168,63 +155,6 @@ public sealed class AgentSetupService(
         }
 
         throw (Exception?)last ?? new InvalidOperationException("No free agent handle.");
-    }
-
-    private async Task GitInitAsync(string folder, CancellationToken ct)
-    {
-        var (initCode, initOut) = await RunGitAsync(folder, ["init"], ct);
-        if (initCode != 0)
-        {
-            throw new InvalidOperationException($"git init failed in {folder} (exit {initCode}): {initOut}. Is git installed?");
-        }
-
-        log.Write(LogKinds.Info, null, $"git init in {folder}");
-
-        var (nameCode, nameOut) = await RunGitAsync(folder, ["config", "user.name"], ct);
-        if (nameCode != 0 || string.IsNullOrWhiteSpace(nameOut))
-        {
-            var (setCode, setOut) = await RunGitAsync(folder, ["config", "user.name", "coordboard-client"], ct);
-            if (setCode != 0)
-            {
-                throw new InvalidOperationException($"git config user.name failed in {folder} (exit {setCode}): {setOut}");
-            }
-        }
-
-        var (emailCode, emailOut) = await RunGitAsync(folder, ["config", "user.email"], ct);
-        if (emailCode != 0 || string.IsNullOrWhiteSpace(emailOut))
-        {
-            var (setCode, setOut) = await RunGitAsync(folder, ["config", "user.email", "coordboard-client@localhost"], ct);
-            if (setCode != 0)
-            {
-                throw new InvalidOperationException($"git config user.email failed in {folder} (exit {setCode}): {setOut}");
-            }
-        }
-
-        var (commitCode, commitOut) = await RunGitAsync(folder, ["commit", "--allow-empty", "-m", "coordboard: workspace created"], ct);
-        if (commitCode != 0)
-        {
-            throw new InvalidOperationException($"git commit failed in {folder} (exit {commitCode}): {commitOut}");
-        }
-
-        log.Write(LogKinds.Info, null, $"initial empty commit created in {folder}");
-    }
-
-    private async Task<(int Code, string Output)> RunGitAsync(string folder, string[] args, CancellationToken ct)
-    {
-        using var p = processes.Start(new ProcessSpec("git", args, folder, new Dictionary<string, string>(), null));
-        var output = new StringBuilder();
-        var reading = Task.Run(async () =>
-        {
-            await foreach (var line in p.Output.ReadAllAsync(ct))
-            {
-                output.AppendLine(line);
-            }
-        }, ct);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        var code = await p.Exit.WaitAsync(timeout.Token);
-        await reading;
-        return (code, output.ToString().Trim());
     }
 
     /// <summary>The connection test: an MCP ping sent through the client's own proxy as the agent.</summary>
