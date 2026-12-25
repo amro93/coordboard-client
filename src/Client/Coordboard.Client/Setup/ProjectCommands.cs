@@ -25,6 +25,19 @@ public static partial class ProjectCommands
     {
         "git", "gh", "cmd", "powershell", "pwsh", "zsh", "fish", "dash", "ksh", "wsl", "sudo", "su", "env", "xargs", "eval", "exec", "source",
         "command", "builtin", "nohup", "timeout", "time", "nice", "stdbuf", "start", "ssh", "scp", "curl", "wget", "rm", "del", "rmdir", "npx", "coordboard-client", "claude",
+        "pnpx", "bunx", "uvx", "pipx", "dnx", "py", "pyw", "perl", "ruby", "php", "lua", "awk", "gawk", "busybox", "osascript", "cscript", "wscript", "mshta", "rundll32",
+    };
+
+    /// <summary>Words that make a package manager or dotnet run a program or code of any kind.</summary>
+    private static readonly Dictionary<string, string[]> RunsAnything = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["npm"] = ["exec", "x", "explore"],
+        ["pnpm"] = ["exec", "dlx"],
+        ["yarn"] = ["exec", "dlx", "node"],
+        ["bun"] = ["x", "-e", "--eval", "exec"],
+        ["deno"] = ["eval", "run"],
+        ["uv"] = ["run", "x"],
+        ["dotnet"] = ["exec", "fsi", "script", "tool"],
     };
 
     [GeneratedRegex("^[A-Za-z0-9 ._:/=@,+*-]+$")]
@@ -91,6 +104,8 @@ public static partial class ProjectCommands
         if (Never.Contains(program) || Never.Contains(Path.GetFileNameWithoutExtension(program))) return $"{program} is never on the list";
         if (words.Length == 1 || words[1] == "*") return "it must say what the program does";
         if (ScriptRunners.Contains(Path.GetFileNameWithoutExtension(program)) && !IsRepositoryScript(words[1])) return $"{program} may only run a script of the repository";
+        if (RunsAnything.TryGetValue(Path.GetFileNameWithoutExtension(program), out var any) && words.Skip(1).Any(w => any.Contains(w, StringComparer.OrdinalIgnoreCase)))
+            return $"{program} would run any program this way";
         if (command.Contains("gate-lock", StringComparison.OrdinalIgnoreCase)) return "the test queue has its own rules";
         var bare = star < 0 ? command : command[..^2];
         return HeadlessPermissions.AllDenies().Any(d => HeadlessPermissions.Covers(d, "Bash", bare)) ? "a refusal names it" : null;

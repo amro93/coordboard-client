@@ -303,6 +303,19 @@ public sealed class AgentLocalConfig
     public string? App { get; set; }
 
     /// <summary>
+    /// CB-2493: true from an agent's first work folder on this computer until its first check has ended: it gets no work
+    /// before. An agent that had its folder when this came never gets the mark.
+    /// </summary>
+    public bool FirstCheckDue { get; set; }
+
+    /// <summary>Records the work folder; an agent that had none is new here, so its first check is due (CB-2493).</summary>
+    public void SetWorkDir(string folder)
+    {
+        if (string.IsNullOrWhiteSpace(WorkDir)) FirstCheckDue = true;
+        WorkDir = folder;
+    }
+
+    /// <summary>
     /// CB-2364: set by a device sign-in until the agent has its app: the app the person named, or "any" for the first one
     /// found on this computer (<see cref="Setup.SignInAgentApp"/>). Null: nothing to wait for.
     /// </summary>

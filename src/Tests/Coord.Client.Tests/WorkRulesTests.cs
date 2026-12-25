@@ -43,7 +43,26 @@ public sealed class WorkRulesTests
     [InlineData("pwsh -File x.ps1")]
     [InlineData("env npm ci")]
     [InlineData("npm ci) Bash(rm")]
+    [InlineData("npm exec *")]
+    [InlineData("npm x *")]
+    [InlineData("npm --yes exec *")]
+    [InlineData("pnpm dlx *")]
+    [InlineData("py -c *")]
+    [InlineData("perl -e *")]
+    [InlineData("busybox sh *")]
+    [InlineData("dotnet exec *")]
+    [InlineData("node --eval *")]
     public void Anything_else_is_left_out(string command) => ProjectCommands.Refusal(command).ShouldNotBeNull();
+
+    [Fact]
+    public void The_fingerprint_stands_for_the_allowed_commands_and_the_refusals()
+    {
+        // A client with fewer refusals must not keep an old yes: every rule of both lists is in it.
+        string[] commands = ["npm ci"];
+        var text = string.Join("\n", WorkRules.Allow(commands).Concat(HeadlessPermissions.OwnBranchPush("<agent>")))
+                   + "\n--\n" + string.Join("\n", HeadlessPermissions.AllDenies());
+        WorkRules.Fingerprint(commands).ShouldBe(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))));
+    }
 
     [Fact]
     public void A_bad_entry_is_left_out_and_said_and_the_good_ones_stay()

@@ -426,10 +426,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         return DefaultAdapters.NormalizeApp(local?.App ?? a.App ?? "generic");
     }
 
-    /// <summary>Gives back the machine run slot the agent holds, if any (call under the agent's gate).</summary>
     /// <summary>
-    /// CB-2493: asked before an agent's messages and card are claimed; a reason holds the agent back (its check showed that a
-    /// push to the main branch was not refused).
+    /// CB-2493: asked before an agent's messages and card are claimed; a reason holds the agent back (its first check has not
+    /// ended yet, or a check showed that a push to the main branch was not refused).
     /// </summary>
     public Func<string, string?>? HoldBack { get; set; }
 
@@ -486,6 +485,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         if (pending) _ = WakeAsync(handle, "queued wake");
     }
 
+    /// <summary>Gives back the machine run slot the agent holds, if any (call under the agent's gate).</summary>
     private void ReleaseSlot(AgentState a)
     {
         if (a.SlotApp is { } app)

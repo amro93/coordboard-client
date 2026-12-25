@@ -180,7 +180,7 @@ public static class LinkCommand
             if (string.IsNullOrWhiteSpace(entry.WorkDir) || force || SameFolder(entry.WorkDir, folder))
             {
                 recorded = !SameFolder(entry.WorkDir, folder);
-                entry.WorkDir = folder;
+                entry.SetWorkDir(folder);
             }
             else
             {

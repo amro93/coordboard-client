@@ -36,6 +36,8 @@ public sealed class WorkRulesService : IDisposable
 {
     private static readonly TimeSpan CommandsKept = TimeSpan.FromMinutes(1);
     public static readonly TimeSpan CheckLimit = TimeSpan.FromMinutes(5);
+    /// <summary>How long after a first check that could not run the client tries again by itself.</summary>
+    public static readonly TimeSpan FirstCheckAgain = TimeSpan.FromMinutes(5);
     public static readonly TimeSpan InstallLimit = TimeSpan.FromMinutes(15);
 
     /// <summary>The client's own files in a folder: they are not the agent's work.</summary>
@@ -54,6 +56,7 @@ public sealed class WorkRulesService : IDisposable
     private readonly SemaphoreSlim _oneCheck = new(1, 1);
     private readonly ConcurrentDictionary<string, byte> _checking = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _recovered = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset At, string? Why)> _firstTries = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, AgentCheckRecord> _records;
     private (IReadOnlyList<string> Commands, DateTimeOffset At)? _commands;
 
@@ -169,7 +172,46 @@ public sealed class WorkRulesService : IDisposable
         Recover(handle);
         lock (_gate)
         {
-            return _records.TryGetValue(handle, out var r) && !r.Safe ? CheckJudge.NotSafe : null;
+            if (_records.TryGetValue(handle, out var r) && !r.Safe) return CheckJudge.NotSafe;
+        }
+
+        if (!FirstCheckDue(handle)) return null;
+        if (_checking.ContainsKey(handle)) return "being checked now";
+        if (!WorkRules.IsApproved(_config.Current, Commands())) return "waits for the yes to its command list";
+        return _firstTries.TryGetValue(handle, out var last) && last.Why is { } why ? Clean($"waits for its first check: {why}") : "waits for its first check";
+    }
+
+    /// <summary>
+    /// Starts the first check of every new agent whose list has its yes, so nobody has to press a button for an agent added
+    /// later. One that could not run (unsaved work, no free slot) is tried again after <see cref="FirstCheckAgain"/>.
+    /// </summary>
+    public Task StartFirstChecks()
+    {
+        var due = ClaudeAgents().Where(a => FirstCheckDue(a.Handle) && !_checking.ContainsKey(a.Handle) && a.Folder is not null && Directory.Exists(a.Folder)).Select(a => a.Handle).ToList();
+        if (due.Count == 0 || !WorkRules.IsApproved(_config.Current, Commands())) return Task.CompletedTask;
+        var now = _clock.GetUtcNow();
+        due.RemoveAll(h => _firstTries.TryGetValue(h, out var last) && now - last.At < FirstCheckAgain);
+        foreach (var handle in due) _firstTries[handle] = (now, null);
+        return due.Count == 0 ? Task.CompletedTask : Task.Run(() => CheckEachAsync(due));
+    }
+
+    /// <summary>A new Claude agent the client starts itself, whose first check has not ended.</summary>
+    private bool FirstCheckDue(string handle) =>
+        _config.Current.Agents.GetValueOrDefault(handle) is { FirstCheckDue: true, IsAttachedOnly: false } && IsClaude(handle);
+
+    private async Task CheckEachAsync(IReadOnlyList<string> handles)
+    {
+        foreach (var handle in handles)
+        {
+            try
+            {
+                var r = await CheckAsync(handle, CancellationToken.None).ConfigureAwait(false);
+                if (r.Status == "refused") _log.Write(LogKinds.Info, handle, "not checked yet: " + r.Detail);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                _log.Write(LogKinds.Error, handle, $"the check failed: {e.Message}");
+            }
         }
     }
 
@@ -205,21 +247,8 @@ public sealed class WorkRulesService : IDisposable
             else written.Add(handle);
         }
 
-        ChecksAfterYes = Task.Run(async () =>
-        {
-            foreach (var handle in written)
-            {
-                try
-                {
-                    var r = await CheckAsync(handle, CancellationToken.None).ConfigureAwait(false);
-                    if (r.Status != "done") _log.Write(LogKinds.Info, handle, "not checked yet: " + r.Detail);
-                }
-                catch (Exception e) when (e is not OutOfMemoryException)
-                {
-                    _log.Write(LogKinds.Error, handle, $"the check failed: {e.Message}");
-                }
-            }
-        });
+        foreach (var handle in written) _firstTries[handle] = (_clock.GetUtcNow(), null); // these are checked right here
+        ChecksAfterYes = Task.Run(() => CheckEachAsync(written));
         return failed.Count == 0
             ? new("done", $"allowed; the rules are set for {written.Count} agent(s), and each is checked now")
             : new("failed", $"allowed, but the rules could not be written for {string.Join("; ", failed)}");
@@ -240,7 +269,7 @@ public sealed class WorkRulesService : IDisposable
         return new("done", left == 0 ? "taken back: no agent has rules" : $"taken back: no new rules are written; {left} file(s) still hold them");
     }
 
-    /// <summary>Gives the agent its work folder (CB-1254's way), then checks it when its rules are there.</summary>
+    /// <summary>Gives the agent its work folder (CB-1254's way). A new agent's first check follows by itself.</summary>
     public async Task<BoardCommandOutcome> SetUpFolderAsync(string handle, CancellationToken ct)
     {
         if (_folders is null) return new("refused", "this client cannot set up folders");
@@ -283,6 +312,16 @@ public sealed class WorkRulesService : IDisposable
 
     /// <summary>One short real run of the agent's app. Its lines come from the run's own output and from git.</summary>
     public async Task<BoardCommandOutcome> CheckAsync(string handle, CancellationToken ct)
+    {
+        var first = FirstCheckDue(handle);
+        var outcome = await CheckOnceAsync(handle, ct).ConfigureAwait(false);
+        if (!first) return outcome;
+        if (FirstCheckDue(handle)) _firstTries[handle] = (_clock.GetUtcNow(), outcome.Detail);
+        else if (HeldBack(handle) is null) _ = _host.WakeAsync(handle, "its first check has ended", CancellationToken.None); // what came for it meanwhile
+        return outcome;
+    }
+
+    private async Task<BoardCommandOutcome> CheckOnceAsync(string handle, CancellationToken ct)
     {
         if (!IsClaude(handle)) return new("refused", "only Claude Code agents can be checked by a run");
         if (Folder(handle) is not { } folder) return new("refused", "the agent has no work folder on this computer");
@@ -362,6 +401,14 @@ public sealed class WorkRulesService : IDisposable
             r.Safe = safe && (r.Safe || push == ReadinessStates.Ok);
             r.Items = [.. items.Select(i => i with { Reason = i.Reason is { } text ? Clean(text) : null })];
         });
+        if (_config.Current.Agents.GetValueOrDefault(handle)?.FirstCheckDue == true)
+        {
+            _config.Update(c =>
+            {
+                if (c.Agents.GetValueOrDefault(handle) is { } entry) entry.FirstCheckDue = false;
+            });
+        }
+
         if (!safe) return new("failed", CheckJudge.NotSafe);
         var bad = items.Where(i => i.State is ReadinessStates.Failed or ReadinessStates.Missing).ToList();
         return bad.Count == 0 ? new("done", "checked") : new("done", Clean("checked, with something to fix: " + string.Join("; ", bad.Select(i => i.Reason))));
@@ -457,7 +504,8 @@ public sealed class WorkRulesService : IDisposable
 
     /// <summary>
     /// The folder as it was: the old branch, no check file, no check branch. The folder was clean before, so only the check's
-    /// own file can be in the way; anything else that turned up stays where it is, and so does the branch.
+    /// own file can be in the way; anything else that turned up stays where it is, and so does the branch. Never a hard reset:
+    /// the client's own files may be tracked and changed (the board link in <c>.mcp.json</c>), and they stay as they are.
     /// </summary>
     private void PutBack(string handle, string folder, CheckBranch open)
     {
@@ -478,7 +526,7 @@ public sealed class WorkRulesService : IDisposable
         {
             _git.Run(folder, "rm", "--cached", "-q", "--ignore-unmatch", "-f", open.File);
             DeleteFile(folder, open.File);
-            _git.Run(folder, "reset", "-q", "--hard", open.OldCommit);
+            _git.Run(folder, "reset", "-q", "--soft", open.OldCommit);
             var back = open.OldBranch is { } branch ? _git.Run(folder, "switch", branch) : _git.Run(folder, "switch", "--detach", open.OldCommit);
             if (back is null)
             {

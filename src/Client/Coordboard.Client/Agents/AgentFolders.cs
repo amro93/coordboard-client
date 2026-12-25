@@ -211,7 +211,7 @@ public sealed class AgentFolders(
             config.Update(c =>
             {
                 var entry = c.Agents.GetValueOrDefault(handle) ?? new AgentLocalConfig();
-                entry.WorkDir = folder;
+                entry.SetWorkDir(folder);
                 if (string.IsNullOrWhiteSpace(entry.App))
                 {
                     entry.App = app;

@@ -281,6 +281,90 @@ public sealed class WorkRulesServiceTests : IDisposable
         builder.BuildClient().Agents.Single().CanWork.ShouldBe(true);
     }
 
+    [Fact]
+    public async Task A_board_link_in_a_tracked_mcp_file_survives_the_check()
+    {
+        var mcp = Path.Combine(_folder, ".mcp.json");
+        File.WriteAllText(mcp, "{}");
+        Git(_folder, "add", ".mcp.json");
+        Git(_folder, "commit", "-qm", "the project's own servers");
+        const string linked = """{"mcpServers":{"coordboard":{"type":"http","url":"http://127.0.0.1:1/mcp"}}}""";
+        File.WriteAllText(mcp, linked); // what linking the folder does
+
+        await AllowAndCheck();
+
+        _app.Started.Count.ShouldBe(1, "the check ran");
+        File.ReadAllText(mcp).ShouldBe(linked);
+        FolderIsAsBefore();
+        Git(_folder, "status", "--porcelain", "--", "AGENTS.md", ".mcp.json", ".coordboard").Trim().ShouldBe("M .mcp.json", "nothing else changed, nothing staged");
+    }
+
+    [Fact]
+    public async Task A_new_agent_gets_no_work_until_its_first_check_has_ended()
+    {
+        IsNew();
+        _service.HeldBack(Agent).ShouldBe("waits for the yes to its command list");
+        File.WriteAllText(Path.Combine(_folder, "work.txt"), "mine"); // the check is refused, so nothing is known yet
+        await AllowAndCheck();
+        _app.Started.ShouldBeEmpty();
+
+        await _h.Host.WakeAsync(Agent, "test");
+        _h.Api.ClaimCalls.ShouldBeEmpty();
+        _service.HeldBack(Agent)!.ShouldStartWith("waits for its first check: the work folder has unsaved work");
+
+        File.Delete(Path.Combine(_folder, "work.txt"));
+        await _service.StartFirstChecks();
+        _app.Started.ShouldBeEmpty("tried a moment ago");
+        _h.Clock.Advance(WorkRulesService.FirstCheckAgain);
+        await _service.StartFirstChecks();
+
+        _app.Started.ShouldNotBeEmpty();
+        _service.HeldBack(Agent).ShouldBeNull();
+        _h.Config.Current.Agents[Agent].FirstCheckDue.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task An_agent_added_after_the_yes_is_checked_without_a_click()
+    {
+        await AllowAndCheck();
+        _app.Started.Clear();
+        await _service.StartFirstChecks();
+        _app.Started.ShouldBeEmpty("an agent that was checked is not checked again");
+
+        IsNew();
+        _service.HeldBack(Agent).ShouldBe("waits for its first check");
+        await _service.StartFirstChecks();
+
+        _app.Started[0].StdIn!.ShouldContain("This is a check of your permissions");
+        _service.HeldBack(Agent).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task An_agent_that_works_here_already_is_not_held_back_by_unsaved_work()
+    {
+        File.WriteAllText(Path.Combine(_folder, "work.txt"), "mine");
+        await AllowAndCheck();
+
+        _service.HeldBack(Agent).ShouldBeNull();
+        await _h.Host.WakeAsync(Agent, "test");
+        _h.Api.ClaimCalls.ShouldNotBeEmpty();
+    }
+
+    [Fact]
+    public void Only_the_first_folder_makes_an_agent_new()
+    {
+        var entry = new AgentLocalConfig();
+        entry.SetWorkDir("a");
+        entry.FirstCheckDue.ShouldBeTrue();
+        var known = new AgentLocalConfig { WorkDir = "a" };
+        known.SetWorkDir("b");
+        known.FirstCheckDue.ShouldBeFalse();
+        known.WorkDir.ShouldBe("b");
+    }
+
+    /// <summary>The agent got its first folder on this computer just now.</summary>
+    private void IsNew() => _h.Config.Update(c => c.Agents[Agent].FirstCheckDue = true);
+
     public void Dispose()
     {
         _service.Dispose();

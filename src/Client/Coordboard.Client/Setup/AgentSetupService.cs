@@ -117,7 +117,14 @@ public sealed class AgentSetupService(
             // CB-2304 (review item 1): a new agent gets no command rules until the sponsor says yes on this device.
             log.Write(LogKinds.Info, registered, "no command rules yet: run `coordboard-client headless-rules show`, then `coordboard-client headless-rules approve` on this device, so headless runs can use commands");
         }
-        config.Update(c => c.Agents[registered] = new AgentLocalConfig { WorkDir = folder, App = app.Key });
+        config.Update(c =>
+        {
+            // CB-1450: an agent that gets another folder keeps its other settings.
+            var entry = c.Agents.GetValueOrDefault(registered) ?? new AgentLocalConfig();
+            entry.SetWorkDir(folder);
+            entry.App = app.Key;
+            c.Agents[registered] = entry;
+        });
         log.Write(LogKinds.Info, registered, $"registered as {app.Name} agent in {folder}; MCP setting in {file}");
         var test = await TestAsync(registered, ct);
         return new AgentSetupResult(registered, app.Key, folder, created, gitInit, file, test);
