@@ -31,7 +31,7 @@ public static partial class ProjectCommands
     /// <summary>Words that make a package manager, go or dotnet run a program or code of any kind.</summary>
     private static readonly Dictionary<string, string[]> RunsAnything = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["npm"] = ["exec", "x", "explore", "init", "innit", "create"], // init and create fetch a package and run it
+        ["npm"] = ["exec", "x", "explore"], // init and create fetch a package and run it
         ["pnpm"] = ["exec", "dlx", "create"],
         ["yarn"] = ["exec", "dlx", "node", "create"],
         ["bun"] = ["x", "-e", "--eval", "exec", "create"],

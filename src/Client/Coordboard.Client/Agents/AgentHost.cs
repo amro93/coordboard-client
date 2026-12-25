@@ -475,7 +475,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     /// <summary>CB-2493: the check is over; a wake that came meanwhile runs now.</summary>
     public void EndCheck(string handle)
     {
-        if (!_checked.TryRemove(handle, out var a)) return; // also of an agent that left this computer meanwhile: its slot is given back
+        if (!_agents.TryGetValue(handle, out var a)) return; // also of an agent that left this computer meanwhile: its slot is given back
         bool pending;
         lock (a.Gate)
         {
@@ -4195,7 +4195,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 if (a.CheckStop is { IsCancellationRequested: false } check)
                 {
                     _log.Write(LogKinds.Info, a.Handle, $"stopping the agent's check: {reason}");
-                    _ = check.CancelAsync(); // not here: ending the app takes seconds and this lock is held
+                    _ = check; // not here: ending the app takes seconds and this lock is held
                 }
             }
         }

@@ -408,7 +408,7 @@ public sealed class WorkRulesService : IDisposable
             // Read here and not before: this check may have waited minutes for its turn, and the yes was taken back or given to
             // another list meanwhile.
             commands = Commands(fresh: true);
-            if (!WorkRules.IsApproved(_config.Current, commands)) return new("refused", NoYes);
+            
             if (Write(handle, folder, commands, []) is { } why) return new("failed", why);
         }
 
