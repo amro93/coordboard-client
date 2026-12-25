@@ -115,10 +115,14 @@ public static class ClientApp
         s.AddSingleton(new Update.UpdateReadyGate(o.UpdateReadyToken, config.FilePath));
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
         s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
-        s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? Server.BoardHttp.Handler()) // CB-1101: bounded connects, TCP keepalive
-        {
-            Timeout = Timeout.InfiniteTimeSpan,
-        });
+        // CB-1966: the one connection of this project: its token (AuthHandler) and tenant header (TenantHandler) on every
+        // request, over the shared primary handler (CB-1101: bounded connects, TCP keepalive).
+        s.AddSingleton(sp => new Connection.BoardConnection(
+            () => Connection.BoardAddress.From(config.Current.Server, config.Current.Project, config.Current.Tenant),
+            new Connection.DeferredTokenProvider(sp.GetRequiredService<Connection.ITokenProvider>),
+            o.ServerHandler ?? Server.BoardHttp.Handler()));
+        s.AddSingleton<Connection.IBoardConnection>(sp => sp.GetRequiredService<Connection.BoardConnection>());
+        s.AddSingleton(sp => sp.GetRequiredService<Connection.BoardConnection>().Http);
         if (o.ServerApi is not null)
         {
             s.AddSingleton(o.ServerApi);
