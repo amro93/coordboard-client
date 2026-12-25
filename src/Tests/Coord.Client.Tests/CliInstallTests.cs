@@ -234,6 +234,16 @@ public sealed class CliInstallTests
 
         var result = await service.InstallAsync("antigravity");
 
+        if (!OperatingSystem.IsWindows())
+        {
+            // CB-1448: the client installs Antigravity on Windows only (no fixed version on macOS or Linux): the install is
+            // refused before any approval is asked, and nothing is saved.
+            result.Outcome.ShouldBe(CliInstallService.Failed);
+            result.Path.ShouldBeNull();
+            approval.Seen.ShouldBeNull();
+            return;
+        }
+
         result.Outcome.ShouldBe(CliInstallService.Installed);
         result.Path.ShouldBe(installed);
         (result.SignIn ?? "").ShouldContain("agy");
