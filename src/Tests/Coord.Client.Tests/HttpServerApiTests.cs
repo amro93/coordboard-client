@@ -129,6 +129,61 @@ public sealed class HttpServerApiTests
         handler.Calls.ShouldBe(2);
     }
 
+    /// <summary>CB-1448 (CB-2588): answers the board's JSON after a delay, unless the caller's limit ends the call first.</summary>
+    private sealed class Delayed(TimeSpan delay, string json) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            await Task.Delay(delay, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json") };
+        }
+    }
+
+    /// <summary>Limits small enough to test: the plain call's and the approval's.</summary>
+    private static HttpServerApi ApiWithLimits(HttpMessageHandler handler, TimeSpan call, TimeSpan approval) => new(
+        new HttpClient(handler),
+        new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
+        TimeSpan.FromMilliseconds(10), null, null, call, approval);
+
+    [Fact]
+    public async Task An_approval_answered_after_the_call_limit_is_still_received()
+    {
+        // The board answers after 300 ms, longer than an ordinary call (100 ms here, 60 s in the client) but within the approval's.
+        var handler = new Delayed(TimeSpan.FromMilliseconds(300), """{"text":"{\"behavior\":\"allow\"}"}""");
+
+        var text = await ApiWithLimits(handler, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5))
+            .CallToolAsync("token", "BIM", "approval_request", new { }, CancellationToken.None);
+
+        text.ShouldBe("""{"behavior":"allow"}""");
+        handler.Calls.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task An_acp_permission_answered_after_the_call_limit_is_still_received()
+    {
+        var handler = new Delayed(TimeSpan.FromMilliseconds(300), """{"text":"ok"}""");
+
+        var text = await ApiWithLimits(handler, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5))
+            .CallToolAsync("token", "BIM", "acp_permission_request", new { }, CancellationToken.None);
+
+        text.ShouldBe("ok");
+    }
+
+    [Fact]
+    public async Task An_ordinary_call_answered_after_the_call_limit_fails_with_a_reason_and_is_not_retried()
+    {
+        var handler = new Delayed(TimeSpan.FromMilliseconds(300), """{"text":"late"}""");
+
+        var error = await Should.ThrowAsync<HttpRequestException>(() => ApiWithLimits(handler, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5))
+            .CallToolAsync("token", "BIM", "task_update", new { }, CancellationToken.None));
+
+        error.Message.ShouldContain("did not answer POST");
+        handler.Calls.ShouldBe(1);
+    }
+
     [Fact]
     public async Task A_409_fenced_is_never_retried()
     {
