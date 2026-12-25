@@ -271,9 +271,11 @@ public static class CliInstallCatalog
             return new("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], null, env, null);
         }
 
+        // pipefail: without it the exit code is bash's, which is 0 for an empty script, so a failed download (dropped
+        // connection, blocked host) would count as a successful install.
         var unix = string.IsNullOrWhiteSpace(recipe.Version) || versionFromEnv
-            ? $"curl -fsSL {url} | bash"
-            : $"curl -fsSL {url} | bash -s {recipe.Version}";
+            ? $"set -o pipefail; curl -fsSL {url} | bash"
+            : $"set -o pipefail; curl -fsSL {url} | bash -s {recipe.Version}";
         return new("bash", ["-lc", unix], null, env, null);
     }
 

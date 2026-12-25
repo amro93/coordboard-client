@@ -155,9 +155,11 @@ public sealed class CliInstallService(
         var path = savedPath ?? refreshed?.Path;
         if (path is null)
         {
-            var detail = $"{recipe.DisplayName} was installed but the client could not find it; set its path in the console's Devices and builds page.";
-            Record(name, "install", detail + TailText(tail), false, who);
-            return new(name, Installed, detail, Version: version, SignIn: SignIn(recipe), Output: tail);
+            // A clean exit that leaves no program behind is a failure, not "installed": the page must not say it is ready.
+            var detail = $"{recipe.DisplayName} did not appear after the installer finished (exit 0), so nothing was saved; the client could not find it."
+                + TailText(tail);
+            Record(name, "install", detail, false, who);
+            return new(name, Failed, detail, Output: tail);
         }
 
         var installed = upgrade && fromVersion is { Length: > 0 }

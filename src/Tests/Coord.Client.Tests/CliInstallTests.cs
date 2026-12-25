@@ -304,6 +304,8 @@ public sealed class CliInstallTests
             spec.FileName.ShouldBe("bash");
             string.Join(' ', spec.Args).ShouldContain("download_cli.sh");
             string.Join(' ', spec.Args).ShouldNotContain("bash -s");
+            // A failed download must fail the install: the pipe's exit code has to reach bash -lc's exit code.
+            spec.Args[1].ShouldStartWith("set -o pipefail; curl -fsSL ");
         }
 
         using var temp = new TempDir();
@@ -565,10 +567,38 @@ public sealed class CliInstallTests
         }
     }
 
+    [Fact]
+    public async Task An_install_that_exits_0_but_leaves_no_program_is_a_failure_that_shows_the_output_and_saves_no_path()
+    {
+        using var temp = new TempDir();
+        using var config = NewConfig(temp);
+        var runner = new ScriptedRunner(temp) { LeavesNoProgram = true };
+        var registry = new AgentCliRegistry([new KiloCli()], runner,
+            find: _ => File.Exists(runner.InstalledPath) ? runner.InstalledPath : null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]),
+            recipeInstalls: NoRecipeInstalls,
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+        var service = new CliInstallService(registry, new CliPathService(config, registry), runner, new FakeApproval(),
+            AgentStateStore.InMemory(), config, new FakeTimeProvider(HostHarness.Start));
+
+        var result = await service.InstallAsync("kilo");
+
+        // The page turns "installed" into "ready"; a missing program must never read as ready.
+        result.Outcome.ShouldBe(CliInstallService.Failed);
+        result.Ok.ShouldBeFalse();
+        result.Path.ShouldBeNull();
+        result.Detail.ShouldContain("did not appear");
+        result.Detail.ShouldContain("added the package");
+        config.Current.AgentClis.ContainsKey("kilo-code").ShouldBeFalse();
+    }
+
     /// <summary>npm's commands and the installed binary, without touching the machine.</summary>
     private sealed class ScriptedRunner(TempDir temp) : IProcessRunner
     {
         public bool NpmAvailable { get; set; } = true;
+
+        /// <summary>When set, the install exits 0 and prints its line but leaves no program behind.</summary>
+        public bool LeavesNoProgram { get; set; }
 
         public bool Installed { get; private set; }
 
@@ -602,7 +632,7 @@ public sealed class CliInstallTests
                 else if (spec.Args.FirstOrDefault() == "install")
                 {
                     Installed = true;
-                    File.WriteAllText(InstalledPath, "");
+                    if (!LeavesNoProgram) File.WriteAllText(InstalledPath, "");
                     p.Emit($"added the package (binary at {InstalledPath})");
                     p.ExitWith(0);
                 }
