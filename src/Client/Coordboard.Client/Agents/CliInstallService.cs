@@ -58,6 +58,14 @@ public sealed class CliInstallService(
         who ??= ConsoleAudit.Person;
         var name = recipe.Cli;
 
+        // CB-1448: no fixed version can be promised here, so nothing is asked and nothing is installed.
+        if (!CliInstallCatalog.InstallableHere(recipe))
+        {
+            var reason = $"{recipe.DisplayName} is not installed by the client on this computer: its installer here takes no version, so the pinned {recipe.Version} cannot be guaranteed. Install it with the command the setup page shows.";
+            Record(name, "install-requested", reason, false, who);
+            return new(name, Failed, reason);
+        }
+
         var present = await CurrentAsync(name, ct).ConfigureAwait(false);
         var upgrade = present is { Available: true } && CliInstallCatalog.IsNewerPinned(present.Version, recipe.Version);
         if (present is { Available: true } && !upgrade)

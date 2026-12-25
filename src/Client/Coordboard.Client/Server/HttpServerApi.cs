@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Net.Sockets;
 using System.Text.Json;
+using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Connection;
 
@@ -15,12 +16,28 @@ namespace Coordboard.Client.Server;
 /// the 401 rule; a call given a real token sets it by hand as before (migrated slice by slice).
 /// </summary>
 public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan? retryBase = null, TimeSpan? pushHeadersTimeout = null,
-    ITokenProvider? tokens = null) : IServerApi
+    ITokenProvider? tokens = null, TimeSpan? callTimeout = null, TimeSpan? approvalTimeout = null) : IServerApi
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     // CB-514 (sop-v2/07 §4): 5 retries with jittered exponential back-off from 500 ms; never on 409 or 422.
     private const int MaxRetries = 5;
     private readonly TimeSpan _retryBase = retryBase ?? TimeSpan.FromMilliseconds(500);
+
+    /// <summary>The board's answer time for an ordinary call, per attempt.</summary>
+    public static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// CB-1448 (test case CB-2588): the tools the board answers only when the PO decides. The board holds them for its
+    /// Approval wait (up to <see cref="BoardCallLimits.BoardWait"/>), so the client waits longer than the board does, and its
+    /// own timeout never ends a call the board still answers.
+    /// </summary>
+    public static readonly TimeSpan ApprovalCallTimeout = BoardCallLimits.BoardWait + TimeSpan.FromSeconds(30);
+
+    /// <summary>The tools that wait for the PO's decision (see <see cref="ApprovalCallTimeout"/>).</summary>
+    private static readonly HashSet<string> ApprovalTools = new(StringComparer.Ordinal) { "approval_request", "acp_permission_request" };
+
+    private readonly TimeSpan _callTimeout = callTimeout ?? CallTimeout;
+    private readonly TimeSpan _approvalTimeout = approvalTimeout ?? ApprovalCallTimeout;
 
     // CB-1958: the auth pipeline for calls that ask for their token (BoardBearer); null = none of this API's calls may.
     private readonly HttpMessageInvoker? _authed = tokens is null ? null
@@ -104,7 +121,8 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
 
     public async Task<string> CallToolAsync(string bearer, string project, string tool, object args, CancellationToken ct)
     {
-        var r = await PostAsync<JsonElement>($"/api/v1/coord/projects/{Esc(project)}/tools/{Esc(tool)}", bearer, args, ct);
+        var r = await PostAsync<JsonElement>($"/api/v1/coord/projects/{Esc(project)}/tools/{Esc(tool)}", bearer, args, ct,
+            ApprovalTools.Contains(tool) ? _approvalTimeout : null);
         return r.ValueKind == JsonValueKind.Object && r.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
     }
 
@@ -400,11 +418,11 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         return (await resp.Content.ReadFromJsonAsync<T>(Json, ct))!;
     }
 
-    private async Task<T> PostAsync<T>(string path, string? bearer, object body, CancellationToken ct)
+    private async Task<T> PostAsync<T>(string path, string? bearer, object body, CancellationToken ct, TimeSpan? attemptTimeout = null)
     {
         using var req = Request(HttpMethod.Post, path, bearer);
         req.Content = JsonContent.Create(body, body.GetType(), options: Json);
-        using var resp = await SendAsync(req, ct);
+        using var resp = await SendAsync(req, ct, attemptTimeout: attemptTimeout);
         if (resp.Content.Headers.ContentLength is 0 || resp.StatusCode == System.Net.HttpStatusCode.NoContent)
         {
             return default!;
@@ -462,13 +480,15 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         }
     }
 
-    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct, HttpCompletionOption option = HttpCompletionOption.ResponseContentRead)
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct, HttpCompletionOption option = HttpCompletionOption.ResponseContentRead,
+        TimeSpan? attemptTimeout = null)
     {
+        var limit = attemptTimeout ?? _callTimeout;
         for (var attempt = 0; ; attempt++)
         {
-            // The shared HttpClient has no timeout (push streams stay open); plain calls get 60 s per attempt.
+            // The shared HttpClient has no timeout (push streams stay open); plain calls get the call timeout per attempt.
             using var timeout = option == HttpCompletionOption.ResponseContentRead ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
-            timeout?.CancelAfter(TimeSpan.FromSeconds(60));
+            timeout?.CancelAfter(limit);
             var request = attempt == 0 ? req : await CloneAsync(req, ct);
             HttpResponseMessage resp;
             try
@@ -480,6 +500,13 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
                 if (attempt > 0) request.Dispose();
                 await BackoffAsync(attempt, ct);
                 continue;
+            }
+            catch (OperationCanceledException) when (timeout is { IsCancellationRequested: true } && !ct.IsCancellationRequested)
+            {
+                // CB-1448: our own limit ended the call (not the caller's cancel): it is a failure the caller reports, never a silent cancel.
+                if (attempt > 0) request.Dispose();
+                throw new HttpRequestException(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"the board did not answer {req.Method} {req.RequestUri?.AbsolutePath} within {limit.TotalSeconds:0} s"));
             }
 
             if (resp.IsSuccessStatusCode)

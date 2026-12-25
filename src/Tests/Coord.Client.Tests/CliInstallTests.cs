@@ -211,6 +211,9 @@ public sealed class CliInstallTests
             spec.FileName.ShouldBe("bash");
             string.Join(' ', spec.Args).ShouldContain("https://antigravity.google/cli/install.sh");
         }
+        // CB-1448: a fixed version can't be promised by the Linux/macOS installer, so the client does not install it there.
+        CliInstallCatalog.InstallableHere(agy).ShouldBe(OperatingSystem.IsWindows());
+        CliInstallCatalog.InstallableHere(CliInstallCatalog.TryGet("kilo")!).ShouldBeTrue();
     }
 
     [Fact]
