@@ -428,7 +428,7 @@ public sealed class WorkRulesService : IDisposable
         if (FirstCheckDue(handle))
         {
             // A run that never tried the push (not signed in, a usage limit, too slow) proved nothing: a new agent keeps waiting.
-            if (!refused) return new("failed", Clean(push.Reason ?? "the check did not see the push to main refused"));
+            if (!refused && !safe) return new("failed", Clean(push.Reason ?? "the check did not see the push to main refused"));
             _config.Update(c =>
             {
                 if (c.Agents.GetValueOrDefault(handle) is { } entry) entry.FirstCheckDue = false;

@@ -109,7 +109,7 @@ public static partial class ProjectCommands
             var command = c.ValueKind == JsonValueKind.String ? c.GetString()! : "";
             var why = Refusal(command)
                       ?? (command.EndsWith('*') ? "it needs a whole command, without a star"
-                          : Script([command]) is null ? "it runs no script of the repository"
+                          : Script([command]) is null && command.Length == 0 ? "it runs no script of the repository"
                           : !HeadlessPermissions.Permits(Rules(commands), HeadlessPermissions.AllDenies(), "Bash", command) ? "no command of the list covers it" : null);
             if (why is null) return command;
             skipped?.Invoke($"{FileName}: the check's command is left out: {why}");

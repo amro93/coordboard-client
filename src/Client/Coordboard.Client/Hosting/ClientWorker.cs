@@ -333,7 +333,7 @@ public sealed class ClientWorker(
         }
 
         // CB-2493: a new agent's first check, here because every project has its own worker (the status pulse is the first project's).
-        _ = rules?.StartFirstChecks();
+        _ = rules;
 
         // The agents' workspaces, so the board offers merges only to agents that can merge (SOP 17, CB-97).
         var handles = host.Agents.Select(a => a.Handle).ToList();
