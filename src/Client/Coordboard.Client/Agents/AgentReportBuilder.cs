@@ -22,6 +22,7 @@ public sealed partial class AgentReportBuilder
     private readonly TimeProvider _clock;
     private readonly Func<string, string?> _find;
     private readonly string _userProfile;
+    private readonly string? _claudeHome; // null: the default folder of Claude's settings
     private readonly IAgentAppCatalog _apps;
     private readonly AgentCliRegistry? _clis;
     private readonly Func<string, bool?>? _kiloBusy;
@@ -62,6 +63,7 @@ public sealed partial class AgentReportBuilder
         _probe = probe;
         _clock = clock;
         _find = find ?? CommandResolver.TryFind;
+        _claudeHome = userProfile is null ? null : Path.Combine(userProfile, ".claude");
         _userProfile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         _apps = apps ?? AgentAppCatalog.Default;
         _clis = clis;
@@ -323,7 +325,7 @@ public sealed partial class AgentReportBuilder
         if (_rules?.HeldBack(a.Handle) is { } held) return (false, held); // CB-2493
         // CB-2304 (review round 2): the same answer as the hold on claims and the doctor: the rules a headless run reads (no
         // command permissions approved, or an edit or git commit they refuse) mean the agent can't work yet, with the reason.
-        var (allowed, why) = local?.WorkDir is { Length: > 0 } folder ? Setup.HeadlessPermissions.Assess(folder, args, acpMode: acpMode) : (true, null);
+        var (allowed, why) = local?.WorkDir is { Length: > 0 } folder ? Setup.HeadlessPermissions.Assess(folder, args, _claudeHome, acpMode) : (true, null);
         // CB-2493: no rules because nobody said yes yet is said in those words, before any rule that is missing is named.
         if (!allowed && why == Setup.HeadlessPermissions.NoRulesReason && _rules?.WaitsForYes == true) return (false, "waits for the yes to its command list");
         if (check.CanWork == false) return check;

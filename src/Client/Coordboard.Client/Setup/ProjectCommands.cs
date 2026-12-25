@@ -28,13 +28,14 @@ public static partial class ProjectCommands
         "pnpx", "bunx", "uvx", "pipx", "dnx", "py", "pyw", "perl", "ruby", "php", "lua", "awk", "gawk", "busybox", "osascript", "cscript", "wscript", "mshta", "rundll32",
     };
 
-    /// <summary>Words that make a package manager or dotnet run a program or code of any kind.</summary>
+    /// <summary>Words that make a package manager, go or dotnet run a program or code of any kind.</summary>
     private static readonly Dictionary<string, string[]> RunsAnything = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["npm"] = ["exec", "x", "explore"],
-        ["pnpm"] = ["exec", "dlx"],
-        ["yarn"] = ["exec", "dlx", "node"],
-        ["bun"] = ["x", "-e", "--eval", "exec"],
+        ["npm"] = ["exec", "x", "explore", "init", "innit", "create"], // init and create fetch a package and run it
+        ["pnpm"] = ["exec", "dlx", "create"],
+        ["yarn"] = ["exec", "dlx", "node", "create"],
+        ["bun"] = ["x", "-e", "--eval", "exec", "create"],
+        ["go"] = ["run"],
         ["deno"] = ["eval", "run"],
         ["uv"] = ["run", "x"],
         ["dotnet"] = ["exec", "fsi", "script", "tool"],

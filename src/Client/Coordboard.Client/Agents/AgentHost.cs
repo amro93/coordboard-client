@@ -149,6 +149,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
     /// <summary>Agents no longer homed here: kept (not dropped) until they come back or the project changes.</summary>
     private readonly ConcurrentDictionary<string, AgentState> _detached = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AgentState> _checked = new(StringComparer.Ordinal); // CB-2493: held for their check
 
     /// <summary>The project the agents and the saved state belong to.</summary>
     private string? _project;
@@ -434,9 +435,10 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
     /// <summary>
     /// CB-2493: keeps the agent free for its check, with one of the computer's run slots: no run starts until
-    /// <see cref="EndCheck"/>. Null when it is held; otherwise why the agent is not free.
+    /// <see cref="EndCheck"/>. Null when it is held; otherwise why the agent is not free. Whatever stops the agent's runs (the
+    /// client stops, the device is revoked, a person's Stop) cancels <paramref name="stop"/>.
     /// </summary>
-    public string? TryBeginCheck(string handle)
+    public string? TryBeginCheck(string handle, CancellationTokenSource stop)
     {
         if (_stopping || !_agents.TryGetValue(handle, out var a)) return "the agent is not on this computer";
         lock (a.Gate)
@@ -448,6 +450,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             if (!_slots.TryAcquire(app, out _, out var why)) return why;
             a.SlotApp = app;
             a.Waking = true;
+            a.CheckStop = stop;
+            _checked[handle] = a;
             return null;
         }
     }
@@ -471,11 +475,12 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     /// <summary>CB-2493: the check is over; a wake that came meanwhile runs now.</summary>
     public void EndCheck(string handle)
     {
-        if (!_agents.TryGetValue(handle, out var a)) return;
+        if (!_checked.TryRemove(handle, out var a)) return; // also of an agent that left this computer meanwhile: its slot is given back
         bool pending;
         lock (a.Gate)
         {
             a.Waking = false;
+            a.CheckStop = null;
             a.StopBeforeStart = null;
             ReleaseSlot(a);
             pending = a.PendingWake && !_stopping;
@@ -4187,6 +4192,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (runId is null && a.Waking && result != RunResults.Interrupted)
             {
                 a.StopBeforeStart = reason;
+                if (a.CheckStop is { IsCancellationRequested: false } check)
+                {
+                    _log.Write(LogKinds.Info, a.Handle, $"stopping the agent's check: {reason}");
+                    _ = check.CancelAsync(); // not here: ending the app takes seconds and this lock is held
+                }
             }
         }
 

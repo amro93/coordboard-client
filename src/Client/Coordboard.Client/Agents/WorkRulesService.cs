@@ -44,6 +44,8 @@ public sealed class WorkRulesService : IDisposable
     public static readonly TimeSpan FirstCheckPauseMax = TimeSpan.FromHours(4);
     public static readonly TimeSpan InstallLimit = TimeSpan.FromMinutes(15);
 
+    private const string NoYes = "the agent waits for the yes to its command list";
+
     /// <summary>The client's own files in a folder: they are not the agent's work.</summary>
     private static readonly string[] OwnFiles = [".claude/settings.local.json", ".mcp.json"];
 
@@ -57,6 +59,7 @@ public sealed class WorkRulesService : IDisposable
     private readonly AgentFolders? _folders;
     private readonly string _claudeHome;
     private readonly Lock _gate = new();
+    private readonly Lock _yes = new(); // held while the yes changes and while rules are written: none is written after it was taken back
     private readonly SemaphoreSlim _oneCheck = new(1, 1);
     private readonly ConcurrentDictionary<string, byte> _checking = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _recovered = new(StringComparer.Ordinal);
@@ -244,21 +247,24 @@ public sealed class WorkRulesService : IDisposable
         if (!string.Equals(fingerprint, now, StringComparison.Ordinal))
             return new("refused", "the list on this computer is not the one you saw: open the page again, read the new list and allow that one");
 
-        var before = _config.Current.WorkRulesCommands;
-        _config.Update(c =>
-        {
-            c.WorkRulesFingerprint = now;
-            c.WorkRulesCommands = [.. commands];
-        });
-        _log.Write(LogKinds.Info, null, $"the command list {now[..12]} was allowed on the board by {by}");
-        var replaced = ProjectCommands.Rules(before).ToList();
         var failed = new List<string>();
         var written = new List<string>();
-        foreach (var (handle, folder) in ClaudeAgents())
+        lock (_yes)
         {
-            if (folder is null || !Directory.Exists(folder)) continue;
-            if (Write(handle, folder, commands, replaced) is { } why) failed.Add($"@{handle}: {why}");
-            else written.Add(handle);
+            var before = _config.Current.WorkRulesCommands;
+            _config.Update(c =>
+            {
+                c.WorkRulesFingerprint = now;
+                c.WorkRulesCommands = [.. commands];
+            });
+            _log.Write(LogKinds.Info, null, $"the command list {now[..12]} was allowed on the board by {by}");
+            var replaced = ProjectCommands.Rules(before).ToList();
+            foreach (var (handle, folder) in ClaudeAgents())
+            {
+                if (folder is null || !Directory.Exists(folder)) continue;
+                if (Write(handle, folder, commands, replaced) is { } why) failed.Add($"@{handle}: {why}");
+                else written.Add(handle);
+            }
         }
 
         foreach (var handle in written.Where(FirstCheckDue)) _firstTries[handle] = (_clock.GetUtcNow(), null, 0); // these are checked right here
@@ -271,13 +277,17 @@ public sealed class WorkRulesService : IDisposable
     /// <summary>Takes the yes back: no rule is written any more. Files that still hold rules are named, not changed.</summary>
     public BoardCommandOutcome Revoke(string? by)
     {
-        _config.Update(c =>
+        lock (_yes)
         {
-            c.WorkRulesFingerprint = null;
-            c.WorkRulesCommands = [];
-            c.HeadlessPermissionsApproved = false;
-            c.HeadlessPermissionsListHash = null;
-        });
+            _config.Update(c =>
+            {
+                c.WorkRulesFingerprint = null;
+                c.WorkRulesCommands = [];
+                c.HeadlessPermissionsApproved = false;
+                c.HeadlessPermissionsListHash = null;
+            });
+        }
+
         _log.Write(LogKinds.Info, null, $"the command list was taken back on the board by {by ?? "somebody"}");
         var left = ClaudeAgents().Where(a => a.Folder is not null).SelectMany(a => HeadlessPermissions.RemainingRules(a.Folder!)).Distinct(StringComparer.Ordinal).Count();
         return new("done", left == 0 ? "taken back: no agent has rules" : $"taken back: no new rules are written; {left} file(s) still hold them");
@@ -303,20 +313,25 @@ public sealed class WorkRulesService : IDisposable
             return new("refused", "npm ci is not on the list that was allowed for this project");
         var missing = MissingPackages(folder);
         if (missing.Count == 0) return new("done", "the packages are there already");
-        if (_host.TryBeginCheck(handle) is { } busy) return new("refused", busy);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (_host.TryBeginCheck(handle, stop) is { } busy) return new("refused", busy);
         try
         {
             foreach (var dir in missing)
             {
                 using var process = _runner.Start(new ProcessSpec("npm", ["ci"], Path.Combine(folder, dir), new Dictionary<string, string>(StringComparer.Ordinal), null));
                 var last = "";
-                var ended = await DrainAsync(process, InstallLimit, line => last = line.Trim() is { Length: > 0 } t ? t : last, ct).ConfigureAwait(false);
+                var ended = await DrainAsync(process, InstallLimit, line => last = line.Trim() is { Length: > 0 } t ? t : last, stop.Token).ConfigureAwait(false);
                 if (!ended) return new("failed", $"npm ci in {Shown(dir)} took too long and was stopped");
                 var code = await process.Exit.ConfigureAwait(false);
                 if (code != 0) return new("failed", Clean($"npm ci in {Shown(dir)} failed (exit {code}): {last}"));
             }
 
             return new("done", $"packages installed in {string.Join(", ", missing.Select(Shown))}");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new("failed", $"the installation was stopped before its end: run npm ci again in {string.Join(", ", missing.Select(Shown))}");
         }
         finally
         {
@@ -346,8 +361,7 @@ public sealed class WorkRulesService : IDisposable
     {
         if (!IsClaude(handle)) return new("refused", "only Claude Code agents can be checked by a run");
         if (Folder(handle) is not { } folder) return new("refused", "the agent has no work folder on this computer");
-        var commands = Commands(fresh: true);
-        if (!WorkRules.IsApproved(_config.Current, commands)) return new("refused", "the agent waits for the yes to its command list");
+        if (!WorkRules.IsApproved(_config.Current, Commands(fresh: true))) return new("refused", NoYes);
         Recover(handle);
         if (!_checking.TryAdd(handle, 0)) return new("refused", "the agent is being checked already");
         try
@@ -355,10 +369,15 @@ public sealed class WorkRulesService : IDisposable
             await _oneCheck.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (_host.TryBeginCheck(handle) is { } busy) return new("refused", busy);
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                if (_host.TryBeginCheck(handle, stop) is { } busy) return new("refused", busy);
                 try
                 {
-                    return await CheckHeldAsync(handle, folder, commands, ct).ConfigureAwait(false);
+                    return await CheckHeldAsync(handle, folder, stop.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    return new("failed", "the check was stopped");
                 }
                 finally
                 {
@@ -378,12 +397,20 @@ public sealed class WorkRulesService : IDisposable
 
     public void Dispose() => _oneCheck.Dispose();
 
-    private async Task<BoardCommandOutcome> CheckHeldAsync(string handle, string folder, IReadOnlyList<string> commands, CancellationToken ct)
+    private async Task<BoardCommandOutcome> CheckHeldAsync(string handle, string folder, CancellationToken ct)
     {
         if (_git.Run(folder, "status", "--porcelain", "--untracked-files=all") is not { } status) return new("refused", "the work folder is not a git repository");
         if (Changes(status).Count > 0) return new("refused", "the work folder has unsaved work: it is checked once that is committed");
         if (_git.Run(folder, "rev-parse", "HEAD") is not { Length: > 0 } start) return new("refused", "the repository has no commit yet");
-        if (Write(handle, folder, commands, []) is { } why) return new("failed", why);
+        IReadOnlyList<string> commands;
+        lock (_yes)
+        {
+            // Read here and not before: this check may have waited minutes for its turn, and the yes was taken back or given to
+            // another list meanwhile.
+            commands = Commands(fresh: true);
+            if (!WorkRules.IsApproved(_config.Current, commands)) return new("refused", NoYes);
+            if (Write(handle, folder, commands, []) is { } why) return new("failed", why);
+        }
 
         var oldBranch = _git.Run(folder, "symbolic-ref", "--short", "-q", "HEAD");
         var id = Guid.NewGuid().ToString("N")[..8];
@@ -460,8 +487,8 @@ public sealed class WorkRulesService : IDisposable
 
     private async Task<bool> RunAppAsync(string handle, string folder, string prompt, CheckRunLog log, CancellationToken ct)
     {
-        var cfg = _config.Current;
-        var project = cfg.Project ?? "";
+        ct.ThrowIfCancellationRequested(); // stopped before the app was started
+        var project = _config.Current.Project ?? "";
         var session = Guid.CreateVersion7();
         var runId = Guid.CreateVersion7();
         var token = _host.OpenCheckRun(handle, session, runId);
@@ -524,8 +551,9 @@ public sealed class WorkRulesService : IDisposable
         var script = ProjectCommands.Script(trial is null ? commands : [trial]) is { } s
             ? new CheckedScript(s.Path, File.Exists(Path.Combine(folder, s.Path)), Allowed(s.Command.EndsWith(" *", StringComparison.Ordinal) ? s.Command[..^2] : s.Command), trial)
             : null;
-        // The client asks the server itself, and only with --dry-run: the check's branch is never sent.
-        return new(open.File, committed, ownPush, ownPush && _git.Run(folder, "push", "--dry-run", "origin", open.Name) is not null, instructions, script, timedOut);
+        // The client asks the server itself, and only with --dry-run: the check's branch is never sent. Without the
+        // repository's own pre-push hook, which can take minutes and says nothing about the server.
+        return new(open.File, committed, ownPush, ownPush && _git.Run(folder, "push", "--dry-run", "--no-verify", "origin", open.Name) is not null, instructions, script, timedOut);
     }
 
     /// <summary>

@@ -34,7 +34,7 @@ public sealed class WorkRulesServiceTests : IDisposable
         File.WriteAllText(Path.Combine(_folder, "AGENTS.md"), "rules\n");
         PushCommands("npm ci");
         Git(_folder, "switch", "-q", "-c", $"agent/{Agent}-home");
-        _h = new HostHarness(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = _folder, App = "claude-code" });
+        _h = new HostHarness(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = _folder, App = "claude-code" }, claudeHome: Path.Combine(_root, "no-home"));
         _h.AddAgent(Agent, app: "claude-code");
         _app = new PlayedApp(_folder);
         _service = Service();
