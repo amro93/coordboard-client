@@ -237,9 +237,10 @@ public sealed class CliInstallTests
         if (!OperatingSystem.IsWindows())
         {
             // CB-1448: the client installs Antigravity on Windows only (no fixed version on macOS or Linux): the install is
-            // refused before any approval is asked, and nothing is saved.
+            // refused with the reason before any approval is asked, and nothing is saved.
             result.Outcome.ShouldBe(CliInstallService.Failed);
-            result.Path.ShouldBeNull();
+            result.Detail.ShouldContain("not installed by the client on this computer");
+            config.Current.AgentClis.ContainsKey("antigravity").ShouldBeFalse();
             approval.Seen.ShouldBeNull();
             return;
         }
