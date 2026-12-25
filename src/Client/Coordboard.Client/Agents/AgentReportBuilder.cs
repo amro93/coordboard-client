@@ -303,7 +303,7 @@ public sealed partial class AgentReportBuilder
         }
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
-            null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
+            null, null, null, null, // CB-1450: the setup card reads that the permissions are written
             status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot);
     }
 

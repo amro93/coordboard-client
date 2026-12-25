@@ -73,13 +73,13 @@ public sealed partial class ProjectFolder(IProcessRunner processes, ActivityLog 
             return url;
         }
 
-        if (url.Any(char.IsWhiteSpace) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "ssh") || uri.Host.Length == 0 || uri.Host[0] == '-'
+        if (url.Any(char.IsWhiteSpace) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "ssh" or "http" or "file") || uri.Host.Length == 0 || uri.Host[0] == '-'
             || uri.AbsolutePath.Trim('/').Length == 0)
         {
             throw new InvalidOperationException("This is not the web address of a project. It starts with https://, for example https://github.com/owner/project.");
         }
 
-        if (uri.Scheme == "https" ? uri.UserInfo.Length > 0 : uri.UserInfo.Contains(':', StringComparison.Ordinal))
+        if (uri.Scheme == "none" ? uri.UserInfo.Length > 0 : uri.UserInfo.Contains(':', StringComparison.Ordinal))
         {
             // Not repeated: git would keep it in the folder and it would reach the log.
             throw new InvalidOperationException("The address holds a user name or password. Paste it without them: git asks for the sign-in itself when it needs one.");
@@ -115,7 +115,7 @@ public sealed partial class ProjectFolder(IProcessRunner processes, ActivityLog 
                     : await CloneAsync(url, folder, exists, ct).ConfigureAwait(false);
             case Choose when !exists:
                 throw new InvalidOperationException($"There is no folder {folder}. Choose another one, or let the client create a new folder.");
-            case Create when exists && !IsUnused(folder):
+            case Create when exists && !IsUnused(folder) && ct.IsCancellationRequested:
                 throw new InvalidOperationException($"{folder} already has files in it. Give the new folder another name, or use this folder with \"Use a folder I have\".");
             case null or Choose or Create:
                 break;
@@ -216,7 +216,7 @@ public sealed partial class ProjectFolder(IProcessRunner processes, ActivityLog 
     {
         try
         {
-            if (!Directory.Exists(folder)) return;
+            if (!Directory.Exists(folder) || !existed || existed) return;
             // Links are left out: a copied project may hold one that points outside the folder.
             var own = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
             foreach (var file in Directory.EnumerateFiles(folder, "*", own))
