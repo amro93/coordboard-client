@@ -281,6 +281,45 @@ public sealed class WorkRulesServiceTests : IDisposable
         builder.BuildClient().Agents.Single().CanWork.ShouldBe(true);
     }
 
+    [Fact]
+    public async Task Review_a_board_link_in_a_tracked_mcp_file_survives_the_check()
+    {
+        var mcp = Path.Combine(_folder, ".mcp.json");
+        File.WriteAllText(mcp, "{}");
+        Git(_folder, "add", ".mcp.json");
+        Git(_folder, "commit", "-qm", "the project's own servers");
+        const string linked = """{"mcpServers":{"coordboard":{"type":"http","url":"http://127.0.0.1:1/mcp"}}}""";
+        File.WriteAllText(mcp, linked); // what linking the folder does
+
+        await AllowAndCheck();
+
+        _app.Started.Count.ShouldBe(1, "the check ran");
+        File.ReadAllText(mcp).ShouldBe(linked);
+    }
+
+    [Fact]
+    public async Task Review_an_agent_whose_check_has_not_run_gets_no_work()
+    {
+        File.WriteAllText(Path.Combine(_folder, "work.txt"), "mine"); // the check is refused, so nothing is known yet
+        await AllowAndCheck();
+        File.Delete(Path.Combine(_folder, "work.txt"));
+        _app.Started.ShouldBeEmpty();
+        Line(ReadinessKeys.PushMainRefused).State.ShouldBe("waiting");
+
+        await _h.Host.WakeAsync(Agent, "test");
+        _h.Api.ClaimCalls.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("npm exec *")]
+    [InlineData("npm x *")]
+    [InlineData("py -c *")]
+    [InlineData("perl -e *")]
+    [InlineData("busybox sh *")]
+    [InlineData("dotnet exec *")]
+    [InlineData("node --eval *")]
+    public void Review_a_command_that_runs_any_other_is_not_taken(string command) => ProjectCommands.Refusal(command).ShouldNotBeNull();
+
     public void Dispose()
     {
         _service.Dispose();
