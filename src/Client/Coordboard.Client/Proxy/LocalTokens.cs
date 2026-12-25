@@ -18,6 +18,8 @@ public sealed class LocalTokenRegistry
     private const string Prefix = "cbl_";
     private readonly ConcurrentDictionary<string, AgentBinding> _byHash = new(StringComparer.Ordinal);
 
+    internal int Count => _byHash.Count;
+
     public string Issue(AgentBinding binding)
     {
         var token = Prefix + Base64Url.Encode(RandomNumberGenerator.GetBytes(32));

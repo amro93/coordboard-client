@@ -321,7 +321,8 @@ public sealed class ClaudeWorkCheckTests : IDisposable
     [Fact]
     public async Task A_refused_edit_reaches_the_board_at_the_next_status_check_while_the_run_goes_on()
     {
-        Put(_folder, "settings.json", Perms(allow: ["Edit"]));
+        // CB-2304: the work is an edit and a commit (the report asks for both), so the folder allows both at first.
+        Put(_folder, "settings.json", Perms(allow: ["Edit", "Bash(git commit*)"]));
         using var h = new HostHarness(cfg => cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = _folder, Acp = "none" }, claudeHome: _home);
         h.AddAgent(Agent, app: "claude-code");
         var reports = new AgentReportBuilder(h.Host, h.Config, new NoBranch(), h.Clock, _ => null, _home);
@@ -340,7 +341,7 @@ public sealed class ClaudeWorkCheckTests : IDisposable
         report.CannotWorkReason.ShouldBe($"Claude Code refused Write ({file}), because no rule allows it");
         JsonSerializer.Serialize(report, new JsonSerializerOptions(JsonSerializerDefaults.Web)).ShouldContain("\"canWork\":false,\"cannotWorkReason\":\"");
 
-        Put(_folder, "settings.json", Perms(allow: ["Edit", "Write"]));
+        Put(_folder, "settings.json", Perms(allow: ["Edit", "Write", "Bash(git commit*)"]));
         (await pulse.TickAsync(default)).ShouldBeTrue("ready again without a restart");
         reports.Build(h.Host.Find(Agent)!).CanWork.ShouldBe(true);
         process.ExitWith(0);

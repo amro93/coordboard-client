@@ -14,7 +14,7 @@ namespace Coordboard.Client.Agents;
 /// approved range against the source branch, and reports each outcome back. Nothing here logs or stores the credential.
 /// </summary>
 public sealed partial class MergeBoardApi(
-    IServerApi api, ConfigStore config, ICredentialStore credentials) : IMergeBoard
+    IServerApi api, ConfigStore config, ICredentialVault credentials) : IMergeBoard
 {
     private MergeSpec? _spec;
     private string? _sourceTip;

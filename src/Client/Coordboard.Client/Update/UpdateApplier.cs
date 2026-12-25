@@ -459,7 +459,7 @@ public sealed class LocalClientProbe(Action<string>? log = null) : IClientProbe
             return await ReadyVersionAsync(port, readyToken.Trim(), ct).ConfigureAwait(false);
         }
 
-        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false);
+        var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false);
         if (string.IsNullOrEmpty(secret)) return null;
         // CB-2086: the probe is loopback-only; an inherited http_proxy must never route it off the machine
         // (a proxied probe reads as "the new build did not answer" and rolls back a healthy build).

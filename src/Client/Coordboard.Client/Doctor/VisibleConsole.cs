@@ -25,22 +25,72 @@ public static class VisibleConsole
 {
     /// <summary>
     /// The terminals the client knows how to drive, in the order it looks for them. Each takes the folder and, when there is
-    /// one, the window title (CB-2008: the window is named after the agent) its own way. x-terminal-emulator and wezterm
-    /// have no title option here, so their window keeps the title the app sets.
+    /// one, the window title (CB-2008: the window is named after the agent) its own way. CB-2646: the name has to stay while
+    /// the app runs; <c>AppMayRename</c> marks those where the app can replace it, so the app is asked not to
+    /// (<see cref="KeepTitle"/>). wezterm has no title option here: its window keeps the title the app sets.
     /// </summary>
-    private static readonly (string Name, Func<string, string?, IReadOnlyList<string>> Prefix)[] Terminals =
+    private static readonly (string Name, Func<string, string?, IReadOnlyList<string>> Prefix, bool AppMayRename)[] Terminals =
     [
-        // Debian/Ubuntu's choice of terminal; the alternatives policy guarantees `-e command args...`.
-        ("x-terminal-emulator", (_, _) => ["-e"]),
-        ("gnome-terminal", (dir, title) => [.. TitleEq(title, "--title"), $"--working-directory={dir}", "--"]),
-        ("konsole", (dir, title) => [.. Title(title, "--title"), "--workdir", dir, "-e"]),
-        ("xfce4-terminal", (dir, title) => [.. TitleEq(title, "--title"), "--working-directory", dir, "-x"]),
-        ("kitty", (dir, title) => [.. Title(title, "--title"), "--directory", dir]),
-        ("alacritty", (dir, title) => [.. Title(title, "--title"), "--working-directory", dir, "-e"]),
-        ("wezterm", (dir, _) => ["start", "--cwd", dir, "--"]),
-        ("foot", (dir, title) => [.. TitleEq(title, "--title"), $"--working-directory={dir}"]),
-        ("xterm", (_, title) => [.. Title(title, "-T"), "-e"]),
+        // Debian/Ubuntu's choice of terminal, when it is none of the others (see <c>Behind</c>): the Debian policy guarantees
+        // `-T title` and `-e command args...`.
+        (SystemDefault, (_, title) => [.. Title(title, "-T"), "-e"], true),
+        ("gnome-terminal", (dir, title) => [.. TitleEq(title, "--title"), $"--working-directory={dir}", "--"], true),
+        // --title does not name a Konsole window; the profile's tab title does, and the app can't replace it.
+        ("konsole", (dir, title) => [.. string.IsNullOrEmpty(title) ? [] : (string[])["-p", $"tabtitle={title}"], "--workdir", dir, "-e"], false),
+        ("xfce4-terminal", (dir, title) => [.. TitleEq(title, "--title"), "--working-directory", dir, "-x"], false),
+        ("kitty", (dir, title) => [.. Title(title, "--title"), "--directory", dir], false),
+        ("alacritty", (dir, title) => [.. Title(title, "--title"), "--working-directory", dir, "-e"], false),
+        ("wezterm", (dir, _) => ["start", "--cwd", dir, "--"], false),
+        ("foot", (dir, title) => [.. TitleEq(title, "--title"), $"--working-directory={dir}"], true),
+        // allowTitleOps off: no app replaces the name.
+        ("xterm", (_, title) => [.. string.IsNullOrEmpty(title) ? [] : (string[])["-xrm", "*allowTitleOps: false", "-T", title], "-e"], false),
     ];
+
+    private const string SystemDefault = "x-terminal-emulator";
+
+    /// <summary>The apps' own switches: with 1 they leave the terminal's title alone.</summary>
+    private static readonly string[] KeepTitleVariables = ["KILO_DISABLE_TERMINAL_TITLE", AgentWindowCommand.KeepTitleVariable];
+
+    /// <summary>
+    /// CB-2646: starts the app through <c>env</c> with its own switch against renaming the window. Not through the
+    /// environment of the terminal: gnome-terminal opens the window from a server that runs already. A value the person set
+    /// themselves stays (0 lets the app name its windows).
+    /// </summary>
+    private static string[] KeepTitle(Func<string, string?> env) =>
+        KeepTitleVariables.Where(v => string.IsNullOrEmpty(env(v))).Select(v => $"{v}=1").ToArray() is { Length: > 0 } set
+            ? ["/usr/bin/env", .. set]
+            : [];
+
+    /// <summary>
+    /// The known terminal behind the system's default (<c>x-terminal-emulator</c> is a link), or null. Debian puts wrappers
+    /// in between: <c>gnome-terminal.wrapper</c> starts gnome-terminal, <c>lxterm</c> and <c>uxterm</c> start xterm.
+    /// </summary>
+    private static (string Name, string Path)? Behind(string link, Func<string, string?> find, Func<string, string?> target)
+    {
+        if (target(link) is not { Length: > 0 } path) return null;
+        var name = Path.GetFileName(path);
+        if (name is "lxterm" or "uxterm") return ("xterm", path); // the wrapper hands every option on
+        if (name.EndsWith(".wrapper", StringComparison.Ordinal))
+        {
+            name = name[..^".wrapper".Length];
+            path = find(name) ?? "";
+        }
+
+        return path.Length > 0 && name != SystemDefault && Array.Exists(Terminals, k => k.Name == name) ? (name, path) : null;
+    }
+
+    /// <summary>What a link on disk leads to in the end; null when it is no link or can't be read.</summary>
+    private static string? LinkTarget(string path)
+    {
+        try
+        {
+            return File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>The option and its value as two words, when there is a title; nothing otherwise.</summary>
     private static string[] Title(string? title, string flag) => string.IsNullOrEmpty(title) ? [] : [flag, title];
@@ -51,17 +101,17 @@ public static class VisibleConsole
     /// <summary>
     /// How to start <paramref name="fileName"/> with <paramref name="args"/> in <paramref name="workDir"/> in a window, named
     /// <paramref name="title"/> when given. <paramref name="env"/> reads an environment variable; <paramref name="find"/>
-    /// answers a command's path on PATH or null.
+    /// answers a command's path on PATH or null; <paramref name="target"/> says what a link leads to (null: ask the disk).
     /// </summary>
     public static ConsoleLaunch For(ConsoleHost os, string fileName, IReadOnlyList<string> args, string workDir,
-        Func<string, string?> env, Func<string, string?> find, string? title = null)
+        Func<string, string?> env, Func<string, string?> find, string? title = null, Func<string, string?>? target = null)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(env);
         ArgumentNullException.ThrowIfNull(find);
         return os switch
         {
-            ConsoleHost.Linux => Linux(fileName, args, workDir, env, find, title),
+            ConsoleHost.Linux => Linux(fileName, args, workDir, env, find, title, target ?? LinkTarget),
             ConsoleHost.MacOS => MacOs(fileName, args, workDir, title),
             _ => throw new ArgumentOutOfRangeException(nameof(os), os, "Windows starts the app in a console of its own (shell execute)."),
         };
@@ -71,7 +121,7 @@ public static class VisibleConsole
         OperatingSystem.IsWindows() ? ConsoleHost.Windows : OperatingSystem.IsMacOS() ? ConsoleHost.MacOS : ConsoleHost.Linux;
 
     private static ConsoleLaunch Linux(string fileName, IReadOnlyList<string> args, string workDir, Func<string, string?> env,
-        Func<string, string?> find, string? title)
+        Func<string, string?> find, string? title, Func<string, string?> target)
     {
         if (string.IsNullOrEmpty(env("DISPLAY")) && string.IsNullOrEmpty(env("WAYLAND_DISPLAY")))
         {
@@ -81,12 +131,18 @@ public static class VisibleConsole
 
         var preferred = env("TERMINAL") is { Length: > 0 } t ? Path.GetFileName(t.Trim()) : null;
         var order = Terminals.Where(k => k.Name == preferred).Concat(Terminals.Where(k => k.Name != preferred));
-        foreach (var (name, prefix) in order)
+        foreach (var terminal in order)
         {
-            if (find(name) is { Length: > 0 } path)
+            if (find(terminal.Name) is not { Length: > 0 } path) continue;
+            var (_, prefix, appMayRename) = terminal;
+            if (terminal.Name == SystemDefault && Behind(path, find, target) is { } behind)
             {
-                return new ConsoleLaunch(path, [.. prefix(workDir, title), fileName, .. args], workDir);
+                path = behind.Path;
+                (_, prefix, appMayRename) = Array.Find(Terminals, k => k.Name == behind.Name);
             }
+
+            string[] keep = appMayRename && !string.IsNullOrEmpty(title) ? KeepTitle(env) : [];
+            return new ConsoleLaunch(path, [.. prefix(workDir, title), .. keep, fileName, .. args], workDir);
         }
 
         throw new VisibleConsoleUnavailableException(

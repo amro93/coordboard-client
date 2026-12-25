@@ -117,7 +117,7 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         s.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning));
         s.AddSingleton(view);
         Share<TimeProvider>(s);
-        Share<ICredentialStore>(s);
+        Share<ICredentialVault>(s);
         Share<LocalAdmin>(s);
         Share<IBrowserLauncher>(s);
         Share<IProcessRunner>(s);
@@ -178,14 +178,14 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         {
             Server = view.Server, Tenant = view.Tenant, Project = e.Project, Agents = view.Agents,
         };
-        return ForgetLocallyAsync(machine.GetRequiredService<ICredentialStore>(), machine.GetRequiredService<AgentStateStore>(), entry, ct, e.Key);
+        return ForgetLocallyAsync(machine.GetRequiredService<ICredentialVault>(), machine.GetRequiredService<AgentStateStore>(), entry, ct, e.Key);
     }
 
     /// <summary>
     /// Deletes what this machine keeps of a removed project: its device key, its sign-in, its agents' local MCP secrets
     /// and its saved agents. Used by the running client and by <c>coordboard-client remove</c> when no client runs.
     /// </summary>
-    public static async Task ForgetLocallyAsync(ICredentialStore credentials, AgentStateStore store, EnrolmentConfig entry, CancellationToken ct, string? key = null)
+    public static async Task ForgetLocallyAsync(ICredentialVault credentials, AgentStateStore store, EnrolmentConfig entry, CancellationToken ct, string? key = null)
     {
         ArgumentNullException.ThrowIfNull(credentials);
         ArgumentNullException.ThrowIfNull(store);

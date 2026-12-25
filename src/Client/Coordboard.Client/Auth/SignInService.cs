@@ -24,7 +24,7 @@ public sealed class SignInService
 
     private readonly IServerApi _api;
     private readonly ConfigStore _config;
-    private readonly ICredentialStore _store;
+    private readonly ICredentialVault _store;
     private readonly TimeProvider _clock;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly TokenProvider _tokens; // CB-1965: keeps the access token; this class only fetches it
@@ -32,7 +32,7 @@ public sealed class SignInService
     private OidcDiscovery? _discovery;
     private Uri? _discoveredFor;
 
-    public SignInService(IServerApi api, ConfigStore config, ICredentialStore store, TimeProvider clock,
+    public SignInService(IServerApi api, ConfigStore config, ICredentialVault store, TimeProvider clock,
         Func<TimeSpan, CancellationToken, Task>? delay = null, TokenProvider? tokens = null)
     {
         _api = api;

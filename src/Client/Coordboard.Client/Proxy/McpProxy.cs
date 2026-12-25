@@ -27,7 +27,7 @@ public sealed class McpProxy(
     ActivityLog log,
     Agents.MergePreflight? preflight = null,
     Agents.AgentHost? host = null,
-    Security.ICredentialStore? credentials = null,
+    Security.ICredentialVault? credentials = null,
     McpSessionStore? sessions = null,
     TimeProvider? clock = null,
     Hosting.ClientMetrics? metrics = null,
@@ -172,9 +172,19 @@ public sealed class McpProxy(
 
         // CB-404 review r1: an initialize with no known session id is a new client: it gets a new session and an empty cache.
         var knownSession = mcpSessionId is not null ? sessions?.FindBySessionId(handle, mcpSessionId) : null;
-        var session = sessions is null ? null
-            : isInitialize && knownSession is null ? sessions.StartNew(binding.RunId, handle)
-            : sessions.GetOrCreate(binding.RunId, handle, mcpSessionId);
+        McpSession? session;
+        try
+        {
+            session = sessions is null ? null
+                : isInitialize && knownSession is null ? sessions.StartNew(binding.RunId, handle)
+                : sessions.GetOrCreate(binding.RunId, handle, mcpSessionId);
+        }
+        catch (SessionEndedException)
+        {
+            await WriteProblem(ctx, StatusCodes.Status404NotFound, "MCP session not found or ended."); // CB-1969: it ended just now
+            return;
+        }
+
         var requestIdKey = session is not null ? McpSession.ExtractToolCallId(body) : null;
         if (session is not null && requestIdKey is not null)
         {
@@ -289,7 +299,14 @@ public sealed class McpProxy(
         }
         else if (host.Find(handle)?.RunId is { } activeRunId)
         {
-            session = sessions.GetOrCreate(activeRunId, handle, null);
+            try
+            {
+                session = sessions.GetOrCreate(activeRunId, handle, null);
+            }
+            catch (SessionEndedException)
+            {
+                // CB-1969: the run ended since: answered below like any session that is gone.
+            }
         }
 
         if (session is null || session.Lifetime.IsCancellationRequested)

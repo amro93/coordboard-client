@@ -82,7 +82,7 @@ public static class CliCommand
     private static async Task<int> InstallAsync(string name, ConfigStore config, TextWriter output, TextWriter error)
     {
         var port = config.Current.Port;
-        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
+        var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {
             await error.WriteLineAsync(LocalClientMessage.NotRunning(port, InstallWhy)).ConfigureAwait(false);

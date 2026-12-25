@@ -80,7 +80,7 @@ public sealed class EnrolRecoveryTests
     {
         var api = new FakeServerApi();
         var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "EXP-ENS", Tenant = "root" });
-        var signIn = new SignInService(api, config, new InMemoryCredentialStore(), new FakeTimeProvider(HostHarness.Start));
+        var signIn = new SignInService(api, config, CredentialVault.InMemory(), new FakeTimeProvider(HostHarness.Start));
 
         var error = await Should.ThrowAsync<InvalidOperationException>(() => signIn.BeginAsync(default));
 
@@ -92,7 +92,7 @@ public sealed class EnrolRecoveryTests
     {
         var api = new FakeServerApi();
         var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", Tenant = "acme" });
-        var signIn = new SignInService(api, config, new InMemoryCredentialStore(), new FakeTimeProvider(HostHarness.Start));
+        var signIn = new SignInService(api, config, CredentialVault.InMemory(), new FakeTimeProvider(HostHarness.Start));
 
         var url = await signIn.BeginAsync(default);
 
@@ -212,7 +212,7 @@ public sealed class EnrolRecoveryTests
             EnrollFailure = new ServerApiException(403, "POST /api/v1/coord/projects/EXPNS/devices/enroll → 403: project EXPNS was not found, or you have no access to it"),
             AccessibleProjects = [new AccessibleProject("EXPENS", "Expenses"), new AccessibleProject("BIM", "Bim")],
         };
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var config = new ConfigStore(null, new ClientConfig { Server = Server.ToString(), Project = "EXPNS", Tenant = "root" });
         await using var app = ClientApp.Build([], new ClientOverrides
         {
@@ -258,7 +258,7 @@ public sealed class EnrolRecoveryTests
             EnrollFailure = new ServerApiException(403, "POST /api/v1/coord/projects/EXPENS/devices/enroll → 403: project EXPENS was not found, or you have no access to it"),
             AccessibleProjects = [],
         };
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var config = new ConfigStore(null, new ClientConfig { Server = Server.ToString(), Project = "EXPENS", Tenant = "root" });
         await using var app = ClientApp.Build([], new ClientOverrides
         {
@@ -297,7 +297,7 @@ public sealed class EnrolRecoveryTests
         {
             TokenResponder = _ => new OidcTokenResponse(Jwt("root"), 300, "refresh-1", null),
         };
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var config = new ConfigStore(null, new ClientConfig { Server = Server.ToString(), Project = "bim", Tenant = "root" });
         await using var app = ClientApp.Build([], new ClientOverrides
         {

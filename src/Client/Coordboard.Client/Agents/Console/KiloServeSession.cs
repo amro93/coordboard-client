@@ -36,7 +36,7 @@ public interface IKiloServeAttach
 }
 
 /// <summary>CB-2080: the real attach over the registered <c>kilo serve</c> HTTP API. Inspectable in tests with a fake handler.</summary>
-public sealed class KiloServeAttach(IConsoleHost host, ICredentialStore credentials, ActivityLog log, HttpMessageHandler? handler = null) : IKiloServeAttach
+public sealed class KiloServeAttach(IConsoleHost host, ICredentialVault credentials, ActivityLog log, HttpMessageHandler? handler = null) : IKiloServeAttach
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -153,17 +153,8 @@ public sealed class KiloServeAttach(IConsoleHost host, ICredentialStore credenti
         return best;
     }
 
-    internal static HttpClient Client(int port, string password, HttpMessageHandler? handler, TimeSpan timeout)
-    {
-        var http = new HttpClient(handler ?? new HttpClientHandler(), disposeHandler: handler is null)
-        {
-            BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"),
-            Timeout = timeout,
-        };
-        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
-            Convert.ToBase64String(Encoding.UTF8.GetBytes($"kilo:{password}")));
-        return http;
-    }
+    internal static HttpClient Client(int port, string password, HttpMessageHandler? handler, TimeSpan timeout) =>
+        KiloHttp.Client(port, password, timeout, handler);
 
     private static string? Str(JsonElement o, string name) =>
         o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

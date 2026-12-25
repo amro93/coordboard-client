@@ -56,7 +56,7 @@ public sealed class RobustMcpSessionTests : IAsyncLifetime
     private readonly FakeServerApi _api = new();
     private readonly FakeBoardHandler _board = new();
     private readonly FakeTimeProvider _clock = new(HostHarness.Start);
-    private readonly InMemoryCredentialStore _store = new();
+    private readonly CredentialVault _store = CredentialVault.InMemory();
     private WebApplication _app = null!;
     private HttpClient _client = null!;
     private McpProxy _proxy = null!;

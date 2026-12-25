@@ -27,7 +27,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         _api.AgentList.Add(new Coordboard.Client.Server.AgentInfo(Guid.NewGuid(), "claude-web-1", "Claude web", "fake", null, ["web"], false, false, null));
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
         {
             await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);
@@ -388,7 +388,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     [Fact]
     public async Task Cli_secret_persists_across_restarts_and_run_token_ends_its_own_run()
     {
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var first = await LocalAdmin.LoadOrCreateAsync(store, 7789);
         var second = await LocalAdmin.LoadOrCreateAsync(store, 7789);
         second.Secret.ShouldBe(first.Secret);

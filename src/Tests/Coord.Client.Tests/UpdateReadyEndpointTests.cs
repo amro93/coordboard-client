@@ -21,7 +21,7 @@ public sealed class UpdateReadyEndpointTests
         ClientApp.Build([], new ClientOverrides
         {
             Config = new ConfigStore(configPath, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
-            CredentialStore = new InMemoryCredentialStore(),
+            CredentialStore = CredentialVault.InMemory(),
             ServerApi = new FakeServerApi(),
             Admin = new LocalAdmin("admin-secret", "cli-secret"),
             UpdateReadyToken = token,

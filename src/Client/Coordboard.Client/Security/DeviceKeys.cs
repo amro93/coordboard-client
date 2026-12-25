@@ -4,11 +4,11 @@ using System.Text.Json;
 namespace Coordboard.Client.Security;
 
 /// <summary>The device's ECDSA P-256 key. The private key (PKCS#8) lives only in the credential store.</summary>
-public sealed class DeviceKeys(ICredentialStore store)
+public sealed class DeviceKeys(ICredentialVault store)
 {
     public static ECDsa Generate() => ECDsa.Create(ECCurve.NamedCurves.nistP256);
 
-    public async Task<ECDsa?> LoadAsync(string credentialKey, CancellationToken ct = default)
+    public async Task<ECDsa?> LoadAsync(CredentialName credentialKey, CancellationToken ct = default)
     {
         var pkcs8 = await store.GetAsync(credentialKey, ct);
         if (pkcs8 is null)
@@ -29,7 +29,7 @@ public sealed class DeviceKeys(ICredentialStore store)
         return key;
     }
 
-    public async Task SaveAsync(string credentialKey, ECDsa key, CancellationToken ct = default)
+    public async Task SaveAsync(CredentialName credentialKey, ECDsa key, CancellationToken ct = default)
     {
         var pkcs8 = key.ExportPkcs8PrivateKey();
         try
@@ -42,7 +42,7 @@ public sealed class DeviceKeys(ICredentialStore store)
         }
     }
 
-    public Task<bool> DeleteAsync(string credentialKey, CancellationToken ct = default) => store.DeleteAsync(credentialKey, ct);
+    public Task<bool> DeleteAsync(CredentialName credentialKey, CancellationToken ct = default) => store.DeleteAsync(credentialKey, ct);
 
     /// <summary>SPKI (SubjectPublicKeyInfo) DER, base64 — what the server stores.</summary>
     public static string PublicKeySpki(ECDsa key) => Convert.ToBase64String(key.ExportSubjectPublicKeyInfo());

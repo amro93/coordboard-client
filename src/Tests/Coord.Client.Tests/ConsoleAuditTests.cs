@@ -34,7 +34,7 @@ public sealed class ConsoleAuditTests : IAsyncLifetime
         Directory.CreateDirectory(_dir);
         _store = new AgentStateStore(Path.Combine(_dir, AgentStateStore.FileName));
         _api.AgentList.Add(new Coordboard.Client.Server.AgentInfo(Guid.NewGuid(), "claude-web-1", "Claude web", "kilo", "deepseek", ["web"], false, false, null));
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
         {
             await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);

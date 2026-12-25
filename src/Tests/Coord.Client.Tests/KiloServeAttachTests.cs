@@ -19,7 +19,7 @@ namespace Coord.Client.Tests;
 /// </summary>
 public sealed class KiloServeAttachTests
 {
-    private const string Key = "coordboard/local/kilo-session/BIM/kilo-dev";
+    private static readonly CredentialName Key = CredentialKeys.KiloSessionPassword("BIM", "kilo-dev");
     private static readonly KiloSessionTarget Target = new("kilo-dev", 47800, "/work/kilo-dev", Key);
 
     private sealed class FakeHost : IConsoleHost
@@ -54,7 +54,7 @@ public sealed class KiloServeAttachTests
         public string? Password { get; set; } = "pw-1";
 
         public Task<byte[]?> GetAsync(string key, CancellationToken ct = default) =>
-            Task.FromResult(Password is null || key != Key ? null : Encoding.UTF8.GetBytes(Password));
+            Task.FromResult(Password is null || key != Key.Name ? null : Encoding.UTF8.GetBytes(Password));
 
         public Task SetAsync(string key, byte[] secret, CancellationToken ct = default) => Task.CompletedTask;
 
@@ -195,7 +195,7 @@ public sealed class KiloServeAttachTests
         var host = new FakeHost();
         var credentials = new FakeCredentials();
         var log = new ActivityLog(new FakeTimeProvider(HostHarness.Start));
-        return (new KiloServeAttach(host, credentials, log, serve), serve, host, credentials, log);
+        return (new KiloServeAttach(host, new CredentialVault(credentials), log, serve), serve, host, credentials, log);
     }
 
     private static string Sessions(params (string Id, long Updated, string Title, string? Parent)[] sessions) =>

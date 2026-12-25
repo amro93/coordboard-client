@@ -67,7 +67,7 @@ public static class WaitCommand
         var prefix = project is null || string.Equals(project, config.Current.Project, StringComparison.OrdinalIgnoreCase)
             ? "" : $"/projects/{Uri.EscapeDataString(project)}";
         var port = config.Current.Port;
-        secret ??= async c => await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
+        secret ??= async c => await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         var owned = localApi is null;
         localApi ??= new HttpClient
         {

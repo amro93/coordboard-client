@@ -89,7 +89,7 @@ public sealed class NotRunningTests : IDisposable
             c.DeviceId = Guid.NewGuid();
         });
         var before = await File.ReadAllTextAsync(configPath, TestContext.Current.CancellationToken);
-        var credentials = new InMemoryCredentialStore();
+        var credentials = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
             await new DeviceKeys(credentials).SaveAsync(CredentialKeys.DeviceKey(config.Current.ServerUri!, "BIM"), key, TestContext.Current.CancellationToken);
         var git = new FakeGit();

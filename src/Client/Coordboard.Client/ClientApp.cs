@@ -19,7 +19,7 @@ public sealed class ClientOverrides
 {
     public ConfigStore? Config { get; init; }
 
-    public ICredentialStore? CredentialStore { get; init; }
+    public ICredentialVault? CredentialStore { get; init; }
 
     public IServerApi? ServerApi { get; init; }
 
@@ -109,7 +109,7 @@ public static class ClientApp
         // CB-710: the alert windows and supervisor meters are per-machine singletons (shared by every project below).
         s.AddSingleton<Hosting.SupervisorAlertEvents>();
         s.AddSingleton<Hosting.SupervisorMetrics>();
-        var credentials = o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs();
+        var credentials = o.CredentialStore ?? CredentialVault.ForCurrentOs();
         s.AddSingleton(credentials);
         // The page secret survives restarts, so the printed link keeps working; the per-port CLI secret is new each boot (PO, CB-1958 Q3).
         // Program loads them once, asynchronously, and passes them in ClientOverrides.Admin; the fallback (tests) never
@@ -244,6 +244,9 @@ public static class ClientApp
             sp.GetRequiredService<SignInService>();
             return sp.GetRequiredService<Connection.TokenProvider>();
         });
+        // CB-1969: the one list of this project's runs and sessions; it ends what is left when the client stops.
+        s.AddSingleton<Connection.SessionRegistry>();
+        s.AddSingleton<Connection.ISessionRegistry>(sp => sp.GetRequiredService<Connection.SessionRegistry>());
         s.AddSingleton<LocalTokenRegistry>();
         s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();
@@ -255,7 +258,7 @@ public static class ClientApp
         s.AddSingleton<Agents.Acp.AcpDiscovery>(); // CB-1202/CB-2205: which agents speak ACP v1, told to the board (per project)
         s.AddSingleton<AgentHost>();
         // CB-2080: attaching the console to the agent's live Kilo session (kilo serve), no second agent process.
-        s.TryAddSingleton<IKiloServeAttach>(sp => new KiloServeAttach(sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<ICredentialStore>(),
+        s.TryAddSingleton<IKiloServeAttach>(sp => new KiloServeAttach(sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<ICredentialVault>(),
             sp.GetRequiredService<ActivityLog>()));
         // CB-1713: the agent console session manager, attached to the host so wakes share its open ACP session.
         s.AddSingleton(sp =>
@@ -277,7 +280,7 @@ public static class ClientApp
         s.AddSingleton<ClaudeAcpAutoInstall>();
         s.AddSingleton<AgentWaiter>(); // CB-428
         s.AddSingleton<LiveSessions>(); // CB-417: the console's Live sessions page
-        s.AddSingleton<KiloSessionPusher>(sp => new KiloSessionPusher(sp.GetRequiredService<ICredentialStore>(), sp.GetRequiredService<ActivityLog>(),
+        s.AddSingleton<KiloSessionPusher>(sp => new KiloSessionPusher(sp.GetRequiredService<ICredentialVault>(), sp.GetRequiredService<ActivityLog>(),
             sp.GetRequiredService<TimeProvider>())); // CB-545
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
@@ -287,7 +290,7 @@ public static class ClientApp
         s.AddSingleton<MergeWorker>();
         s.AddSingleton<MergeCoordinator>();
         s.AddSingleton(sp => new MergeBoardApi(sp.GetRequiredService<IServerApi>(),
-            config, sp.GetRequiredService<ICredentialStore>()));
+            config, sp.GetRequiredService<ICredentialVault>()));
         s.AddSingleton<MergeLoop>();
         s.AddSingleton(sp => new KiloPortProbe(sp.GetRequiredService<TimeProvider>())); // CB-1739/CB-1589: shared so a successful start can reset the port health probe
         // CB-357: how each agent runs here (the board's Connected client page and the local page).

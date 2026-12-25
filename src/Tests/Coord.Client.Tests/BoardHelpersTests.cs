@@ -167,7 +167,7 @@ public sealed class BoardHelpersTests
         var board = new Uri("https://board.test");
         var api = new FakeServerApi();
         api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "claude-web-1", "Web", "claude-code", null, ["web"], false, false, null));
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var k = DeviceKeys.Generate()) await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(board, "BIM"), k);
         var runner = new FakeProcessRunner();
         var device = Guid.NewGuid();
@@ -230,7 +230,7 @@ public sealed class BoardHelpersTests
         api1.AgentList.Add(new AgentInfo(Guid.NewGuid(), "claude-web-1", "Web (BIM)", "claude-code", null, ["web"], false, false, null));
         api2.AgentList.Add(new AgentInfo(Guid.NewGuid(), "claude-web-1", "Web (CB2)", "claude-code", null, ["web"], false, false, null));
 
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var k1 = DeviceKeys.Generate()) await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(board1, "BIM"), k1);
         using (var k2 = DeviceKeys.Generate()) await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(board2, "CB2"), k2);
 

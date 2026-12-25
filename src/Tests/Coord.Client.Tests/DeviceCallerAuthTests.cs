@@ -171,7 +171,7 @@ public sealed class DeviceCallerAuthTests
                 cfg.MergeWorker.CredentialHandle = "merge-1";
                 cfg.MergeWorker.WorkDir = dir;
             });
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         await store.SetStringAsync(CredentialKeys.MergeCredential(ProjectName, "merge-1"), "secret");
         var merge = new MergeBoardApi(rig.Api, rig.H.Config, store);
 
@@ -196,7 +196,7 @@ public sealed class DeviceCallerAuthTests
     public async Task The_device_status_read_is_renewed_once_and_the_approved_answer_is_read()
     {
         using var rig = new Rig((s, nth) => RefusedOnce(nth, () => Json("""{"status":"approved","name":"PC","fingerprint":"fp","lastSeenAt":null}""")));
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var keys = new DeviceKeys(store);
         using var key = DeviceKeys.Generate();
         await keys.SaveAsync(CredentialKeys.DeviceKey(rig.H.Config.Current.ServerUri!, ProjectName), key); // enrolled: the device has its key
@@ -211,7 +211,7 @@ public sealed class DeviceCallerAuthTests
     public async Task The_key_rotation_is_renewed_once_and_the_same_proof_is_sent_again()
     {
         using var rig = new Rig((s, nth) => RefusedOnce(nth, () => Json("""{"fingerprint":"fp2"}""")));
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var device = new DeviceService(rig.Api, rig.H.Config, new SignInService(rig.Api, rig.H.Config, store, rig.H.Clock), new DeviceKeys(store), rig.Device, rig.H.Clock, rig.H.Log);
 
         (await device.RotateAsync(default)).ShouldBe("fp2");
@@ -300,7 +300,7 @@ public sealed class DeviceCallerAuthTests
             cfg.MergeWorker.CredentialHandle = "merge-1";
             cfg.MergeWorker.WorkDir = dir;
         });
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         await store.SetStringAsync(CredentialKeys.MergeCredential(ProjectName, "merge-1"), "secret");
         var merge = new MergeBoardApi(rig.Api, rig.H.Config, store);
 
@@ -329,7 +329,7 @@ public sealed class DeviceCallerAuthTests
     public async Task The_device_status_refused_twice_is_an_error_to_retry_and_the_person_is_asked_only_once()
     {
         using var rig = new Rig((_, _) => Refused());
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var keys = new DeviceKeys(store);
         using var key = DeviceKeys.Generate();
         await keys.SaveAsync(CredentialKeys.DeviceKey(rig.H.Config.Current.ServerUri!, ProjectName), key); // enrolled: the device has its key
@@ -430,7 +430,7 @@ public sealed class DeviceCallerAuthTests
         using var rig = new Rig((s, _) => s.Path.EndsWith("/devices/token", StringComparison.Ordinal)
             ? new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("""{"detail":"device PC is pending approval"}""", Encoding.UTF8, "application/json") }
             : Refused());
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var keys = new DeviceKeys(store);
         using var key = DeviceKeys.Generate();
         await keys.SaveAsync(CredentialKeys.DeviceKey(rig.H.Config.Current.ServerUri!, ProjectName), key);

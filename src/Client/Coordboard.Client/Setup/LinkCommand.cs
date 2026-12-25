@@ -16,7 +16,7 @@ public static class LinkCommand
     /// <c>git</c> argument is the git that check runs (tests pass a fake), the real git CLI by default. CB-1638: an enrolled
     /// device asks the board first; without an answer nothing is written, and the board's address is named.
     /// </summary>
-    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default, IGitCommands? git = null, ICredentialStore? credentials = null)
+    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default, IGitCommands? git = null, ICredentialVault? credentials = null)
     {
         var handle = args.FirstOrDefault(a => !a.StartsWith('-') && !IsValueOf(args, a));
         var app = Option(args, "--app");
@@ -46,7 +46,7 @@ public static class LinkCommand
             {
                 http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
                 var api = new HttpServerApi(http, projectConfig);
-                var creds = credentials ?? CredentialStoreFactory.CreateForCurrentOs();
+                var creds = credentials ?? CredentialVault.ForCurrentOs();
                 var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
                 var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
                 var error = await CheckHomeAsync(api, token, project, deviceId, projectConfig.Current.DeviceName, address.Handle, ct).ConfigureAwait(false)
@@ -87,7 +87,8 @@ public static class LinkCommand
 
             // CB-905: every app gets the stdio server, Claude Code too: the app starts it itself, and it re-attaches when the
             // client restarts, so an open session keeps its board tools (an HTTP server is connected once and never retried).
-            var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null);
+            var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null,
+                headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current));
             // CB-1254: the linked folder is the agent's work folder when client.json names none, so Open window and headless
             // runs use it. A different folder already recorded is kept unless --force replaces it.
             var (recorded, kept) = RecordFolder(projectConfig, linkedHandle, folder, normalizedApp, force);
