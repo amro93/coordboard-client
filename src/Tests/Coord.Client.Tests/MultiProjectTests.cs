@@ -139,6 +139,58 @@ public sealed class MultiProjectTests : IAsyncLifetime
             .ShouldBeSameAs(_app.Services.GetRequiredService<Coordboard.Client.Agents.AgentCliRegistry>());
     }
 
+    [Fact]
+    public async Task A_new_agent_of_the_second_project_gets_its_first_check()
+    {
+        // CB-2493: the second project has a worker of its own and no status pulse.
+        var folder = Directory.CreateTempSubdirectory("cb2493-second").FullName;
+        try
+        {
+            foreach (var args in new string[][]
+            {
+                ["init", "-q", "-b", "main"], ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "start"],
+            })
+            {
+                using var git = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("git", ["-C", folder, .. args]) { UseShellExecute = false })!;
+                await git.WaitForExitAsync(TestContext.Current.CancellationToken);
+                git.ExitCode.ShouldBe(0);
+            }
+
+            var rules = Cb2.GetRequiredService<WorkRulesService>();
+            Cb2.GetRequiredService<ConfigStore>().Update(c => c.Agents["claude-web-1"] = new AgentLocalConfig { App = "claude-code" });
+            rules.Approve(rules.Report()!.Fingerprint, "PO").Status.ShouldBe("done");
+            await rules.ChecksAfterYes;
+            Cb2.GetRequiredService<ConfigStore>().Update(c => c.Agents["claude-web-1"].SetWorkDir(folder)); // added after the yes
+            rules.HeldBack("claude-web-1").ShouldBe("waits for its first check");
+
+            var worker = Cb2.GetRequiredService<ClientWorker>();
+            var runner = (FakeProcessRunner)_app.Services.GetRequiredService<IProcessRunner>();
+            await worker.StartAsync(TestContext.Current.CancellationToken);
+            try
+            {
+                FakeProcess? check = null;
+                for (var i = 0; i < 300 && check is null; i++)
+                {
+                    await Task.Delay(100, TestContext.Current.CancellationToken);
+                    check = runner.Started.FirstOrDefault(p => p.Spec.StdIn?.Contains("This is a check of your permissions", StringComparison.Ordinal) == true);
+                }
+
+                check.ShouldNotBeNull("the second project's worker starts the first check");
+                check.ExitWith(0);
+                await rules.StartFirstChecks(); // the one that runs
+            }
+            finally
+            {
+                await worker.StopAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            foreach (var f in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
     private async Task<HttpResponseMessage> McpAttachAsync(string prefix, string handle, int pid, string? cwd = null, int? launcherPid = null)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, prefix + "/api/local/attach")

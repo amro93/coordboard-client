@@ -151,6 +151,14 @@ public sealed class AgentFolders(
         return result;
     }
 
+    /// <summary>CB-2493: a person asked for the folder now: a failure seen a moment ago is not waited out.</summary>
+    public Task<AgentFolderResult> RetryAsync(string handle, string? app, CancellationToken ct = default)
+    {
+        _problems.TryRemove(handle, out _);
+        _checked.TryRemove(handle, out _);
+        return EnsureAsync(handle, app, ct);
+    }
+
     /// <summary>One finding per agent the client could not give a folder (the doctor sends them to the board).</summary>
     public IReadOnlyList<DoctorFinding> HealthFindings()
     {
@@ -203,7 +211,7 @@ public sealed class AgentFolders(
             config.Update(c =>
             {
                 var entry = c.Agents.GetValueOrDefault(handle) ?? new AgentLocalConfig();
-                entry.WorkDir = folder;
+                entry.SetWorkDir(folder);
                 if (string.IsNullOrWhiteSpace(entry.App))
                 {
                     entry.App = app;

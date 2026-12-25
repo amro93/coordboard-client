@@ -367,6 +367,9 @@ public sealed class AgentState(string handle)
     /// <summary>CB-2642: a STOP that came while a wake was starting (no run yet): that start is cancelled before its run begins.</summary>
     public string? StopBeforeStart { get; set; }
 
+    /// <summary>CB-2493: ends the check that holds the agent; null when none does.</summary>
+    public CancellationTokenSource? CheckStop { get; set; }
+
     public string? InterruptedCard { get; set; }
 
     public List<long> InterruptedMessages { get; set; } = [];

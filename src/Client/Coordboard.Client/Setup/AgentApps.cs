@@ -90,7 +90,8 @@ public static class McpConfigWriter
     }
 
     /// <summary>Writes (or updates) the setting and returns its path relative to the folder.</summary>
-    public static string Write(AgentApp app, string folder, string localMcpUrl, bool headlessPermissionsApproved = false, string? handle = null)
+    public static string Write(AgentApp app, string folder, string localMcpUrl, bool headlessPermissionsApproved = false, string? handle = null,
+        IReadOnlyList<string>? headlessRules = null)
     {
         if (SetupRefusal(app) is { } refusal && app.Key != "goose") throw new InvalidOperationException(refusal);
         if (app.Key == "goose")
@@ -119,7 +120,7 @@ public static class McpConfigWriter
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(local)!);
             File.WriteAllText(local, ClaudeLocalSettings(File.Exists(local) ? File.ReadAllText(local) : null), new UTF8Encoding(false));
             // CB-2304: the builder's tools and the git push deny, only after the device sponsor's approval; without it nothing is written.
-            HeadlessPermissions.Apply(folder, ClaudeAllowedTools, headlessPermissionsApproved, handle);
+            HeadlessPermissions.Apply(folder, headlessRules ?? ClaudeAllowedTools, headlessPermissionsApproved, handle);
         }
 
         return app.ConfigFile;

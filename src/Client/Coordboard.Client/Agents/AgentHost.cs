@@ -149,6 +149,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
     /// <summary>Agents no longer homed here: kept (not dropped) until they come back or the project changes.</summary>
     private readonly ConcurrentDictionary<string, AgentState> _detached = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AgentState> _checked = new(StringComparer.Ordinal); // CB-2493: held for their check
 
     /// <summary>The project the agents and the saved state belong to.</summary>
     private string? _project;
@@ -426,6 +427,69 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         return DefaultAdapters.NormalizeApp(local?.App ?? a.App ?? "generic");
     }
 
+    /// <summary>
+    /// CB-2493: asked before an agent's messages and card are claimed; a reason holds the agent back (its first check has not
+    /// ended yet, or a check showed that a push to the main branch was not refused).
+    /// </summary>
+    public Func<string, string?>? HoldBack { get; set; }
+
+    /// <summary>
+    /// CB-2493: keeps the agent free for its check, with one of the computer's run slots: no run starts until
+    /// <see cref="EndCheck"/>. Null when it is held; otherwise why the agent is not free. Whatever stops the agent's runs (the
+    /// client stops, the device is revoked, a person's Stop) cancels <paramref name="stop"/>.
+    /// </summary>
+    public string? TryBeginCheck(string handle, CancellationTokenSource stop)
+    {
+        if (_stopping || !_agents.TryGetValue(handle, out var a)) return "the agent is not on this computer";
+        lock (a.Gate)
+        {
+            if (a.Retired) return "the agent is retired";
+            if (a.Running || a.Waking || Console?.IsTurnRunning(handle) == true) return "the agent is working now";
+            if (AttachedFor(handle) is not null) return "a person has this agent's session open";
+            var app = ProviderOf(a);
+            if (!_slots.TryAcquire(app, out _, out var why)) return why;
+            a.SlotApp = app;
+            a.Waking = true;
+            a.CheckStop = stop;
+            _checked[handle] = a;
+            return null;
+        }
+    }
+
+    /// <summary>CB-2493: the check's run joins the list of runs (CB-1969) and gets its token for the board; <see cref="CloseCheckRunAsync"/> ends both.</summary>
+    public string OpenCheckRun(string handle, Guid sessionId, Guid runId)
+    {
+        var project = _config.Current.Project ?? "";
+        var token = _localTokens.Issue(new AgentBinding(project, handle, sessionId, runId));
+        _sessions.Register(new SessionEntry(runId, SessionKind.Run, project, handle, _clock.GetUtcNow(), null), _ =>
+        {
+            _localTokens.Revoke(token);
+            _mcpSessions?.End(runId);
+            return ValueTask.CompletedTask;
+        });
+        return token;
+    }
+
+    public ValueTask CloseCheckRunAsync(Guid runId) => _sessions.EndAsync(runId, "check ended");
+
+    /// <summary>CB-2493: the check is over; a wake that came meanwhile runs now.</summary>
+    public void EndCheck(string handle)
+    {
+        if (!_checked.TryRemove(handle, out var a)) return; // also of an agent that left this computer meanwhile: its slot is given back
+        bool pending;
+        lock (a.Gate)
+        {
+            a.Waking = false;
+            a.CheckStop = null;
+            a.StopBeforeStart = null;
+            ReleaseSlot(a);
+            pending = a.PendingWake && !_stopping;
+            a.PendingWake = false;
+        }
+
+        if (pending) _ = WakeAsync(handle, "queued wake");
+    }
+
     /// <summary>Gives back the machine run slot the agent holds, if any (call under the agent's gate).</summary>
     private void ReleaseSlot(AgentState a)
     {
@@ -662,6 +726,12 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                     rulesCfg.AcpMode ?? DefaultAdapters.DefaultAcpMode(rulesCfg.App ?? a.App))))
         {
             _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {Setup.HeadlessPermissions.NoRulesReason} (run coordboard-client headless-rules approve on this device)");
+            return new WakeResult(WakeOutcome.NothingNew);
+        }
+
+        if (HoldBack?.Invoke(a.Handle) is { } held)
+        {
+            _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {held}");
             return new WakeResult(WakeOutcome.NothingNew);
         }
 
@@ -4122,6 +4192,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (runId is null && a.Waking && result != RunResults.Interrupted)
             {
                 a.StopBeforeStart = reason;
+                if (a.CheckStop is { IsCancellationRequested: false } check)
+                {
+                    _log.Write(LogKinds.Info, a.Handle, $"stopping the agent's check: {reason}");
+                    _ = check.CancelAsync(); // not here: ending the app takes seconds and this lock is held
+                }
             }
         }
 

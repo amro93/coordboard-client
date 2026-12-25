@@ -14,7 +14,7 @@ namespace Coordboard.Client.Hosting;
 
 /// <summary>CB-725: one board command as the push carries it; CB-1713 adds the console fields.</summary>
 public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? Agent, bool Force,
-    Guid? ConsoleSessionId = null, string? Text = null, string? Choice = null, string? RequestedBy = null)
+    Guid? ConsoleSessionId = null, string? Text = null, string? Choice = null, string? RequestedBy = null, string? Fingerprint = null)
 {
     /// <summary>The command in a <c>control</c> push (<c>{kind:"command", id, deviceId, command, agent, force}</c>), or null.</summary>
     public static BoardCommand? From(PushEvent e)
@@ -31,7 +31,9 @@ public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? A
         var text = d.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
         var choice = d.TryGetProperty("choice", out var ch) && ch.ValueKind == JsonValueKind.String ? ch.GetString() : null;
         var by = d.TryGetProperty("requestedBy", out var rb) && rb.ValueKind == JsonValueKind.String ? rb.GetString() : null;
-        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force, session, text, choice, by);
+        by ??= d.TryGetProperty("by", out var b) && b.ValueKind == JsonValueKind.String ? b.GetString() : null;
+        var fingerprint = d.TryGetProperty("fingerprint", out var fp) && fp.ValueKind == JsonValueKind.String ? fp.GetString() : null;
+        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force, session, text, choice, by, fingerprint);
     }
 
     private static bool TryGuid(JsonElement obj, string property, out Guid id)
@@ -88,7 +90,8 @@ public sealed class BoardCommandRunner(
     ActivityLog log,
     AgentStateStore? state = null,
     TimeProvider? clock = null,
-    ConsoleSessionManager? console = null)
+    ConsoleSessionManager? console = null,
+    WorkRulesService? rules = null)
 {
     /// <summary>CB-1969: how many command ids are remembered against a second push of the same command.</summary>
     internal const int SeenKept = 1000;
@@ -298,6 +301,20 @@ public sealed class BoardCommandRunner(
                 return await actions.OpenWindowAsync(h!, ct).ConfigureAwait(false);
             case "agent.fresh":
                 return new("done", actions.Fresh(h!));
+            // CB-2493: the command list and what the agents can do with it. The board names a list, it never sends a rule.
+            case "rules.approve" when rules is not null:
+                return rules.Approve(c.Fingerprint, c.RequestedBy);
+            case "rules.revoke" when rules is not null:
+                return rules.Revoke(c.RequestedBy);
+            case "agent.check" when rules is not null:
+                await Working($"checking @{h}").ConfigureAwait(false);
+                return await rules.CheckAsync(h!, ct).ConfigureAwait(false);
+            case "agent.setup_folder" when rules is not null:
+                await Working($"setting up a folder for @{h}").ConfigureAwait(false);
+                return await rules.SetUpFolderAsync(h!, ct).ConfigureAwait(false);
+            case "agent.install_packages" when rules is not null:
+                await Working($"installing packages for @{h}").ConfigureAwait(false);
+                return await rules.InstallPackagesAsync(h!, ct).ConfigureAwait(false);
             case "client.fix":
                 await Working("running the health fix (doctor --fix)").ConfigureAwait(false);
                 return await actions.FixAsync(ct).ConfigureAwait(false);

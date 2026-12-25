@@ -132,6 +132,21 @@ public sealed class ClientConfig
     public string? HeadlessPermissionsListHash { get; set; }
 
     /// <summary>
+    /// CB-2493: the fingerprint of the command list a person allowed for this project from the board
+    /// (<see cref="Setup.WorkRules.Fingerprint"/>); null: no yes from the board. It is each project's own.
+    /// </summary>
+    public string? WorkRulesFingerprint { get; set; }
+
+    /// <summary>CB-2493: the project's own commands in the list that was allowed.</summary>
+    public List<string> WorkRulesCommands { get; set; } = [];
+
+    /// <summary>
+    /// CB-2493: every project command this client was ever allowed to write into an agent's folder. It outlives the yes, so a
+    /// later, shorter list still finds the older ones in the files and removes them.
+    /// </summary>
+    public List<string> WorkRulesWritten { get; set; } = [];
+
+    /// <summary>
     /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
     /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its
     /// own device, keys, tokens, agents and state. Machine settings (port, adapters, run slots, limits) stay top level.
@@ -195,6 +210,13 @@ public sealed class EnrolmentConfig
     public Guid? DeviceId { get; set; }
     public string? DeviceName { get; set; }
     public string? Fingerprint { get; set; }
+
+    /// <summary>CB-2493: the command list allowed for this project (see <see cref="ClientConfig.WorkRulesFingerprint"/>).</summary>
+    public string? WorkRulesFingerprint { get; set; }
+
+    public List<string> WorkRulesCommands { get; set; } = [];
+
+    public List<string> WorkRulesWritten { get; set; } = [];
 
 /// <summary>This project's agents (handles repeat across projects).</summary>
     public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -287,6 +309,19 @@ public sealed class AgentLocalConfig
 {
     public string? WorkDir { get; set; }
     public string? App { get; set; }
+
+    /// <summary>
+    /// CB-2493: true from an agent's first work folder on this computer until its first check has ended: it gets no work
+    /// before. An agent that had its folder when this came never gets the mark.
+    /// </summary>
+    public bool FirstCheckDue { get; set; }
+
+    /// <summary>Records the work folder; an agent that had none is new here, so its first check is due (CB-2493).</summary>
+    public void SetWorkDir(string folder)
+    {
+        if (string.IsNullOrWhiteSpace(WorkDir)) FirstCheckDue = true;
+        WorkDir = folder;
+    }
 
     /// <summary>
     /// CB-2364: set by a device sign-in until the agent has its app: the app the person named, or "any" for the first one
