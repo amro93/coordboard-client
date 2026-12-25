@@ -37,18 +37,19 @@ public sealed class KiloSessionWindowTests
         var launcher = new RealKiloProcessLauncher(
             ConsoleHost.Linux,
             X11,
-            Installed("x-terminal-emulator", "xfce4-terminal"),
+            name => name == "x-terminal-emulator" ? "/cb-test/x-terminal-emulator" : null, // no link: not this computer's own default
             psi => { started.Add(psi); return 4101; },
             path => path == ClientExe);
 
         launcher.StartAttachTab("kilo-1", 47800, WorkDir, "ses_abc 123", ClientExe, KiloExe, "pw").ShouldBe(4101);
 
         var psi = started.ShouldHaveSingleItem();
-        psi.FileName.ShouldBe("/usr/bin/x-terminal-emulator");
+        psi.FileName.ShouldBe("/cb-test/x-terminal-emulator");
         psi.WorkingDirectory.ShouldBe(WorkDir);
         psi.UseShellExecute.ShouldBeFalse();
         psi.ArgumentList.ShouldBe([
-            "-e", ClientExe, "kilo-session", "kilo-1", "--attach", "47800", "--session", "ses_abc 123",
+            "-T", "kilo-1", "-e", "/usr/bin/env", "KILO_DISABLE_TERMINAL_TITLE=1", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1",
+            ClientExe, "kilo-session", "kilo-1", "--attach", "47800", "--session", "ses_abc 123",
         ]);
     }
 
@@ -236,7 +237,7 @@ public sealed class KiloSessionWindowTests
             c.Agents["kilo-1"] = new AgentLocalConfig { App = "kilo", WorkDir = dir, KiloSessionPort = 47800 };
         });
         h.AddAgent("kilo-1", app: "kilo");
-        var creds = new InMemoryCredentialStore();
+        var creds = CredentialVault.InMemory();
         await creds.SetStringAsync(CredentialKeys.KiloSessionPassword(h.Config.Current.Project!, "kilo-1"), "pw");
         var staleMs = HostHarness.Start.AddMinutes(-10).ToUnixTimeMilliseconds();
         var http = new StubHttp(req =>
@@ -275,7 +276,7 @@ public sealed class KiloSessionWindowTests
             c.Agents["kilo-1"] = new AgentLocalConfig { App = "kilo", WorkDir = dir, KiloSessionPort = 47800 };
         });
         h.AddAgent("kilo-1", app: "kilo");
-        var creds = new InMemoryCredentialStore();
+        var creds = CredentialVault.InMemory();
         await creds.SetStringAsync(CredentialKeys.KiloSessionPassword(h.Config.Current.Project!, "kilo-1"), "pw");
         var http = new StubHttp(req =>
         {

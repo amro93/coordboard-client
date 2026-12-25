@@ -117,11 +117,18 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         s.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning));
         s.AddSingleton(view);
         Share<TimeProvider>(s);
-        Share<ICredentialStore>(s);
+        Share<ICredentialVault>(s);
         Share<LocalAdmin>(s);
         Share<IBrowserLauncher>(s);
         Share<IProcessRunner>(s);
-        Share<HttpClient>(s);
+        // CB-1966: this project's own connection (its token and tenant on every request), not the machine's HttpClient,
+        // which belongs to the first project and carries its token.
+        s.AddSingleton(sp => new Connection.BoardConnection(
+            () => Connection.BoardAddress.From(view.Current.Server, view.Current.Project, view.Current.Tenant),
+            new Connection.DeferredTokenProvider(sp.GetRequiredService<Connection.ITokenProvider>),
+            overrides.ServerHandler ?? Coordboard.Client.Server.BoardHttp.Handler()));
+        s.AddSingleton<Connection.IBoardConnection>(sp => sp.GetRequiredService<Connection.BoardConnection>());
+        s.AddSingleton(sp => sp.GetRequiredService<Connection.BoardConnection>().Http);
         Share<MachineSlots>(s);
         Share<SupervisorState>(s);
         Share<SupervisorAlertEvents>(s);
@@ -178,14 +185,14 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         {
             Server = view.Server, Tenant = view.Tenant, Project = e.Project, Agents = view.Agents,
         };
-        return ForgetLocallyAsync(machine.GetRequiredService<ICredentialStore>(), machine.GetRequiredService<AgentStateStore>(), entry, ct, e.Key);
+        return ForgetLocallyAsync(machine.GetRequiredService<ICredentialVault>(), machine.GetRequiredService<AgentStateStore>(), entry, ct, e.Key);
     }
 
     /// <summary>
     /// Deletes what this machine keeps of a removed project: its device key, its sign-in, its agents' local MCP secrets
     /// and its saved agents. Used by the running client and by <c>coordboard-client remove</c> when no client runs.
     /// </summary>
-    public static async Task ForgetLocallyAsync(ICredentialStore credentials, AgentStateStore store, EnrolmentConfig entry, CancellationToken ct, string? key = null)
+    public static async Task ForgetLocallyAsync(ICredentialVault credentials, AgentStateStore store, EnrolmentConfig entry, CancellationToken ct, string? key = null)
     {
         ArgumentNullException.ThrowIfNull(credentials);
         ArgumentNullException.ThrowIfNull(store);

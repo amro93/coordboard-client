@@ -13,7 +13,7 @@ namespace Coord.Client.Tests;
 /// <summary>CB-2017: every board push into a live Kilo session also shows a one-line note in its window.</summary>
 public sealed class KiloPushToastTests
 {
-    private const string Key = "coordboard/local/kilo-session/BIM/kilo-dev";
+    private static readonly CredentialName Key = CredentialKeys.KiloSessionPassword("BIM", "kilo-dev");
     private static readonly KiloSessionTarget Target = new("kilo-dev", 47800, null, Key);
 
     private sealed class Window : HttpMessageHandler
@@ -56,7 +56,7 @@ public sealed class KiloPushToastTests
 
     public KiloPushToastTests()
     {
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         store.SetStringAsync(Key, "pw-1").GetAwaiter().GetResult();
         _pusher = new KiloSessionPusher(store, new ActivityLog(_clock), _clock, _kilo);
     }
@@ -205,7 +205,7 @@ public sealed class KiloPushToastTests
         h.AddAgent("kilo-dev", app: "kilo");
         h.Api.ClaimFactory = _ => new ClaimResponse([], null, "fp-host", null, false);
         h.Api.Receipts["kilo-dev"] = [Msg(41, "Build is red", "muse-builder")];
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         await store.SetStringAsync(CredentialKeys.KiloSessionPassword("BIM", "kilo-dev"), "pw-1");
         h.Host.SessionPusher = new KiloSessionPusher(store, h.Log, h.Clock, _kilo);
 

@@ -29,7 +29,7 @@ if (Coordboard.Client.Update.ClientBuilds.TrampolineTarget(
         Coordboard.Client.Update.ClientBuilds.Read(Coordboard.Client.Update.ClientBuilds.PathFor(configPath)),
         AppContext.BaseDirectory,
         noTrampoline || command is Coordboard.Client.Agents.GracefulStop.HelperCommand or Coordboard.Client.Update.UpdateApplier.HelperCommand
-            or Coordboard.Client.Update.ClientRestarter.HelperCommand
+            or Coordboard.Client.Update.ClientRestarter.HelperCommand or AgentWindowCommand.HelperCommand
             || !IsClientExe(Environment.ProcessPath),
         File.Exists) is { } activeExe)
 {
@@ -52,7 +52,7 @@ if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wai
 // command that reads the settings (help, the helpers and the skill/alias writers do not read them).
 if (command is not ("help" or "--help" or "-h" or "skills" or "aliases" or "board-ack" or "board-context"
         or Coordboard.Client.Agents.GracefulStop.HelperCommand or Coordboard.Client.Update.UpdateApplier.HelperCommand
-        or Coordboard.Client.Update.ClientRestarter.HelperCommand)
+        or Coordboard.Client.Update.ClientRestarter.HelperCommand or AgentWindowCommand.HelperCommand)
     && SettingsProblem.Find(configPath, command) is { } settingsProblem)
 {
     Console.Error.WriteLine(settingsProblem);
@@ -99,6 +99,9 @@ switch (command)
     case "board-context":
         // CB-499: supervised CLI helper for agents without MCP.
         return await BoardHelpersCommand.ExecuteContextAsync(rest, Console.Out, Console.Error);
+    case AgentWindowCommand.HelperCommand:
+        // CB-2635 (hidden): an agent's window on Windows: names this console after the agent and runs the app in it.
+        return AgentWindowCommand.Execute(rest);
     case Coordboard.Client.Agents.GracefulStop.HelperCommand:
         // CB-498 (hidden): Ctrl-Break to an agent's process group, from outside the client's console (Windows).
         return Coordboard.Client.Agents.GracefulStop.RunHelper(rest);
@@ -114,6 +117,9 @@ switch (command)
     case "cli":
         // CB-655: the per-CLI path setting (validated with --version before it is saved).
         return await CliCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
+    case "headless-rules":
+        // CB-2304 (review item 1): show the command rules for headless Claude agents; approve (typed yes, in a terminal) or revoke them.
+        return await HeadlessRulesCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
     case "merge-key":
         // CB-676: the client merge worker's push credential and off-by-default switch (off unless the board names this device).
         return await MergeKeyCommand.ExecuteAsync(rest, new ConfigStore(configPath), Console.Out, Console.Error);
@@ -174,6 +180,11 @@ switch (command)
                                                    drop the setting and fall back to PATH/detection
             coordboard-client cli install <cli>    install a missing CLI after the PO approves on the board (needs the client running)
             coordboard-client cli status           which path each agent CLI uses on this machine
+            coordboard-client headless-rules show  the command rules for headless Claude agents, in full, and each agent's state
+            coordboard-client headless-rules approve
+                                                   the sponsor's yes, typed in a terminal on this device: writes the rules for
+                                                   the Claude agents here and for those added later (refused without a terminal)
+            coordboard-client headless-rules revoke  stop further writes and list the rule files that remain
             coordboard-client merge-key generate [--project KEY] [--handle NAME]
                                                    create the merge push credential in the OS store and print the token once
             coordboard-client merge-key set-handle --handle NAME [--project KEY]
@@ -329,14 +340,11 @@ else if (command is not ("serve" or "setup"))
 
 // CB-1255: the client keeps its keys in the OS credential store: check the store it will use first, and say what is
 // missing (the helper CLI, an unlocked keyring) instead of failing with an error trace on the first key write.
-var startupCredentials = CredentialStoreFactory.CreateForCurrentOs();
-if (await CredentialStoreHealth.CheckAsync(startupCredentials) is { } storeProblem)
+var startupCredentials = CredentialVault.ForCurrentOs();
+if (await startupCredentials.CheckAsync() is { } storeProblem)
 {
     return Refuse(command, storeProblem, "install or unlock what is named above, then run setup again");
 }
-
-// The page secret and per-port CLI secret are loaded once, asynchronously, and passed through ClientOverrides.Admin.
-var startupAdmin = await LocalAdmin.LoadOrCreateAsync(startupCredentials, store.Current.Port);
 
 // CB-1255: one client per config. The instance lock (held until this process ends) stops two starts at once; the port
 // check still catches another program on the port. A second start prints the running client's page link (the page secret
@@ -360,7 +368,7 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Cur
             "stop the program that is named, or choose a free port: coordboard-client setup --port N");
     }
 
-    var running = startupAdmin;
+    var running = new LocalAdmin(await LocalAdmin.LoadOrCreatePageSecretAsync(startupCredentials));
     Console.WriteLine($"coordboard-client is already running on http://127.0.0.1:{store.Current.Port}.");
     Console.WriteLine($"Open the local UI: {running.SignInLink(store.Current.Port)}");
     if (command is "connect" or "enroll")
@@ -376,6 +384,14 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Cur
     return 0;
 }
 
+// CB-1968: secrets an older build stored get their new name too. CB-2926: the old names stay, another client may read them.
+CredentialNameMove.Report(await startupCredentials.CopyOldNamesAsync(CredentialNameMove.NamesOf(store.Current)),
+    "stored under its new name", "could not be stored under its new name, still read by its old one", Console.WriteLine);
+
+// The page secret and per-port CLI secret are loaded once, asynchronously, and passed through ClientOverrides.Admin. Only
+// under the instance lock: a client that is just stopping on this port has deleted its CLI secret by then.
+var startupAdmin = await LocalAdmin.LoadOrCreateAsync(startupCredentials, store.Current.Port);
+
 // CB-2086: the update helper leaves a one-time token for the build it starts; take it only after the instance lock, so
 // a start that finds this client already running never consumes it.
 var updateReadyToken = Coordboard.Client.Update.UpdateReady.Take(configPath);
@@ -385,7 +401,6 @@ var admin = startupAdmin;
 var credentials = startupCredentials;
 var port = store.Current.Port;
 var cliKey = CredentialKeys.CliSecret(port);
-await credentials.SetStringAsync(cliKey, admin.CliSecret);
 
 app.Lifetime.ApplicationStarted.Register(() =>
 {
@@ -548,7 +563,7 @@ static async Task<int> RemoveProjectAsync(string[] rest, ConfigStore store)
 
     if (Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port) && entry is not null)
     {
-        await Coordboard.Client.Hosting.Enrolments.ForgetLocallyAsync(CredentialStoreFactory.CreateForCurrentOs(),
+        await Coordboard.Client.Hosting.Enrolments.ForgetLocallyAsync(CredentialVault.ForCurrentOs(),
             Coordboard.Client.Agents.AgentStateStore.For(store), entry, CancellationToken.None);
     }
 

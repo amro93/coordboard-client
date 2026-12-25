@@ -3,18 +3,21 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { getSetup, setupAgent, testAgent, type AgentSetupResult, type DeviceState } from "@/api/local";
 import { Button, Card } from "@/components/ui";
+import { SetupFolder } from "@/components/setup-folder";
 import { cn } from "@/lib/cn";
+import { copyFolder, firstFolderChoice, folderRequest, type FolderChoice } from "@/lib/setup-folder";
 
 /**
  * Setup wizard step 3 on this computer (SOP 30): pick an agent app the client found installed and the
- * repository folder; the client registers the agent, writes its MCP setting and tests the connection.
+ * project folder (CB-1450); the client registers the agent, writes its MCP setting and tests the connection.
  */
 export function SetupPanel({ device, open }: { device: DeviceState; open: boolean }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const setup = useQuery({ queryKey: ["setup"], queryFn: getSetup });
   const [app, setApp] = useState<string | null>(null);
-  const [folder, setFolder] = useState<string | null>(null);
+  const [folder, setFolder] = useState<FolderChoice | null>(null);
+  const [agent, setAgent] = useState<string | null>(null);
   const [result, setResult] = useState<AgentSetupResult | null>(null);
 
   const run = useMutation({
@@ -36,8 +39,14 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
   if (configured && !open && !result) return null;
 
   const found = data.apps.filter((a) => a.found);
-  const chosenApp = app ?? found[0]?.key ?? null;
-  const chosenFolder = folder ?? data.defaultFolder;
+  // CB-1450: approving the computer already made its agent (CB-2168): the one agent here gets the folder, not a second one.
+  const only = data.agents.length === 1 ? data.agents[0] : null;
+  const chosenAgent = data.agents.find((a) => a.handle === (agent ?? only?.handle)) ?? null;
+  const agentApp = found.find((a) => a.key === chosenAgent?.app)?.key;
+  const chosenApp = app ?? agentApp ?? found[0]?.key ?? null;
+  const choice = folder ?? firstFolderChoice(data);
+  const request = folderRequest(data, choice);
+  const shown = { ...choice, copied: choice.copied || copyFolder(data, choice.url) };
   const ready = device.status === "approved";
 
   return (
@@ -65,32 +74,53 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
           {found.length === 0 && <p className="text-status-stuck-text">{t("setup.noApps")}</p>}
         </fieldset>
 
-        <label className="grid gap-1">
-          <span className="font-medium">{t("setup.folder")}</span>
-          <input
-            className="rounded-md border bg-card px-2 py-1.5 font-mono text-xs"
-            value={chosenFolder}
-            onChange={(e) => setFolder(e.target.value)}
-            spellCheck={false}
-          />
-          <span className="text-xs text-muted-foreground">{t("setup.folderHint")}</span>
-        </label>
+        {data.agents.length > 0 && (
+          <div className="grid gap-1">
+            <label htmlFor="setup-agent" className="font-medium">
+              {t("setup.agent")}
+            </label>
+            <select id="setup-agent" className="rounded-md border bg-card px-2 py-1.5" value={chosenAgent?.handle ?? ""} onChange={(e) => setAgent(e.target.value)}>
+              {data.agents.map((a) => (
+                <option key={a.handle} value={a.handle}>
+                  {t("setup.agentKeep", { handle: a.handle })}
+                </option>
+              ))}
+              <option value="">{t("setup.agentNew")}</option>
+            </select>
+            {chosenAgent?.workDir && chosenAgent.workDir !== request?.folder && (
+              <p className="break-words text-xs text-muted-foreground">{t("setup.agentMoves", { handle: chosenAgent.handle, folder: chosenAgent.workDir })}</p>
+            )}
+          </div>
+        )}
+
+        <SetupFolder
+          value={shown}
+          start={data.folderRoot ?? data.defaultFolder}
+          // The suggestion for a copy follows the web address until the person types a folder of their own.
+          onChange={(next) => setFolder({ ...next, copied: next.copied === shown.copied ? choice.copied : next.copied })}
+        />
 
         <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="primary"
-            disabled={!ready || !chosenApp || !chosenFolder.trim() || run.isPending}
-            onClick={() => chosenApp && run.mutate({ app: chosenApp, folder: chosenFolder.trim() })}
+            disabled={!ready || !chosenApp || !request || run.isPending}
+            onClick={() => chosenApp && request && run.mutate({ app: chosenApp, ...request, ...(chosenAgent ? { handle: chosenAgent.handle } : {}) })}
           >
-            {run.isPending ? t("setup.working") : t("setup.connect")}
+            {!run.isPending ? t("setup.connect") : choice.source === "clone" ? t("setup.copying") : t("setup.working")}
           </Button>
-          {run.error && <span className="text-xs text-status-stuck-text">{t("common.error", { message: run.error.message })}</span>}
+          {choice.source === "choose" && !request && <span className="text-xs text-muted-foreground">{t("setup.folder.required")}</span>}
+          {run.error && !run.isPending && (
+            <p role="alert" className="text-xs text-status-stuck-text">
+              {run.error.message}
+            </p>
+          )}
         </div>
 
         {result && (
           <div className="grid gap-1 rounded-md border p-3" data-testid="setup-result">
             <p>{t("setup.registered", { handle: result.handle, folder: result.folder })}</p>
-            {result.created && <p className="text-xs text-muted-foreground">{t("setup.created")}</p>}
+            {result.cloned && <p className="text-xs text-muted-foreground">{t("setup.cloned")}</p>}
+            {(result.created || result.gitInit) && !result.cloned && <p className="text-xs text-muted-foreground">{t("setup.created")}</p>}
             <p className="text-xs text-muted-foreground">{t("setup.configWritten", { file: result.configFile })}</p>
             <p className={result.test.ok ? "text-status-working-text" : "text-status-stuck-text"}>
               {result.test.ok ? t("setup.testOk") : t("setup.testFailed", { detail: result.test.detail })}

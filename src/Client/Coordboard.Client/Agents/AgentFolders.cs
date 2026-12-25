@@ -151,6 +151,14 @@ public sealed class AgentFolders(
         return result;
     }
 
+    /// <summary>CB-2493: a person asked for the folder now: a failure seen a moment ago is not waited out.</summary>
+    public Task<AgentFolderResult> RetryAsync(string handle, string? app, CancellationToken ct = default)
+    {
+        _problems.TryRemove(handle, out _);
+        _checked.TryRemove(handle, out _);
+        return EnsureAsync(handle, app, ct);
+    }
+
     /// <summary>One finding per agent the client could not give a folder (the doctor sends them to the board).</summary>
     public IReadOnlyList<DoctorFinding> HealthFindings()
     {
@@ -196,13 +204,14 @@ public sealed class AgentFolders(
             if (_apps.For(app).Linkable)
             {
                 Snapshot([.. _apps.LinkedFiles(app, folder)], undo);
-                AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath);
+                AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
+                    headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current));
             }
 
             config.Update(c =>
             {
                 var entry = c.Agents.GetValueOrDefault(handle) ?? new AgentLocalConfig();
-                entry.WorkDir = folder;
+                entry.SetWorkDir(folder);
                 if (string.IsNullOrWhiteSpace(entry.App))
                 {
                     entry.App = app;
@@ -270,8 +279,9 @@ public sealed class AgentFolders(
 
         try
         {
-            AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath);
-            var text = $"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)";
+            AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
+                headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current));
+            var text =$"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)";
             log?.Write(LogKinds.Info, handle, text);
             return null;
         }

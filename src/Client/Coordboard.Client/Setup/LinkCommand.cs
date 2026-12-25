@@ -13,9 +13,10 @@ public static class LinkCommand
     /// <summary>
     /// Writes the app's MCP setting for the agent in the folder and records the folder (CB-1254). CB-1304: a repository's
     /// main checkout is refused for Claude Code and Kilo Code when it has worktrees (<see cref="TrunkCheck"/>); the
-    /// <c>git</c> argument is the git that check runs (tests pass a fake), the real git CLI by default.
+    /// <c>git</c> argument is the git that check runs (tests pass a fake), the real git CLI by default. CB-1638: an enrolled
+    /// device asks the board first; without an answer nothing is written, and the board's address is named.
     /// </summary>
-    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default, IGitCommands? git = null)
+    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, string configPath, bool configGiven, CancellationToken ct = default, IGitCommands? git = null, ICredentialVault? credentials = null)
     {
         var handle = args.FirstOrDefault(a => !a.StartsWith('-') && !IsValueOf(args, a));
         var app = Option(args, "--app");
@@ -43,10 +44,14 @@ public static class LinkCommand
             var projectConfig = address.StoreIn(config);
             if (projectConfig.Current.IsConfigured && projectConfig.Current.DeviceId is { } deviceId && projectConfig.Current.Project is { } project)
             {
-                http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                // CB-1966: the board client of this project: its tenant header on every request, the same connection settings.
+                http = new HttpClient(new Connection.TenantHandler(() => Connection.BoardAddress.From(projectConfig.Current.Server, projectConfig.Current.Project, projectConfig.Current.Tenant)) { InnerHandler = Coordboard.Client.Server.BoardHttp.Handler() })
+                {
+                    Timeout = TimeSpan.FromSeconds(15),
+                };
                 var api = new HttpServerApi(http, projectConfig);
-                var creds = CredentialStoreFactory.CreateForCurrentOs();
-                using var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
+                var creds = credentials ?? CredentialVault.ForCurrentOs();
+                var deviceTokens = new DeviceTokenSource(api, projectConfig, new DeviceKeys(creds), TimeProvider.System);
                 var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
                 var error = await CheckHomeAsync(api, token, project, deviceId, projectConfig.Current.DeviceName, address.Handle, ct).ConfigureAwait(false)
                     ?? await CheckAppAsync(api, token, project, deviceId, address.Handle, app, ct).ConfigureAwait(false);
@@ -86,7 +91,8 @@ public static class LinkCommand
 
             // CB-905: every app gets the stdio server, Claude Code too: the app starts it itself, and it re-attaches when the
             // client restarts, so an open session keeps its board tools (an HTTP server is connected once and never retried).
-            var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null);
+            var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null,
+                headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current));
             // CB-1254: the linked folder is the agent's work folder when client.json names none, so Open window and headless
             // runs use it. A different folder already recorded is kept unless --force replaces it.
             var (recorded, kept) = RecordFolder(projectConfig, linkedHandle, folder, normalizedApp, force);
@@ -126,6 +132,15 @@ public static class LinkCommand
         {
             Console.Error.WriteLine(e.Message);
             return 2;
+        }
+        catch (Exception e) when (e is ServerApiException || LocalClientMessage.IsNoAnswer(e, ct))
+        {
+            // CB-1638: only the checks before the first write get here (telling the board the app reports its own problem).
+            var server = AgentAddress.Parse(handle).StoreIn(config).Current.Server;
+            Console.Error.WriteLine(e is ServerApiException
+                ? $"The board at {server} refused the check of {handle}: {e.Message} Nothing was linked or written."
+                : $"The board at {server} can't be reached: {(e is TaskCanceledException ? "no answer in time" : e.Message)}. Nothing was linked or written: check that the board runs and this computer is online, then run link again.");
+            return LocalClientMessage.ExitCode;
         }
         finally
         {
@@ -169,7 +184,7 @@ public static class LinkCommand
             if (string.IsNullOrWhiteSpace(entry.WorkDir) || force || SameFolder(entry.WorkDir, folder))
             {
                 recorded = !SameFolder(entry.WorkDir, folder);
-                entry.WorkDir = folder;
+                entry.SetWorkDir(folder);
             }
             else
             {

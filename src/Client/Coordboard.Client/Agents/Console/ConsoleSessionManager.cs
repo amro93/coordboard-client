@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Proxy;
 using Coordboard.Client.Server;
@@ -675,8 +676,7 @@ public sealed class ConsoleSessionManager(
 
             try
             {
-                var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
-                var watching = await _api.GetConsoleWatchersAsync(token, _config.Current.Project ?? "", handle, ct).ConfigureAwait(false);
+                var watching = await _api.GetConsoleWatchersAsync(BoardBearer.Device, _config.Current.Project ?? "", handle, ct).ConfigureAwait(false);
                 if (watching.Count > 0)
                 {
                     lock (open.Gate) open.LastActivityAt = now;
@@ -794,8 +794,8 @@ public sealed class ConsoleSessionManager(
     private async Task UploadAsync(string handle, Guid sessionId, IReadOnlyList<ConsoleEventUpload> events, CancellationToken ct)
     {
         var project = _config.Current.Project ?? throw new InvalidOperationException("no project is set");
-        var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
-        await _api.UploadConsoleEventsAsync(token, project, handle, sessionId, new ConsoleUploadRequest([.. events]), ct).ConfigureAwait(false);
+        // CB-1958: AuthHandler sends the device token and renews it after a 401 (the retry loop above is for other failures).
+        await _api.UploadConsoleEventsAsync(BoardBearer.Device, project, handle, sessionId, new ConsoleUploadRequest([.. events]), ct).ConfigureAwait(false);
     }
 
     /// <summary>CB-2525: the board read the upload and will never take it (as opposed to not being reachable, busy or signed out).</summary>
@@ -1593,7 +1593,7 @@ public sealed class ConsoleSessionManager(
         }
 
         if (open.LocalToken is { } token) localTokens.Revoke(token);
-        if (open.LocalToken is not null) agentTokens.Invalidate(open.Handle, open.SessionId);
+        if (open.LocalToken is not null) agentTokens.EndSession(open.Handle, open.SessionId); // CB-1965
     }
 
     private sealed class ConsoleAgentProcess : IAgentProcess

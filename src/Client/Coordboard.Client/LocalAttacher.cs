@@ -34,7 +34,7 @@ public sealed class LocalAttacher : IAsyncDisposable
 
     public LocalAttacher(int port, string handle, TextWriter log)
         : this(handle, log,
-            async ct => await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false),
+            async ct => await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false),
             new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"), Timeout = TimeSpan.FromSeconds(30) },
             TimeProvider.System)
     {

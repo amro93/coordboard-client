@@ -128,10 +128,10 @@ public sealed class DoctorWatchdogTests
     public async Task The_watchdog_runs_every_minute_and_a_burst_of_triggers_makes_one_run()
     {
         using var h = new HostHarness();
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var keys = new DeviceKeys(store);
-        using var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
-        using var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
+        var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
+        var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
         var device = new DeviceService(h.Api, h.Config, signIn, keys, tokens, h.Clock, h.Log);
         var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
         var doctor = new DoctorService(h.Config, h.Host, device, push, new EmptyProbe(), h.Clock);
@@ -172,10 +172,10 @@ public sealed class DoctorWatchdogTests
         h.Host.IsOwnerAlive = (_, _) => true;
         await h.Host.AttachAsync("kilo-dev", 4242);
         h.Host.IsOwnerAlive = (_, _) => false; // the session's process was killed
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var keys = new DeviceKeys(store);
-        using var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
-        using var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
+        var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
+        var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
         var device = new DeviceService(h.Api, h.Config, signIn, keys, tokens, h.Clock, h.Log);
         var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
         var doctor = new DoctorService(h.Config, h.Host, device, push, new SystemOnlyProbe(), h.Clock);
@@ -195,10 +195,10 @@ public sealed class DoctorWatchdogTests
     public async Task Without_a_problem_the_client_owns_the_watchdog_runs_no_fix()
     {
         using var h = new HostHarness();
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var keys = new DeviceKeys(store);
-        using var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
-        using var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
+        var tokens = new DeviceTokenSource(h.Api, h.Config, keys, h.Clock);
+        var signIn = new SignInService(h.Api, h.Config, store, h.Clock);
         var device = new DeviceService(h.Api, h.Config, signIn, keys, tokens, h.Clock, h.Log);
         var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
         var doctor = new DoctorService(h.Config, h.Host, device, push, new EmptyProbe(), h.Clock);

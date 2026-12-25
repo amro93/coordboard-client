@@ -43,6 +43,9 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>CB-85: the nth run report fails with this exception (1-based); null when it goes through.</summary>
     public Func<RunReport, int, Exception?>? RunReportFailure { get; set; }
 
+    /// <summary>CB-1927: awaited by every run report before it is stored (a slow board).</summary>
+    public Func<RunReport, Task>? OnRunReport { get; set; }
+
     private int _runReportCalls;
 
     public List<(string Handle, SessionStart Session)> Sessions { get; } = [];
@@ -637,20 +640,23 @@ public sealed class FakeServerApi : IServerApi
         return Task.CompletedTask;
     }
 
-    public Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct)
+    public async Task ReportRunAsync(string deviceToken, string project, string handle, RunReport report, CancellationToken ct)
     {
         var n = Interlocked.Increment(ref _runReportCalls);
         if (RunReportFailure?.Invoke(report, n) is { } failure)
         {
-            return Task.FromException(failure);
+            throw failure;
+        }
+
+        if (OnRunReport is { } wait)
+        {
+            await wait(report);
         }
 
         lock (Runs)
         {
             Runs.Add((handle, report));
         }
-
-        return Task.CompletedTask;
     }
 
     public List<(string Handle, WorkspaceReport Report)> Workspaces { get; } = [];
@@ -894,7 +900,7 @@ public sealed class FakeDeviceTokens : IDeviceTokenSource
     public void Invalidate() => Interlocked.Increment(ref Invalidations);
 }
 
-public sealed class FakeAgentTokens : IAgentTokenSource
+public sealed class FakeAgentTokens : IAgentTokenSource, Coordboard.Client.Connection.ITokenProvider
 {
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Project, string Handle, string CardKey), TaskToken> _taskTokens = new();
 
@@ -914,6 +920,21 @@ public sealed class FakeAgentTokens : IAgentTokenSource
 
     public void Revoke(string handle) => Revoked.Add(handle);
 
+    public System.Collections.Concurrent.ConcurrentQueue<(string Handle, Guid SessionId)> Ended { get; } = new();
+
+    public void EndSession(string handle, Guid sessionId) => Ended.Enqueue((handle, sessionId));
+
+    public System.Collections.Concurrent.ConcurrentQueue<(string Handle, string Card)> EndedTasks { get; } = new();
+
+    public void EndTask(string handle, string cardKey) => EndedTasks.Enqueue((handle, cardKey));
+
+    /// <summary>CB-1965: the proxy asks the token provider; these fakes answer for the agent's token.</summary>
+    async ValueTask<string> Coordboard.Client.Connection.ITokenProvider.GetAsync(Coordboard.Client.Connection.TokenKind kind,
+        Coordboard.Client.Connection.TokenScope scope, CancellationToken ct) => await GetAsync(scope.Handle!, scope.Session, ct);
+
+    void Coordboard.Client.Connection.ITokenProvider.Invalidate(Coordboard.Client.Connection.TokenKind kind,
+        Coordboard.Client.Connection.TokenScope scope, string? refused) => Invalidate(scope.Handle!, scope.Session);
+
     public Task<TaskToken> MintForTurnAsync(string handle, Guid sessionId, string cardKey, CancellationToken ct)
     {
         var t = new TaskToken($"task-jwt-{handle}-{cardKey}", 600, cardKey, 1);
@@ -925,8 +946,29 @@ public sealed class FakeAgentTokens : IAgentTokenSource
         _taskTokens.TryGetValue((project, handle, cardKey), out var seeded) ? seeded
         : _taskTokens.TryGetValue(("", handle, cardKey), out var minted) ? minted : null;
 
-    public void SeedTaskToken(string project, string handle, TaskToken token) =>
+    public void SeedTaskToken(string project, string handle, Guid sessionId, TaskToken token) =>
         _taskTokens[(project, handle, token.CardKey)] = token;
+}
+
+/// <summary>CB-1965: a token provider over a test's own device source and the fake agent tokens (nothing is kept).</summary>
+public sealed class FakeTokenProvider(IDeviceTokenSource device, FakeAgentTokens? agents = null) : Coordboard.Client.Connection.ITokenProvider
+{
+    public async ValueTask<string> GetAsync(Coordboard.Client.Connection.TokenKind kind, Coordboard.Client.Connection.TokenScope scope, CancellationToken ct = default) =>
+        kind == Coordboard.Client.Connection.TokenKind.Device
+            ? await device.GetAsync(ct)
+            : await (agents ?? throw new InvalidOperationException("no agent tokens here")).GetAsync(scope.Handle!, scope.Session, ct);
+
+    public void Invalidate(Coordboard.Client.Connection.TokenKind kind, Coordboard.Client.Connection.TokenScope scope, string? refused = null)
+    {
+        if (kind == Coordboard.Client.Connection.TokenKind.Device)
+        {
+            device.Invalidate();
+        }
+        else
+        {
+            agents?.Invalidate(scope.Handle!, scope.Session);
+        }
+    }
 }
 
 /// <summary>Agent host wired to fakes: fake clock, fake server, fake agent processes.</summary>
@@ -957,8 +999,13 @@ public sealed class HostHarness : IDisposable
         Config = new ConfigStore(null, cfg);
         Log = new ActivityLog(Clock);
         Slots = slots ?? new MachineSlots(Config, Clock);
-        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, slots: Slots, metrics: metrics,
+        Sessions = new Coordboard.Client.Connection.SessionRegistry(Clock); // CB-1969: one list, as in ClientApp
+        Loops = new LoopDetector(null, Sessions);
+        McpSessions = new McpSessionStore(Sessions);
+        Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, mcpSessions: McpSessions, slots: Slots, metrics: metrics, sessions: Sessions,
             claudeWork: new ClaudeWorkCheck(claudeHome ?? Path.Combine(Path.GetTempPath(), "no-claude-home"))); // CB-2497: never this machine's own Claude settings
+        // CB-2304: these fake folders hold no command rules; the rule (no work run without rules) is tested on its own (HeadlessPermissionsTests).
+        Host.CommandRulesCheck = (_, _, _) => true;
     }
 
     /// <summary>The machine's run slots the host uses (CB-494: the supervisor loop reads the same gate).</summary>
@@ -976,7 +1023,11 @@ public sealed class HostHarness : IDisposable
 
     public LocalTokenRegistry LocalTokens { get; } = new();
 
-    public LoopDetector Loops { get; } = new();
+    public Coordboard.Client.Connection.SessionRegistry Sessions { get; }
+
+    public LoopDetector Loops { get; }
+
+    public McpSessionStore McpSessions { get; }
 
     public ConfigStore Config { get; }
 

@@ -70,7 +70,7 @@ public static class KiloSessionCommand
         var prefix = project is null || string.Equals(project, config.Current.Project, StringComparison.OrdinalIgnoreCase)
             ? "" : $"/projects/{Uri.EscapeDataString(project)}";
         var clientPort = config.Current.Port;
-        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(clientPort), ct).ConfigureAwait(false);
+        var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(clientPort), ct).ConfigureAwait(false);
         using var local = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{clientPort.ToString(CultureInfo.InvariantCulture)}") };
         local.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret ?? "");
 
@@ -136,7 +136,7 @@ public static class KiloSessionCommand
                 return 2;
             }
 
-            var pw = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.KiloSessionPassword(projectKey, handle), ct).ConfigureAwait(false);
+            var pw = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.KiloSessionPassword(projectKey, handle), ct).ConfigureAwait(false);
             if (string.IsNullOrEmpty(pw))
             {
                 await error.WriteLineAsync($"kilo-session {handle}: no session password found in credential store").ConfigureAwait(false);
@@ -351,13 +351,8 @@ public static class KiloSessionCommand
         }
     }
 
-    private static HttpClient Client(int port, string password)
-    {
-        var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"), Timeout = TimeSpan.FromSeconds(10) };
-        http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
-            "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"kilo:{password}")));
-        return http;
-    }
+    private static HttpClient Client(int port, string password) =>
+        KiloHttp.Client(port, password, TimeSpan.FromSeconds(10));
 
     private static async Task<bool> ReadyAsync(int port, CancellationToken ct)
     {
@@ -421,9 +416,12 @@ public static class KiloSessionCommand
             : (0, $"no Kilo session is registered for {handle}: start one with `coordboard-client kilo-session {handle} --start`");
     }
 
-    private static string? Option(string[] args, string name)
+    /// <summary>An option's value, as the next word or in the same one (<c>--session=ID</c>, CB-2646).</summary>
+    internal static string? Option(string[] args, string name)
     {
         var i = Array.IndexOf(args, name);
-        return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        return i >= 0 && i + 1 < args.Length
+            ? args[i + 1]
+            : Array.Find(args, a => a.StartsWith(name + "=", StringComparison.Ordinal))?[(name.Length + 1)..];
     }
 }

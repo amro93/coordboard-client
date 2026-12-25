@@ -29,6 +29,7 @@ namespace Coordboard.FakeAgent;
 /// supervised agent does (CB-513: the chaos suite against a real board).
 /// The mode is <c>FAKE_MODE</c>, or the first line of the file <c>FAKE_MODE_FILE</c> names when that file exists (CB-513).
 /// <c>fake-agent verify</c> is a test command for the verify gate: exit 1 when the folder holds the FAKE_TESTS_FAIL marker.
+/// <c>fake-agent echo-args ...</c> prints its arguments as a JSON array and exits 7 (CB-2635).
 /// Arguments like a real CLI are accepted and ignored except <c>--resume &lt;id&gt;</c>, which keeps the session id.
 /// </summary>
 public static class Program
@@ -45,6 +46,12 @@ public static class Program
             var failing = File.Exists(Path.Combine(Environment.CurrentDirectory, FailMarker));
             Console.WriteLine(failing ? "fake tests: 1 failed (FAKE_TESTS_FAIL is present)" : "fake tests: all passed");
             return failing ? 1 : 0;
+        }
+
+        if (args.Length > 0 && args[0] == "echo-args")
+        {
+            Console.WriteLine(JsonSerializer.Serialize(args));
+            return 7;
         }
 
         if (args.Length > 0 && args[0] == "--version")

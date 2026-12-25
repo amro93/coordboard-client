@@ -5,6 +5,7 @@ using Coordboard.Client.Agents;
 using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Doctor;
 using Coordboard.Client.Server;
 using Coordboard.Client.Update;
@@ -13,7 +14,7 @@ namespace Coordboard.Client.Hosting;
 
 /// <summary>CB-725: one board command as the push carries it; CB-1713 adds the console fields.</summary>
 public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? Agent, bool Force,
-    Guid? ConsoleSessionId = null, string? Text = null, string? Choice = null, string? RequestedBy = null)
+    Guid? ConsoleSessionId = null, string? Text = null, string? Choice = null, string? RequestedBy = null, string? Fingerprint = null)
 {
     /// <summary>The command in a <c>control</c> push (<c>{kind:"command", id, deviceId, command, agent, force}</c>), or null.</summary>
     public static BoardCommand? From(PushEvent e)
@@ -30,7 +31,9 @@ public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? A
         var text = d.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
         var choice = d.TryGetProperty("choice", out var ch) && ch.ValueKind == JsonValueKind.String ? ch.GetString() : null;
         var by = d.TryGetProperty("requestedBy", out var rb) && rb.ValueKind == JsonValueKind.String ? rb.GetString() : null;
-        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force, session, text, choice, by);
+        by ??= d.TryGetProperty("by", out var b) && b.ValueKind == JsonValueKind.String ? b.GetString() : null;
+        var fingerprint = d.TryGetProperty("fingerprint", out var fp) && fp.ValueKind == JsonValueKind.String ? fp.GetString() : null;
+        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force, session, text, choice, by, fingerprint);
     }
 
     private static bool TryGuid(JsonElement obj, string property, out Guid id)
@@ -90,26 +93,85 @@ public interface IBoardCommandActions
 /// </summary>
 public sealed class BoardCommandRunner(
     IServerApi api,
-    IDeviceTokenSource deviceTokens,
     ConfigStore config,
     IBoardCommandActions actions,
     ActivityLog log,
     AgentStateStore? state = null,
     TimeProvider? clock = null,
-    ConsoleSessionManager? console = null)
+    ConsoleSessionManager? console = null,
+    WorkRulesService? rules = null)
 {
     /// <summary>CB-1448: the apps the board may ask this client to install: names with a recipe in <see cref="CliInstallCatalog"/>.</summary>
     public static readonly string[] BoardInstallApps = ["claude-code", "kilo-code", "codex", "antigravity"];
 
-    private readonly ConcurrentDictionary<Guid, byte> _seen = new();
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _lanes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    /// <summary>CB-1969: how many command ids are remembered against a second push of the same command.</summary>
+    internal const int SeenKept = 1000;
+
+    private readonly Lock _gate = new();
+    private readonly RecentIds _seen = new(SeenKept);
+
+    // One lane per agent, only while a command of it runs or waits (CB-1969).
+    private readonly Dictionary<string, Lane> _lanes = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class Lane
+    {
+        public SemaphoreSlim Turn { get; } = new(1, 1);
+
+        public int Users { get; set; }
+    }
+
+    internal (int Seen, int Lanes) Kept
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return (_seen.Count, _lanes.Count);
+            }
+        }
+    }
+
+>    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
 
     /// <summary>Starts the command in the background when it is for this device (the push loop is never held up).</summary>
     public Task? Handle(PushEvent e)
     {
-        if (BoardCommand.From(e) is not { } c || config.Current.DeviceId != c.DeviceId || !_seen.TryAdd(c.Id, 0)) return null;
+        if (BoardCommand.From(e) is not { } c || config.Current.DeviceId != c.DeviceId || !IsNew(c.Id)) return null;
         return Task.Run(() => RunAsync(c, CancellationToken.None));
+    }
+
+    private bool IsNew(Guid id)
+    {
+        lock (_gate)
+        {
+            return _seen.TryAdd(id);
+        }
+    }
+
+    private Lane Enter(string agent)
+    {
+        lock (_gate)
+        {
+            if (!_lanes.TryGetValue(agent, out var lane))
+            {
+                _lanes[agent] = lane = new Lane();
+            }
+
+            lane.Users++;
+            return lane;
+        }
+    }
+
+    private void Leave(string agent, Lane lane)
+    {
+        lock (_gate)
+        {
+            if (--lane.Users == 0)
+            {
+                _lanes.Remove(agent);
+                lane.Turn.Dispose();
+            }
+        }
     }
 
     /// <summary>
@@ -120,13 +182,22 @@ public sealed class BoardCommandRunner(
     {
         ArgumentNullException.ThrowIfNull(c);
         if (config.Current is not { Project: { } project, DeviceId: { } device }) return null;
-        var lane = _lanes.GetOrAdd(c.Agent ?? "", _ => new SemaphoreSlim(1, 1));
-        await lane.WaitAsync(ct).ConfigureAwait(false);
+        var lane = Enter(c.Agent ?? "");
+        try
+        {
+            await lane.Turn.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            Leave(c.Agent ?? "", lane);
+            throw;
+        }
+
         string? token = null;
         var started = false;
         try
         {
-            token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            token = BoardBearer.Device; // CB-1958: AuthHandler sends the device token and renews it after a 401
             var go = await api.ReportDeviceCommandAsync(token, project, device, c.Id, "received", null, ct).ConfigureAwait(false);
             if (!go.Run)
             {
@@ -164,7 +235,8 @@ public sealed class BoardCommandRunner(
         }
         finally
         {
-            lane.Release();
+            lane.Turn.Release();
+            Leave(c.Agent ?? "", lane);
         }
     }
 
@@ -240,6 +312,20 @@ public sealed class BoardCommandRunner(
                 return await actions.OpenWindowAsync(h!, ct).ConfigureAwait(false);
             case "agent.fresh":
                 return new("done", actions.Fresh(h!));
+            // CB-2493: the command list and what the agents can do with it. The board names a list, it never sends a rule.
+            case "rules.approve" when rules is not null:
+                return rules.Approve(c.Fingerprint, c.RequestedBy);
+            case "rules.revoke" when rules is not null:
+                return rules.Revoke(c.RequestedBy);
+            case "agent.check" when rules is not null:
+                await Working($"checking @{h}").ConfigureAwait(false);
+                return await rules.CheckAsync(h!, ct).ConfigureAwait(false);
+            case "agent.setup_folder" when rules is not null:
+                await Working($"setting up a folder for @{h}").ConfigureAwait(false);
+                return await rules.SetUpFolderAsync(h!, ct).ConfigureAwait(false);
+            case "agent.install_packages" when rules is not null:
+                await Working($"installing packages for @{h}").ConfigureAwait(false);
+                return await rules.InstallPackagesAsync(h!, ct).ConfigureAwait(false);
             case "client.fix":
                 await Working("running the health fix (doctor --fix)").ConfigureAwait(false);
                 return await actions.FixAsync(ct).ConfigureAwait(false);

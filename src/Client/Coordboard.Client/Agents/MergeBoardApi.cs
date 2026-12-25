@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.RegularExpressions;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Security;
 using Coordboard.Client.Server;
 
@@ -13,7 +14,7 @@ namespace Coordboard.Client.Agents;
 /// approved range against the source branch, and reports each outcome back. Nothing here logs or stores the credential.
 /// </summary>
 public sealed partial class MergeBoardApi(
-    IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, ICredentialStore credentials) : IMergeBoard
+    IServerApi api, ConfigStore config, ICredentialVault credentials) : IMergeBoard
 {
     private MergeSpec? _spec;
     private string? _sourceTip;
@@ -33,16 +34,15 @@ public sealed partial class MergeBoardApi(
         var secret = await credentials.GetStringAsync(CredentialKeys.MergeCredential(cfg.Project!, handle), ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(secret)) return null;
 
-        var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-        var queue = await api.GetMergeQueueAsync(token, cfg.Project!, ct).ConfigureAwait(false);
+        var queue = await api.GetMergeQueueAsync(BoardBearer.Device, cfg.Project!, ct).ConfigureAwait(false);
         if (queue is not { CanClaim: true, Card: not null }) return null;
 
-        var turn = await api.ClaimMergeAsync(token, cfg.Project!, handle, ct).ConfigureAwait(false);
+        var turn = await api.ClaimMergeAsync(BoardBearer.Device, cfg.Project!, handle, ct).ConfigureAwait(false);
         if (turn is null) return null;
         var (source, tip, reason) = await ResolveSourceAsync(workDir, turn, ct).ConfigureAwait(false);
         if (reason is not null)
         {
-            await api.ReportMergeReleaseAsync(token, cfg.Project!, turn.Card, reason, ct).ConfigureAwait(false);
+            await api.ReportMergeReleaseAsync(BoardBearer.Device, cfg.Project!, turn.Card, reason, ct).ConfigureAwait(false);
             return null;
         }
 
@@ -93,8 +93,7 @@ public sealed partial class MergeBoardApi(
     private async Task<(string Project, string Token)> ContextAsync(CancellationToken ct)
     {
         var project = config.Current.Project ?? throw new InvalidOperationException("This client is not enrolled in a project.");
-        var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-        return (project, token);
+        return (project, BoardBearer.Device); // CB-1958: AuthHandler sends the device token and renews it after a 401
     }
 
     /// <summary>The project checkout: the configured folder, else the first agent folder on this machine.</summary>

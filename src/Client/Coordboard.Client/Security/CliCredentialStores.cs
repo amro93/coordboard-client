@@ -82,7 +82,7 @@ public sealed class MacKeychainCredentialStore(ICommandRunner runner) : ICredent
         var r = await runner.RunAsync("security", ["-i"], command, ct);
         if (r.ExitCode != 0 || r.StdErr.Contains("error", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException($"Keychain write failed: {r.StdErr.Trim()}");
+            throw new InvalidOperationException($"Keychain write failed: {Base64Url.Without(r.StdErr, secret)}");
         }
     }
 
@@ -133,7 +133,7 @@ public sealed class SecretToolCredentialStore(ICommandRunner runner) : ICredenti
             .ConfigureAwait(false);
         if (r.ExitCode != 0)
         {
-            throw new InvalidOperationException($"secret-tool store failed: {r.StdErr.Trim()}");
+            throw new InvalidOperationException($"secret-tool store failed: {Base64Url.Without(r.StdErr, secret)}");
         }
     }
 
@@ -159,6 +159,10 @@ public sealed class SecretToolCredentialStore(ICommandRunner runner) : ICredenti
 
 internal static class Base64Url
 {
+    /// <summary>CB-1968: a helper's error text without the secret it was given, should it repeat its input.</summary>
+    public static string Without(string text, byte[] secret) =>
+        (secret.Length == 0 ? text : text.Replace(Convert.ToBase64String(secret), "***", StringComparison.Ordinal)).Trim();
+
     public static string Encode(ReadOnlySpan<byte> data) =>
         Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 

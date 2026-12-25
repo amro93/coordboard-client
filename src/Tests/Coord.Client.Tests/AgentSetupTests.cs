@@ -24,6 +24,19 @@ public sealed class AgentSetupTests : IAsyncLifetime
         public string? Find(string command) => installed.Contains(command) ? $"/usr/local/bin/{command}" : null;
     }
 
+    private sealed class FakePicker : IFolderPicker
+    {
+        public FolderPick Answer { get; set; } = new(null);
+
+        public List<string?> Starts { get; } = [];
+
+        public Task<FolderPick> PickAsync(string? start, CancellationToken ct)
+        {
+            Starts.Add(start);
+            return Task.FromResult(Answer);
+        }
+    }
+
     private sealed class McpServer : HttpMessageHandler
     {
         public List<string> Bodies { get; } = [];
@@ -45,6 +58,7 @@ public sealed class AgentSetupTests : IAsyncLifetime
     private readonly FakeServerApi _api = new();
     private readonly FakeProcessRunner _runner = new();
     private readonly McpServer _mcp = new();
+    private readonly FakePicker _picker = new();
     private readonly string _temp = Path.Combine(Path.GetTempPath(), "cb-setup-" + Guid.NewGuid().ToString("N")[..8]);
     private WebApplication _app = null!;
     private HttpClient _client = null!;
@@ -53,7 +67,7 @@ public sealed class AgentSetupTests : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         Directory.CreateDirectory(_temp);
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
         {
             await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);
@@ -71,6 +85,7 @@ public sealed class AgentSetupTests : IAsyncLifetime
             ProcessRunner = _runner,
             Admin = _admin,
             AppLocator = new FakeLocator("claude", "kilo"),
+            FolderPicker = _picker,
             RunWorker = false,
             ConfigureWebHost = w => w.UseTestServer(),
         });
@@ -141,16 +156,11 @@ public sealed class AgentSetupTests : IAsyncLifetime
         local["model"]!.GetValue<string>().ShouldBe("opus");
         local["enabledMcpjsonServers"]!.AsArray().Select(n => n!.GetValue<string>()).ShouldBe(["other", "coordboard"]);
         JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings(local.ToJsonString()))!["enabledMcpjsonServers"]!.AsArray().Count.ShouldBe(2);
-        // ...and allows the builder's tools: headless runs cannot ask, so a missing entry means every board call is refused.
-        var allow = local["permissions"]!["allow"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
-        allow.ShouldContain("mcp__coordboard");
-        allow.ShouldContain("Write");
-        allow.ShouldContain("Bash(git:*)");
+        // CB-2304: the builder's tools are no longer written here: only after the sponsor's one approval (HeadlessPermissions).
+        local["permissions"].ShouldBeNull();
         var kept = JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings("""{"permissions":{"allow":["Bash(npm:*)"],"deny":["mcp__board"]}}"""))!;
         kept["permissions"]!["deny"]!.AsArray().Single()!.GetValue<string>().ShouldBe("mcp__board");
-        kept["permissions"]!["allow"]!.AsArray().First()!.GetValue<string>().ShouldBe("Bash(npm:*)");
-        JsonNode.Parse(McpConfigWriter.ClaudeLocalSettings(kept.ToJsonString()))!["permissions"]!["allow"]!.AsArray().Count
-            .ShouldBe(McpConfigWriter.ClaudeAllowedTools.Length + 1);
+        kept["permissions"]!["allow"]!.AsArray().Single()!.GetValue<string>().ShouldBe("Bash(npm:*)");
 
         var toml = McpConfigWriter.CodexToml("model = \"o4\"\n", "http://127.0.0.1:7788/mcp");
         toml.ShouldBe("model = \"o4\"\n\n[mcp_servers.coordboard]\nurl = \"http://127.0.0.1:7788/mcp\"\nbearer_token_env_var = \"COORDBOARD_AGENT_TOKEN\"\n");
@@ -177,7 +187,9 @@ public sealed class AgentSetupTests : IAsyncLifetime
         r.StatusCode.ShouldBe(HttpStatusCode.OK, body);
         var j = JsonDocument.Parse(body).RootElement;
         j.GetProperty("project").GetString().ShouldBe("BIM", body);
-        j.GetProperty("defaultFolder").GetString()!.ShouldEndWith(Path.Combine("source", "bim"), Case.Sensitive, body);
+        j.GetProperty("defaultFolder").GetString()!.ShouldBe(Path.Combine(ProjectFolder.Root(), "bim"), body);
+        ProjectFolder.Root().ShouldEndWith("coordboard");
+        j.GetProperty("folderRoot").GetString().ShouldBe(ProjectFolder.Root(), body);
 
         // By key, not by position: FakeLocator("claude", "kilo") finds Claude Code and Kilo Code only.
         var found = j.GetProperty("apps").EnumerateArray()
@@ -322,7 +334,7 @@ public sealed class AgentSetupTests : IAsyncLifetime
     public async Task New_folder_setup_creates_initial_empty_commit_and_reports_repo_true()
     {
         var folder = Path.Combine(_temp, "real-git-init");
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
         {
             await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);
@@ -352,6 +364,109 @@ public sealed class AgentSetupTests : IAsyncLifetime
         var facts = new Coordboard.Client.Agents.GitWorkspaceProbe().Probe(folder);
         facts.Repo.ShouldBeTrue();
         facts.Head.ShouldNotBeNullOrWhiteSpace();
+    }
+
+    private async Task<(HttpStatusCode Status, string Body)> SetupAsync(object request)
+    {
+        var r = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", request));
+        return (r.StatusCode, await r.Content.ReadAsStringAsync());
+    }
+
+    private static string Detail(string body) => JsonDocument.Parse(body).RootElement.GetProperty("detail").GetString()!;
+
+    [Fact]
+    public async Task A_copied_project_is_wired_and_its_agent_registered()
+    {
+        var folder = Path.Combine(_temp, "copied", "shop");
+        var send = SetupAsync(new { app = "claude-code", folder, source = "clone", cloneUrl = " git clone https://git.example.test/ada/shop.git " });
+        var clone = await WaitForProcessAsync();
+        (clone.Spec.FileName, clone.Spec.WorkDir).ShouldBe(("git", Path.GetDirectoryName(folder)));
+        clone.Spec.Args.ShouldBe(["clone", "--", "https://git.example.test/ada/shop.git", folder]);
+        // Nobody sees a question of git, and only https and ssh are followed.
+        clone.Spec.Env["GIT_TERMINAL_PROMPT"].ShouldBe("0");
+        clone.Spec.Env["GIT_ALLOW_PROTOCOL"].ShouldBe("https:ssh");
+        Directory.CreateDirectory(Path.Combine(folder, ".git"));
+        await File.WriteAllTextAsync(Path.Combine(folder, "readme.md"), "the shop");
+        clone.ExitWith(0);
+
+        var (status, body) = await send;
+
+        status.ShouldBe(HttpStatusCode.OK, body);
+        var j = JsonDocument.Parse(body).RootElement;
+        (j.GetProperty("cloned").GetBoolean(), j.GetProperty("gitInit").GetBoolean()).ShouldBe((true, false));
+        _runner.Started.Count.ShouldBe(1); // no git init and no commit in somebody's project
+        File.Exists(Path.Combine(folder, ".mcp.json")).ShouldBeTrue();
+        (await File.ReadAllTextAsync(Path.Combine(folder, "readme.md"))).ShouldBe("the shop");
+        _config.Current.Agents["claude-builder-1"].WorkDir.ShouldBe(folder);
+    }
+
+    [Fact]
+    public async Task A_copy_that_fails_says_why_and_registers_nothing()
+    {
+        var folder = Path.Combine(_temp, "wrong");
+        var send = SetupAsync(new { app = "claude-code", folder, source = "clone", cloneUrl = "https://git.example.test/ada/nothing" });
+        var clone = await WaitForProcessAsync();
+        clone.Emit("Cloning into 'wrong'...");
+        clone.Emit("fatal: repository 'https://git.example.test/ada/nothing/' not found");
+        clone.ExitWith(128);
+
+        var (status, body) = await send;
+
+        status.ShouldBe(HttpStatusCode.Conflict);
+        Detail(body).ShouldBe("There is no project at https://git.example.test/ada/nothing. Check the address and try again.");
+        _api.Registrations.ShouldBeEmpty();
+        _config.Current.Agents.ShouldBeEmpty();
+        Directory.Exists(folder).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task A_refused_folder_changes_nothing()
+    {
+        var taken = Path.Combine(_temp, "taken");
+        Directory.CreateDirectory(taken);
+        await File.WriteAllTextAsync(Path.Combine(taken, "letter.txt"), "dear ada");
+
+        Detail((await SetupAsync(new { app = "claude-code", folder = taken, source = "create" })).Body).ShouldContain("already has files in it");
+        Detail((await SetupAsync(new { app = "claude-code", folder = taken, source = "clone", cloneUrl = "https://git.example.test/ada/shop" })).Body).ShouldContain("already has files in it");
+        Detail((await SetupAsync(new { app = "claude-code", folder = Path.Combine(_temp, "gone"), source = "choose" })).Body).ShouldContain("There is no folder");
+        Detail((await SetupAsync(new { app = "claude-code", folder = Path.Combine(taken, "letter.txt"), source = "choose" })).Body).ShouldContain("is a file, not a folder");
+        Detail((await SetupAsync(new { app = "claude-code", folder = taken, source = "elsewhere" })).Body).ShouldContain("Unknown folder choice");
+
+        _runner.Started.ShouldBeEmpty();
+        _api.Registrations.ShouldBeEmpty();
+        Directory.EnumerateFileSystemEntries(taken).Select(Path.GetFileName).ShouldBe(["letter.txt"]);
+        Directory.Exists(Path.Combine(_temp, "gone")).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task The_agent_the_board_made_gets_the_folder_and_keeps_its_settings()
+    {
+        _api.TakenHandles.Add("claude-1");
+        _api.AgentHome = new Coordboard.Client.Server.AgentHomeInfo("claude-1", true, "agent", _config.Current.DeviceId, "OFFICE-PC", Attached: false);
+        _config.Update(c => c.Agents["claude-1"] = new AgentLocalConfig { App = "claude-code", WorkDir = Path.Combine(_temp, "old"), AutoClaim = true });
+        var folder = Path.Combine(_temp, "mine");
+        Directory.CreateDirectory(Path.Combine(folder, ".git"));
+
+        var (status, body) = await SetupAsync(new { app = "claude-code", folder, handle = "claude-1", source = "choose" });
+
+        status.ShouldBe(HttpStatusCode.OK, body);
+        var agent = _config.Current.Agents.ShouldHaveSingleItem();
+        (agent.Key, agent.Value.WorkDir, agent.Value.AutoClaim).ShouldBe(("claude-1", folder, true));
+    }
+
+    [Fact]
+    public async Task The_folder_window_answers_the_page_and_needs_its_sign_in()
+    {
+        _picker.Answer = new FolderPick(_temp);
+        var r = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/pick-folder", new { start = "/start/here" }));
+        var j = await r.Content.ReadFromJsonAsync<JsonElement>();
+        j.GetProperty("folder").GetString().ShouldBe(_temp);
+        j.GetProperty("unavailable").ValueKind.ShouldBe(JsonValueKind.Null);
+        _picker.Starts.ShouldBe(["/start/here"]);
+
+        var stranger = await _client.PostAsJsonAsync("/api/local/setup/pick-folder", new { start = "/" });
+        stranger.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        _picker.Starts.Count.ShouldBe(1);
     }
 
     private async Task<FakeProcess> WaitForProcessAsync(int index = 0)

@@ -143,7 +143,7 @@ public sealed class LiveSessionsTests
         var app = ClientApp.Build([], new ClientOverrides
         {
             Config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
-            CredentialStore = new InMemoryCredentialStore(),
+            CredentialStore = CredentialVault.InMemory(),
             ServerApi = api,
             Clock = new FakeTimeProvider(HostHarness.Start),
             ProcessRunner = new FakeProcessRunner(),

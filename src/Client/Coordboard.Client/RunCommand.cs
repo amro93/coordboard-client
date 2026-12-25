@@ -29,12 +29,12 @@ public static class RunCommand
         // CB-342: "PROJECT/handle" runs an agent of another project this client serves.
         var address = AgentAddress.Parse(handle);
         var port = config.Current.Port;
-        var store = CredentialStoreFactory.CreateForCurrentOs();
+        var store = CredentialVault.ForCurrentOs();
         var cliSecret = await store.GetStringAsync(CredentialKeys.CliSecret(port));
         if (cliSecret is null)
         {
-            Console.Error.WriteLine($"coordboard-client is not running on port {port}. Start it first.");
-            return 3;
+            Console.Error.WriteLine(LocalClientMessage.NotRunning(port));
+            return LocalClientMessage.ExitCode;
         }
 
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };

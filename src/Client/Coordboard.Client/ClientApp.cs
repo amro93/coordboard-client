@@ -19,7 +19,7 @@ public sealed class ClientOverrides
 {
     public ConfigStore? Config { get; init; }
 
-    public ICredentialStore? CredentialStore { get; init; }
+    public ICredentialVault? CredentialStore { get; init; }
 
     public IServerApi? ServerApi { get; init; }
 
@@ -40,6 +40,9 @@ public sealed class ClientOverrides
     public string? UpdateReadyToken { get; init; }
 
     public Setup.IAppLocator? AppLocator { get; init; }
+
+    /// <summary>CB-1450: a test never opens this computer's own folder window.</summary>
+    public Setup.IFolderPicker? FolderPicker { get; init; }
 
     public AgentStateStore? StateStore { get; init; }
 
@@ -106,7 +109,7 @@ public static class ClientApp
         // CB-710: the alert windows and supervisor meters are per-machine singletons (shared by every project below).
         s.AddSingleton<Hosting.SupervisorAlertEvents>();
         s.AddSingleton<Hosting.SupervisorMetrics>();
-        var credentials = o.CredentialStore ?? CredentialStoreFactory.CreateForCurrentOs();
+        var credentials = o.CredentialStore ?? CredentialVault.ForCurrentOs();
         s.AddSingleton(credentials);
         // The page secret survives restarts, so the printed link keeps working; the per-port CLI secret is new each boot (PO, CB-1958 Q3).
         // Program loads them once, asynchronously, and passes them in ClientOverrides.Admin; the fallback (tests) never
@@ -115,10 +118,14 @@ public static class ClientApp
         s.AddSingleton(new Update.UpdateReadyGate(o.UpdateReadyToken, config.FilePath));
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
         s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
-        s.AddSingleton(_ => new HttpClient(o.ServerHandler ?? Server.BoardHttp.Handler()) // CB-1101: bounded connects, TCP keepalive
-        {
-            Timeout = Timeout.InfiniteTimeSpan,
-        });
+        // CB-1966: the one connection of this project: its token (AuthHandler) and tenant header (TenantHandler) on every
+        // request, over the shared primary handler (CB-1101: bounded connects, TCP keepalive).
+        s.AddSingleton(sp => new Connection.BoardConnection(
+            () => Connection.BoardAddress.From(config.Current.Server, config.Current.Project, config.Current.Tenant),
+            new Connection.DeferredTokenProvider(sp.GetRequiredService<Connection.ITokenProvider>),
+            o.ServerHandler ?? Server.BoardHttp.Handler()));
+        s.AddSingleton<Connection.IBoardConnection>(sp => sp.GetRequiredService<Connection.BoardConnection>());
+        s.AddSingleton(sp => sp.GetRequiredService<Connection.BoardConnection>().Http);
         if (o.ServerApi is not null)
         {
             s.AddSingleton(o.ServerApi);
@@ -139,6 +146,8 @@ public static class ClientApp
         s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
         s.AddSingleton(o.WorkspaceProbe ?? new GitWorkspaceProbe());
         s.AddSingleton(o.AppLocator ?? new Setup.PathAppLocator());
+        if (o.FolderPicker is { } picker) s.AddSingleton(picker);
+        else s.AddSingleton<Setup.IFolderPicker, Setup.SystemFolderPicker>();
         s.AddSingleton(o.SystemProbe ?? new Doctor.SystemProbe());
         s.AddSingleton(o.AntigravityHomes is { } homes ? new Doctor.AntigravityHomesSource(homes) : Doctor.AntigravityHomesSource.Real); // CB-697
         s.AddSingleton(o.Git ?? new GitCli()); // CB-1304: the attach tells a repository's main checkout from its worktrees
@@ -150,7 +159,9 @@ public static class ClientApp
         s.AddSingleton<IAgentCli, CodexCli>();
         s.AddSingleton<IAgentCli, OpenCodeCli>();
         s.AddSingleton<IAgentCli, GooseCli>();
-        s.AddSingleton<IAgentAppCatalog, AgentAppCatalog>();
+        // CB-1493: the instance, not the class. By class the container picks the constructor with the list of profiles and
+        // fills it with nothing, so the running client knew no app: Open window refused every app but Kilo.
+        s.AddSingleton<IAgentAppCatalog>(AgentAppCatalog.Default);
         s.AddSingleton<IOutputParser, ClaudeStreamJsonParser>();
         s.AddSingleton<IOutputParser, CodexJsonParser>();
         s.AddSingleton<IOutputParser, KiloJsonParser>();
@@ -227,8 +238,19 @@ public static class ClientApp
         s.AddSingleton<DeviceTokenSource>();
         s.AddSingleton<IDeviceTokenSource>(sp => sp.GetRequiredService<DeviceTokenSource>());
         s.AddSingleton<IAgentTokenSource, AgentTokenSource>();
-        s.AddSingleton<Connection.ITokenProvider>(sp => new Connection.TokenProvider(sp.GetRequiredService<IDeviceTokenSource>(),
-            sp.GetRequiredService<IAgentTokenSource>(), sp.GetRequiredService<SignInService>())); // CB-1958
+        // CB-1965: the one store of this project's tokens. The three sources say how each kind is fetched when they are made,
+        // so whoever asks for the store gets it with them.
+        s.AddSingleton<Connection.TokenProvider>();
+        s.AddSingleton<Connection.ITokenProvider>(sp =>
+        {
+            sp.GetRequiredService<IDeviceTokenSource>();
+            sp.GetRequiredService<IAgentTokenSource>();
+            sp.GetRequiredService<SignInService>();
+            return sp.GetRequiredService<Connection.TokenProvider>();
+        });
+        // CB-1969: the one list of this project's runs and sessions; it ends what is left when the client stops.
+        s.AddSingleton<Connection.SessionRegistry>();
+        s.AddSingleton<Connection.ISessionRegistry>(sp => sp.GetRequiredService<Connection.SessionRegistry>());
         s.AddSingleton<LocalTokenRegistry>();
         s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();
@@ -240,7 +262,7 @@ public static class ClientApp
         s.AddSingleton<Agents.Acp.AcpDiscovery>(); // CB-1202/CB-2205: which agents speak ACP v1, told to the board (per project)
         s.AddSingleton<AgentHost>();
         // CB-2080: attaching the console to the agent's live Kilo session (kilo serve), no second agent process.
-        s.TryAddSingleton<IKiloServeAttach>(sp => new KiloServeAttach(sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<ICredentialStore>(),
+        s.TryAddSingleton<IKiloServeAttach>(sp => new KiloServeAttach(sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<ICredentialVault>(),
             sp.GetRequiredService<ActivityLog>()));
         // CB-1713: the agent console session manager, attached to the host so wakes share its open ACP session.
         s.AddSingleton(sp =>
@@ -262,7 +284,7 @@ public static class ClientApp
         s.AddSingleton<ClaudeAcpAutoInstall>();
         s.AddSingleton<AgentWaiter>(); // CB-428
         s.AddSingleton<LiveSessions>(); // CB-417: the console's Live sessions page
-        s.AddSingleton<KiloSessionPusher>(sp => new KiloSessionPusher(sp.GetRequiredService<ICredentialStore>(), sp.GetRequiredService<ActivityLog>(),
+        s.AddSingleton<KiloSessionPusher>(sp => new KiloSessionPusher(sp.GetRequiredService<ICredentialVault>(), sp.GetRequiredService<ActivityLog>(),
             sp.GetRequiredService<TimeProvider>())); // CB-545
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
@@ -271,8 +293,8 @@ public static class ClientApp
         // CB-676: the client takes a merge turn only when mergeWorker.enabled is on and the board names this device.
         s.AddSingleton<MergeWorker>();
         s.AddSingleton<MergeCoordinator>();
-        s.AddSingleton(sp => new MergeBoardApi(sp.GetRequiredService<IServerApi>(), sp.GetRequiredService<IDeviceTokenSource>(),
-            config, sp.GetRequiredService<ICredentialStore>()));
+        s.AddSingleton(sp => new MergeBoardApi(sp.GetRequiredService<IServerApi>(),
+            config, sp.GetRequiredService<ICredentialVault>()));
         s.AddSingleton<MergeLoop>();
         s.AddSingleton(sp => new KiloPortProbe(sp.GetRequiredService<TimeProvider>())); // CB-1739/CB-1589: shared so a successful start can reset the port health probe
         // CB-357: how each agent runs here (the board's Connected client page and the local page).
@@ -282,7 +304,11 @@ public static class ClientApp
             kiloPermission: sp.GetRequiredService<KiloSessionPusher>().PendingPermissionText, // CB-1587: a turn stuck on a prompt
             gates: new GateProbe(null, sp.GetRequiredService<TimeProvider>()), // CB-1310: a running gate is its agent's activity
             kiloPorts: sp.GetRequiredService<KiloPortProbe>(), // CB-1739: a dead Kilo port is a stopped session
-            apps: sp.GetRequiredService<IAgentAppCatalog>()));
+            apps: sp.GetRequiredService<IAgentAppCatalog>(), rules: sp.GetRequiredService<WorkRulesService>()));
+        // CB-2493: the command list, the yes to it and each agent's check.
+        s.AddSingleton(sp => new WorkRulesService(sp.GetRequiredService<AgentHost>(), config, new GitCli(TimeSpan.FromMinutes(1)), sp.GetRequiredService<IProcessRunner>(),
+            sp.GetRequiredService<IAdapterFactory>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>(),
+            sp.GetService<AgentFolders>()));
         s.AddSingleton<ClientReporter>();
         s.AddSingleton<Setup.SignInAgentApp>(); // CB-2364
         s.AddSingleton<McpProxy>();
@@ -296,6 +322,7 @@ public static class ClientApp
         s.AddSingleton<PushListener>();
         s.AddSingleton<SupervisorAlertService>(); // CB-681: R1-R10 alerts, read by the console and the CLI
         s.AddSingleton<ClientWorker>();
+        s.AddSingleton<Setup.ProjectFolder>();
         s.AddSingleton<Setup.AgentSetupService>();
         s.AddSingleton<Doctor.DoctorService>();
         // CB-369: doctor --fix, only on the client's own state (its runs, loop counters, re-sync).

@@ -1,5 +1,6 @@
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Security;
 using Coordboard.Client.Server;
 using Coordboard.Client.Setup;
@@ -134,22 +135,14 @@ public sealed class DeviceService(
         }
         catch (ServerApiException e) when (e.IsUnauthorized)
         {
-            // 401 = re-enrol or refresh: a fresh device token first (a pending, rejected or revoked device is refused here too).
-            deviceTokens.Invalidate();
-            try
-            {
-                return await AsDeviceAsync(project, deviceId, ct);
-            }
-            catch (ServerApiException again) when (again.IsUnauthorized)
-            {
-                // Still refused: only the person's read says whether it is pending, rejected or revoked.
-                return await AsPersonAsync(project, deviceId, ct);
-            }
+            // CB-1958: the connection already sent the call once more with a fresh device token; a 401 that is still here
+            // means the device is pending, rejected or revoked: only the person's read says which.
+            return await AsPersonAsync(project, deviceId, ct);
         }
     }
 
     private async Task<DeviceInfo> AsDeviceAsync(string project, Guid deviceId, CancellationToken ct) =>
-        await api.GetDeviceAsync(await deviceTokens.GetAsync(ct), project, deviceId, ct);
+        await api.GetDeviceAsync(BoardBearer.Device, project, deviceId, ct);
 
     private async Task<DeviceInfo> AsPersonAsync(string project, Guid deviceId, CancellationToken ct) =>
         await api.GetDeviceAsync(await signIn.GetAccessTokenAsync(ct), project, deviceId, ct);
@@ -179,10 +172,9 @@ public sealed class DeviceService(
         var cfg = config.Current;
         var deviceId = cfg.DeviceId ?? throw new InvalidOperationException("This device is not enrolled.");
         var keyName = CredentialKeys.DeviceKey(cfg.ServerUri!, cfg.Project!);
-        var deviceToken = await deviceTokens.GetAsync(ct);
         using var newKey = DeviceKeys.Generate();
         var proof = Jws.RotationProof(newKey, deviceId, clock.GetUtcNow());
-        var fingerprint = await api.RotateKeyAsync(deviceToken, deviceId, DeviceKeys.PublicKeySpki(newKey), proof, ct);
+        var fingerprint = await api.RotateKeyAsync(BoardBearer.Device, deviceId, DeviceKeys.PublicKeySpki(newKey), proof, ct);
         await keys.SaveAsync(keyName, newKey, ct);
         config.Update(c => c.Fingerprint = fingerprint);
         deviceTokens.Invalidate();

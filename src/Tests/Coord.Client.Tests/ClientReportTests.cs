@@ -232,6 +232,23 @@ public sealed class ClientReportTests : IDisposable
     }
 
     [Fact]
+    public async Task An_agent_the_client_starts_reports_the_settings_file_of_its_folder()
+    {
+        // CB-1450: the board's setup card turns "Tool permissions written" green by it, before the agent's first run.
+        var folder = Path.Combine(_tmp, "claude-dev");
+        using var h = Harness(("claude-dev", folder, false));
+        Add(h, "claude-dev", "claude-code");
+        Reports(h).Build(h.Host.Find("claude-dev")!).McpSettingsFile.ShouldBeNull();
+        Directory.CreateDirectory(folder);
+        await File.WriteAllTextAsync(Path.Combine(folder, ".mcp.json"), "{}");
+
+        var r = Reports(h).Build(h.Host.Find("claude-dev")!);
+
+        r.Mode.ShouldBe(AgentModes.ClientRun);
+        r.McpSettingsFile.ShouldBe(Path.Combine(folder, ".mcp.json"));
+    }
+
+    [Fact]
     public async Task A_goose_agent_reports_its_name_and_its_settings_file()
     {
         var home = Path.Combine(_tmp, "goose-home");
@@ -363,7 +380,7 @@ public sealed class ClientReportTests : IDisposable
         using var h = Harness((Builder, Folder, false), (Ba, @"D:\Repos\coordboard-worktrees\cb357-no-such-folder", true));
         var id = Add(h, Builder, "claude-code");
         Add(h, Ba, "claude-code");
-        var reporter = new ClientReporter(h.Api, h.DeviceTokens, h.Config, Reports(h), h.Clock, new ActivityLog(h.Clock));
+        var reporter = new ClientReporter(h.Api, h.Config, Reports(h), h.Clock, new ActivityLog(h.Clock));
 
         await reporter.ReportAsync(default);
         await reporter.ReportAsync(default);
@@ -491,6 +508,45 @@ public sealed class ClientReportTests : IDisposable
         after.StatusReason.ShouldBeNull();
     }
 
+    [Theory]
+    // CB-2498: no limit of its own (an older copy of the script): 180 minutes, a release ticket 240.
+    [InlineData(61, null, null, true)]
+    [InlineData(170, null, null, true)]
+    [InlineData(185, null, null, false)]
+    [InlineData(200, null, "release", true)]
+    [InlineData(245, null, "release", false)]
+    // Its own limit counts, whatever its kind; one that is no number is as good as none.
+    [InlineData(200, "300", null, true)]
+    [InlineData(61, "60", null, false)]
+    [InlineData(245, "300", "release", true)]
+    [InlineData(170, "soon", null, true)]
+    [InlineData(185, "", null, false)]
+    public void A_queue_ticket_counts_until_its_own_limit(int ageMinutes, string? limit, string? kind, bool counts)
+    {
+        using var h = Harness((Builder, Folder, false));
+        var now = h.Clock.GetUtcNow();
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        void Ticket(string name, int pid, string what, int age, params string[] more)
+        {
+            var d = Directory.CreateDirectory(Path.Combine(lockDir + ".q", name)).FullName;
+            var started = now.AddMinutes(-age);
+            File.WriteAllLines(Path.Combine(d, "info"), [$"pid={pid}", "who=amro", $"what={what}",
+                $"started={started.ToUnixTimeSeconds()}", $"started_at={started.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}", $"dir={Folder}", .. more]);
+        }
+        List<string> own = [];
+        if (limit is not null) own.Add($"limit={limit}");
+        if (kind is not null) own.Add($"kind={kind}");
+        // A ticket whose process is gone never counts, however long its limit is.
+        Ticket("000001", 999999, "gone", ageMinutes, "limit=9999");
+        Ticket("000002", Environment.ProcessId, "old", ageMinutes, [.. own]);
+        Ticket("000003", Environment.ProcessId, "new", 1);
+
+        var queue = new GateProbe(lockDir, h.Clock).Queue();
+
+        // The one behind it keeps its right place.
+        queue.Select(t => (t.Position, t.What)).ShouldBe(counts ? [(1, "old"), (2, "new")] : [(1, "new")]);
+    }
+
     [Fact]
     public void A_kilo_agent_reports_auto_approve_on_unless_opted_out_and_other_apps_report_none()
     {
@@ -594,7 +650,7 @@ public sealed class ClientReportTests : IDisposable
         Gate(h, Folder, TimeSpan.Zero);
         reports.StatusSignature().ShouldNotBe(before);
 
-        var reporter = new ClientReporter(h.Api, h.DeviceTokens, h.Config, reports, h.Clock, new ActivityLog(h.Clock));
+        var reporter = new ClientReporter(h.Api, h.Config, reports, h.Clock, new ActivityLog(h.Clock));
         await reporter.ReportAsync(default);
         h.Clock.Advance(TimeSpan.FromMinutes(4));
         File.SetLastWriteTimeUtc(Path.Combine(lockDir, "beat"), h.Clock.GetUtcNow().UtcDateTime);
@@ -802,7 +858,7 @@ public sealed class ClientReportTests : IDisposable
         h.Host.IsOwnerAlive = (_, _) => alive;
         await h.Host.AttachAsync(Ba, 4242, via: AttachVia.Run, command: "claude --model opus");
         var builder = Reports(h);
-        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.DeviceTokens, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
+        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
             h.Clock, new ActivityLog(h.Clock));
 
         (await pulse.TickAsync(default)).ShouldBeFalse(); // the first pulse only remembers the state
@@ -827,7 +883,7 @@ public sealed class ClientReportTests : IDisposable
         var up = true;
         var ports = new KiloPortProbe(h.Clock, _ => up);
         var builder = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, kiloBusy: _ => false, kiloPorts: ports);
-        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.DeviceTokens, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
+        var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.Config, builder, h.Clock, new ActivityLog(h.Clock)),
             h.Clock, new ActivityLog(h.Clock));
 
         (await pulse.TickAsync(default)).ShouldBeFalse(); // the first pulse only remembers the state

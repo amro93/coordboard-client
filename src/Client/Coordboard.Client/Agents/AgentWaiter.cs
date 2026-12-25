@@ -1,5 +1,5 @@
 using System.Collections.Concurrent;
-using Coordboard.Client.Auth;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Server;
 
@@ -38,7 +38,7 @@ public sealed record WaiterState(bool Attached, bool Waiting);
 /// token: it never attaches or takes over), calling <c>board_wait</c> until there is new work, the board says stop, or the
 /// asked time passes. One waiter per agent: a new wait ends the earlier one with <see cref="WaitStatus.Replaced"/>.
 /// </summary>
-public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSource tokens, ActivityLog log, TimeProvider clock)
+public sealed class AgentWaiter(AgentHost host, IServerApi api, ActivityLog log, TimeProvider clock)
 {
     /// <summary>Longest single board_wait asked of the board (the board caps it per app too).</summary>
     public const int CallSeconds = 50;
@@ -97,7 +97,6 @@ public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSourc
     {
         var deadline = seconds is > 0 ? clock.GetUtcNow().AddSeconds(seconds.Value) : (DateTimeOffset?)null;
         log.Write(LogKinds.Proxy, handle, deadline is null ? "wait: started" : $"wait: started for {seconds} s");
-        var refused = false;
         while (true)
         {
             ct.ThrowIfCancellationRequested(); // replaced by a newer wait, or the caller went away
@@ -116,14 +115,8 @@ public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSourc
             string text;
             try
             {
-                var jwt = await tokens.GetAsync(handle, binding.SessionId, ct).ConfigureAwait(false);
-                text = await api.CallToolAsync(jwt, binding.Project, "board_wait", BoardWaitArgs(Math.Min(left, CallSeconds), fresh), ct).ConfigureAwait(false);
-            }
-            catch (ServerApiException e) when (e.Status == 401 && !refused)
-            {
-                refused = true; // an expired token: fetch a fresh one once
-                tokens.Invalidate(handle, binding.SessionId);
-                continue;
+                // CB-1965: the connection sends the agent's token and renews it once after a 401 (AuthHandler).
+                text = await api.CallToolAsync(BoardBearer.Agent(handle, binding.SessionId), binding.Project, "board_wait", BoardWaitArgs(Math.Min(left, CallSeconds), fresh), ct).ConfigureAwait(false);
             }
             catch (Exception e) when (e is ServerApiException or HttpRequestException)
             {
@@ -131,7 +124,6 @@ public sealed class AgentWaiter(AgentHost host, IServerApi api, IAgentTokenSourc
                 return new WaitResult(WaitStatus.Lost, $"The board can't be reached for {handle}: {e.Message}");
             }
 
-            refused = false;
             text = text.Trim();
             if (text.StartsWith("[board]", StringComparison.Ordinal))
             {

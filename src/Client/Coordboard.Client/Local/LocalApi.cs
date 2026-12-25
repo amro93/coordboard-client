@@ -102,6 +102,9 @@ public sealed record RestartRequest(bool Confirm = false, int? Pid = null);
 
 public sealed record TestRequest(string Handle);
 
+/// <summary>CB-1450: where the folder window starts.</summary>
+public sealed record PickFolderRequest(string? Start);
+
 /// <summary>CB-655: the path a user set for a CLI.</summary>
 public sealed record CliPathRequest(string? Path);
 
@@ -214,7 +217,7 @@ public static class LocalApi
 
         var api = app.MapGroup("/api/local");
 
-        api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialStore store, AgentCliRegistry clis, CliPathService paths, CancellationToken ct) =>
+        api.MapGet("/state", async (DeviceService device, PushListener push, AgentHost host, SignInService signIn, ConfigStore config, ICredentialVault store, AgentCliRegistry clis, CliPathService paths, CancellationToken ct) =>
         {
             var cfg = config.Current;
             var signedIn = await signIn.IsSignedInAsync(ct);
@@ -239,7 +242,7 @@ public static class LocalApi
                     signInState = signedIn ? "Signed in" : signIn.SignedOutReason is not null ? SignInService.SignedOutText : "Not signed in",
                     signInNotice = signIn.SignedOutReason,
                     approvalUrl = device.ApprovalUrl(),
-                    credentialStore = store.Name,
+                    credentialStore = store.StoreName,
                     contextLimitTokens = cfg.ContextLimitTokens,
                     maxRunMinutes = cfg.MaxRunMinutes,
                 },
@@ -568,7 +571,7 @@ public static class LocalApi
         // CB-545: register (or end) the agent's live Kilo session: the port goes in client.json, a new server password in the
         // credential store; the password is returned once, to the CLI that starts kilo serve and kilo attach with it. Ending it
         // clears the port only, so an agent the client ran before is run by it again (AttachedOnly is never touched).
-        api.MapPost("/agents/{handle}/kilo-session", async (string handle, int port, AgentHost host, ConfigStore config, ICredentialStore store, KiloSessionManager manager, CancellationToken ct) =>
+        api.MapPost("/agents/{handle}/kilo-session", async (string handle, int port, AgentHost host, ConfigStore config, ICredentialVault store, KiloSessionManager manager, CancellationToken ct) =>
         {
             if (port is < 1024 or > 65535)
             {
@@ -623,7 +626,7 @@ public static class LocalApi
         })
             .Audited("kilo-session-start", c => c.HttpContext.GetRouteValue("handle")?.ToString());
 
-        api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialStore store, KiloSessionManager manager, CancellationToken ct) =>
+        api.MapDelete("/agents/{handle}/kilo-session", async (string handle, ConfigStore config, ICredentialVault store, KiloSessionManager manager, CancellationToken ct) =>
         {
             manager.ReleaseDirectSession(handle);
             if (config.Current.Project is { } project)
@@ -989,6 +992,7 @@ public static class LocalApi
             project = config.Current.Project,
             deviceStatus = device.Status,
             defaultFolder = setup.DefaultFolder(),
+            folderRoot = ProjectFolder.Root(),
             apps = setup.Apps(),
             agents = config.Current.Agents.Select(kv => new { handle = kv.Key, app = kv.Value.App, workDir = kv.Value.WorkDir }),
         }, Json));
@@ -1001,6 +1005,10 @@ public static class LocalApi
                 return Results.Json(result, Json);
             })).Audited("setup-agent", c => c.Arg<AgentSetupRequest>()?.Handle);
 
+        // CB-1450: this computer's own folder window; it closes when the page is left.
+        api.MapPost("/setup/pick-folder", async (PickFolderRequest req, IFolderPicker picker, CancellationToken ct) =>
+            await Try(async () => Results.Json(await picker.PickAsync(req.Start, ct), Json))).Audited("setup-pick-folder", _ => null);
+
         api.MapPost("/setup/test", async (TestRequest req, AgentSetupService setup, CancellationToken ct) =>
             await Try(async () => Results.Json(await setup.TestAsync(req.Handle, ct), Json))).Audited("setup-test", c => c.Arg<TestRequest>()?.Handle);
 
@@ -1012,14 +1020,17 @@ public static class LocalApi
             }
 
             var handle = host.AttachedRuns().FirstOrDefault(r => r.RunId == runId)?.Handle;
-            if (!await host.DetachAsync(runId, req.ExitCode))
+            // CB-1927: forgotten (or its backoff set) before the agent counts as free: a run the person closed is not restarted.
+            if (!await host.DetachAsync(runId, req.ExitCode, beforeFree: () =>
+                {
+                    if (handle is not null) handAttached?.OnRunEnded(handle, req.ExitCode, req.StoppedByUser);
+                }))
             {
                 return Results.NotFound();
             }
 
             if (handle is not null)
             {
-                handAttached?.OnRunEnded(handle, req.ExitCode, req.StoppedByUser);
                 _ = restarter.RememberAsync(handle, CancellationToken.None); // CB-370: the conversation it ended on
             }
 

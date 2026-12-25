@@ -14,7 +14,7 @@ namespace Coord.Client.Tests;
 /// <summary>CB-545: board pushes reach a live Kilo session as one prompt, posted when the session is idle.</summary>
 public sealed class KiloSessionPusherTests
 {
-    private const string Key = "coordboard/local/kilo-session/BIM/kilo-dev";
+    private static readonly CredentialName Key = CredentialKeys.KiloSessionPassword("BIM", "kilo-dev");
     private static readonly KiloSessionTarget Target = new("kilo-dev", 47800, @"D:\work\kilo-dev", Key);
 
     /// <summary>A fake <c>kilo serve</c>: a session list with token counts, a status the test sets, and the prompts it got.</summary>
@@ -190,9 +190,9 @@ public sealed class KiloSessionPusherTests
         private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
     }
 
-    private static (KiloSessionPusher Pusher, FakeKilo Kilo, InMemoryCredentialStore Store) Make(TimeSpan[]? retryDelays = null)
+    private static (KiloSessionPusher Pusher, FakeKilo Kilo, CredentialVault Store) Make(TimeSpan[]? retryDelays = null)
     {
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         store.SetStringAsync(Key, "pw-1").GetAwaiter().GetResult();
         var kilo = new FakeKilo();
         var pusher = new KiloSessionPusher(store, new ActivityLog(TimeProvider.System), TimeProvider.System, kilo) { PollEvery = TimeSpan.FromMilliseconds(20), RetryDelays = retryDelays ?? [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)] };
@@ -478,7 +478,7 @@ public sealed class KiloSessionPusherTests
         var api = new FakeServerApi();
         api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "kilo-dev", "Kilo", "kilo-code", null, ["builder"], false, false, null));
         var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var app = ClientApp.Build([], new ClientOverrides
         {
             Config = config,

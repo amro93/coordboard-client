@@ -14,10 +14,10 @@ public sealed record DeviceAuthorizationResponse(string DeviceCode, string UserC
 public sealed record OidcTokenResponse(string AccessToken, int ExpiresIn, string? RefreshToken, string? IdToken);
 
 /// <summary>An access token and its lifetime in seconds.</summary>
-public sealed record IssuedToken(string AccessToken, int ExpiresIn);
+public record IssuedToken(string AccessToken, int ExpiresIn);
 
 /// <summary>CB-491: a short-lived per-task agent token carrying the card key and its claim fence.</summary>
-public sealed record TaskToken(string AccessToken, int ExpiresIn, string CardKey, long Fence);
+public sealed record TaskToken(string AccessToken, int ExpiresIn, string CardKey, long Fence) : IssuedToken(AccessToken, ExpiresIn);
 
 public sealed record EnrollRequest(string Name, string PublicKey);
 
@@ -198,7 +198,21 @@ public sealed record ClientBuildManifest(string Version, string File, long Size,
 public sealed record ClientActionDto(
     Guid Id, Guid DeviceId, string Handle, DateTimeOffset At, string Action, string Result, bool Ok, string? Who, string? Reason);
 
-public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents, IReadOnlyList<Agents.CliStatus>? Clis = null);
+public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents, IReadOnlyList<Agents.CliStatus>? Clis = null,
+    WorkRulesReport? WorkRules = null); // CB-2493
+
+/// <summary>CB-2493: the command list of the Claude agents here, for the page that asks for the yes. The fingerprint names the exact list.</summary>
+public sealed record WorkRulesReport(int Version, string Fingerprint, IReadOnlyList<WorkRuleGroup> Groups, IReadOnlyList<string> Agents,
+    bool Approved, string? ApprovedFingerprint, IReadOnlyList<string> RemainingFiles);
+
+/// <summary>CB-2493: one group of the list: what is allowed, or what stays refused.</summary>
+public sealed record WorkRuleGroup(string Key, bool Refused, IReadOnlyList<string> Commands);
+
+/// <summary>CB-2493: what an agent can do here, one line per thing (<see cref="Agents.ReadinessKeys"/>).</summary>
+public sealed record ReadinessReport(int Version, string Fingerprint, DateTimeOffset? CheckedAt, IReadOnlyList<ReadinessItem> Items);
+
+/// <summary>CB-2493: one line: its state (ok, failed, missing, waiting, untried), a plain reason, and what the board may offer.</summary>
+public sealed record ReadinessItem(string Key, string State, string? Reason = null, string? Action = null);
 
 /// <summary>CB-357: how one agent runs on this client and where to open it (see <see cref="ClientReport"/>).</summary>
 public sealed record AgentReport(
@@ -229,7 +243,8 @@ public sealed record AgentReport(
     string? Gate = null, // CB-1310: a test gate running in the agent's work folder ("coord tests since 03:12 UTC"): activity
     string? AutoApprove = null, // CB-2176: Kilo auto-approve for a headless session ("on" / "off"); null for other apps
     bool? CanWork = null, // CB-2497: may a client-run Claude Code agent change files? null: not known (another app or mode)
-    string? CannotWorkReason = null); // the end of "It can't work yet: ..."
+    string? CannotWorkReason = null, // the end of "It can't work yet: ..."
+    ReadinessReport? Readiness = null); // CB-2493
 
 /// <summary>CB-357: how an agent runs on its client.</summary>
 public static class AgentModes

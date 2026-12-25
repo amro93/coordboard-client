@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Security;
 using Microsoft.Extensions.Primitives;
@@ -21,18 +22,21 @@ public sealed class McpProxy(
     HttpClient http,
     ConfigStore config,
     LocalTokenRegistry localTokens,
-    IAgentTokenSource agentTokens,
+    ITokenProvider tokens,
     LoopDetector loops,
     ActivityLog log,
     Agents.MergePreflight? preflight = null,
     Agents.AgentHost? host = null,
-    Security.ICredentialStore? credentials = null,
+    Security.ICredentialVault? credentials = null,
     McpSessionStore? sessions = null,
     TimeProvider? clock = null,
     Hosting.ClientMetrics? metrics = null,
     Agents.HandoverPreflight? handover = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
+
+    // CB-1965: the agent's token and the one 401 rule (renew it, send the same bytes once more) are the connection's.
+    private readonly HttpMessageInvoker _authed = new(new AuthHandler(tokens) { InnerHandler = new HttpClientSender(http) }, disposeHandler: true);
     public const string IdempotencyHeader = "Idempotency-Key";
 
     /// <summary>CB-1094: the board marks an answer it may replay to a retry (a write deduped by its key) with this header.</summary>
@@ -168,9 +172,19 @@ public sealed class McpProxy(
 
         // CB-404 review r1: an initialize with no known session id is a new client: it gets a new session and an empty cache.
         var knownSession = mcpSessionId is not null ? sessions?.FindBySessionId(handle, mcpSessionId) : null;
-        var session = sessions is null ? null
-            : isInitialize && knownSession is null ? sessions.StartNew(binding.RunId, handle)
-            : sessions.GetOrCreate(binding.RunId, handle, mcpSessionId);
+        McpSession? session;
+        try
+        {
+            session = sessions is null ? null
+                : isInitialize && knownSession is null ? sessions.StartNew(binding.RunId, handle)
+                : sessions.GetOrCreate(binding.RunId, handle, mcpSessionId);
+        }
+        catch (SessionEndedException)
+        {
+            await WriteProblem(ctx, StatusCodes.Status404NotFound, "MCP session not found or ended."); // CB-1969: it ended just now
+            return;
+        }
+
         var requestIdKey = session is not null ? McpSession.ExtractToolCallId(body) : null;
         if (session is not null && requestIdKey is not null)
         {
@@ -285,7 +299,14 @@ public sealed class McpProxy(
         }
         else if (host.Find(handle)?.RunId is { } activeRunId)
         {
-            session = sessions.GetOrCreate(activeRunId, handle, null);
+            try
+            {
+                session = sessions.GetOrCreate(activeRunId, handle, null);
+            }
+            catch (SessionEndedException)
+            {
+                // CB-1969: the run ended since: answered below like any session that is gone.
+            }
         }
 
         if (session is null || session.Lifetime.IsCancellationRequested)
@@ -440,7 +461,7 @@ public sealed class McpProxy(
     }
 
     /// <summary>
-    /// CB-85: sends to the board, refreshing the agent JWT once on a 401 and retrying with back-off. A non-tools call
+    /// CB-85: sends to the board with the agent's token (AuthHandler renews it once on a 401) and retries with back-off. A non-tools call
     /// (initialize, tools/list) is safe to repeat after 502/503/504 or a refused connection. A tools/call is not
     /// replay-safe (the board has no idempotency dedupe): it retries only when the request never reached the board — a
     /// refused/unreachable connection — or on a 503 with Retry-After (the API saying it has not started yet). A 502,
@@ -450,12 +471,15 @@ public sealed class McpProxy(
         HttpRequest request, Uri target, byte[] body, string? traceparent, string? idempotencyKey,
         string handle, Guid sessionId, bool toolCall, CancellationToken ct)
     {
-        var authRetried = false;
+        var auth = BoardAuth.Agent(handle, sessionId);
         var retry = 0;
         while (true)
         {
-            var agentJwt = await agentTokens.GetAsync(handle, sessionId, ct);
-            using var forward = BuildForward(request, target, body, agentJwt, traceparent);
+            // Fetched before the send: a token that can't be fetched ends the call here, it is not retried as a lost send.
+            await tokens.GetAsync(auth.Kind, auth.Scope, ct);
+            using var forward = BuildForward(request, target, body, traceparent);
+            forward.Options.Set(AuthHandler.AuthKey, auth);
+            forward.Options.Set(HttpClientSender.CompletionKey, HttpCompletionOption.ResponseHeadersRead);
             if (idempotencyKey is not null)
             {
                 forward.Headers.TryAddWithoutValidation(IdempotencyHeader, idempotencyKey);
@@ -463,15 +487,7 @@ public sealed class McpProxy(
 
             try
             {
-                var response = await http.SendAsync(forward, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized && !authRetried)
-                {
-                    authRetried = true;
-                    response.Dispose();
-                    agentTokens.Invalidate(handle, sessionId);
-                    continue;
-                }
-
+                var response = await _authed.SendAsync(forward, ct);
                 if (Retryable(response, toolCall) && retry < RetryDelays.Length)
                 {
                     response.Dispose();
@@ -1010,7 +1026,7 @@ public sealed class McpProxy(
         return null;
     }
 
-    private static HttpRequestMessage BuildForward(HttpRequest request, Uri target, byte[] body, string agentJwt, string? traceparent = null)
+    private static HttpRequestMessage BuildForward(HttpRequest request, Uri target, byte[] body, string? traceparent = null)
     {
         var msg = new HttpRequestMessage(HttpMethod.Post, target) { Content = new ByteArrayContent(body) };
         if (!string.IsNullOrEmpty(request.ContentType))
@@ -1031,7 +1047,6 @@ public sealed class McpProxy(
             msg.Headers.TryAddWithoutValidation("traceparent", traceparent);
         }
 
-        msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agentJwt);
         return msg;
     }
 

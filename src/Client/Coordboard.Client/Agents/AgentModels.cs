@@ -349,6 +349,9 @@ public sealed class AgentState(string handle)
 
     public long? LastContextTokens { get; set; }
 
+    /// <summary>CB-2624: the session's cost so far, for apps that report it; the next run's cost is the increase.</summary>
+    public SessionCostMark? SessionCost { get; set; }
+
     public bool ForceFresh { get; set; }
 
     public bool LastStartFailed { get; set; }
@@ -360,6 +363,12 @@ public sealed class AgentState(string handle)
 
     /// <summary>The last run was cut off by a client stop or restart: the next wake resumes it in the same session.</summary>
     public bool ResumeInterrupted { get; set; }
+
+    /// <summary>CB-2642: a STOP that came while a wake was starting (no run yet): that start is cancelled before its run begins.</summary>
+    public string? StopBeforeStart { get; set; }
+
+    /// <summary>CB-2493: ends the check that holds the agent; null when none does.</summary>
+    public CancellationTokenSource? CheckStop { get; set; }
 
     public string? InterruptedCard { get; set; }
 

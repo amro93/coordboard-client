@@ -20,7 +20,7 @@ namespace Coord.Client.Tests;
 public sealed class KiloSessionRestartTests
 {
     private const string Handle = "kilo-dev";
-    private const string Key = "coordboard/local/kilo-session/BIM/kilo-dev";
+    private static readonly CredentialName Key = CredentialKeys.KiloSessionPassword("BIM", "kilo-dev");
 
     /// <summary>A fake <c>kilo serve</c> that answers the pusher's reads and records the prompts it got.</summary>
     private sealed class FakeKilo : HttpMessageHandler
@@ -73,7 +73,7 @@ public sealed class KiloSessionRestartTests
 
     private sealed class Harness : IDisposable
     {
-        private readonly InMemoryCredentialStore _store = new();
+        private readonly CredentialVault _store = CredentialVault.InMemory();
         private readonly DeviceKeys _keys;
         private readonly SignInService _signIn;
         private readonly DeviceTokenSource _tokens;
@@ -100,7 +100,7 @@ public sealed class KiloSessionRestartTests
             var workspaces = new WorkspaceReporter(Api, _tokens, Host.Config, probe, Clock, Host.Log);
             var trunk = new TrunkVerifier(Api, _tokens, Host.Config, probe, Host.Log);
             var builder = new AgentReportBuilder(Host.Host, Host.Config, probe, Clock, kiloBusy: Pusher.IsBusy);
-            var reports = new ClientReporter(Api, _tokens, Host.Config, builder, Clock, Host.Log);
+            var reports = new ClientReporter(Api, Host.Config, builder, Clock, Host.Log);
             Worker = new ClientWorker(Device, Push, Host.Host, Api, _tokens, Host.Config, Host.Log, workspaces, trunk, reports,
                 kiloPusher: Pusher);
         }
@@ -127,8 +127,6 @@ public sealed class KiloSessionRestartTests
         public void Dispose()
         {
             Worker.Dispose();
-            _tokens.Dispose();
-            _signIn.Dispose();
             Host.Dispose();
         }
     }

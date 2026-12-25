@@ -24,7 +24,7 @@ public sealed class AgentWaiterTests
         var h = new HostHarness();
         h.AddAgent(Agent);
         h.Host.IsOwnerAlive = (_, _) => true;
-        return (h, new AgentWaiter(h.Host, h.Api, h.AgentTokens, h.Log, h.Clock));
+        return (h, new AgentWaiter(h.Host, h.Api, h.Log, h.Clock));
     }
 
     [Fact]
@@ -245,7 +245,7 @@ public sealed class AgentWaiterTests
         var app = ClientApp.Build([], new ClientOverrides
         {
             Config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() }),
-            CredentialStore = new Coordboard.Client.Security.InMemoryCredentialStore(),
+            CredentialStore = Coordboard.Client.Security.CredentialVault.InMemory(),
             ServerApi = api,
             Clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(HostHarness.Start),
             ProcessRunner = new FakeProcessRunner(),
@@ -352,7 +352,7 @@ public sealed class AgentWaiterTests
             using var store2 = new AgentStateStore(dbPath);
             using var after = new HostHarness(store: store2);
             after.Host.IsOwnerAlive = (pid, _) => pid == 4242;
-            var waiter = new AgentWaiter(after.Host, after.Api, after.AgentTokens, after.Log, after.Clock);
+            var waiter = new AgentWaiter(after.Host, after.Api, after.Log, after.Clock);
 
             waiter.State(Agent).Attached.ShouldBeTrue();
             var calls = 0;

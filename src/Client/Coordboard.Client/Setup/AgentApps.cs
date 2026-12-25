@@ -90,7 +90,8 @@ public static class McpConfigWriter
     }
 
     /// <summary>Writes (or updates) the setting and returns its path relative to the folder.</summary>
-    public static string Write(AgentApp app, string folder, string localMcpUrl)
+    public static string Write(AgentApp app, string folder, string localMcpUrl, bool headlessPermissionsApproved = false, string? handle = null,
+        IReadOnlyList<string>? headlessRules = null)
     {
         if (SetupRefusal(app) is { } refusal && app.Key != "goose") throw new InvalidOperationException(refusal);
         if (app.Key == "goose")
@@ -118,6 +119,8 @@ public static class McpConfigWriter
             var local = System.IO.Path.Combine(folder, ".claude", "settings.local.json");
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(local)!);
             File.WriteAllText(local, ClaudeLocalSettings(File.Exists(local) ? File.ReadAllText(local) : null), new UTF8Encoding(false));
+            // CB-2304: the builder's tools and the git push deny, only after the device sponsor's approval; without it nothing is written.
+            HeadlessPermissions.Apply(folder, headlessRules ?? ClaudeAllowedTools, headlessPermissionsApproved, handle);
         }
 
         return app.ConfigFile;
@@ -127,11 +130,32 @@ public static class McpConfigWriter
     /// The tools a headless builder needs: the board's MCP tools, the file tools and git. Headless Claude Code cannot
     /// ask for permission, so without these every board call is refused and the agent ends its run doing nothing.
     /// </summary>
+    /// <summary>
+    /// CB-2304: the git commands an agent needs, in the exact forms it uses. There is no push here: the agent's own branches
+    /// are allowed through <see cref="HeadlessPermissions.OwnBranchPush"/> alone. fetch and rebase take only the forms the
+    /// agents use, because an option of either can run a program (--exec, --upload-pack, -x). No merge: an agent rebases onto
+    /// origin/main.
+    /// </summary>
+    private static readonly string[] GitAllowed =
+    [
+        "Bash(git status*)", "Bash(git add*)", "Bash(git commit*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)",
+        "Bash(git switch*)", "Bash(git checkout*)",
+        "Bash(git fetch origin)", "Bash(git fetch)",
+        "Bash(git rebase origin/main)", "Bash(git rebase --continue)", "Bash(git rebase --abort)",
+    ];
+
     public static readonly string[] ClaudeAllowedTools =
     [
         "mcp__" + ServerName, "Read", "Edit", "Write", "Glob", "Grep",
-        "Bash(git:*)", "Bash(mkdir:*)", "Bash(ls:*)",
-        "PowerShell(git:*)", "PowerShell(mkdir:*)", "PowerShell(New-Item:*)", "PowerShell(Get-ChildItem:*)",
+        .. GitAllowed,
+        .. GitAllowed.Select(r => r.Replace("Bash(", "PowerShell(", StringComparison.Ordinal)),
+        "Bash(mkdir:*)", "Bash(ls:*)",
+        // CB-2304: the gate lock's wait, release and status in every spelling the agent's shell can use; its run is refused.
+        .. HeadlessPermissions.GateLockAllow(Environment.UserName),
+        // CB-2304 (review item 5): the project's build and test commands.
+        "Bash(dotnet build*)", "Bash(dotnet test*)", "Bash(npm test*)", "Bash(npm run build*)", "Bash(npm run test*)",
+        "PowerShell(dotnet build*)", "PowerShell(dotnet test*)", "PowerShell(npm test*)", "PowerShell(npm run build*)", "PowerShell(npm run test*)",
+        "PowerShell(mkdir:*)", "PowerShell(New-Item:*)", "PowerShell(Get-ChildItem:*)",
     ];
 
     /// <summary>
@@ -158,19 +182,7 @@ public static class McpConfigWriter
 
         AddMissing(enabled, [ServerName]);
 
-        if (root["permissions"] is not JsonObject permissions)
-        {
-            permissions = [];
-            root["permissions"] = permissions;
-        }
-
-        if (permissions["allow"] is not JsonArray allow)
-        {
-            allow = [];
-            permissions["allow"] = allow;
-        }
-
-        AddMissing(allow, ClaudeAllowedTools);
+        // CB-2304: the builder's tools (permissions) are not written here: HeadlessPermissions writes them after the sponsor's approval.
         return root.ToJsonString(Pretty) + "\n";
     }
 

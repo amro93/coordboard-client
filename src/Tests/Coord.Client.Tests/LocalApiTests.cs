@@ -27,7 +27,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         _api.AgentList.Add(new Coordboard.Client.Server.AgentInfo(Guid.NewGuid(), "claude-web-1", "Claude web", "fake", null, ["web"], false, false, null));
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         using (var key = DeviceKeys.Generate())
         {
             await new DeviceKeys(store).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);
@@ -39,6 +39,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             CredentialStore = store,
             ServerApi = _api,
             Git = _git, // CB-1304
+            StateStore = new AgentStateStore(Path.Combine(_root, AgentStateStore.FileName)), // CB-1927: remembered runs are only kept in a file
             Clock = new FakeTimeProvider(HostHarness.Start),
             ProcessRunner = new FakeProcessRunner(),
             // CB-656: no real CLI on this machine is probed by the tests (the fake runner never exits).
@@ -264,6 +265,27 @@ public sealed class LocalApiTests : IAsyncLifetime
         _api.Runs.Single().Report.Result.ShouldBe("ok");
     }
 
+    [Fact]
+    public async Task A_run_the_person_closed_is_forgotten_before_the_board_takes_its_report()
+    {
+        var store = _app.Services.GetRequiredService<AgentStateStore>();
+        using var cli = CliClient();
+        var attached = await cli.PostAsJsonAsync("/api/local/attach", new { handle = "claude-web-1", via = "run", fileName = "python", args = new[] { "bridge.py" }, workDir = _root });
+        attached.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var runId = (await attached.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("runId").GetGuid();
+        store.LoadRememberedRuns("BIM").Count.ShouldBe(1);
+
+        // CB-1927: with the agent free and the run still remembered, a reconcile would start it again.
+        var rememberedAtReport = -1;
+        _api.OnRunReport = _ =>
+        {
+            rememberedAtReport = store.LoadRememberedRuns("BIM").Count;
+            return Task.CompletedTask;
+        };
+        (await cli.PostAsJsonAsync($"/api/local/attach/{runId}/end", new { exitCode = 0 })).StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        rememberedAtReport.ShouldBe(0);
+    }
+
     private HttpClient CliClient(string secret = "cli-secret")
     {
         var c = _app.GetTestClient();
@@ -366,7 +388,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     [Fact]
     public async Task Cli_secret_persists_across_restarts_and_run_token_ends_its_own_run()
     {
-        var store = new InMemoryCredentialStore();
+        var store = CredentialVault.InMemory();
         var first = await LocalAdmin.LoadOrCreateAsync(store, 7789);
         var second = await LocalAdmin.LoadOrCreateAsync(store, 7789);
         second.Secret.ShouldBe(first.Secret);

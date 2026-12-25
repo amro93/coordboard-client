@@ -229,7 +229,7 @@ public sealed class AgentWindowOpener(
         return path;
     }
 
-    private static string? CurrentClientExe()
+    internal static string? CurrentClientExe()
     {
         var path = Environment.ProcessPath;
         return !string.IsNullOrWhiteSpace(path)

@@ -50,7 +50,7 @@ public sealed class AsyncHygieneTests
         var app = BuildApp(new ClientOverrides
         {
             Config = new ConfigStore(null, new ClientConfig()),
-            CredentialStore = store,
+            CredentialStore = new CredentialVault(store),
             Admin = admin,
             RunWorker = false,
             ConfigureWebHost = w => w.UseTestServer(),
@@ -69,7 +69,7 @@ public sealed class AsyncHygieneTests
         var app = BuildApp(new ClientOverrides
         {
             Config = new ConfigStore(null, new ClientConfig()),
-            CredentialStore = store,
+            CredentialStore = new CredentialVault(store),
             RunWorker = false,
             ConfigureWebHost = w => w.UseTestServer(),
         });

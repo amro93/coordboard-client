@@ -3,6 +3,7 @@ using System.Text.Json;
 using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Proxy;
 using Coordboard.Client.Server;
@@ -148,11 +149,13 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
     /// <summary>Agents no longer homed here: kept (not dropped) until they come back or the project changes.</summary>
     private readonly ConcurrentDictionary<string, AgentState> _detached = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AgentState> _checked = new(StringComparer.Ordinal); // CB-2493: held for their check
 
     /// <summary>The project the agents and the saved state belong to.</summary>
     private string? _project;
     private volatile bool _stopping;
     private readonly Proxy.McpSessionStore? _mcpSessions;
+    private readonly ISessionRegistry _sessions;
 
     /// <summary>CB-2497: whether the Claude Code agents run here may change files.</summary>
     public ClaudeWorkCheck ClaudeWork { get; }
@@ -179,8 +182,10 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         Hosting.SupervisorAlertEvents? alertEvents = null,
         Hosting.SupervisorMetrics? supervisorMetrics = null,
         AgentFolders? folders = null,
-        ClaudeWorkCheck? claudeWork = null)
+        ClaudeWorkCheck? claudeWork = null,
+        ISessionRegistry? sessions = null)
     {
+        _sessions = sessions ?? new SessionRegistry(clock);
         Supervisor = supervisor;
         Folders = folders;
         ClaudeWork = claudeWork ?? new ClaudeWorkCheck();
@@ -203,7 +208,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         _runSettings = new RunSettingsApplier(config, log);
         _clock = clock;
         _log = log;
-        Driver = new SupervisedDriver(api, deviceTokens, config, log, clock, _supervisorMetrics, _alertEvents);
+        Driver = new SupervisedDriver(api, config, log, clock, _supervisorMetrics, _alertEvents);
         _store = store ?? AgentStateStore.InMemory();
         _project = config.Current.Project;
         _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
@@ -422,6 +427,69 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         return DefaultAdapters.NormalizeApp(local?.App ?? a.App ?? "generic");
     }
 
+    /// <summary>
+    /// CB-2493: asked before an agent's messages and card are claimed; a reason holds the agent back (its first check has not
+    /// ended yet, or a check showed that a push to the main branch was not refused).
+    /// </summary>
+    public Func<string, string?>? HoldBack { get; set; }
+
+    /// <summary>
+    /// CB-2493: keeps the agent free for its check, with one of the computer's run slots: no run starts until
+    /// <see cref="EndCheck"/>. Null when it is held; otherwise why the agent is not free. Whatever stops the agent's runs (the
+    /// client stops, the device is revoked, a person's Stop) cancels <paramref name="stop"/>.
+    /// </summary>
+    public string? TryBeginCheck(string handle, CancellationTokenSource stop)
+    {
+        if (_stopping || !_agents.TryGetValue(handle, out var a)) return "the agent is not on this computer";
+        lock (a.Gate)
+        {
+            if (a.Retired) return "the agent is retired";
+            if (a.Running || a.Waking || Console?.IsTurnRunning(handle) == true) return "the agent is working now";
+            if (AttachedFor(handle) is not null) return "a person has this agent's session open";
+            var app = ProviderOf(a);
+            if (!_slots.TryAcquire(app, out _, out var why)) return why;
+            a.SlotApp = app;
+            a.Waking = true;
+            a.CheckStop = stop;
+            _checked[handle] = a;
+            return null;
+        }
+    }
+
+    /// <summary>CB-2493: the check's run joins the list of runs (CB-1969) and gets its token for the board; <see cref="CloseCheckRunAsync"/> ends both.</summary>
+    public string OpenCheckRun(string handle, Guid sessionId, Guid runId)
+    {
+        var project = _config.Current.Project ?? "";
+        var token = _localTokens.Issue(new AgentBinding(project, handle, sessionId, runId));
+        _sessions.Register(new SessionEntry(runId, SessionKind.Run, project, handle, _clock.GetUtcNow(), null), _ =>
+        {
+            _localTokens.Revoke(token);
+            _mcpSessions?.End(runId);
+            return ValueTask.CompletedTask;
+        });
+        return token;
+    }
+
+    public ValueTask CloseCheckRunAsync(Guid runId) => _sessions.EndAsync(runId, "check ended");
+
+    /// <summary>CB-2493: the check is over; a wake that came meanwhile runs now.</summary>
+    public void EndCheck(string handle)
+    {
+        if (!_checked.TryRemove(handle, out var a)) return; // also of an agent that left this computer meanwhile: its slot is given back
+        bool pending;
+        lock (a.Gate)
+        {
+            a.Waking = false;
+            a.CheckStop = null;
+            a.StopBeforeStart = null;
+            ReleaseSlot(a);
+            pending = a.PendingWake && !_stopping;
+            a.PendingWake = false;
+        }
+
+        if (pending) _ = WakeAsync(handle, "queued wake");
+    }
+
     /// <summary>Gives back the machine run slot the agent holds, if any (call under the agent's gate).</summary>
     private void ReleaseSlot(AgentState a)
     {
@@ -611,6 +679,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             lock (a.Gate)
             {
                 a.Waking = false;
+                a.StopBeforeStart = null; // CB-2642: a STOP during a start that began no run has nothing left to stop
                 if (!a.Running) ReleaseSlot(a); // the wake started no run
                 if (!a.Running && a.PendingWake && !_stopping)
                 {
@@ -648,6 +717,24 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         var supervised = Driver.IsSupervised(a.Handle);
         var autoClaim = !(Supervisor?.IsDraining(project) ?? false)
                         && (supervised || (cfg.Agents.TryGetValue(a.Handle, out var agentConfig) && agentConfig.AutoClaim));
+
+        // CB-2304 (review item 3): no rules, no claim. The board keeps the cards and messages for the agent, so nothing is
+        // handed out that no run could act on. Only work runs are held back: the claim of an agent with rules is unchanged.
+        if (cfg.Agents.TryGetValue(a.Handle, out var rulesCfg)
+            && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir,
+                folder => CommandRulesCheck(folder, DefaultAdapters.Resolve(cfg, rulesCfg.App ?? a.App ?? "generic").FreshArgs,
+                    rulesCfg.AcpMode ?? DefaultAdapters.DefaultAcpMode(rulesCfg.App ?? a.App))))
+        {
+            _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {Setup.HeadlessPermissions.NoRulesReason} (run coordboard-client headless-rules approve on this device)");
+            return new WakeResult(WakeOutcome.NothingNew);
+        }
+
+        if (HoldBack?.Invoke(a.Handle) is { } held)
+        {
+            _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {held}");
+            return new WakeResult(WakeOutcome.NothingNew);
+        }
+
         var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim, Supervised: supervised), ct);
         if (claim.CardClaimed)
         {
@@ -848,7 +935,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             var mintedByClaim = claim.CardClaimed && claim.TaskToken is not null;
             if (mintedByClaim)
             {
-                _agentTokens.SeedTaskToken(project, a.Handle, claim.TaskToken!);
+                _agentTokens.SeedTaskToken(project, a.Handle, sessionId, claim.TaskToken!);
             }
 
             if (!mintedByClaim || _agentTokens.CurrentTaskToken(project, a.Handle, supervisedCard.Key) is null)
@@ -875,23 +962,23 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         {
             prompt = WakePrompt.Build(wake) + "\n\n" + prompt;
         }
-        // CB-582: a message the operator sent from the console starts the next turn (then clears).
-        if (!string.IsNullOrWhiteSpace(a.OperatorNote))
+        // CB-582: a message the operator sent from the console starts the next turn. CB-2642: it is cleared only when a run
+        // begins (below), so a start that is cancelled keeps it for the next run.
+        var operatorNote = a.OperatorNote;
+        if (!string.IsNullOrWhiteSpace(operatorNote))
         {
-            prompt = $"## Message from the operator\n{a.OperatorNote}\n\n{prompt}";
-            a.OperatorNote = null;
+            prompt = $"## Message from the operator\n{operatorNote}\n\n{prompt}";
         }
         // CB-496 (sop-v2/04 §6.3): a nudge turn starts with the nudge (why the last turn did not ack, and how to ack).
+        string? nudgeUsed = null;
         if (driven is not null && claim.CurrentCard?.RunStep == SupervisedDriver.Nudging)
         {
-            string? nudge;
             lock (a.Gate)
             {
-                nudge = a.NudgePrompt;
-                a.NudgePrompt = null;
+                nudgeUsed = a.NudgePrompt;
             }
 
-            prompt = (nudge ?? SupervisedDriver.NudgePromptFor(driven.Key, new TurnFacts(false, null, null, null, null, false, null))) + "\n\n" + prompt;
+            prompt = (nudgeUsed ?? SupervisedDriver.NudgePromptFor(driven.Key, new TurnFacts(false, null, null, null, null, false, null))) + "\n\n" + prompt;
         }
         string? workDir = cfg.Agents.TryGetValue(a.Handle, out var local) ? local.WorkDir : null;
         WorktreeSpec? wtSpec = null;
@@ -921,24 +1008,40 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         RunRecord run;
         lock (a.Gate)
         {
+            // CB-2642: a pause (this client's or the board's) or a STOP that came while this wake was starting acts here, before
+            // any run begins.
+            if (_stopping || a.Paused || a.StopBeforeStart is not null)
+            {
+                // Ctrl-C, a pause or a STOP came while this wake was claiming: no run starts; the claimed messages stay read
+                // and are put in the first prompt after the start (an interrupted run resumes them). The operator's note and
+                // the nudge, lost-background note stay in their fields for the next run.
+                a.ResumeInterrupted = true;
+                a.InterruptedCard = claim.CurrentCard?.Key ?? a.InterruptedCard;
+                a.InterruptedMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
+                a.StopBeforeStart = null;
+                return new WakeResult(a.Paused ? WakeOutcome.Paused : WakeOutcome.Unknown);
+            }
+
+            // The run begins now: what the prompt carries is taken out of the state.
             if (a.LostBackground is { } lost && !_stopping)
             {
                 prompt = lost.PromptNote() + prompt; // CB-2351
                 a.LostBackground = null;
             }
 
-            if (_stopping)
+            if (operatorNote is not null && a.OperatorNote == operatorNote)
             {
-                // Ctrl-C came while this wake was claiming: no run starts; the claimed messages stay read and are
-                // put in the first prompt after the start (an interrupted run resumes them).
-                a.ResumeInterrupted = true;
-                a.InterruptedCard = claim.CurrentCard?.Key ?? a.InterruptedCard;
-                a.InterruptedMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
-                return new WakeResult(WakeOutcome.Unknown);
+                a.OperatorNote = null; // a note sent during the start is kept for the next run
+            }
+
+            if (nudgeUsed is not null && a.NudgePrompt == nudgeUsed)
+            {
+                a.NudgePrompt = null;
             }
 
             if (fresh)
             {
+                EndTokens(a, sessionId);
                 a.SessionId = sessionId;
                 a.CliSessionId = null;
                 a.CliSessionDir = null;
@@ -1103,7 +1206,26 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         var mcpUrl = supervised ? BoardMcpUrl(cfg.ServerUri!, project) : McpUrl;
         using var leaseCts = new CancellationTokenSource();
         Task? lease = null;
-        using var loopReg = _loops.Register(run.RunId, tool => StopRun(a, run.RunId, RunResults.Loop, $"loop: {tool} called {LoopDetector.Threshold}× with the same arguments"));
+        var loopReg = _loops.Register(run.RunId, tool => StopRun(a, run.RunId, RunResults.Loop, $"loop: {tool} called {LoopDetector.Threshold}× with the same arguments"));
+        // CB-1969: all that belongs to the run, dropped at its one end below.
+        _sessions.Register(
+            new SessionEntry(run.RunId, supervised ? SessionKind.SupervisedClaim : SessionKind.Run, project, a.Handle, run.StartedAt, null),
+            _ =>
+            {
+                // The token first: whatever fails after it, nobody can use the run any more.
+                if (supervised)
+                {
+                    _agentTokens.EndTask(a.Handle, run.Card!);
+                }
+                else
+                {
+                    _localTokens.Revoke(token);
+                }
+
+                loopReg.Dispose();
+                _mcpSessions?.End(run.RunId);
+                return ValueTask.CompletedTask;
+            });
         IAgentProcess? process = null;
         try
         {
@@ -1253,10 +1375,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
         finally
         {
-            if (!supervised)
-            {
-                _localTokens.Revoke(token);
-            }
+            await _sessions.EndAsync(run.RunId, "run ended");
             process?.Dispose();
             await leaseCts.CancelAsync();
             if (lease is not null) await lease;
@@ -1423,6 +1542,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             run.ContextTokens = usage.ContextTokens;
             run.TokensIn = usage.TokensIn;
             run.TokensOut = usage.TokensOut;
+            // CB-2624: Claude Code and ACP report the session's cost so far; the run, its note and the metrics get this run's part.
+            (usage.CostUsd, a.SessionCost) = SessionCost.OfRun(usage, run, a.SessionCost, a.Runs);
+            usage.CostIsSessionTotal = false;
             run.CostUsd = usage.CostUsd;
             run.TranscriptPath = usage.TranscriptPath;
             run.LoopDetected = stopResult == RunResults.Loop;
@@ -1440,6 +1562,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             run.Summary = RunSummaryBuilder.Build(run.Result, usage);
+            // CB-2304 part 5: a run that was refused commands says which, so the board and the sponsor see it.
+            if (usage.RefusedCommands.Count > 0)
+            {
+                run.Summary = $"{run.Summary} {PermissionDenialReport.Describe(usage.RefusedCommands)}. Allow them in the agent's command rules to let it run them.";
+            }
 
             // CB-434: a run that ended well was not stopped by a usage limit, whatever its text said (a text-parser app's
             // own prose can mention "usage limit"); only a failed run can report one.
@@ -2244,6 +2371,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>CB-1254: makes a work folder for a Claude Code agent that has none here (null: runs go as configured).</summary>
     public AgentFolders? Folders { get; set; }
 
+    /// <summary>
+    /// CB-2304 (review item 6, round 2): whether a headless Claude run in this folder, with these start options, may work
+    /// (<see cref="Setup.HeadlessPermissions.Assess"/>: the same answer as the agent report and the doctor). A test harness
+    /// with no real folders sets its own.
+    /// </summary>
+    public Func<string, IReadOnlyList<string>, string?, bool> CommandRulesCheck { get; set; } =
+        (folder, args, acpMode) => Setup.HeadlessPermissions.Assess(folder, args, acpMode: acpMode).Allowed;
+
     /// <summary>CB-545: posts board pushes into agents' live Kilo sessions (set by the worker).</summary>
     public KiloSessionPusher? SessionPusher { get; set; }
 
@@ -2516,6 +2651,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
         catch (System.Text.Json.JsonException)
         {
             return false;
+        }
+    }
+
+    /// <summary>CB-1965: the agent starts a fresh session: the board tokens of the one it had are dropped. Called in its gate.</summary>
+    private void EndTokens(AgentState a, Guid? next)
+    {
+        if (a.SessionId is { } old && old != next)
+        {
+            _agentTokens.EndSession(a.Handle, old);
         }
     }
 
@@ -2864,6 +3008,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                         _localTokens.RevokeHash(entry.TokenHash); // the process is asking again: its old token is out
                         var reissued = _localTokens.Issue(new AgentBinding(_project!, handle, entry.Run.SessionId, entry.Run.RunId));
                         entry.TokenHash = LocalTokenRegistry.HashOf(reissued);
+                        if (_sessions.HasEnded(id)) _localTokens.RevokeHash(entry.TokenHash); // CB-1969: ended at this very moment
                         resumed = (reissued, entry.Run.SessionId, entry.Run.RunId, entry.Run.StartedAt);
                     }
                     else
@@ -2909,6 +3054,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var fresh = a.SessionId is null || a.ForceFresh;
             if (fresh)
             {
+                EndTokens(a, null);
                 a.SessionId = Guid.CreateVersion7();
                 a.SessionStartedAt = now;
                 a.ForceFresh = false;
@@ -2926,10 +3072,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var hash = LocalTokenRegistry.HashOf(token);
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
         via = via is AttachVia.Mcp ? AttachVia.Mcp : AttachVia.Run;
-        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now, via, ReportRedactor.Redact(command), restartReason, origin)
+        KeepAttached(new AttachedEntry(run, hash, reg, ownerPid, isMcpSession: false, mcpSessionId: null, now, via, ReportRedactor.Redact(command), restartReason, origin)
         {
             Displaced = displaced,
-        };
+        });
         lock (a.Gate)
         {
             a.LastAttachVia = via;
@@ -3192,6 +3338,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var fresh = a.SessionId is null || a.ForceFresh;
             if (fresh)
             {
+                EndTokens(a, null);
                 a.SessionId = Guid.CreateVersion7();
                 a.SessionStartedAt = now;
                 a.ForceFresh = false;
@@ -3208,7 +3355,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var token = _localTokens.Issue(binding);
         var hash = LocalTokenRegistry.HashOf(token);
         var reg = _loops.Register(run.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in mcp session: {tool}"));
-        _attached[run.RunId] = new AttachedEntry(run, hash, reg, ownerPid: null, isMcpSession: true, mcpSessionId, now, AttachVia.Http, null);
+        KeepAttached(new AttachedEntry(run, hash, reg, ownerPid: null, isMcpSession: true, mcpSessionId, now, AttachVia.Http, null));
         lock (a.Gate)
         {
             a.LastAttachVia = AttachVia.Http;
@@ -3444,21 +3591,23 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>
     /// Ends one attached run and reports it. <paramref name="result"/> and <paramref name="error"/> override the outcome
     /// inferred from <paramref name="exitCode"/> (CB-86: a revoked run is killed with the reason, not a bare error).
+    /// CB-1927: <paramref name="beforeFree"/> runs before the agent counts as free, so whoever restarts runs knows how this
+    /// one ended before it can look; the report to the board, which can take long, comes after both.
     /// </summary>
-    public async Task<bool> DetachAsync(Guid runId, int exitCode, string? result = null, string? error = null)
+    public async Task<bool> DetachAsync(Guid runId, int exitCode, string? result = null, string? error = null, Action? beforeFree = null)
     {
         if (!_attached.TryRemove(runId, out var entry))
         {
             return false;
         }
 
-        _localTokens.RevokeHash(entry.TokenHash);
-        _mcpSessions?.End(runId);
+        var looping = _loops.IsLooping(runId);
+        await _sessions.EndAsync(runId, "session ended").ConfigureAwait(false); // CB-1969: its token, MCP session and counters
         _store.DeleteAttached(runId: runId);
         var run = entry.Run;
         run.ExitCode = exitCode;
         run.EndedAt = _clock.GetUtcNow();
-        run.LoopDetected = _loops.IsLooping(runId);
+        run.LoopDetected = looping;
         run.Result = result ?? (run.LoopDetected ? RunResults.Loop
             : exitCode == 0 ? RunResults.Ok
             : exitCode == TakenOverExitCode ? RunResults.TakenOver
@@ -3471,10 +3620,18 @@ var readOnly = a.Card?.PlanRequired ?? false;
             0 => null,
             _ => $"exit code {exitCode}",
         };
-        entry.LoopReg.Dispose();
         // CB-417: the console's Live sessions page lists lately ended sessions with the reason.
         _ended.Enqueue(new EndedSession(run.Handle, KindOf(entry), runId, run.StartedAt, run.EndedAt.Value, run.Error ?? "ended"));
         while (_ended.Count > EndedKept) _ended.TryDequeue(out _);
+        try
+        {
+            beforeFree?.Invoke();
+        }
+        catch (Exception e)
+        {
+            _log.Write(LogKinds.Error, run.Handle, $"run ended, but how it ended was not recorded: {e.Message}"); // the agent must come free
+        }
+
         var pending = false;
         if (_agents.TryGetValue(run.Handle, out var a))
         {
@@ -3670,6 +3827,26 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     private bool HandStartedLocked(AgentState a) => a.RunId is { } id && _attached.ContainsKey(id);
 
+    /// <summary>
+    /// CB-1969: keeps a hand-attached or MCP session. What the client holds for it ends with its entry in the registry; how the
+    /// run ended, the saved row and the report stay with <see cref="DetachAsync"/>, which alone ends it (also after 15 quiet
+    /// minutes, <see cref="McpSessionTimeout"/>).
+    /// </summary>
+    private void KeepAttached(AttachedEntry entry)
+    {
+        var run = entry.Run;
+        _attached[run.RunId] = entry;
+        _sessions.Register(
+            new SessionEntry(run.RunId, entry.IsMcpSession ? SessionKind.McpProxy : SessionKind.Attach, _project ?? "", run.Handle, run.StartedAt, null),
+            _ =>
+            {
+                _localTokens.RevokeHash(entry.TokenHash);
+                entry.LoopReg.Dispose();
+                _mcpSessions?.End(run.RunId);
+                return ValueTask.CompletedTask;
+            });
+    }
+
     /// <summary>Deletes saved hand-started runs (one agent's, or all when null) so a revoked token never comes back after a restart.</summary>
     private void ForgetAttached(string? handle)
     {
@@ -3739,6 +3916,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 SessionStartedAt = a.SessionStartedAt,
                 SessionCard = a.SessionCard,
                 LastContextTokens = a.LastContextTokens,
+                SessionCost = a.SessionCost,
                 ForceFresh = a.ForceFresh,
                 LastStartFailed = a.LastStartFailed,
                 StartFailures = a.StartFailures,
@@ -3885,6 +4063,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         a.SessionStartedAt = s.SessionStartedAt;
         a.SessionCard = s.SessionCard;
         a.LastContextTokens = s.LastContextTokens;
+        a.SessionCost = s.SessionCost;
         a.ForceFresh = s.ForceFresh;
         a.LastStartFailed = s.LastStartFailed;
         a.StartFailures = s.StartFailures is 0 && s.LastStartFailed ? 1 : s.StartFailures; // state saved before CB-32
@@ -3959,7 +4138,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             _localTokens.Restore(row.TokenHash, new AgentBinding(row.Project, a.Handle, row.SessionId, row.RunId));
             var handle = a.Handle;
             var reg = _loops.Register(open.RunId, tool => _log.Write(LogKinds.Loop, handle, $"loop in hand-started run: {tool}"));
-            _attached[open.RunId] = new AttachedEntry(open, row.TokenHash, reg, pid, isMcpSession: false, mcpSessionId: null, _clock.GetUtcNow());
+            KeepAttached(new AttachedEntry(open, row.TokenHash, reg, pid, isMcpSession: false, mcpSessionId: null, _clock.GetUtcNow()));
             _log.Write(LogKinds.Wake, handle, $"hand-started run kept across the restart (process {pid} still runs)");
             return open;
         }
@@ -3969,7 +4148,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         _localTokens.Restore(row.TokenHash, new AgentBinding(row.Project, a.Handle, row.SessionId, row.RunId));
         var mcpHandle = a.Handle;
         var mcpReg = _loops.Register(open.RunId, tool => _log.Write(LogKinds.Loop, mcpHandle, $"loop in mcp session: {tool}"));
-        _attached[open.RunId] = new AttachedEntry(open, row.TokenHash, mcpReg, ownerPid: null, isMcpSession: true, mcpSessionId: null, _clock.GetUtcNow());
+        KeepAttached(new AttachedEntry(open, row.TokenHash, mcpReg, ownerPid: null, isMcpSession: true, mcpSessionId: null, _clock.GetUtcNow()));
         _log.Write(LogKinds.Wake, mcpHandle, "mcp session kept across the restart");
         return open;
     }
@@ -4008,6 +4187,17 @@ var readOnly = a.Card?.PlanRequired ?? false;
         lock (a.Gate)
         {
             runId = a.RunId;
+            // CB-2642: a wake still starting has no run yet; the STOP cancels that start before its run begins.
+            // An interrupt with a message is not a STOP: the start goes on, and its message is in the prompt.
+            if (runId is null && a.Waking && result != RunResults.Interrupted)
+            {
+                a.StopBeforeStart = reason;
+                if (a.CheckStop is { IsCancellationRequested: false } check)
+                {
+                    _log.Write(LogKinds.Info, a.Handle, $"stopping the agent's check: {reason}");
+                    _ = check.CancelAsync(); // not here: ending the app takes seconds and this lock is held
+                }
+            }
         }
 
         if (runId is { } id)

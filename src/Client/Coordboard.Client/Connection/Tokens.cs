@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using Coordboard.Client.Auth;
+using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Connection;
 
@@ -25,7 +27,7 @@ public readonly record struct TokenScope(string? Handle = null, Guid Session = d
 
     public static TokenScope ForAgent(string handle, Guid session) => new(handle, session);
 
-    public static TokenScope ForTask(string handle, Guid session, string card) => new(handle, session, card);
+    public static TokenScope ForTask(string handle, Guid session, string card) => new(handle, session, card.Trim().ToUpperInvariant());
 }
 
 /// <summary>
@@ -37,55 +39,159 @@ public interface ITokenProvider
 {
     ValueTask<string> GetAsync(TokenKind kind, TokenScope scope, CancellationToken ct = default);
 
-    /// <summary>The board refused the token (401): the next <see cref="GetAsync"/> fetches a fresh one.</summary>
-    void Invalidate(TokenKind kind, TokenScope scope);
+    /// <summary>
+    /// The board refused the token (401): the next <see cref="GetAsync"/> fetches a fresh one. With <paramref name="refused"/>
+    /// only that token is dropped: of ten calls refused at once, the first renews it and the other nine keep the new one.
+    /// </summary>
+    void Invalidate(TokenKind kind, TokenScope scope, string? refused = null);
 }
 
+/// <summary>How a kind of token is fetched: the scope names whose, the board answers with the token and its lifetime.</summary>
+public delegate Task<IssuedToken> TokenFetch(TokenScope scope, CancellationToken ct);
+
 /// <summary>
-/// CB-1958 spike: <see cref="ITokenProvider"/> over the token sources that work today (<see cref="IDeviceTokenSource"/>,
-/// <see cref="IAgentTokenSource"/>, <see cref="SignInService"/>). Their caches move in here in a later slice (see
-/// docs/dev/cb1958-cb1957-client-connections-and-acp.md); the callers already ask this one interface.
+/// CB-1965: the one store of the client's board tokens (computer, agent, task and sign-in). Every token is a
+/// <see cref="RefreshingToken"/>: fetched again one minute before it ends, with one fetch at a time. The sources
+/// (<see cref="DeviceTokenSource"/>, <see cref="AgentTokenSource"/>, <see cref="SignInService"/>) only say how their kind is
+/// fetched (<see cref="Use"/>); none of them keeps a token itself.
 /// </summary>
-public sealed class TokenProvider(IDeviceTokenSource device, IAgentTokenSource agents, SignInService? signIn = null) : ITokenProvider
+public sealed class TokenProvider(TimeProvider clock) : ITokenProvider
 {
+    private readonly ConcurrentDictionary<TokenKind, TokenFetch> _fetch = new();
+    private readonly ConcurrentDictionary<(TokenKind Kind, TokenScope Scope), RefreshingToken> _tokens = new();
+
+    // CB-1823: the client's own reports (ACP failure, context reset, compaction, errored runs, ACP permission requests) that
+    // have no agent session passed Guid.Empty, which the board refuses ("sessionId is required"). They use a client-side
+    // session per agent instead. The board ends it when the agent's next real session claims; then the refresh is refused
+    // ("ended or revoked") and a fresh client-side session replaces it (one retry).
+    private readonly ConcurrentDictionary<string, Guid> _clientSessions = new(StringComparer.Ordinal);
+
+    /// <summary>How many tokens are kept: it must not grow with the number of runs.</summary>
+    public int Count => _tokens.Count;
+
+    /// <summary>Says how a kind of token is fetched. Its source calls this once, when it is made.</summary>
+    public void Use(TokenKind kind, TokenFetch fetch) => _fetch[kind] = fetch;
+
     public async ValueTask<string> GetAsync(TokenKind kind, TokenScope scope, CancellationToken ct = default)
     {
-        switch (kind)
+        if (kind != TokenKind.Agent || scope.Session != Guid.Empty)
         {
-            case TokenKind.Device:
-                return await device.GetAsync(ct).ConfigureAwait(false);
-            case TokenKind.Agent:
-                return await agents.GetAsync(Handle(scope), scope.Session, ct).ConfigureAwait(false);
-            case TokenKind.Task:
-                // Task tokens are minted per turn by the claim path (IAgentTokenSource.MintForTurnAsync) and cached per
-                // enrolment; they move in here with their cache in slice 3, not before (minting here would mint per call).
-                throw new NotSupportedException("CB-1958: task tokens come from IAgentTokenSource until slice 3.");
-            case TokenKind.SignIn:
-                var person = signIn ?? throw new InvalidOperationException("Sign-in is not available here.");
-                return await person.GetAccessTokenAsync(ct).ConfigureAwait(false);
-            default:
-                throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
+            try
+            {
+                return await Entry(kind, scope).GetAsync(ct).ConfigureAwait(false);
+            }
+            catch (ServerApiException e) when (scope.Session != Guid.Empty && AgentTokenSource.IsEndedSession(e))
+            {
+                EndSession(Handle(scope), scope.Session); // nothing is kept for a session the board has ended
+                throw;
+            }
+        }
+
+        var handle = Handle(scope);
+        var client = _clientSessions.GetOrAdd(handle, _ => Guid.NewGuid());
+        try
+        {
+            return await Entry(kind, TokenScope.ForAgent(handle, client)).GetAsync(ct).ConfigureAwait(false);
+        }
+        catch (ServerApiException e) when (AgentTokenSource.IsEndedSession(e))
+        {
+            DropClientSession(handle, client);
+            var fresh = _clientSessions.GetOrAdd(handle, _ => Guid.NewGuid());
+            return await Entry(kind, TokenScope.ForAgent(handle, fresh)).GetAsync(ct).ConfigureAwait(false);
         }
     }
 
-    public void Invalidate(TokenKind kind, TokenScope scope)
+    public void Invalidate(TokenKind kind, TokenScope scope, string? refused = null)
     {
-        switch (kind)
+        if (kind == TokenKind.Agent && scope.Session == Guid.Empty)
         {
-            case TokenKind.Device:
-                device.Invalidate();
-                break;
-            case TokenKind.Agent:
-                agents.Invalidate(Handle(scope), scope.Session);
-                break;
-            // Task tokens are minted per turn (never cached across a refusal) and the sign-in token is refreshed by its
-            // own refresh token: neither has a cache to drop yet (a later slice moves both caches in here).
-            case TokenKind.Task:
-            case TokenKind.SignIn:
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
+            // CB-1823: an invalidated client-side session is not reused: the next report starts a fresh one.
+            var handle = Handle(scope);
+            if (_clientSessions.TryGetValue(handle, out var client)
+                && (refused is null || !_tokens.TryGetValue((kind, TokenScope.ForAgent(handle, client)), out var held) || held.Holds(refused)))
+            {
+                DropClientSession(handle, client);
+            }
+
+            return;
         }
+
+        if (_tokens.TryGetValue((kind, scope), out var token))
+        {
+            token.Invalidate(refused);
+        }
+    }
+
+    /// <summary>Keeps a token that was obtained elsewhere (a claim's task token, the sign-in's first access token).</summary>
+    public void Seed(TokenKind kind, TokenScope scope, IssuedToken token) => Entry(kind, scope).Set(token);
+
+    /// <summary>CB-491: keeps the task token of this turn; an older one of the same agent and card goes.</summary>
+    public void SeedTask(string handle, Guid session, TaskToken token)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        var scope = TokenScope.ForTask(handle, session, token.CardKey);
+        Drop(k => k.Scope != scope && IsTask(k, handle, scope.Card!));
+        Seed(TokenKind.Task, scope, token);
+    }
+
+    /// <summary>CB-491: the task token of the agent and card, or null when there is none or it ends within a minute.</summary>
+    public TaskToken? CurrentTask(string handle, string card)
+    {
+        var key = _tokens.Keys.FirstOrDefault(k => IsTask(k, handle, card.Trim()));
+        return key.Kind == TokenKind.Task && _tokens.TryGetValue(key, out var held) ? held.Current as TaskToken : null;
+    }
+
+    /// <summary>CB-1969: drops the agent's task token for the card.</summary>
+    public void EndTask(string handle, string card) => Drop(k => IsTask(k, handle, card.Trim()));
+
+    private static bool IsTask((TokenKind Kind, TokenScope Scope) key, string handle, string card) =>
+        key.Kind == TokenKind.Task && string.Equals(key.Scope.Handle, handle, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(key.Scope.Card, card, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The session ended or was replaced: its agent token and its task tokens are dropped. Dropped tokens are not disposed:
+    /// a fetch still on its way ends normally, only nobody keeps its answer.
+    /// </summary>
+    public void EndSession(string handle, Guid session)
+    {
+        if (session != Guid.Empty)
+        {
+            Drop(k => k.Scope.Session == session && string.Equals(k.Scope.Handle, handle, StringComparison.Ordinal));
+        }
+    }
+
+    /// <summary>Drops every token of the agent at once (revoke): the next wake fetches a fresh one.</summary>
+    public void Revoke(string handle)
+    {
+        _clientSessions.TryRemove(handle, out _);
+        Drop(k => string.Equals(k.Scope.Handle, handle, StringComparison.Ordinal));
+    }
+
+    private void Drop(Func<(TokenKind Kind, TokenScope Scope), bool> which)
+    {
+        foreach (var key in _tokens.Keys.Where(which).ToList())
+        {
+            _tokens.TryRemove(key, out _);
+        }
+    }
+
+    private void DropClientSession(string handle, Guid session)
+    {
+        _clientSessions.TryRemove(new KeyValuePair<string, Guid>(handle, session));
+        _tokens.TryRemove((TokenKind.Agent, TokenScope.ForAgent(handle, session)), out _);
+    }
+
+    private RefreshingToken Entry(TokenKind kind, TokenScope scope)
+    {
+        if (kind is TokenKind.Agent or TokenKind.Task)
+        {
+            Handle(scope);
+        }
+
+        return _tokens.GetOrAdd((kind, scope), key => new RefreshingToken(clock, ct =>
+            _fetch.TryGetValue(key.Kind, out var fetch)
+                ? fetch(key.Scope, ct)
+                : throw new InvalidOperationException($"CB-1965: no source for a {key.Kind} token here.")));
     }
 
     private static string Handle(TokenScope scope) =>
@@ -103,5 +209,5 @@ internal sealed class DeferredTokenProvider(Func<ITokenProvider> resolve) : ITok
     public ValueTask<string> GetAsync(TokenKind kind, TokenScope scope, CancellationToken ct = default) =>
         _inner.Value.GetAsync(kind, scope, ct);
 
-    public void Invalidate(TokenKind kind, TokenScope scope) => _inner.Value.Invalidate(kind, scope);
+    public void Invalidate(TokenKind kind, TokenScope scope, string? refused = null) => _inner.Value.Invalidate(kind, scope, refused);
 }

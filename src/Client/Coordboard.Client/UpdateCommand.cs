@@ -13,6 +13,8 @@ namespace Coordboard.Client;
 /// </summary>
 public static class UpdateCommand
 {
+    private const string Why = "the running client updates itself";
+
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error)
     {
         ArgumentNullException.ThrowIfNull(args);
@@ -25,12 +27,11 @@ public static class UpdateCommand
         }
 
         var port = config.Current.Port;
-        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
+        var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {
-            await error.WriteLineAsync(
-                $"coordboard-client is not running on port {port.ToString(CultureInfo.InvariantCulture)}: start it first (the running client updates itself).").ConfigureAwait(false);
-            return 3;
+            await error.WriteLineAsync(LocalClientMessage.NotRunning(port, Why)).ConfigureAwait(false);
+            return LocalClientMessage.ExitCode;
         }
 
         using var http = new HttpClient
@@ -39,6 +40,25 @@ public static class UpdateCommand
             Timeout = TimeSpan.FromMinutes(13), // the client bounds the download at 10 minutes and the new build's trial at one
         };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
+        return await RunAsync(http, output, error).ConfigureAwait(false);
+    }
+
+    /// <summary>Asks the running client through <paramref name="http"/> (CLI secret already set). Internal for tests.</summary>
+    internal static async Task<int> RunAsync(HttpClient http, TextWriter output, TextWriter error)
+    {
+        try
+        {
+            return await AskAsync(http, output, error).ConfigureAwait(false);
+        }
+        catch (Exception e) when (LocalClientMessage.IsNoAnswer(e))
+        {
+            await error.WriteLineAsync(LocalClientMessage.NoAnswer(e, http, Why)).ConfigureAwait(false); // CB-1638
+            return LocalClientMessage.ExitCode;
+        }
+    }
+
+    private static async Task<int> AskAsync(HttpClient http, TextWriter output, TextWriter error)
+    {
         using var resp = await http.PostAsync(new Uri("/api/local/update", UriKind.Relative), null).ConfigureAwait(false);
         var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
         string? outcome = null;

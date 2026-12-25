@@ -26,12 +26,11 @@ public static class AlertsCommand
         }
 
         var port = config.Current.Port;
-        var secret = await CredentialStoreFactory.CreateForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
+        var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {
-            await error.WriteLineAsync(
-                $"coordboard-client is not running on port {port.ToString(CultureInfo.InvariantCulture)}: start it first.").ConfigureAwait(false);
-            return 3;
+            await error.WriteLineAsync(LocalClientMessage.NotRunning(port)).ConfigureAwait(false);
+            return LocalClientMessage.ExitCode;
         }
 
         using var http = new HttpClient
@@ -40,12 +39,27 @@ public static class AlertsCommand
             Timeout = TimeSpan.FromSeconds(15),
         };
         http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
-        using var resp = await http.GetAsync("/api/local/alerts").ConfigureAwait(false);
-        var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode)
+        return await RunAsync(http, all, json, output, error).ConfigureAwait(false);
+    }
+
+    /// <summary>Asks the running client through <paramref name="http"/> (CLI secret already set). Internal for tests.</summary>
+    internal static async Task<int> RunAsync(HttpClient http, bool all, bool json, TextWriter output, TextWriter error)
+    {
+        string body;
+        try
         {
-            await error.WriteLineAsync($"the alerts read failed: {body}").ConfigureAwait(false);
-            return 1;
+            using var resp = await http.GetAsync("/api/local/alerts").ConfigureAwait(false);
+            body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                await error.WriteLineAsync($"the alerts read failed: {body}").ConfigureAwait(false);
+                return 1;
+            }
+        }
+        catch (Exception e) when (LocalClientMessage.IsNoAnswer(e))
+        {
+            await error.WriteLineAsync(LocalClientMessage.NoAnswer(e, http)).ConfigureAwait(false); // CB-1638
+            return LocalClientMessage.ExitCode;
         }
 
         if (json)

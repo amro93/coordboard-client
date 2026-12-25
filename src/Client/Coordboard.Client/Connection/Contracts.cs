@@ -45,39 +45,12 @@ public sealed record ConnectionHealth(
     int? LastStatus,
     bool PushConnected);
 
-/// <summary>CB-1958: the kinds of secret the vault holds; each kind lives under <c>{enrolmentKey}/{kind}/{id}</c>.</summary>
-public enum CredentialKind
-{
-    DeviceKey,
-    RefreshToken,
-    AgentSecret,
-    MergeCredential,
-    CliSecret,
-    PageSecret,
-    KiloPassword,
-}
-
-/// <summary>
-/// CB-1958: the one credential store of the client: one key scheme, keys moved from the three old schemes on first start.
-/// The OS stores (Windows Credential Manager, libsecret, macOS Keychain) stay behind it as they are.
-/// </summary>
-public interface ICredentialVault
-{
-    ValueTask<string?> GetAsync(string enrolmentKey, CredentialKind kind, string id, CancellationToken ct = default);
-
-    ValueTask SetAsync(string enrolmentKey, CredentialKind kind, string id, string secret, CancellationToken ct = default);
-
-    ValueTask DeleteAsync(string enrolmentKey, CredentialKind kind, string id, CancellationToken ct = default);
-
-    /// <summary>Every secret of an enrolment (a removed project forgets them all at once).</summary>
-    ValueTask ForgetEnrolmentAsync(string enrolmentKey, CancellationToken ct = default);
-
-    /// <summary>Moves secrets from the old key schemes; idempotent, safe to run on every start.</summary>
-    ValueTask<int> MigrateLegacyKeysAsync(CancellationToken ct = default);
-}
-
 public enum SessionKind
 {
+    /// <summary>A run the client started, which talks to the board through the local proxy.</summary>
+    Run,
+
+    /// <summary>A session an app holds over the client's HTTP MCP endpoint.</summary>
     McpProxy,
     Attach,
     SupervisedClaim,
@@ -95,15 +68,23 @@ public sealed record SessionEntry(Guid RunId, SessionKind Kind, string Project, 
 /// </summary>
 public interface ISessionRegistry
 {
+    /// <summary>Adds the run, or replaces its entry of the same kind. Refused (<see cref="SessionEndedException"/>) once the run has ended.</summary>
     SessionEntry Register(SessionEntry entry, Func<CancellationToken, ValueTask>? onEnd = null);
+
+    /// <summary>The run has ended: nothing may be started or kept for it any more.</summary>
+    bool HasEnded(Guid runId);
 
     bool TryGet(Guid runId, out SessionEntry? entry);
 
     IReadOnlyList<SessionEntry> Active(string? project = null);
 
+    /// <summary>
+    /// The one end of a run: it counts as ended first, then every end action runs. An action that fails is logged and never
+    /// reaches the caller, whose own clean-up goes on.
+    /// </summary>
     ValueTask EndAsync(Guid runId, string reason, CancellationToken ct = default);
 
-    /// <summary>Ends every entry past its <see cref="SessionEntry.ExpiresAt"/>; returns how many.</summary>
+    /// <summary>Ends every entry past its <see cref="SessionEntry.ExpiresAt"/>; returns how many. Nothing calls it yet: the ACP sessions (CB-1970, CB-1957) will.</summary>
     ValueTask<int> PruneAsync(CancellationToken ct = default);
 }
 

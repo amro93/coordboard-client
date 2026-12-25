@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Server;
 
@@ -79,7 +80,7 @@ public enum TurnStart
 /// (a stale fence: the card was reaped and reclaimed, or someone else holds it) drops the card: the run is stopped and
 /// nothing else is written for it. The check, nudge and verify steps come with CB-496.
 /// </summary>
-public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTokens, ConfigStore config, ActivityLog log, TimeProvider clock,
+public sealed class SupervisedDriver(IServerApi api, ConfigStore config, ActivityLog log, TimeProvider clock,
     SupervisorMetrics? metrics = null, SupervisorAlertEvents? alertEvents = null)
 {
     private readonly SupervisorAlertEvents _alertEvents = alertEvents ?? new SupervisorAlertEvents(clock);
@@ -102,7 +103,11 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
 
     private int _leaseLoopsStarted;
     // CB-515: a run interrupted for a still-pending urgent message twice; the third time it continues instead of looping.
-    private readonly ConcurrentDictionary<string, int> _urgentInterrupts = new(StringComparer.Ordinal);
+    // CB-1969: per agent, for the card it is on, so it grows with the agents and not with the cards. It must outlive the run:
+    // the interrupt ends the run, and only the count over the runs stops the third one.
+    private readonly ConcurrentDictionary<string, (string Card, int Times)> _urgentInterrupts = new(StringComparer.Ordinal);
+
+    internal int InterruptsKept => _urgentInterrupts.Count;
 
     /// <summary>
     /// CB-594: how many heartbeat loops have registered their first delay. A test must wait for it before advancing the
@@ -176,8 +181,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         ArgumentNullException.ThrowIfNull(facts);
         try
         {
-            var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-            var run = await api.GetCardRunAsync(token, project, handle, card.Key, ct).ConfigureAwait(false);
+            var run = await api.GetCardRunAsync(BoardBearer.Device, project, handle, card.Key, ct).ConfigureAwait(false);
             if (run is null || run.Fence != card.Fence || run.RunStep != Checking)
             {
                 log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) moved on before its check ({run?.RunStep ?? "gone"}); dropped");
@@ -291,8 +295,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
 
     private async Task<CheckResult> BlockAsync(string project, string handle, DrivenCard card, string reason, CancellationToken ct)
     {
-        var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-        await api.BlockCardAsync(token, project, handle, card.Key, card.Fence, reason, ct).ConfigureAwait(false);
+        await api.BlockCardAsync(BoardBearer.Device, project, handle, card.Key, card.Fence, reason, ct).ConfigureAwait(false);
         _alertEvents.CardBlocked(card.Key); // CB-681: the blocked pile-up alert
         log.Write(LogKinds.Wake, handle, $"{card.Key}: blocked ({reason})");
         return new CheckResult(CheckOutcome.Blocked, reason);
@@ -351,14 +354,15 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
                 await beat.ConfigureAwait(false);
                 try
                 {
-                    var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-                    var lease = await api.RenewCardLeaseAsync(token, project, handle, card.Key, card.Fence, checkpoint?.Invoke(), ct).ConfigureAwait(false);
+                    // CB-1958: AuthHandler sends the token and renews it after a 401, so an expired token is not a failed beat.
+                    var lease = await api.RenewCardLeaseAsync(BoardBearer.Device, project, handle, card.Key, card.Fence, checkpoint?.Invoke(), ct).ConfigureAwait(false);
                     failures = 0;
                     // CB-515: an urgent message (redirect/stop) is delivered now: end the turn gracefully, keep the card,
                     // and the next turn's claim carries the message. A delivery is not a nudge.
                     if (lease.Urgent && interrupt is not null)
                     {
-                        var times = _urgentInterrupts.AddOrUpdate(card.Key, 1, (_, n) => n + 1);
+                        var times = _urgentInterrupts.AddOrUpdate(handle, (card.Key, 1),
+                            (_, last) => string.Equals(last.Card, card.Key, StringComparison.Ordinal) ? (card.Key, last.Times + 1) : (card.Key, 1)).Times;
                         if (times > 2)
                         {
                             // CB-515 review: a deliverable message the claim still has not delivered must not interrupt
@@ -373,7 +377,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
                         return;
                     }
 
-                    if (!lease.Urgent) _urgentInterrupts.TryRemove(card.Key, out _);
+                    if (!lease.Urgent) _urgentInterrupts.TryRemove(handle, out _);
                 }
                 catch (ServerApiException e) when (e.Status == 409)
                 {
@@ -440,8 +444,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
         ArgumentNullException.ThrowIfNull(card);
         try
         {
-            var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-            var text = await api.ReleaseCardAsync(token, project, handle, card.Key, card.Fence, kind, notBefore, reason, ct).ConfigureAwait(false);
+            var text = await api.ReleaseCardAsync(BoardBearer.Device, project, handle, card.Key, card.Fence, kind, notBefore, reason, ct).ConfigureAwait(false);
             log.Write(LogKinds.Wake, handle, text);
             return true;
         }
@@ -463,8 +466,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
     {
         try
         {
-            var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-            await api.TripProviderBreakerAsync(token, project, handle, provider, kind, pausedUntil, reason, ct).ConfigureAwait(false);
+            await api.TripProviderBreakerAsync(BoardBearer.Device, project, handle, provider, kind, pausedUntil, reason, ct).ConfigureAwait(false);
             log.Write(LogKinds.Wake, handle, $"provider breaker tripped: {provider} ({kind}) until {pausedUntil:u}");
         }
         catch (Exception e) when (e is not OperationCanceledException)
@@ -475,8 +477,7 @@ public sealed class SupervisedDriver(IServerApi api, IDeviceTokenSource deviceTo
 
     private async Task AdvanceAsync(string project, string handle, DrivenCard card, string from, string to, CancellationToken ct)
     {
-        var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-        await api.AdvanceRunStepAsync(token, project, handle, card.Key, card.Fence, from, to, ct).ConfigureAwait(false);
+        await api.AdvanceRunStepAsync(BoardBearer.Device, project, handle, card.Key, card.Fence, from, to, ct).ConfigureAwait(false);
         log.Write(LogKinds.Info, handle, $"{card.Key}: run step {from} → {to} (fence {card.Fence})");
     }
 }

@@ -21,7 +21,7 @@ public sealed class VisibleConsoleTests
         name => names.Contains(name) ? $"/usr/bin/{name}" : null;
 
     private static ConsoleLaunch Linux(Func<string, string?> env, Func<string, string?> find) =>
-        VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, env, find);
+        VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, env, find, target: _ => null); // not this computer's own default
 
     [Fact]
     public void Linux_prefers_the_systems_x_terminal_emulator_with_dash_e()
@@ -157,13 +157,13 @@ public sealed class VisibleConsoleTests
     }
 
     [Theory]
-    [InlineData("gnome-terminal", new[] { "--title=kilo-1", "--working-directory=/home/me/repo", "--" })]
-    [InlineData("konsole", new[] { "--title", "kilo-1", "--workdir", "/home/me/repo", "-e" })]
+    [InlineData("gnome-terminal", new[] { "--title=kilo-1", "--working-directory=/home/me/repo", "--", "/usr/bin/env", "KILO_DISABLE_TERMINAL_TITLE=1", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1" })]
+    [InlineData("konsole", new[] { "-p", "tabtitle=kilo-1", "--workdir", "/home/me/repo", "-e" })]
     [InlineData("xfce4-terminal", new[] { "--title=kilo-1", "--working-directory", "/home/me/repo", "-x" })]
     [InlineData("kitty", new[] { "--title", "kilo-1", "--directory", "/home/me/repo" })]
     [InlineData("alacritty", new[] { "--title", "kilo-1", "--working-directory", "/home/me/repo", "-e" })]
-    [InlineData("foot", new[] { "--title=kilo-1", "--working-directory=/home/me/repo" })]
-    [InlineData("xterm", new[] { "-T", "kilo-1", "-e" })]
+    [InlineData("foot", new[] { "--title=kilo-1", "--working-directory=/home/me/repo", "/usr/bin/env", "KILO_DISABLE_TERMINAL_TITLE=1", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1" })]
+    [InlineData("xterm", new[] { "-xrm", "*allowTitleOps: false", "-T", "kilo-1", "-e" })]
     public void Linux_names_the_window_after_the_handle_where_the_terminal_has_a_title_option(string terminal, string[] prefix)
     {
         var launch = VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, X11, Installed(terminal), "kilo-1");
@@ -171,12 +171,87 @@ public sealed class VisibleConsoleTests
         launch.Args.ShouldBe([.. prefix, "/usr/local/bin/claude", .. Claude]);
     }
 
+    /// <summary>
+    /// CB-2646: Konsole keeps the two words --session ID for itself and opens an empty shell; joined by = they reach the app.
+    /// Every other terminal hands them on as they are.
+    /// </summary>
+    [Theory]
+    [InlineData("konsole", null, true)]
+    [InlineData("x-terminal-emulator", "/usr/bin/konsole", true)]
+    [InlineData("xterm", null, false)]
+    public void Linux_a_conversation_reaches_the_app_through_Konsole(string terminal, string? target, bool joined)
+    {
+        var launch = VisibleConsole.For(ConsoleHost.Linux, "/opt/client", ["kilo-session", "kilo-1", "--attach", "47800", "--session", "ses_1"], Dir, X11,
+            Installed(terminal), "kilo-1", _ => target);
+
+        string[] conversation = joined ? ["--session=ses_1"] : ["--session", "ses_1"];
+        launch.Args.TakeLast(5 + conversation.Length).ShouldBe(["/opt/client", "kilo-session", "kilo-1", "--attach", "47800", .. conversation]);
+        launch.Args.Contains("--session").ShouldBe(!joined);
+    }
+
+    /// <summary>CB-2646: what the system's default leads to on Debian and Ubuntu; the window is named as with that terminal itself.</summary>
+    [Theory]
+    [InlineData("/usr/bin/gnome-terminal.wrapper", "gnome-terminal", "/usr/bin/gnome-terminal", "--title=kilo-1")]
+    [InlineData("/usr/bin/xfce4-terminal.wrapper", "xfce4-terminal", "/usr/bin/xfce4-terminal", "--title=kilo-1")]
+    [InlineData("/usr/bin/konsole", "konsole", "/usr/bin/konsole", "tabtitle=kilo-1")]
+    [InlineData("/usr/bin/lxterm", "xterm", "/usr/bin/lxterm", "*allowTitleOps: false")]
+    [InlineData("/usr/bin/uxterm", "xterm", "/usr/bin/uxterm", "*allowTitleOps: false")]
+    public void Linux_the_systems_default_is_named_the_way_of_the_terminal_behind_it(string target, string terminal, string started, string names)
+    {
+        var find = Installed("x-terminal-emulator", terminal);
+        var launch = VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, X11, find, "kilo-1", _ => target);
+        var direct = VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, Env(("DISPLAY", ":0"), ("TERMINAL", terminal)), find, "kilo-1", _ => target);
+
+        launch.FileName.ShouldBe(started);
+        launch.Args.ShouldContain(names);
+        launch.Args.ShouldBe(direct.Args);
+    }
+
+    [Theory]
+    [InlineData(null)] // no link
+    [InlineData("/usr/bin/tilix.wrapper")] // not known here
+    [InlineData("/usr/bin/gnome-terminal.wrapper")] // its terminal is not on PATH
+    public void Linux_an_unknown_default_gets_the_title_option_every_Debian_terminal_has(string? target)
+    {
+        var launch = VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, X11, Installed("x-terminal-emulator"), "kilo-1", _ => target);
+
+        launch.FileName.ShouldBe("/usr/bin/x-terminal-emulator");
+        launch.Args.ShouldBe(["-T", "kilo-1", "-e", "/usr/bin/env", "KILO_DISABLE_TERMINAL_TITLE=1", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1", "/usr/local/bin/claude", .. Claude]);
+    }
+
+    [Fact]
+    public void Linux_a_person_who_lets_the_app_name_its_windows_keeps_that()
+    {
+        string[] Args(params (string, string)[] set) => [.. VisibleConsole.For(ConsoleHost.Linux, "claude", [], Dir, Env([("DISPLAY", ":0"), .. set]), Installed("gnome-terminal"), "kilo-1").Args.Skip(3)];
+
+        Args(("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "0")).ShouldBe(["/usr/bin/env", "KILO_DISABLE_TERMINAL_TITLE=1", "claude"]);
+        Args(("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "0"), ("KILO_DISABLE_TERMINAL_TITLE", "0")).ShouldBe(["claude"]);
+    }
+
+    [Fact]
+    public void Linux_a_link_on_disk_is_followed_to_its_end()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "a link needs rights on Windows");
+        var dir = Directory.CreateTempSubdirectory("cb2646-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "konsole"), "");
+            File.CreateSymbolicLink(Path.Combine(dir, "alternative"), Path.Combine(dir, "konsole"));
+            File.CreateSymbolicLink(Path.Combine(dir, "x-terminal-emulator"), Path.Combine(dir, "alternative"));
+
+            VisibleConsole.For(ConsoleHost.Linux, "claude", [], Dir, X11, n => n == "x-terminal-emulator" ? Path.Combine(dir, n) : null, "kilo-1")
+                .ShouldSatisfyAllConditions(l => l.FileName.ShouldBe(Path.Combine(dir, "konsole")), l => l.Args.ShouldContain("tabtitle=kilo-1"));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public void Linux_terminals_without_a_title_option_keep_the_app_title()
     {
-        // CB-2008: x-terminal-emulator and wezterm have no title flag here; the window keeps the title the app sets.
-        VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, X11, Installed("x-terminal-emulator"), "kilo-1")
-            .Args.ShouldBe(["-e", "/usr/local/bin/claude", .. Claude]);
+        // CB-2008: wezterm has no title flag here; the window keeps the title the app sets.
         VisibleConsole.For(ConsoleHost.Linux, "/usr/local/bin/claude", Claude, Dir, Env(("DISPLAY", ":0"), ("TERMINAL", "wezterm")),
             Installed("wezterm"), "kilo-1")
             .Args.ShouldBe(["start", "--cwd", Dir, "--", "/usr/local/bin/claude", .. Claude]);

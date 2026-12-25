@@ -103,6 +103,9 @@ public sealed class ConfigStore : IDisposable
         view.DeviceName = e.DeviceName ?? machine.DeviceName;
         view.Fingerprint = e.Fingerprint;
         view.Agents = new Dictionary<string, AgentLocalConfig>(e.Agents, StringComparer.OrdinalIgnoreCase);
+        view.WorkRulesFingerprint = e.WorkRulesFingerprint; // CB-2493: a yes counts for its own project only
+        view.WorkRulesCommands = [.. e.WorkRulesCommands];
+        view.WorkRulesWritten = [.. e.WorkRulesWritten];
         view.Projects = [];
         view.EnrolmentKey = key;
         return view;
@@ -117,6 +120,11 @@ public sealed class ConfigStore : IDisposable
         e.DeviceName = view.DeviceName;
         e.Fingerprint = view.Fingerprint;
         e.Agents = view.Agents;
+        e.WorkRulesFingerprint = view.WorkRulesFingerprint;
+        e.WorkRulesCommands = view.WorkRulesCommands;
+        e.WorkRulesWritten = view.WorkRulesWritten;
+        machine.HeadlessPermissionsApproved = view.HeadlessPermissionsApproved; // CB-2493: taking the yes back holds for the terminal's too
+        machine.HeadlessPermissionsListHash = view.HeadlessPermissionsListHash;
         // Machine settings changed through a project view are the machine's.
         machine.Port = view.Port;
         machine.ContextLimitTokens = view.ContextLimitTokens;
