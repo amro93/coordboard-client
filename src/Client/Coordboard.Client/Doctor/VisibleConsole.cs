@@ -36,7 +36,7 @@ public static class VisibleConsole
         (SystemDefault, (_, title) => [.. Title(title, "-T"), "-e"], true),
         ("gnome-terminal", (dir, title) => [.. TitleEq(title, "--title"), $"--working-directory={dir}", "--"], true),
         // --title does not name a Konsole window; the profile's tab title does, and the app can't replace it.
-        ("konsole", (dir, title) => [.. string.IsNullOrEmpty(title) ? [] : (string[])["-p", $"tabtitle={title}"], "--workdir", dir, "-e"], false),
+        (Konsole, (dir, title) => [.. string.IsNullOrEmpty(title) ? [] : (string[])["-p", $"tabtitle={title}"], "--workdir", dir, "-e"], false),
         ("xfce4-terminal", (dir, title) => [.. TitleEq(title, "--title"), "--working-directory", dir, "-x"], false),
         ("kitty", (dir, title) => [.. Title(title, "--title"), "--directory", dir], false),
         ("alacritty", (dir, title) => [.. Title(title, "--title"), "--working-directory", dir, "-e"], false),
@@ -47,6 +47,22 @@ public static class VisibleConsole
     ];
 
     private const string SystemDefault = "x-terminal-emulator";
+    private const string Konsole = "konsole";
+
+    /// <summary>
+    /// CB-2646: Konsole takes the words <c>--session ID</c> for itself, also behind <c>-e</c> (it is an option of Qt), and then
+    /// opens an empty shell instead of the app. As one word, <c>--session=ID</c>, they reach the app.
+    /// </summary>
+    private static List<string> OneWordSession(IReadOnlyList<string> args)
+    {
+        var result = new List<string>(args.Count);
+        for (var i = 0; i < args.Count; i++)
+        {
+            result.Add(args[i] == "--session" && i + 1 < args.Count ? $"--session={args[++i]}" : args[i]);
+        }
+
+        return result;
+    }
 
     /// <summary>The apps' own switches: with 1 they leave the terminal's title alone.</summary>
     private static readonly string[] KeepTitleVariables = ["KILO_DISABLE_TERMINAL_TITLE", AgentWindowCommand.KeepTitleVariable];
@@ -134,15 +150,15 @@ public static class VisibleConsole
         foreach (var terminal in order)
         {
             if (find(terminal.Name) is not { Length: > 0 } path) continue;
-            var (_, prefix, appMayRename) = terminal;
+            var (name, prefix, appMayRename) = terminal;
             if (terminal.Name == SystemDefault && Behind(path, find, target) is { } behind)
             {
                 path = behind.Path;
-                (_, prefix, appMayRename) = Array.Find(Terminals, k => k.Name == behind.Name);
+                (name, prefix, appMayRename) = Array.Find(Terminals, k => k.Name == behind.Name);
             }
 
             string[] keep = appMayRename && !string.IsNullOrEmpty(title) ? KeepTitle(env) : [];
-            return new ConsoleLaunch(path, [.. prefix(workDir, title), .. keep, fileName, .. args], workDir);
+            return new ConsoleLaunch(path, [.. prefix(workDir, title), .. keep, fileName, .. name == Konsole ? OneWordSession(args) : args], workDir);
         }
 
         throw new VisibleConsoleUnavailableException(
