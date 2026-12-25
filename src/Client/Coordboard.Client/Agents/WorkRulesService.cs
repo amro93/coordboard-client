@@ -247,7 +247,7 @@ public sealed class WorkRulesService : IDisposable
             else written.Add(handle);
         }
 
-        foreach (var handle in written) _firstTries[handle] = (_clock.GetUtcNow(), null); // these are checked right here
+        foreach (var handle in written.Where(FirstCheckDue)) _firstTries[handle] = (_clock.GetUtcNow(), null); // these are checked right here
         ChecksAfterYes = Task.Run(() => CheckEachAsync(written));
         return failed.Count == 0
             ? new("done", $"allowed; the rules are set for {written.Count} agent(s), and each is checked now")
@@ -316,8 +316,14 @@ public sealed class WorkRulesService : IDisposable
         var first = FirstCheckDue(handle);
         var outcome = await CheckOnceAsync(handle, ct).ConfigureAwait(false);
         if (!first) return outcome;
-        if (FirstCheckDue(handle)) _firstTries[handle] = (_clock.GetUtcNow(), outcome.Detail);
-        else if (HeldBack(handle) is null) _ = _host.WakeAsync(handle, "its first check has ended", CancellationToken.None); // what came for it meanwhile
+        if (FirstCheckDue(handle))
+        {
+            _firstTries[handle] = (_clock.GetUtcNow(), outcome.Detail);
+            return outcome;
+        }
+
+        _firstTries.TryRemove(handle, out _);
+        if (HeldBack(handle) is null) _ = _host.WakeAsync(handle, "its first check has ended", CancellationToken.None); // what came for it meanwhile
         return outcome;
     }
 
