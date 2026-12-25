@@ -334,7 +334,7 @@ public sealed class CredentialStoreTests
         DeviceKeys.Fingerprint(key).Length.ShouldBe(64);
         Convert.FromBase64String(DeviceKeys.PublicKeySpki(key)).ShouldBe(key.ExportSubjectPublicKeyInfo());
         key.KeySize.ShouldBe(256);
-        store.Keys.ShouldBe([name.Name]);
+        store.Keys.ShouldBe([name.OldName, name.Name], ignoreOrder: true); // CB-2926: an older client of the same person reads the old one
     }
 
     [Fact]
