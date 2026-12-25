@@ -430,6 +430,26 @@ public sealed class WorkRulesServiceTests : IDisposable
         known.WorkDir.ShouldBe("b");
     }
 
+    /// <summary>Review of CB-2493 by kilo-xu-4: the second list no longer names npm audit fix.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Review_a_command_the_new_yes_does_not_cover_goes_from_the_folder(bool takenBackBetween)
+    {
+        PushCommands("npm ci", "npm audit fix");
+        await AllowAndCheck();
+        File.ReadAllText(Settings).ShouldContain("Bash(npm audit fix)");
+        if (takenBackBetween) _service.Revoke("PO").Status.ShouldBe("done");
+        PushCommands("npm ci");
+        _h.Clock.Advance(TimeSpan.FromMinutes(2));
+
+        await AllowAndCheck();
+
+        _service.Report()!.Approved.ShouldBeTrue();
+        _service.Report()!.RemainingFiles.ShouldBeEmpty();
+        File.ReadAllText(Settings).ShouldNotContain("npm audit fix");
+    }
+
     /// <summary>The agent got its first folder on this computer just now.</summary>
     private void IsNew() => _h.Config.Update(c => c.Agents[Agent].FirstCheckDue = true);
 
