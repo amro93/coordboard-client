@@ -384,7 +384,7 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Cur
     return 0;
 }
 
-// CB-1968: secrets an older build stored get their new name; the old names go later, when no update can roll back.
+// CB-1968: secrets an older build stored get their new name too. CB-2926: the old names stay, another client may read them.
 CredentialNameMove.Report(await startupCredentials.CopyOldNamesAsync(CredentialNameMove.NamesOf(store.Current)),
     "stored under its new name", "could not be stored under its new name, still read by its old one", Console.WriteLine);
 
@@ -401,20 +401,6 @@ var admin = startupAdmin;
 var credentials = startupCredentials;
 var port = store.Current.Port;
 var cliKey = CredentialKeys.CliSecret(port);
-
-app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(async () =>
-{
-    try
-    {
-        await CredentialNameMove.DeleteOldNamesWhenSafeAsync(credentials, () => store.Current,
-            Coordboard.Client.Update.ClientBuilds.PathFor(configPath), updateReadyToken is not null, TimeProvider.System,
-            Console.WriteLine, app.Lifetime.ApplicationStopping);
-    }
-    catch (OperationCanceledException)
-    {
-        // the client stops first: the next start removes them
-    }
-}));
 
 app.Lifetime.ApplicationStarted.Register(() =>
 {

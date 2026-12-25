@@ -64,7 +64,7 @@ public static class CredentialKeys
     public static CredentialName CliSecret(int port)
     {
         var id = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        return Of(CredentialKind.CliSecret, LocalScope, id, $"coordboard/local/{id}/cli-secret", keepsOldName: true);
+        return Of(CredentialKind.CliSecret, LocalScope, id, $"coordboard/local/{id}/cli-secret");
     }
 
     /// <summary>The local page's sign-in secret (one per user of this computer).</summary>
@@ -83,8 +83,8 @@ public static class CredentialKeys
 
     private static string Local(string project) => $"{LocalScope}/{project.ToUpperInvariant()}";
 
-    private static CredentialName Of(CredentialKind kind, string scope, string id, string oldName, bool keepsOldName = false) =>
-        new(kind, $"coordboard/{Scrub(scope)}/{Segment(kind)}/{Uri.EscapeDataString(id)}", oldName, keepsOldName);
+    private static CredentialName Of(CredentialKind kind, string scope, string id, string oldName) =>
+        new(kind, $"coordboard/{Scrub(scope)}/{Segment(kind)}/{Uri.EscapeDataString(id)}", oldName);
 
     private static string Segment(CredentialKind kind) => kind switch
     {

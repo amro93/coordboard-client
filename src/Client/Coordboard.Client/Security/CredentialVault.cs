@@ -16,13 +16,12 @@ public enum CredentialKind
 
 /// <summary>
 /// CB-1968: the name of one secret, never the secret: <c>coordboard/{scope}/{kind}/{id}</c>. <see cref="OldName"/> is the
-/// name clients before CB-1968 used; it is read, moved and cleaned up for one release. Made by <see cref="CredentialKeys"/>.
+/// name clients before CB-1968 used. Made by <see cref="CredentialKeys"/>.
 /// </summary>
 /// <param name="Kind">What the secret is.</param>
 /// <param name="Name">Its name in the OS store.</param>
 /// <param name="OldName">Its name before CB-1968.</param>
-/// <param name="KeepsOldName">Written under both names for one release: helpers started from an older build still read the old one.</param>
-public sealed record CredentialName(CredentialKind Kind, string Name, string OldName, bool KeepsOldName = false)
+public sealed record CredentialName(CredentialKind Kind, string Name, string OldName)
 {
     public override string ToString() => Name;
 }
@@ -33,22 +32,20 @@ public interface ICredentialVault
     /// <summary>Human-readable name of the backing store (shown in the local UI).</summary>
     string StoreName { get; }
 
-    /// <summary>The secret, by its new name or else its old one; null when there is none. A read never writes.</summary>
+    /// <summary>The secret, by its old name or else its new one (a sign-in: by its old name only); null when there is none. A read never writes.</summary>
     Task<byte[]?> GetAsync(CredentialName name, CancellationToken ct = default);
 
+    /// <summary>Stores the secret under both names.</summary>
     Task SetAsync(CredentialName name, byte[] secret, CancellationToken ct = default);
 
     /// <summary>Removes the secret under both names; false when there was nothing to remove.</summary>
     Task<bool> DeleteAsync(CredentialName name, CancellationToken ct = default);
 
     /// <summary>
-    /// Copies each secret that still has its old name to the new one and checks the copy. Nothing is deleted. Safe on every
-    /// start; the caller holds the client's instance lock.
+    /// Copies each secret that has its old name to the new one and checks the copy. No old name is deleted; the new name of a
+    /// sign-in that an older client ended is. Safe on every start; the caller holds the client's instance lock.
     /// </summary>
     Task<CredentialMove> CopyOldNamesAsync(IEnumerable<CredentialName> names, CancellationToken ct = default);
-
-    /// <summary>Deletes each old name whose secret is safe under the new one. Called once no older build may start again.</summary>
-    Task<CredentialMove> DeleteOldNamesAsync(IEnumerable<CredentialName> names, CancellationToken ct = default);
 
     /// <summary>CB-1255: null when the store works; else what is wrong and what the store needs.</summary>
     Task<string?> CheckAsync(TimeSpan? timeout = null, CancellationToken ct = default);
@@ -74,9 +71,10 @@ public static class CredentialVaultExtensions
 }
 
 /// <summary>
-/// CB-1968: one name scheme over the OS store. While a secret still has its old name, both names are kept the same, so an
-/// update that rolls back finds its sign-in and device key. The old name is written first: if the two ever differ, the old
-/// one is the newer (a stop between the two writes, or an older build that ran again after a rollback).
+/// CB-1968: one name scheme over the OS store. CB-2926: for one release every secret has both names and the old one counts.
+/// The store belongs to the person, not to one client: another client of theirs (another port, another project) may still be
+/// an older build, which reads, renews and removes the old name only. So the old name is written first and read first, and
+/// nothing but the removal of the secret itself deletes it. That also lets the older build run again after an update.
 /// </summary>
 public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
 {
@@ -93,18 +91,14 @@ public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
     public async Task<byte[]?> GetAsync(CredentialName name, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(name);
-        return await store.GetAsync(name.Name, ct).ConfigureAwait(false)
-               ?? await store.GetAsync(name.OldName, ct).ConfigureAwait(false);
+        return await store.GetAsync(name.OldName, ct).ConfigureAwait(false)
+               ?? (SignedOutWithoutOldName(name) ? null : await store.GetAsync(name.Name, ct).ConfigureAwait(false));
     }
 
     public async Task SetAsync(CredentialName name, byte[] secret, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(name);
-        if (name.KeepsOldName || await store.GetAsync(name.OldName, ct).ConfigureAwait(false) is not null)
-        {
-            await store.SetAsync(name.OldName, secret, ct).ConfigureAwait(false);
-        }
-
+        await store.SetAsync(name.OldName, secret, ct).ConfigureAwait(false);
         await store.SetAsync(name.Name, secret, ct).ConfigureAwait(false);
     }
 
@@ -116,59 +110,47 @@ public sealed class CredentialVault(ICredentialStore store) : ICredentialVault
         return old || current;
     }
 
-    public Task<CredentialMove> CopyOldNamesAsync(IEnumerable<CredentialName> names, CancellationToken ct = default) =>
-        EachAsync(names, async name =>
-        {
-            var old = await store.GetAsync(name.OldName, ct).ConfigureAwait(false);
-            if (old is null || Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false)))
-            {
-                return null;
-            }
-
-            await store.SetAsync(name.Name, old, ct).ConfigureAwait(false);
-            return Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false));
-        }, ct);
-
-    public Task<CredentialMove> DeleteOldNamesAsync(IEnumerable<CredentialName> names, CancellationToken ct = default) =>
-        EachAsync(names, async name =>
-        {
-            var old = await store.GetAsync(name.OldName, ct).ConfigureAwait(false);
-            if (old is null)
-            {
-                return null;
-            }
-
-            // Different or missing under the new name: the old one stays, and the next start copies it again.
-            return Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false))
-                   && await store.DeleteAsync(name.OldName, ct).ConfigureAwait(false);
-        }, ct);
-
-    public Task<string?> CheckAsync(TimeSpan? timeout = null, CancellationToken ct = default) =>
-        CredentialStoreHealth.CheckAsync(store, timeout, ct);
-
-    private static bool Same(byte[] a, byte[]? b) => b is not null && a.AsSpan().SequenceEqual(b);
-
-    /// <summary>One secret that can't be moved never stops the others or the client's start: it stays readable by its old name.</summary>
-    private static async Task<CredentialMove> EachAsync(IEnumerable<CredentialName> names, Func<CredentialName, Task<bool?>> step, CancellationToken ct)
+    public async Task<CredentialMove> CopyOldNamesAsync(IEnumerable<CredentialName> names, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(names);
         List<CredentialName> done = [], failed = [];
-        foreach (var name in names.Where(n => !n.KeepsOldName).DistinctBy(n => n.OldName))
+        foreach (var name in names.DistinctBy(n => n.OldName))
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                if (await step(name).ConfigureAwait(false) is { } ok)
+                var old = await store.GetAsync(name.OldName, ct).ConfigureAwait(false);
+                if (old is null && SignedOutWithoutOldName(name))
                 {
-                    (ok ? done : failed).Add(name);
+                    await store.DeleteAsync(name.Name, ct).ConfigureAwait(false);
+                    continue;
                 }
+
+                if (old is null || Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false)))
+                {
+                    continue;
+                }
+
+                await store.SetAsync(name.Name, old, ct).ConfigureAwait(false);
+                (Same(old, await store.GetAsync(name.Name, ct).ConfigureAwait(false)) ? done : failed).Add(name);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                failed.Add(name);
+                failed.Add(name); // stops neither the others nor the client's start: it stays readable by its old name
             }
         }
 
         return new CredentialMove(done, failed);
     }
+
+    public Task<string?> CheckAsync(TimeSpan? timeout = null, CancellationToken ct = default) =>
+        CredentialStoreHealth.CheckAsync(store, timeout, ct);
+
+    /// <summary>
+    /// A sign-in without its old name was ended in an older client: it must not come back by its new name. Every other secret
+    /// that has only its new name is still used (test builds before CB-2926 removed the old names).
+    /// </summary>
+    private static bool SignedOutWithoutOldName(CredentialName name) => name.Kind == CredentialKind.RefreshToken;
+
+    private static bool Same(byte[] a, byte[]? b) => b is not null && a.AsSpan().SequenceEqual(b);
 }
