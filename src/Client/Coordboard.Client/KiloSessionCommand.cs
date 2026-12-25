@@ -416,9 +416,12 @@ public static class KiloSessionCommand
             : (0, $"no Kilo session is registered for {handle}: start one with `coordboard-client kilo-session {handle} --start`");
     }
 
-    private static string? Option(string[] args, string name)
+    /// <summary>An option's value, as the next word or in the same one (<c>--session=ID</c>, CB-2646).</summary>
+    internal static string? Option(string[] args, string name)
     {
         var i = Array.IndexOf(args, name);
-        return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        return i >= 0 && i + 1 < args.Length
+            ? args[i + 1]
+            : Array.Find(args, a => a.StartsWith(name + "=", StringComparison.Ordinal))?[(name.Length + 1)..];
     }
 }

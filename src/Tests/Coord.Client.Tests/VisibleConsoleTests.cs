@@ -171,6 +171,24 @@ public sealed class VisibleConsoleTests
         launch.Args.ShouldBe([.. prefix, "/usr/local/bin/claude", .. Claude]);
     }
 
+    /// <summary>
+    /// CB-2646: Konsole keeps the two words --session ID for itself and opens an empty shell; joined by = they reach the app.
+    /// Every other terminal hands them on as they are.
+    /// </summary>
+    [Theory]
+    [InlineData("konsole", null, true)]
+    [InlineData("x-terminal-emulator", "/usr/bin/konsole", true)]
+    [InlineData("xterm", null, false)]
+    public void Linux_a_conversation_reaches_the_app_through_Konsole(string terminal, string? target, bool joined)
+    {
+        var launch = VisibleConsole.For(ConsoleHost.Linux, "/opt/client", ["kilo-session", "kilo-1", "--attach", "47800", "--session", "ses_1"], Dir, X11,
+            Installed(terminal), "kilo-1", _ => target);
+
+        string[] conversation = joined ? ["--session=ses_1"] : ["--session", "ses_1"];
+        launch.Args.TakeLast(5 + conversation.Length).ShouldBe(["/opt/client", "kilo-session", "kilo-1", "--attach", "47800", .. conversation]);
+        launch.Args.Contains("--session").ShouldBe(!joined);
+    }
+
     /// <summary>CB-2646: what the system's default leads to on Debian and Ubuntu; the window is named as with that terminal itself.</summary>
     [Theory]
     [InlineData("/usr/bin/gnome-terminal.wrapper", "gnome-terminal", "/usr/bin/gnome-terminal", "--title=kilo-1")]

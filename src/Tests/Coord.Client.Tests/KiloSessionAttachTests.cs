@@ -12,6 +12,7 @@ public sealed class KiloSessionAttachTests
     [InlineData(new[] { "kilo-dev", "--attach", "--session", "ses_1" }, 47800, 47800, null)]
     [InlineData(new[] { "kilo-dev", "--attach", "47812" }, 47800, 47812, null)]
     [InlineData(new[] { "kilo-dev", "--attach", "47812" }, null, 47812, null)]
+    [InlineData(new[] { "kilo-dev", "--attach", "--session=ses_1" }, 47800, 47800, null)]
     [InlineData(new[] { "kilo-dev", "--attach", "80" }, 47800, 0, "--attach port must be 1024-65535")]
     [InlineData(new[] { "kilo-dev", "--attach", "next" }, 47800, 0, "--attach port must be 1024-65535")]
     [InlineData(new[] { "kilo-dev", "--attach" }, null, 0, "no Kilo session is registered for kilo-dev: start one with `coordboard-client kilo-session kilo-dev --start`")]
@@ -24,4 +25,11 @@ public sealed class KiloSessionAttachTests
             p.ShouldBe(port);
         }
     }
+
+    [Theory]
+    [InlineData(new[] { "kilo-dev", "--attach", "--session", "ses_1" }, "ses_1")]
+    [InlineData(new[] { "kilo-dev", "--attach", "47800", "--session=ses_1" }, "ses_1")]
+    [InlineData(new[] { "kilo-dev", "--attach", "47800" }, null)]
+    public void The_conversation_is_read_as_two_words_or_as_one(string[] args, string? session) =>
+        KiloSessionCommand.Option(args, "--session").ShouldBe(session);
 }
