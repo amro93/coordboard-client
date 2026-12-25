@@ -49,7 +49,7 @@ public static class HeadlessRulesCommand
                     c.HeadlessPermissionsListHash = hash;
                 });
                 // CB-2493: this yes has no project commands; those of a yes that was taken back go, those of a standing one stay.
-                var old = store.Current.WorkRulesFingerprint is null ? ProjectCommands.Rules(store.Current.WorkRulesWritten).ToList() : [];
+                var old = store.Current.WorkRulesFingerprint is not null ? ProjectCommands.Rules(store.Current.WorkRulesWritten).ToList() : [];
                 foreach (var (handle, folder) in ClaudeFolders(store))
                 {
                     var result = HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, handle, old);

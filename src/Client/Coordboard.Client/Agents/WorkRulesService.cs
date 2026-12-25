@@ -255,7 +255,7 @@ public sealed class WorkRulesService : IDisposable
             {
                 c.WorkRulesFingerprint = now;
                 c.WorkRulesCommands = [.. commands];
-                c.WorkRulesWritten = [.. c.WorkRulesWritten.Union(commands, StringComparer.Ordinal)];
+                c.WorkRulesWritten = [.. commands];
             });
             _log.Write(LogKinds.Info, null, $"the command list {now[..12]} was allowed on the board by {by}");
             foreach (var (handle, folder) in ClaudeAgents())
