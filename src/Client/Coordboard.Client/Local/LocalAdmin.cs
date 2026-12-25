@@ -45,7 +45,7 @@ public sealed class LocalAdmin
         var page = await LoadOrCreatePageSecretAsync(vault, ct).ConfigureAwait(false);
         var savedCli = await vault.GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false);
         var admin = new LocalAdmin(page, string.IsNullOrEmpty(savedCli) ? null : savedCli);
-        // Also when it was found under one name only: it is stored under both for one release.
+        // Also when it was found under one name only: it is stored under both.
         await vault.SetStringAsync(CredentialKeys.CliSecret(port), admin.CliSecret, ct).ConfigureAwait(false);
         return admin;
     }

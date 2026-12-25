@@ -4,10 +4,11 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Coordboard.Client.Agents;
+using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Local;
 using Coordboard.Client.Security;
-using Coordboard.Client.Update;
+using Coordboard.Client.Server;
 using Microsoft.Extensions.Time.Testing;
 
 namespace Coord.Client.Tests;
@@ -43,11 +44,12 @@ public sealed class CredentialVaultTests
         { "merge", "merge-cred:BIM:merge-1", "coordboard/local_BIM/merge-credential/merge-1" },
         { "kilo", "coordboard/local/kilo-session/BIM/kilo-1", "coordboard/local_BIM/kilo-password/kilo-1" },
         { "page", "local-admin-secret", "coordboard/local/page-secret/-" },
+        { "commands", "coordboard/local/7788/cli-secret", "coordboard/local/cli-secret/7788" },
     };
 
     [Theory]
     [MemberData(nameof(Names))]
-    public async Task Each_old_name_moves_to_its_new_one(string which, string oldName, string newName)
+    public async Task Each_secret_gets_its_new_name_and_keeps_its_old_one(string which, string oldName, string newName)
     {
         var name = NameOf(which);
         name.OldName.ShouldBe(oldName);
@@ -61,110 +63,156 @@ public sealed class CredentialVaultTests
         store.Keys.ShouldBe([oldName], "a read writes nothing");
         (await vault.CopyOldNamesAsync([name])).Done.ShouldBe([name]);
         store.Keys.ShouldBe([oldName, newName], ignoreOrder: true);
-        (await vault.DeleteOldNamesAsync([name])).Done.ShouldBe([name]);
-
-        store.Keys.ShouldBe([newName]);
+        (await store.GetAsync(newName)).ShouldBe(secret);
         (await vault.GetAsync(name)).ShouldBe(secret);
     }
 
     [Fact]
-    public void The_commands_secret_has_both_names_for_one_release()
-    {
-        var name = NameOf("commands");
-        name.OldName.ShouldBe("coordboard/local/7788/cli-secret");
-        name.Name.ShouldBe("coordboard/local/cli-secret/7788");
-        name.KeepsOldName.ShouldBeTrue();
-    }
-
-    [Fact]
-    public async Task A_stop_between_copy_and_delete_loses_nothing_and_the_next_start_finishes()
-    {
-        var store = new InMemoryCredentialStore();
-        var name = NameOf("device key");
-        await store.SetAsync(name.OldName, [1, 2, 3]);
-        await new CredentialVault(store).CopyOldNamesAsync([name]); // and the client stops here
-
-        var next = new CredentialVault(store);
-        (await next.GetAsync(name)).ShouldBe([1, 2, 3]);
-        (await next.CopyOldNamesAsync([name])).Done.ShouldBeEmpty("already copied");
-        (await next.DeleteOldNamesAsync([name])).Done.ShouldBe([name]);
-        store.Keys.ShouldBe([name.Name]);
-        (await next.GetAsync(name)).ShouldBe([1, 2, 3]);
-    }
-
-    [Fact]
-    public async Task A_second_start_writes_and_deletes_nothing()
+    public async Task A_start_deletes_nothing_and_a_second_one_writes_nothing()
     {
         var store = new SpyStore();
         var vault = new CredentialVault(store);
         var names = CredentialNameMove.NamesOf(Config());
         foreach (var n in names) await store.SetAsync(n.OldName, [7]);
+        store.Changes.Clear();
         await vault.CopyOldNamesAsync(names);
-        await vault.DeleteOldNamesAsync(names);
+        store.Changes.ShouldBe(names.Select(n => $"set {n.Name}"));
         store.Changes.Clear();
 
-        var copied = await vault.CopyOldNamesAsync(names);
-        var deleted = await vault.DeleteOldNamesAsync(names);
+        (await vault.CopyOldNamesAsync(names)).Done.ShouldBeEmpty();
 
         store.Changes.ShouldBeEmpty();
-        copied.Done.ShouldBeEmpty();
-        deleted.Done.ShouldBeEmpty();
     }
 
     [Fact]
-    public async Task While_the_old_name_is_there_a_new_secret_goes_to_both()
+    public async Task A_new_secret_goes_to_both_names_the_old_one_first()
     {
-        // An update that rolls back starts the older build, which reads the old name: a sign-in renewed meanwhile must be there.
-        var store = new InMemoryCredentialStore();
+        // The old name counts: a stop between the two writes must leave the newer secret under it.
+        var store = new SpyStore();
         var vault = new CredentialVault(store);
         var name = NameOf("sign-in");
-        await store.SetAsync(name.OldName, [1]);
-        await vault.CopyOldNamesAsync([name]);
-        await vault.SetAsync(name, [2]);
-        (await store.GetAsync(name.OldName)).ShouldBe([2]);
-        (await store.GetAsync(name.Name)).ShouldBe([2]);
-
-        await vault.DeleteOldNamesAsync([name]);
-        await vault.SetAsync(name, [3]);
-        store.Keys.ShouldBe([name.Name], "the old name does not come back");
+        await vault.SetAsync(name, [1]);
+        store.Changes.ShouldBe([$"set {name.OldName}", $"set {name.Name}"]);
     }
 
     [Fact]
-    public async Task What_the_older_build_renewed_after_a_rollback_wins_at_the_next_update()
+    public async Task A_secret_that_has_only_its_new_name_is_still_found()
     {
+        // Test builds before CB-2926 deleted the old names.
         var store = new InMemoryCredentialStore();
-        var vault = new CredentialVault(store);
         var name = NameOf("device key");
-        await store.SetAsync(name.OldName, [1]);
+        await store.SetAsync(name.Name, [1]);
+        var vault = new CredentialVault(store);
         await vault.CopyOldNamesAsync([name]);
-        await store.SetAsync(name.OldName, [2]); // the older build, running again, renewed its key
-
-        (await vault.DeleteOldNamesAsync([name])).Failed.ShouldBe([name], "never deletes a secret the new name does not hold");
-        (await store.GetAsync(name.OldName)).ShouldBe([2]);
-        await vault.CopyOldNamesAsync([name]);
-        (await vault.GetAsync(name)).ShouldBe([2]);
+        (await vault.GetAsync(name)).ShouldBe([1]);
     }
 
-    [Fact]
-    public async Task Update_rollback_sign_in_renewed_by_the_old_build_and_update_again_keeps_the_newest_sign_in()
+    [Theory]
+    [InlineData("sign-in")]
+    [InlineData("sign-in of another project")]
+    public async Task Signing_out_in_an_older_client_signs_the_updated_one_out_too(string which)
     {
         var store = new InMemoryCredentialStore();
-        var name = NameOf("sign-in");
-        await store.SetStringAsync(name.OldName, "sign-in-1");
+        var name = NameOf(which);
+        var updated = new CredentialVault(store);
+        await updated.SetAsync(name, [1]);
+        await new OlderVault(store).DeleteAsync(name);
 
-        var firstUpdate = new CredentialVault(store);
-        await firstUpdate.CopyOldNamesAsync([name]);
-        await firstUpdate.SetStringAsync(name, "sign-in-2"); // renewed by the new build before the rollback
-        (await store.GetStringAsync(name.OldName)).ShouldBe("sign-in-2", "the old build finds the newest sign-in");
+        (await updated.GetAsync(name)).ShouldBeNull();
+        await updated.CopyOldNamesAsync([name]); // the next start
+        store.Keys.ShouldBeEmpty("no usable sign-in stays behind");
+    }
 
-        await store.SetStringAsync(name.OldName, "sign-in-3"); // the old build runs again and renews it
+    [Theory]
+    [InlineData("sign-in")]
+    [InlineData("sign-in of another project")]
+    [InlineData("device key")]
+    [InlineData("agent")]
+    [InlineData("agent of another project")]
+    [InlineData("merge")]
+    [InlineData("kilo")]
+    [InlineData("page")]
+    public async Task An_older_and_an_updated_client_of_one_person_always_see_the_same_secret(string which)
+    {
+        // CB-2926: the store belongs to the person. The older client knows only the old name, before, during and after the update.
+        var store = new InMemoryCredentialStore();
+        var older = new OlderVault(store);
+        var name = NameOf(which);
+        await older.SetAsync(name, [1]);
 
-        var secondUpdate = new CredentialVault(store);
-        await secondUpdate.CopyOldNamesAsync([name]);
-        (await secondUpdate.GetStringAsync(name)).ShouldBe("sign-in-3");
-        await secondUpdate.DeleteOldNamesAsync([name]);
-        store.Keys.ShouldBe([name.Name]);
-        (await secondUpdate.GetStringAsync(name)).ShouldBe("sign-in-3");
+        var updated = new CredentialVault(store);
+        await updated.CopyOldNamesAsync([name]);
+        (await older.GetAsync(name)).ShouldBe([1], "the update takes nothing away");
+        await older.SetAsync(name, [2]);
+        (await updated.GetAsync(name)).ShouldBe([2], "what the older client renews counts at once, without a restart");
+        await updated.SetAsync(name, [3]);
+        (await older.GetAsync(name)).ShouldBe([3]);
+        (await updated.DeleteAsync(name)).ShouldBeTrue();
+        (await older.GetAsync(name)).ShouldBeNull();
+
+        await updated.SetAsync(name, [4]); // new, first stored by the updated client
+        (await older.GetAsync(name)).ShouldBe([4]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Two_clients_with_their_own_port_and_folder_keep_the_page_link_and_the_sign_in_when_one_is_updated(bool olderStartedFirst)
+    {
+        var dir = Directory.CreateTempSubdirectory("cb2926-");
+        try
+        {
+            ConfigStore Folder(string name, int port, string project) => new(Path.Combine(dir.FullName, name, "client.json"),
+                new ClientConfig { Server = "https://board.test", Project = project, Port = port });
+            var store = new InMemoryCredentialStore();
+            var older = new OlderVault(store);
+            var updated = new CredentialVault(store);
+            var olderConfig = Folder("older", 7801, "IAM");
+            var updatedConfig = Folder("updated", 7802, "BIM");
+            async Task<string> StartOlder() => (await LocalAdmin.LoadOrCreateAsync(older, 7801)).SignInLink(7801);
+            async Task<string> StartUpdated()
+            {
+                (await updated.CopyOldNamesAsync(CredentialNameMove.NamesOf(updatedConfig.Current))).Failed.ShouldBeEmpty();
+                return (await LocalAdmin.LoadOrCreateAsync(updated, 7802)).SignInLink(7802);
+            }
+
+            var firstLink = olderStartedFirst ? await StartOlder() : null;
+            var updatedLink = await StartUpdated();
+            firstLink ??= await StartOlder();
+
+            // The board takes each sign-in once and answers with the next one.
+            var valid = "sign-in-1";
+            var api = new FakeServerApi
+            {
+                TokenResponder = form =>
+                {
+                    form["refresh_token"].ShouldBe(valid, "a used sign-in is refused, and the person is signed out");
+                    valid = $"sign-in-{int.Parse(valid.Split('-')[^1], System.Globalization.CultureInfo.InvariantCulture) + 1}";
+                    return new OidcTokenResponse("at", 300, valid, null);
+                },
+            };
+            await older.SetStringAsync(CredentialKeys.RefreshToken(Board), valid);
+            var clock = new FakeTimeProvider(Start);
+            var olderSignIn = new SignInService(api, olderConfig, older, clock);
+            var updatedSignIn = new SignInService(api, updatedConfig, updated, clock);
+            for (var i = 0; i < 3; i++)
+            {
+                await updatedSignIn.GetAccessTokenAsync(default);
+                await olderSignIn.GetAccessTokenAsync(default);
+                clock.Advance(TimeSpan.FromMinutes(5));
+            }
+
+            (await StartOlder()).ShouldBe(firstLink, "the older client's page still opens after a restart");
+            (await StartUpdated()).ShouldBe(updatedLink);
+            (await olderSignIn.IsSignedInAsync(default)).ShouldBeTrue();
+            // The way back: the updated client's older build finds the same secrets.
+            (await LocalAdmin.LoadOrCreateAsync(older, 7802)).SignInLink(7802).ShouldBe(updatedLink);
+            (await new SignInService(api, updatedConfig, older, clock).GetAccessTokenAsync(default)).ShouldBe("at");
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
     }
 
     [Fact]
@@ -180,7 +228,6 @@ public sealed class CredentialVaultTests
         var move = await vault.CopyOldNamesAsync([name, other]);
         move.Failed.ShouldBe([name]);
         move.Done.ShouldBe([other], "one that fails stops no other");
-        (await vault.DeleteOldNamesAsync([name, other])).Failed.ShouldBe([name]);
         (await vault.GetAsync(name)).ShouldBe([1]);
     }
 
@@ -221,7 +268,7 @@ public sealed class CredentialVaultTests
         var store = new InMemoryCredentialStore();
         var vault = new CredentialVault(store);
         (await LocalAdmin.LoadOrCreatePageSecretAsync(vault)).ShouldBe(await LocalAdmin.LoadOrCreatePageSecretAsync(vault));
-        store.Keys.ShouldBe([CredentialKeys.PageSecret.Name]);
+        store.Keys.ShouldBe([CredentialKeys.PageSecret.OldName, CredentialKeys.PageSecret.Name], ignoreOrder: true);
     }
 
     [Fact]
@@ -246,50 +293,6 @@ public sealed class CredentialVaultTests
         CredentialNameMove.NamesOf(new ClientConfig()).ShouldBe([CredentialKeys.PageSecret]);
     }
 
-    [Theory]
-    [InlineData(null, true)] // started by hand: no update can roll back
-    [InlineData(ClientUpdateOutcomes.Updated, true)]
-    [InlineData(ClientUpdateOutcomes.RolledBack, false)]
-    [InlineData("earlier", false)] // only the outcome of an earlier update is there
-    [InlineData("missing", false)]
-    public async Task The_old_names_go_only_when_no_update_can_roll_back(string? update, bool removed)
-    {
-        var dir = Directory.CreateTempSubdirectory("cb1968-");
-        try
-        {
-            var pointer = Path.Combine(dir.FullName, ClientBuilds.FileName);
-            var clock = new FakeTimeProvider(Start);
-            if (update is not null and not "missing")
-            {
-                var last = new ClientUpdateOutcome("a", "b", update == "earlier" ? ClientUpdateOutcomes.Updated : update, null,
-                    Start + (update == "earlier" ? TimeSpan.FromDays(-1) : TimeSpan.FromSeconds(20)));
-                ClientBuilds.Write(pointer, new ClientBuildPointer(dir.FullName, null, last));
-            }
-
-            var store = new InMemoryCredentialStore();
-            var vault = new CredentialVault(store);
-            var name = CredentialKeys.DeviceKey(Board, "BIM");
-            await store.SetAsync(name.OldName, Encoding.UTF8.GetBytes("s3cret"));
-            await vault.CopyOldNamesAsync([name]);
-            List<string> log = [];
-
-            var task = CredentialNameMove.DeleteOldNamesWhenSafeAsync(vault, Config, pointer, update is not null, clock, log.Add, TestContext.Current.CancellationToken);
-            clock.Advance(UpdateApplier.StartTimeout);
-            task.IsCompleted.ShouldBeFalse("the update helper may still roll back");
-            store.Keys.ShouldContain(name.OldName);
-            clock.Advance(CredentialNameMove.DeleteAfter);
-
-            (await task).ShouldBe(removed);
-            store.Keys.Contains(name.OldName).ShouldBe(!removed);
-            (await vault.GetStringAsync(name)).ShouldBe("s3cret");
-            log.ShouldBe(removed ? [$"credential {name.Name}: old name removed"] : []);
-        }
-        finally
-        {
-            dir.Delete(recursive: true);
-        }
-    }
-
     [Fact]
     public async Task The_move_works_on_the_real_store_of_this_os()
     {
@@ -302,8 +305,7 @@ public sealed class CredentialVaultTests
         {
             await store.SetAsync(name.OldName, secret);
             (await vault.CopyOldNamesAsync([name])).Failed.ShouldBeEmpty();
-            (await vault.DeleteOldNamesAsync([name])).Done.ShouldBe([name]);
-            (await store.GetAsync(name.OldName)).ShouldBeNull();
+            (await store.GetAsync(name.Name)).ShouldBe(secret);
             (await vault.GetAsync(name)).ShouldBe(secret);
         }
         finally
@@ -365,6 +367,22 @@ public sealed class CredentialVaultTests
         MergeWorker = new MergeWorkerConfig { CredentialHandle = "merge-1" },
         Projects = [new EnrolmentConfig { Server = "https://board.test", Tenant = "acme", Project = "CB2", Agents = { ["kilo-1"] = new AgentLocalConfig() } }],
     };
+
+    /// <summary>A client from before CB-1968: it knows only the old names.</summary>
+    private sealed class OlderVault(ICredentialStore store) : ICredentialVault
+    {
+        public string StoreName => store.Name;
+
+        public Task<byte[]?> GetAsync(CredentialName name, CancellationToken ct = default) => store.GetAsync(name.OldName, ct);
+
+        public Task SetAsync(CredentialName name, byte[] secret, CancellationToken ct = default) => store.SetAsync(name.OldName, secret, ct);
+
+        public Task<bool> DeleteAsync(CredentialName name, CancellationToken ct = default) => store.DeleteAsync(name.OldName, ct);
+
+        public Task<CredentialMove> CopyOldNamesAsync(IEnumerable<CredentialName> names, CancellationToken ct = default) => throw new NotSupportedException();
+
+        public Task<string?> CheckAsync(TimeSpan? timeout = null, CancellationToken ct = default) => throw new NotSupportedException();
+    }
 
     private sealed class SpyStore : ICredentialStore
     {
