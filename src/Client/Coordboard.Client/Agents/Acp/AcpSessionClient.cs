@@ -285,6 +285,12 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 Models = fromConfig;
             }
 
+            // CB-1941: the reasoning-effort option follows the same update.
+            if (e.Update is ConfigOptionUpdate effortChange)
+            {
+                Effort = EffortFromConfig(e.View is { HasConfigOptions: true } ? e.View.ConfigOptions : effortChange.ConfigOptions) ?? Effort;
+            }
+
             // CB-1937: the agent reports its current mode changed (its own action or our session/set_mode): follow it.
             if (e.Update is CurrentModeUpdate modeChange)
             {
@@ -508,6 +514,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 if (sessionFailed is not null) return sessionFailed;
                 SessionId = session!.SessionId;
                 Models = ModelsFromConfig(session.ConfigOptions) ?? ModelsFromBlock(_guard.SessionModels);
+                Effort = EffortFromConfig(session.ConfigOptions);
                 Modes = ModesFromState(session.Modes);
             }
             else
@@ -527,6 +534,21 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         }
 
         public AcpModels? Models { get; private set; }
+
+        /// <summary>CB-1941: the reasoning-effort (thought level) option the agent offers; null when it offers none.</summary>
+        public AcpEffort? Effort { get; private set; }
+
+        /// <summary>CB-1941: a config option of category "thought_level" as the session's effort choice; null when absent.</summary>
+        internal static AcpEffort? EffortFromConfig(IEnumerable<ConfigOption>? options)
+        {
+            var effort = options?.FirstOrDefault(o => string.Equals(o.Category?.ToString(), "thought_level", StringComparison.OrdinalIgnoreCase));
+            if (effort is null || string.IsNullOrWhiteSpace(effort.Id)) return null;
+            var available = effort.Options?
+                .Where(v => !string.IsNullOrWhiteSpace(v.Value?.ToString()))
+                .Select(v => new AcpModelChoice(v.Value!.ToString()!, string.IsNullOrWhiteSpace(v.Name) ? v.Value!.ToString()! : v.Name!, string.IsNullOrWhiteSpace(v.Description) ? null : v.Description))
+                .ToList() ?? [];
+            return new AcpEffort(effort.Id, effort.CurrentValue?.ToString(), available);
+        }
 
         /// <summary>CB-1937: the session's mode state (session/new's modes, then every current_mode_update); null when none.</summary>
         public AcpModes? Modes { get; private set; }
@@ -553,7 +575,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             if (model is null || string.IsNullOrWhiteSpace(model.Id)) return null;
             var available = model.Options?
                 .Where(v => !string.IsNullOrWhiteSpace(v.Value?.ToString()))
-                .Select(v => new AcpModelChoice(v.Value!.ToString()!, string.IsNullOrWhiteSpace(v.Name) ? v.Value!.ToString()! : v.Name!))
+                .Select(v => new AcpModelChoice(v.Value!.ToString()!, string.IsNullOrWhiteSpace(v.Name) ? v.Value!.ToString()! : v.Name!, string.IsNullOrWhiteSpace(v.Description) ? null : v.Description))
                 .ToList() ?? [];
             return new AcpModels(model.CurrentValue?.ToString(), available, "config", model.Id);
         }
@@ -575,7 +597,8 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                     var modelId = id.GetString();
                     if (string.IsNullOrWhiteSpace(modelId)) continue;
                     var name = x.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()) ? n.GetString()! : modelId;
-                    available.Add(new AcpModelChoice(modelId, name));
+                    var description = x.TryGetProperty("description", out var d) && d.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(d.GetString()) ? d.GetString() : null;
+                    available.Add(new AcpModelChoice(modelId, name, description));
                 }
             }
 
@@ -607,6 +630,25 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             // set_model answers with an empty result: success means the agent now runs that model.
             Models = models with { Current = modelId };
             return AcpModelSwitch.Switched(modelId);
+        }
+
+        /// <summary>CB-1941: switches the reasoning-effort option with session/set_config_option; the reply's options are what the page shows.</summary>
+        public async Task<AcpModelSwitch> SetEffortAsync(string value, CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed == 1, this);
+            if (Effort is not { } effort) return AcpModelSwitch.Refused("this agent offers no reasoning-effort option over ACP");
+            if (string.IsNullOrWhiteSpace(value) || !effort.Available.Any(v => string.Equals(v.Id, value, StringComparison.Ordinal)))
+                return AcpModelSwitch.Refused("the agent does not offer that reasoning effort");
+
+            var (res, failed) = await StepAsync(
+                t => _client.SetSessionConfigOptionAsync(new SessionSetConfigOptionParams { SessionId = SessionId, ConfigId = effort.ConfigId, Value = value }, t),
+                _options.SessionTimeout, AcpFailure.Refused, "session/set_config_option", ct).ConfigureAwait(false);
+            if (failed is not null) return AcpModelSwitch.Refused(failed.Detail ?? "the agent refused the reasoning-effort switch");
+            // What the agent reports back is the effort it runs, never the value asked for.
+            Models = ModelsFromConfig(res!.ConfigOptions) ?? Models;
+            var reported = EffortFromConfig(res!.ConfigOptions) ?? effort with { Current = value };
+            Effort = reported;
+            return AcpModelSwitch.Switched(reported.Current);
         }
 
         public async Task<AcpModeSwitch> SetModeAsync(string modeId, CancellationToken ct = default)

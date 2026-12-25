@@ -362,6 +362,44 @@ public sealed class AcpSessionClientTests
     }
 
     [Fact]
+    public async Task CB1941_the_models_carry_their_descriptions_and_the_reasoning_effort_is_its_own_choice()
+    {
+        var (client, _) = Make(FakeAgentTransport.Mode.ConfigModelEffort);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        session.Models.ShouldNotBeNull();
+        session.Models!.Available.Single(m => m.Id == "sonnet").Description.ShouldBe("Fast and capable");
+        session.Models.Available.Single(m => m.Id == "opus").Description.ShouldBeNull();
+
+        session.Effort.ShouldNotBeNull();
+        session.Effort!.ConfigId.ShouldBe("effort");
+        session.Effort.Current.ShouldBe("medium");
+        session.Effort.Available.Select(v => v.Id).ShouldBe(new[] { "low", "medium", "high" });
+        session.Effort.Available.Single(v => v.Id == "medium").Description.ShouldBe("Balanced");
+    }
+
+    [Fact]
+    public async Task CB1941_the_reasoning_effort_is_switched_with_set_config_option_and_an_unlisted_value_is_refused()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.ConfigModelEffort);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        var refused = await session.SetEffortAsync("turbo");
+        refused.Ok.ShouldBeFalse();
+        agent.Methods.ShouldNotContain("session/set_config_option");
+
+        var switched = await session.SetEffortAsync("high");
+        switched.Ok.ShouldBeTrue(switched.Error);
+        switched.Current.ShouldBe("high");
+        agent.Methods.ShouldContain("session/set_config_option");
+        using var sent = JsonDocument.Parse(agent.ModelSwitch!);
+        sent.RootElement.GetProperty("configId").GetString().ShouldBe("effort");
+        sent.RootElement.GetProperty("value").GetString().ShouldBe("high");
+    }
+
+    [Fact]
     public async Task CB1717_an_agent_without_a_model_choice_has_no_models_and_refuses_a_switch()
     {
         var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
@@ -649,7 +687,7 @@ public sealed class AcpSessionClientTests
     /// <summary>An in-memory ACP v1 agent: answers JSON-RPC requests the way the mode says.</summary>
     private sealed class FakeAgentTransport(FakeAgentTransport.Mode mode) : IAcpProcessTransport
     {
-        public enum Mode { Normal, WaitsForCancel, Protocol2, InitError, MalformedOnPrompt, SilentOnPrompt, ExitsOnPrompt, HttpMcp, PermissionOnPrompt, UpdatesOnPrompt, ModelsBlock, ModelsBlockRefuses, ConfigModel, RefuseMode, NoiseOnPrompt, SessionModes, SessionModesUpdateOnPrompt, SessionModesRefuseSet }
+        public enum Mode { Normal, WaitsForCancel, Protocol2, InitError, MalformedOnPrompt, SilentOnPrompt, ExitsOnPrompt, HttpMcp, PermissionOnPrompt, UpdatesOnPrompt, ModelsBlock, ModelsBlockRefuses, ConfigModel, ConfigModelEffort, RefuseMode, NoiseOnPrompt, SessionModes, SessionModesUpdateOnPrompt, SessionModesRefuseSet }
 
         private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _promptSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -742,6 +780,7 @@ public sealed class AcpSessionClientTests
                         Mode.ModelsBlock or Mode.ModelsBlockRefuses =>
                             """{"sessionId":"s1","models":{"currentModelId":"sonnet","availableModels":[{"modelId":"sonnet","name":"Sonnet"},{"modelId":"opus","name":"Opus"}]}}""",
                         Mode.ConfigModel => """{"sessionId":"s1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"},{"value":"opus","name":"Opus"}]}]}""",
+                        Mode.ConfigModelEffort => """{"sessionId":"s1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet","description":"Fast and capable"},{"value":"opus","name":"Opus"}]},{"id":"effort","name":"Reasoning effort","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium","description":"Balanced"},{"value":"high","name":"High"}]}]}""",
                         Mode.SessionModes or Mode.SessionModesUpdateOnPrompt or Mode.SessionModesRefuseSet =>
                             """{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default","description":"Ask before acting"},{"id":"plan","name":"Plan","description":"Plan before editing"},{"id":"bypassPermissions","name":"Bypass permissions","description":"Skip all permission prompts"}]}}""",
                         _ => """{"sessionId":"s1"}""",

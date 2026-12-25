@@ -1160,16 +1160,22 @@ public sealed class ConsoleSessionManager(
         var models = session.Models;
         lock (open.Gate)
         {
-            var key = models is null ? "" : $"{models.Via}|{models.Current}|{string.Join(',', models.Available.Select(m => m.Id))}";
+            var effort = session.Effort;
+            var key = models is null ? "" : $"{models.Via}|{models.Current}|{string.Join(',', models.Available.Select(m => $"{m.Id}:{m.Name}:{m.Description}"))}";
+            key += $"|effort:{effort?.ConfigId}:{effort?.Current}:{string.Join(',', effort?.Available.Select(m => $"{m.Id}:{m.Name}:{m.Description}") ?? [])}";
             if (!always && key == open.ModelsKey) return;
             open.ModelsKey = key;
         }
 
+        // CB-1941: each model's description, and the reasoning-effort option as a field of its own (null when the agent offers none).
         open.Uploader.Enqueue("session.models", new
         {
             current = models?.Current,
             via = models?.Via,
-            available = models?.Available.Select(m => new { id = m.Id, name = m.Name }).ToList() ?? [],
+            available = models?.Available.Select(m => new { id = m.Id, name = m.Name, description = m.Description }).ToList() ?? [],
+            effort = session.Effort is { } e
+                ? (object)new { configId = e.ConfigId, current = e.Current, available = e.Available.Select(m => new { id = m.Id, name = m.Name, description = m.Description }).ToList() }
+                : null,
         });
     }
 
@@ -1247,6 +1253,53 @@ public sealed class ConsoleSessionManager(
     private static ConsoleOutcome Refuse(OpenConsole open, IAcpSession? session, string model, string reason, string? by)
     {
         open.Uploader.Enqueue("model.refused", new { model, reason, by });
+        if (session is not null) ReportModels(open, session, always: true);
+        return new ConsoleOutcome("refused", reason);
+    }
+
+    /// <summary>
+    /// CB-1941: <c>console.effort</c>: switches the open session's reasoning effort with <c>session/set_config_option</c>.
+    /// Refused while a turn runs, when the agent offers no effort option, or for a value it does not list. Success is an
+    /// <c>effort.changed</c> transcript line and the effort the agent now reports; a refusal is <c>effort.refused</c>.
+    /// </summary>
+    public async Task<ConsoleOutcome> SetEffortAsync(string handle, Guid? requestedSessionId, string effort, string? by, CancellationToken ct = default)
+    {
+        var wanted = effort?.Trim() ?? "";
+        if (wanted.Length == 0) return new ConsoleOutcome("refused", "no reasoning effort was chosen");
+        var open = Find(handle);
+        if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
+        IAcpSession? session;
+        string? previous;
+        string? early = null;
+        lock (open.Gate)
+        {
+            session = open.Session;
+            previous = session?.Effort?.Current;
+            if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
+            if (requestedSessionId is { } asked && asked != open.SessionId)
+                early = "the console session has changed; reload the page";
+            else if (open.TurnRunning || open.Pumping || open.Queue.Count > 0 || WakeBlocksQueue(handle, open))
+                early = "a turn is running; change the reasoning effort when it ends";
+            else
+                open.LastActivityAt = _clock.GetUtcNow();
+        }
+
+        if (early is null && session is null) early = "the ACP session is not open";
+        if (early is null && session!.Effort is null) early = "this agent offers no reasoning-effort option over ACP";
+        if (early is not null) return RefuseEffort(open, session, wanted, early, by);
+
+        var result = await session!.SetEffortAsync(wanted, ct).ConfigureAwait(false);
+        if (!result.Ok) return RefuseEffort(open, session, wanted, Short(result.Error) ?? "the agent refused the reasoning-effort switch", by);
+
+        open.Uploader.Enqueue("effort.changed", new { effort = result.Current, previous, by });
+        ReportModels(open, session, always: true);
+        _log.Write(LogKinds.Info, handle, $"console reasoning effort switched to {result.Current}");
+        return new ConsoleOutcome("done", $"reasoning effort switched to {result.Current}");
+    }
+
+    private static ConsoleOutcome RefuseEffort(OpenConsole open, IAcpSession? session, string effort, string reason, string? by)
+    {
+        open.Uploader.Enqueue("effort.refused", new { effort, reason, by });
         if (session is not null) ReportModels(open, session, always: true);
         return new ConsoleOutcome("refused", reason);
     }

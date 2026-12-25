@@ -84,12 +84,19 @@ public interface IAcpSession : IAsyncDisposable
     /// </summary>
     AcpModels? Models => null;
 
+    /// <summary>CB-1941: the agent's reasoning-effort option for this session, as it last reported it; null when it offers none.</summary>
+    AcpEffort? Effort => null;
+
     /// <summary>
     /// CB-1717: switches the session's model (session/set_config_option, else session/set_model). The result carries the
     /// model the agent reports afterwards, or the agent's reason when it refused.
     /// </summary>
     Task<AcpModelSwitch> SetModelAsync(string modelId, CancellationToken ct = default) =>
         Task.FromResult(AcpModelSwitch.Refused("this agent offers no model choice over ACP"));
+
+    /// <summary>CB-1941: switches the reasoning-effort option (session/set_config_option); the result says what the agent runs now, or why it refused.</summary>
+    Task<AcpModelSwitch> SetEffortAsync(string value, CancellationToken ct = default) =>
+        Task.FromResult(AcpModelSwitch.Refused("this agent offers no reasoning-effort option over ACP"));
 
     /// <summary>
     /// CB-1937: the session modes the agent offers over ACP (its <c>modes</c> state at session/new and every
@@ -105,8 +112,14 @@ public interface IAcpSession : IAsyncDisposable
         Task.FromResult(AcpModeSwitch.Refused("this agent offers no session modes over ACP"));
 }
 
-/// <summary>CB-1717: one model the agent offers.</summary>
-public sealed record AcpModelChoice(string Id, string Name);
+/// <summary>CB-1717: one model the agent offers. CB-1941: its description, when the agent gives one.</summary>
+public sealed record AcpModelChoice(string Id, string Name, string? Description = null);
+
+/// <summary>
+/// CB-1941: the agent's reasoning-effort (thought level) option: a config option of category "thought_level", with the
+/// value it runs now and the values it offers. Reported to the page as a field of its own.
+/// </summary>
+public sealed record AcpEffort(string ConfigId, string? Current, IReadOnlyList<AcpModelChoice> Available);
 
 /// <summary>CB-1937: one session mode the agent offers (ACP SessionMode: id, name, description).</summary>
 public sealed record AcpModeChoice(string Id, string Name, string? Description = null);
