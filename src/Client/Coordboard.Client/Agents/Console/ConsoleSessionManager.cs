@@ -1160,16 +1160,22 @@ public sealed class ConsoleSessionManager(
         var models = session.Models;
         lock (open.Gate)
         {
-            var key = models is null ? "" : $"{models.Via}|{models.Current}|{string.Join(',', models.Available.Select(m => m.Id))}";
+            var effort = session.Effort;
+            var key = models is null ? "" : $"{models.Via}|{models.Current}|{string.Join(',', models.Available.Select(m => $"{m.Id}:{m.Name}:{m.Description}"))}";
+            key += $"|effort:{effort?.ConfigId}:{effort?.Current}:{string.Join(',', effort?.Available.Select(m => $"{m.Id}:{m.Name}:{m.Description}") ?? [])}";
             if (!always && key == open.ModelsKey) return;
             open.ModelsKey = key;
         }
 
+        // CB-1941: each model's description, and the reasoning-effort option as a field of its own (null when the agent offers none).
         open.Uploader.Enqueue("session.models", new
         {
             current = models?.Current,
             via = models?.Via,
-            available = models?.Available.Select(m => new { id = m.Id, name = m.Name }).ToList() ?? [],
+            available = models?.Available.Select(m => new { id = m.Id, name = m.Name, description = m.Description }).ToList() ?? [],
+            effort = session.Effort is { } e
+                ? new { configId = e.ConfigId, current = e.Current, available = e.Available.Select(m => new { id = m.Id, name = m.Name, description = m.Description }).ToList() }
+                : null,
         });
     }
 
