@@ -141,6 +141,12 @@ public sealed class ClientConfig
     public List<string> WorkRulesCommands { get; set; } = [];
 
     /// <summary>
+    /// CB-2493: every project command this client was ever allowed to write into an agent's folder. It outlives the yes, so a
+    /// later, shorter list still finds the older ones in the files and removes them.
+    /// </summary>
+    public List<string> WorkRulesWritten { get; set; } = [];
+
+    /// <summary>
     /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
     /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its
     /// own device, keys, tokens, agents and state. Machine settings (port, adapters, run slots, limits) stay top level.
@@ -209,6 +215,8 @@ public sealed class EnrolmentConfig
     public string? WorkRulesFingerprint { get; set; }
 
     public List<string> WorkRulesCommands { get; set; } = [];
+
+    public List<string> WorkRulesWritten { get; set; } = [];
 
 /// <summary>This project's agents (handles repeat across projects).</summary>
     public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);

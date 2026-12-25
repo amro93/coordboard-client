@@ -48,9 +48,11 @@ public static class HeadlessRulesCommand
                     c.HeadlessPermissionsApproved = true;
                     c.HeadlessPermissionsListHash = hash;
                 });
+                // CB-2493: this yes has no project commands; those of a yes that was taken back go, those of a standing one stay.
+                var old = store.Current.WorkRulesFingerprint is null ? ProjectCommands.Rules(store.Current.WorkRulesWritten).ToList() : [];
                 foreach (var (handle, folder) in ClaudeFolders(store))
                 {
-                    var result = HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, handle);
+                    var result = HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, handle, old);
                     await output.WriteLineAsync($"{handle}: {(result == HeadlessPermissionResult.Written ? "rules written to" : "not written:")} "
                         + Path.Combine(folder, ".claude", "settings.local.json")).ConfigureAwait(false);
                     if (result != HeadlessPermissionResult.Written) continue;

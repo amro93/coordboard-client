@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using Coordboard.Client;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -189,6 +190,50 @@ public sealed class WorkRulesServiceTests : IDisposable
         HeadlessPermissions.RulesIfApproved(_h.Config.Current).ShouldBeNull();
         _service.Report()!.RemainingFiles.Count.ShouldBe(1);
         File.Exists(Settings).ShouldBeTrue("a file with rules is named, not changed");
+    }
+
+    [Theory]
+    [InlineData("taken back on the board")]
+    [InlineData("taken back in the terminal")]
+    [InlineData("the file could not be written")]
+    public async Task A_shorter_list_removes_the_commands_of_every_earlier_one(string between)
+    {
+        PushCommands("npm ci", "npm audit fix");
+        _h.Clock.Advance(TimeSpan.FromMinutes(2));
+        await AllowAndCheck();
+        var wide = File.ReadAllText(Settings);
+        wide.ShouldContain("Bash(npm audit fix)");
+
+        if (between == "taken back on the board") _service.Revoke("PO").Status.ShouldBe("done");
+        PushCommands("npm ci");
+        _h.Clock.Advance(TimeSpan.FromMinutes(2));
+        if (between == "taken back in the terminal")
+            (await HeadlessRulesCommand.ExecuteAsync(["revoke"], _h.Config, TextWriter.Null, TextWriter.Null, inputRedirected: false, TextReader.Null)).ShouldBe(0);
+        await AllowAndCheck();
+        if (between == "the file could not be written")
+        {
+            File.WriteAllText(Settings, wide); // as if the write of the last yes had failed here
+            (await _service.CheckAsync(Agent, CancellationToken.None)).Status.ShouldNotBe("refused");
+        }
+
+        var now = File.ReadAllText(Settings);
+        now.ShouldContain("Bash(npm ci)");
+        now.ShouldNotContain("npm audit fix");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_terminals_yes_removes_project_commands_only_when_the_boards_yes_is_gone(bool takenBack)
+    {
+        PushCommands("npm audit fix");
+        _h.Clock.Advance(TimeSpan.FromMinutes(2));
+        await AllowAndCheck();
+        if (takenBack) _service.Revoke("PO").Status.ShouldBe("done");
+
+        (await HeadlessRulesCommand.ExecuteAsync(["approve"], _h.Config, TextWriter.Null, TextWriter.Null, inputRedirected: false, new StringReader("yes\n"))).ShouldBe(0);
+
+        File.ReadAllText(Settings).Contains("Bash(npm audit fix)", StringComparison.Ordinal).ShouldBe(!takenBack);
     }
 
     [Fact]

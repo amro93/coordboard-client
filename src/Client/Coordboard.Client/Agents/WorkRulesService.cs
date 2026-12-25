@@ -251,18 +251,17 @@ public sealed class WorkRulesService : IDisposable
         var written = new List<string>();
         lock (_yes)
         {
-            var before = _config.Current.WorkRulesCommands;
             _config.Update(c =>
             {
                 c.WorkRulesFingerprint = now;
                 c.WorkRulesCommands = [.. commands];
+                c.WorkRulesWritten = [.. c.WorkRulesWritten.Union(commands, StringComparer.Ordinal)];
             });
             _log.Write(LogKinds.Info, null, $"the command list {now[..12]} was allowed on the board by {by}");
-            var replaced = ProjectCommands.Rules(before).ToList();
             foreach (var (handle, folder) in ClaudeAgents())
             {
                 if (folder is null || !Directory.Exists(folder)) continue;
-                if (Write(handle, folder, commands, replaced) is { } why) failed.Add($"@{handle}: {why}");
+                if (Write(handle, folder, commands) is { } why) failed.Add($"@{handle}: {why}");
                 else written.Add(handle);
             }
         }
@@ -409,7 +408,7 @@ public sealed class WorkRulesService : IDisposable
             // another list meanwhile.
             commands = Commands(fresh: true);
             if (!WorkRules.IsApproved(_config.Current, commands)) return new("refused", NoYes);
-            if (Write(handle, folder, commands, []) is { } why) return new("failed", why);
+            if (Write(handle, folder, commands) is { } why) return new("failed", why);
         }
 
         var oldBranch = _git.Run(folder, "symbolic-ref", "--short", "-q", "HEAD");
@@ -653,11 +652,12 @@ public sealed class WorkRulesService : IDisposable
     }
 
     /// <summary>Writes the allowed rules; null when done, else why not.</summary>
-    private static string? Write(string handle, string folder, IReadOnlyList<string> commands, IReadOnlyList<string> replaced)
+    /// <summary>Writes the rules of today's list, and removes the project commands of every earlier one.</summary>
+    private string? Write(string handle, string folder, IReadOnlyList<string> commands)
     {
         try
         {
-            HeadlessPermissions.Apply(folder, WorkRules.Allow(commands), sponsorApproved: true, handle, replaced);
+            HeadlessPermissions.Apply(folder, WorkRules.Allow(commands), sponsorApproved: true, handle, ProjectCommands.Rules(_config.Current.WorkRulesWritten).ToList());
             return null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
