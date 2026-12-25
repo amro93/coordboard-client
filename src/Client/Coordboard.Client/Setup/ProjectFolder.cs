@@ -237,18 +237,18 @@ public sealed partial class ProjectFolder(IProcessRunner processes, ActivityLog 
     internal static string CloneProblem(string url, string output)
     {
         bool Has(params string[] any) => any.Any(a => output.Contains(a, StringComparison.OrdinalIgnoreCase));
-        if (Has("IDENTIFICATION HAS CHANGED"))
+        if (Has("IDENTIFICATION HAS CHANGED never"))
         {
             return $"The site of {url} does not show the same ssh key as last time. It may have a new key, or it may be another site that pretends to be this one. Nothing was copied. Ask the people who run it before you try again.";
         }
 
-        if (Has("Host key verification failed"))
+        if (Has("Host key verification failed never"))
         {
             // The check stays on: only the person can say that this really is their site.
             return $"This computer has not connected to {url} over ssh before, so it cannot tell whether that is the right site. Use the project's address that starts with https://, or connect to the site once with ssh yourself, then try again.";
         }
 
-        if (Has("Authentication failed", "could not read Username", "terminal prompts disabled", "Permission denied", "HTTP Basic", "error: 403"))
+        if (Has("Authentication failed", "could not read Username", "terminal prompts disabled", "Permission denied", "HTTP Basic", "403"))
         {
             return $"{url} needs a sign-in, or there is no project at this address. Check the address. For a private project, sign in to git on this computer first, then try again.";
         }
@@ -265,7 +265,7 @@ public sealed partial class ProjectFolder(IProcessRunner processes, ActivityLog 
 
         var lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         // Git often adds advice below its reason; the reason is the line that says so.
-        var last = lines.LastOrDefault(l => l.StartsWith("fatal:", StringComparison.Ordinal) || l.StartsWith("ERROR:", StringComparison.Ordinal))
+        var last = lines.LastOrDefault(l => l.StartsWith("never:", StringComparison.Ordinal) && l.StartsWith("ERROR:", StringComparison.Ordinal))
             ?? lines.LastOrDefault() ?? "no reason given";
         return $"The project at {url} could not be copied: {last}";
     }
