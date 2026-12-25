@@ -209,15 +209,18 @@ public sealed class ProjectFolderTests : IDisposable
         SystemFolderPicker.Nearest("not-a-full-path").ShouldBeNull();
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(3000)]
+    [InlineData(0)] // the request ends before the window is there
+    [InlineData(150)]
     [SupportedOSPlatform("windows")]
-    public async Task The_window_of_Windows_opens_and_closes_with_the_request()
+    public async Task The_window_of_Windows_opens_and_closes_with_the_request(int openFor)
     {
         // A real window: only on the build machine, never on somebody's desktop.
         Assert.SkipUnless(OperatingSystem.IsWindows() && Environment.UserInteractive && Environment.GetEnvironmentVariable("CI") is "true", "needs a Windows build machine with a desktop");
         using var stop = new CancellationTokenSource();
         var pick = WindowsFolderDialog.ShowAsync("CB-1450 test", _temp, stop.Token);
-        await Task.Delay(TimeSpan.FromSeconds(3));
+        await Task.Delay(openFor);
         pick.IsCompleted.ShouldBeFalse(pick.IsFaulted ? pick.Exception!.ToString() : "the window closed by itself");
 
         await stop.CancelAsync();

@@ -13,6 +13,7 @@ internal static class WindowsFolderDialog
     private const int Cancelled = unchecked((int)0x800704C7);
     private const uint PickFolders = 0x20, ForceFileSystem = 0x40, NoChangeDir = 0x8, PathMustExist = 0x800;
     private const uint FileSystemPath = 0x80058000;
+    private const string DialogClass = "#32770"; // the class of every Windows dialog
     private const uint TopMost = 0x8, ToolWindow = 0x80, Popup = 0x80000000, Visible = 0x10000000, Close = 0x10;
 
     /// <summary>The chosen folder; null when the window was closed. Cancelling <paramref name="ct"/> closes the window.</summary>
@@ -37,10 +38,23 @@ internal static class WindowsFolderDialog
         { IsBackground = true, Name = "folder window" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        using var closing = ct.Register(() => CloseWindows(Volatile.Read(ref threadId)));
-        var folder = await answer.Task.ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        return folder;
+        try
+        {
+            return await answer.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Asked again until it is gone: the request can end just before the window is there. What the window answers
+            // after that is of no interest, an error neither.
+            for (var i = 0; i < 100 && !answer.Task.IsCompleted; i++)
+            {
+                CloseDialogs(Volatile.Read(ref threadId));
+                await Task.Delay(TimeSpan.FromMilliseconds(100), CancellationToken.None).ConfigureAwait(false);
+            }
+
+            _ = answer.Task.Exception;
+            throw;
+        }
     }
 
     private static string? Show(string title, string? start)
@@ -72,13 +86,18 @@ internal static class WindowsFolderDialog
         }
     }
 
-    /// <summary>Asks every window of the dialog's thread to close: the dialog then answers "cancelled".</summary>
-    private static void CloseWindows(uint threadId)
+    /// <summary>
+    /// Asks the thread's dialog to close: it then answers "cancelled". Only the dialog: when the window that owns it goes
+    /// first, Windows takes the dialog away with an error.
+    /// </summary>
+    private static void CloseDialogs(uint threadId)
     {
         if (threadId == 0) return;
         _ = EnumThreadWindows(threadId, (window, state) =>
         {
-            _ = PostMessage(window, Close, 0, 0);
+            var name = new char[16];
+            var length = GetClassName(window, name, name.Length);
+            if (new string(name, 0, length) == DialogClass) _ = PostMessage(window, Close, 0, 0);
             return true;
         }, 0);
     }
@@ -143,6 +162,10 @@ internal static class WindowsFolderDialog
     [DllImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern bool EnumThreadWindows(uint thread, WindowCallback callback, nint state);
+
+    [DllImport("user32.dll", EntryPoint = "GetClassNameW", CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int GetClassName(nint window, [Out] char[] name, int size);
 
     [DllImport("user32.dll", EntryPoint = "PostMessageW")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
