@@ -632,6 +632,25 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             return AcpModelSwitch.Switched(modelId);
         }
 
+        /// <summary>CB-1941: switches the reasoning-effort option with session/set_config_option; the reply's options are what the page shows.</summary>
+        public async Task<AcpModelSwitch> SetEffortAsync(string value, CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed == 1, this);
+            if (Effort is not { } effort) return AcpModelSwitch.Refused("this agent offers no reasoning-effort option over ACP");
+            if (string.IsNullOrWhiteSpace(value) || !effort.Available.Any(v => string.Equals(v.Id, value, StringComparison.Ordinal)))
+                return AcpModelSwitch.Refused("the agent does not offer that reasoning effort");
+
+            var (res, failed) = await StepAsync(
+                t => _client.SetSessionConfigOptionAsync(new SessionSetConfigOptionParams { SessionId = SessionId, ConfigId = effort.ConfigId, Value = value }, t),
+                _options.SessionTimeout, AcpFailure.Refused, "session/set_config_option", ct).ConfigureAwait(false);
+            if (failed is not null) return AcpModelSwitch.Refused(failed.Detail ?? "the agent refused the reasoning-effort switch");
+            // What the agent reports back is the effort it runs, never the value asked for.
+            Models = ModelsFromConfig(res!.ConfigOptions) ?? Models;
+            var reported = EffortFromConfig(res!.ConfigOptions) ?? effort with { Current = value };
+            Effort = reported;
+            return AcpModelSwitch.Switched(reported.Current);
+        }
+
         public async Task<AcpModeSwitch> SetModeAsync(string modeId, CancellationToken ct = default)
         {
             ObjectDisposedException.ThrowIf(_disposed == 1, this);

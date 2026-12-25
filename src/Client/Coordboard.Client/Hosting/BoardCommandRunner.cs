@@ -270,6 +270,10 @@ public sealed class BoardCommandRunner(
                     // CB-1717 (the console.permission case is CB-1716's, kept apart: #22509).
                     var switched = await console.SetModelAsync(h!, c.ConsoleSessionId, c.Choice ?? "", c.RequestedBy, ct).ConfigureAwait(false);
                     return new(switched.Status, switched.Detail);
+                case "console.effort":
+                    // CB-1941: the reasoning-effort control sends this command; the agent's reply is the effort it runs.
+                    var effortSet = await console.SetEffortAsync(h!, c.ConsoleSessionId, c.Choice ?? "", c.RequestedBy, ct).ConfigureAwait(false);
+                    return new(effortSet.Status, effortSet.Detail);
                 case "console.mode":
                     // CB-1937: the mode pill sends this command; the agent confirms with current_mode_update.
                     var modeChanged = await console.SetModeAsync(h!, c.ConsoleSessionId, c.Choice ?? "", c.RequestedBy, ct).ConfigureAwait(false);

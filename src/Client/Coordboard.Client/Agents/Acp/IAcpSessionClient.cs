@@ -94,6 +94,10 @@ public interface IAcpSession : IAsyncDisposable
     Task<AcpModelSwitch> SetModelAsync(string modelId, CancellationToken ct = default) =>
         Task.FromResult(AcpModelSwitch.Refused("this agent offers no model choice over ACP"));
 
+    /// <summary>CB-1941: switches the reasoning-effort option (session/set_config_option); the result says what the agent runs now, or why it refused.</summary>
+    Task<AcpModelSwitch> SetEffortAsync(string value, CancellationToken ct = default) =>
+        Task.FromResult(AcpModelSwitch.Refused("this agent offers no reasoning-effort option over ACP"));
+
     /// <summary>
     /// CB-1937: the session modes the agent offers over ACP (its <c>modes</c> state at session/new and every
     /// <c>current_mode_update</c>), as it last reported them; null when it offers no mode choice.

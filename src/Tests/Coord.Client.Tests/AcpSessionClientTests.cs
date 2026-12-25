@@ -380,6 +380,26 @@ public sealed class AcpSessionClientTests
     }
 
     [Fact]
+    public async Task CB1941_the_reasoning_effort_is_switched_with_set_config_option_and_an_unlisted_value_is_refused()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.ConfigModelEffort);
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session.ShouldNotBeNull();
+
+        var refused = await session.SetEffortAsync("turbo");
+        refused.Ok.ShouldBeFalse();
+        agent.Methods.ShouldNotContain("session/set_config_option");
+
+        var switched = await session.SetEffortAsync("high");
+        switched.Ok.ShouldBeTrue(switched.Error);
+        switched.Current.ShouldBe("high");
+        agent.Methods.ShouldContain("session/set_config_option");
+        using var sent = JsonDocument.Parse(agent.ModelSwitch!);
+        sent.RootElement.GetProperty("configId").GetString().ShouldBe("effort");
+        sent.RootElement.GetProperty("value").GetString().ShouldBe("high");
+    }
+
+    [Fact]
     public async Task CB1717_an_agent_without_a_model_choice_has_no_models_and_refuses_a_switch()
     {
         var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
