@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { getUpdateAvailable, startUpdate, type ClientUpdateOutcome, type ClientUpdateResult } from "@/api/local";
+import { getUpdateAvailable, startUpdate, type ClientUpdateAvailability, type ClientUpdateOutcome, type ClientUpdateResult } from "@/api/local";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui";
 
@@ -22,12 +22,20 @@ export function BuildUpdate({ version, lastUpdate }: { version: string | null; l
     queryKey: ["update-available"],
     queryFn: getUpdateAvailable,
     staleTime: 60_000,
+    // Whoever comes back to the page sees what the client does now, not an answer from before the press.
+    refetchOnMount: "always",
     // Started in another window or before a change of page: ask until it is over.
     refetchInterval: (query) => (query.state.data?.updating ? 5_000 : false),
   });
   const update = useMutation<ClientUpdateResult, Error>({
     mutationFn: startUpdate,
-    onSuccess: () => {
+    // The press is kept with the answer about the build, so it is still known after a change of page; the client's next
+    // answer decides.
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: ["update-available"] });
+      queryClient.setQueryData<ClientUpdateAvailability>(["update-available"], (known) => known && { ...known, updating: true });
+    },
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["update-available"] });
       queryClient.invalidateQueries({ queryKey: ["actions"] });
     },
@@ -67,6 +75,11 @@ export function BuildUpdate({ version, lastUpdate }: { version: string | null; l
   }, [restarting]);
 
   const offered = data?.updateAvailable && data.latest && data.latest.version !== version ? data.latest : null;
+  // A question whose offer is gone, or that another window has answered, is closed: it must not come back by itself.
+  const askable = offered !== null && !running;
+  useEffect(() => {
+    if (!askable) setAsking(false);
+  }, [askable]);
   const news = ended !== null && last !== null && last.at !== ended.lastAt;
   const justUpdated = news && last.outcome === "updated";
 
@@ -88,7 +101,7 @@ export function BuildUpdate({ version, lastUpdate }: { version: string | null; l
       ) : (
         <span>{t("build.updateHint")}</span>
       )}
-      {asking && offered && (
+      {asking && offered && !running && (
         <ConfirmDialog
           title={t("build.updateConfirmTitle", { version: offered.version })}
           body={t("build.updateConfirm")}
