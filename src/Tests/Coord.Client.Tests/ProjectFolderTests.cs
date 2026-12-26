@@ -94,6 +94,29 @@ public sealed class ProjectFolderTests : IDisposable
         ProjectFolder.Suggested(cfg, _temp).ShouldBe(At("bim-3"));
     }
 
+    /// <summary>CB-3433: OneDrive's backup moves Documents into OneDrive, which would sync the agent's repository.</summary>
+    [Theory]
+    [InlineData("C:\\Users\\ada\\OneDrive\\My_Documents", null, null)]
+    [InlineData("C:\\Users\\ada\\OneDrive - Contoso\\Documents", null, null)]
+    [InlineData("D:\\Cloud\\Documents", "OneDrive", "D:\\Cloud")]
+    [InlineData("d:\\cloud\\Documents", "OneDriveConsumer", "D:\\Cloud\\")]
+    [InlineData("D:\\Work\\Documents", "OneDriveCommercial", "D:\\Work")]
+    public void With_Documents_in_OneDrive_project_folders_go_into_the_user_folder(string documents, string? variable, string? value) =>
+        ProjectFolder.Root(documents, "C:\\Users\\ada", name => name == variable ? value : null).ShouldBe(Path.Combine("C:\\Users\\ada", "coordboard"));
+
+    [Theory]
+    [InlineData("C:\\Users\\ada\\Documents", null)]
+    [InlineData("C:\\Users\\ada\\Documents", "C:\\Users\\ada\\OneDrive")]
+    [InlineData("D:\\Cloud2\\Documents", "D:\\Cloud")]
+    [InlineData("C:\\Users\\ada\\OneDriveNotes\\Documents", "")]
+    [InlineData("/home/ada/Documents", null)]
+    public void Without_it_they_stay_in_Documents(string documents, string? oneDrive) =>
+        ProjectFolder.Root(documents, "C:\\Users\\ada", _ => oneDrive).ShouldBe(Path.Combine(documents, "coordboard"));
+
+    [Fact]
+    public void Without_a_Documents_folder_they_go_into_the_user_folder() =>
+        ProjectFolder.Root("", "/home/ada", _ => null).ShouldBe(Path.Combine("/home/ada", "coordboard"));
+
     [Fact]
     public async Task A_new_folder_is_a_repository_with_a_first_version_and_a_second_try_uses_it()
     {

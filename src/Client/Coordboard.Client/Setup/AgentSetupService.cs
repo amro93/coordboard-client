@@ -71,7 +71,7 @@ public sealed class AgentSetupService(
                ?? WorkFolderCheck.NotWritable(folder, canWrite);
     }
 
-    /// <summary>Where a new project goes by default: <c>Documents/coordboard/&lt;project&gt;</c> (CB-1450).</summary>
+    /// <summary>Where a new project goes by default: <c>Documents/coordboard/&lt;project&gt;</c> (CB-1450), or outside OneDrive (CB-3433).</summary>
     public string DefaultFolder() => ProjectFolder.Suggested(config.Current);
 
     public async Task<AgentSetupResult> SetupAsync(AgentSetupRequest req, CancellationToken ct)
