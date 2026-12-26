@@ -1000,4 +1000,65 @@ public sealed class AgentFoldersTests : IDisposable
         said.ShouldBe([$"work folder refused: {Agent}"]);
         woken.ShouldBeEmpty();
     }
+
+    [Theory]
+    [InlineData("opencode")]
+    [InlineData("claude-code")]
+    [InlineData("kilo-code")]
+    public async Task An_app_found_after_connecting_gets_the_folder_linked_at_the_next_wake(string app)
+    {
+        // CB-3444: connected on a computer with no AI app, so the folder is made for "other", which has no link to write.
+        var config = Config(withBuilder: false);
+        var git = new GitCli();
+        var folders = new AgentFolders(config, git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        var own = (await folders.EnsureAsync(Agent, "other")).Folder.ShouldNotBeNull();
+        (await folders.EnsureAsync(Agent, "other")).Folder.ShouldBe(own);
+        WorkFolderCheck.BoardLink(app, own, "CB").Linked.ShouldBeFalse();
+
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        SignInAgentApp.Record(config, Agent, app);
+
+        (await folders.EnsureAsync(Agent, app)).Folder.ShouldBe(own);
+        WorkFolderCheck.BoardLink(app, own, "CB").ShouldBe(new FolderLink(true, null));
+    }
+
+    [Fact]
+    public async Task The_first_run_of_an_app_found_after_connecting_finds_the_board_link_in_its_folder()
+    {
+        const string agent = "coord-client-1";
+        using var h = new HostHarness();
+        h.AddAgent(agent, app: "opencode");
+        h.Config.Update(c => c.Agents[agent] = new AgentLocalConfig { App = "other" });
+        h.Host.Folders = new AgentFolders(h.Config, new GitCli(), Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        await h.Host.EnsureWorkFolderAsync(agent);
+        var own = (await h.Host.EnsureWorkFolderAsync(agent)).Folder.ShouldNotBeNull();
+        File.Exists(Path.Combine(own, "opencode.json")).ShouldBeFalse();
+
+        h.Clock.Advance(TimeSpan.FromMinutes(1));
+        SignInAgentApp.Record(h.Config, agent, "opencode");
+        var (_, process) = await h.StartRunAsync(agent);
+
+        process.Spec.WorkDir.ShouldBe(own);
+        File.Exists(Path.Combine(own, "opencode.json")).ShouldBeTrue("without the link the run has no board tools");
+    }
+
+    [Fact]
+    public async Task A_folder_whose_app_did_not_change_is_not_looked_at_again_before_the_ten_minutes_are_over()
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        config.Update(c => c.Agents[Agent].App = "opencode");
+        var folders = Folders(config);
+        var link = Path.Combine(own, "opencode.json");
+        await folders.EnsureAsync(Agent, "opencode");
+        File.Delete(link); // shows whether the folder was looked at: a check writes the missing link again
+
+        _clock.Advance(AgentFolders.RetryAfter - TimeSpan.FromSeconds(1));
+        await folders.EnsureAsync(Agent, "opencode");
+        File.Exists(link).ShouldBeFalse();
+
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        await folders.EnsureAsync(Agent, "opencode");
+        File.Exists(link).ShouldBeTrue();
+    }
 }
