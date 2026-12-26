@@ -40,6 +40,12 @@ public sealed class AgentFoldersTests : IDisposable
     {
         try
         {
+            // The tests with the real git leave read-only object files, which Windows refuses to delete.
+            foreach (var file in Directory.EnumerateFiles(_root, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
+
             Directory.Delete(_root, recursive: true);
         }
         catch (IOException)
@@ -821,6 +827,20 @@ public sealed class AgentFoldersTests : IDisposable
         Directory.Exists(Path.Combine(_root, "home", "projects", "cb")).ShouldBeFalse("nothing half-made is left");
         log.Snapshot(e => e.Agent == Agent).ShouldContain(e => e.Message.Contains("without git", StringComparison.Ordinal));
         (await Folders(config).EnsureAsync(Agent, "opencode")).Folder.ShouldBe(made.Folder, "and it is accepted at the next wake");
+    }
+
+    [Fact]
+    public async Task A_set_up_that_fails_after_the_repository_was_started_takes_the_repository_away_again()
+    {
+        _git.FailWorktreeAdd = true;
+        var config = Config(withBuilder: false);
+
+        var made = await Folders(config).EnsureAsync(Agent, "opencode");
+
+        made.Folder.ShouldBeNull();
+        _git.CallsOf("init").Count().ShouldBe(1);
+        Directory.Exists(Path.Combine(_root, "home")).ShouldBeFalse("nothing half-made is left, the projects folder included");
+        config.Current.Agents.ContainsKey(Agent).ShouldBeFalse();
     }
 
     [Fact]
