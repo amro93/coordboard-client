@@ -14,10 +14,12 @@ namespace Coordboard.Client.Agents;
 /// approved range against the source branch, and reports each outcome back. Nothing here logs or stores the credential.
 /// </summary>
 public sealed partial class MergeBoardApi(
-    IServerApi api, ConfigStore config, ICredentialVault credentials) : IMergeBoard
+    IServerApi api, ConfigStore config, ICredentialVault credentials, CardCommandLedger? commands = null, TimeProvider? clock = null) : IMergeBoard
 {
     private MergeSpec? _spec;
     private string? _sourceTip;
+    // CB-3067: the turn an older board gave and this computer gave back for a command that is not allowed: (card, list).
+    private (string Card, string Allowed)? _givenBack;
 
     [GeneratedRegex(@"(?<name>\d{14}_[A-Za-z0-9_]+)\.(?:cs|Designer\.cs)$")]
     private static partial Regex MigrationName();
@@ -37,8 +39,26 @@ public sealed partial class MergeBoardApi(
         var queue = await api.GetMergeQueueAsync(BoardBearer.Device, cfg.Project!, ct).ConfigureAwait(false);
         if (queue is not { CanClaim: true, Card: not null }) return null;
 
+        // CB-3067: look at the commands before the turn is claimed. A turn that can't run here is not claimed and given back
+        // at every poll; it waits in the queue until the owner of this computer allows its commands.
+        if (queue.VerifyCommands is { } shown && Refuse(cfg, shown)) return null;
+        var allowed = string.Join('\n', cfg.CardCommandsAllowed);
+        if (_givenBack is { } back && back.Card == queue.Card && back.Allowed == allowed) return null;
+
         var turn = await api.ClaimMergeAsync(BoardBearer.Device, cfg.Project!, handle, ct).ConfigureAwait(false);
         if (turn is null) return null;
+        // An older board shows the commands only with the turn: give it back once, with the reason, and don't take it again
+        // as long as the allowed list is the same.
+        if (CardCommands.CheckMerge(cfg, turn.VerifyCommands) is { } refusal)
+        {
+            Refuse(cfg, turn.VerifyCommands);
+            _givenBack = (turn.Card, allowed);
+            await api.ReportMergeReleaseAsync(BoardBearer.Device, cfg.Project!, turn.Card, $"{refusal.Gate}: {refusal.Reason}", ct).ConfigureAwait(false);
+            return null;
+        }
+
+        _givenBack = null;
+        commands?.Settled(cfg.Project!, CardCommandLedger.MergeKey);
         var (source, tip, reason) = await ResolveSourceAsync(workDir, turn, ct).ConfigureAwait(false);
         if (reason is not null)
         {
@@ -51,6 +71,14 @@ public sealed partial class MergeBoardApi(
         _spec = spec;
         _sourceTip = tip;
         return new MergeTurn(spec);
+    }
+
+    /// <summary>CB-3067: true when a merge command is not allowed here; it is noted for the local page and the terminal command.</summary>
+    private bool Refuse(ClientConfig cfg, IReadOnlyList<string> verify)
+    {
+        if (CardCommands.CheckMerge(cfg, verify) is null) return false;
+        commands?.Refused(cfg.Project!, CardCommandLedger.MergeKey, CardCommands.OfMerge(verify), (clock ?? TimeProvider.System).GetUtcNow());
+        return true;
     }
 
     public async Task MergedAsync(string card, string mergeCommit, string cardSpec, CancellationToken ct)

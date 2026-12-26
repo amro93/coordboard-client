@@ -46,7 +46,17 @@ public sealed record VerifySpec(
         }
     }
 }
-public sealed record GateFailure(string Gate, string Output, bool Fatal);
+public sealed record GateFailure(string Gate, string Output, bool Fatal)
+{
+    /// <summary>CB-3067: set when the owner's yes is missing (or the commands changed): no command of the card was started.</summary>
+    public CommandRefusal? Refusal { get; init; }
+}
+
+/// <summary>
+/// CB-3067: what the gates need to decide whether a card's commands may start here: this project's settings, read at the
+/// moment of the check (they hold the allowed list), the card, and the commands its run started with (null: none is held).
+/// </summary>
+public sealed record CommandCheck(Coordboard.Client.Config.ClientConfig? Config, string Card, string? StartFingerprint);
 
 /// <summary>
 /// CB-510 (sop-v2/08 §1): the supervisor runs the verification gates in the agent's worktree, fail fast, before a done
@@ -56,10 +66,19 @@ public static partial class VerifyGates
 {
     private static readonly TimeSpan CommandLimit = TimeSpan.FromMinutes(10);
 
-    public static async Task<GateFailure?> RunAsync(string? specJson, string? workDir, CancellationToken ct)
+    /// <summary>
+    /// CB-3067: <paramref name="check"/> is not optional. Before anything else, every command of the spec is compared with
+    /// the list the owner of this computer allowed; one that is missing, or a list that changed since the run started,
+    /// blocks the card and no command is started, the allowed ones before it included.
+    /// </summary>
+    public static async Task<GateFailure?> RunAsync(string? specJson, string? workDir, CommandCheck check, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir)) return null;
+        ArgumentNullException.ThrowIfNull(check);
         var spec = VerifySpec.FromCardSpec(specJson);
+        var commands = CardCommands.Of(spec);
+        if (CardCommands.Check(check.Config, check.Card, commands, check.StartFingerprint) is { } refusal)
+            return new GateFailure(refusal.Gate, refusal.Reason, true) { Refusal = refusal };
+        if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir)) return null;
         if (spec is null) return new GateFailure("spec", "No executable spec on the card; a supervised card needs allowed paths and verify commands.", false);
         // CB-510: the range is the one the merge worker takes: the merge base with the target branch.
         var baseRef = await MergeBaseAsync(workDir, ct);
@@ -86,8 +105,9 @@ public static partial class VerifyGates
             .Sum(line => line.Split('\t').Take(2).Sum(part => int.TryParse(part, out var n) ? n : 0));
         if (lines > spec.MaxDiffLines) return new GateFailure("size", $"The diff is {lines} lines (limit {spec.MaxDiffLines}); split the task.", true);
 
-        foreach (var (gate, command) in Gates(spec))
+        foreach (var (gate, command) in commands)
         {
+            // The list checked above is the list that runs: nothing reads the spec again in between.
             var run = await ShellAsync(workDir, command, ct);
             if (run.Code != 0) return new GateFailure(gate, Tail(run.Out + "\n" + run.Err), false);
         }
@@ -105,14 +125,7 @@ public static partial class VerifyGates
         return parent.Code == 0 ? parent.Out.Trim() : null;
     }
 
-    private static IEnumerable<(string Gate, string Command)> Gates(VerifySpec spec)
-    {
-        if (!string.IsNullOrWhiteSpace(spec.Build)) yield return ("build", spec.Build);
-        if (!string.IsNullOrWhiteSpace(spec.Test)) yield return ("test", spec.Test);
-        var i = 0;
-        foreach (var (name, command) in spec.Acceptance) yield return (name.Length == 0 ? $"acceptance[{++i}]" : name, command);
-    }
-private static bool ContainsSecret(string patch) =>
+    private static bool ContainsSecret(string patch) =>
         patch.Split('\n').Any(line => line.StartsWith('+') && !line.StartsWith("+++") && SecretPattern().IsMatch(line));
 
     [GeneratedRegex(@"(?i)(api[_-]?key|secret|password|token)\s*[:=]\s*['""]?[A-Za-z0-9_\-./+]{8,}|sk-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}")]

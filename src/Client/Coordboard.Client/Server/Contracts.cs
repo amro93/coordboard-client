@@ -53,7 +53,12 @@ public sealed record AgentInfo(
 /// the claim is this client supervisor's: the board starts the card's run step, counts an attempt and reaps it when the lease
 /// runs out.
 /// </summary>
-public sealed record ClaimRequest(Guid SessionId, int Max, string Mode = "prompt", bool ClaimCard = false, bool Supervised = false);
+/// <remarks>
+/// CommandCheck (CB-3067): this client starts a card's commands only after the owner of its computer allowed them. A board
+/// that knows the check gives a supervised card to no client that does not say so.
+/// </remarks>
+public sealed record ClaimRequest(Guid SessionId, int Max, string Mode = "prompt", bool ClaimCard = false, bool Supervised = false,
+    bool CommandCheck = true);
 
 /// <summary>CB-494: a card's claim after a fenced write (heartbeat or run-step change): its fence, lease and run step.</summary>
 public sealed record CardLease(long Fence, DateTimeOffset? LeaseUntil, string? RunStep, bool Urgent = false);
@@ -291,8 +296,16 @@ public sealed record RegisterAgentRequest(string Handle, string? Name, string? A
 
 public sealed record RegisteredAgent(Guid ParticipantId, string Handle, string? Name, string? App, string? Model, Guid? HomeDeviceId);
 
+/// <summary>
+/// CB-3067: what this computer did with commands from the board. Action: <c>allowed</c> (its owner said yes in a terminal),
+/// <c>refused</c> (a card or the merge step was not run: Card names it) or <c>revoked</c> (the owner took the yes back).
+/// </summary>
+public sealed record CardCommandsReport(string Action, string? Card, IReadOnlyList<string> Commands);
+
 /// <summary>CB-676: the merge queue as the client worker sees it (no secret).</summary>
-public sealed record MergeWorkerQueue(string? Card, string? Title, bool CanClaim, string? Reason, string? Repo, string? TargetBranch);
+/// <remarks>CB-3067: <see cref="VerifyCommands"/> are the commands a turn would run here (null: an older board does not say).</remarks>
+public sealed record MergeWorkerQueue(string? Card, string? Title, bool CanClaim, string? Reason, string? Repo, string? TargetBranch,
+    IReadOnlyList<string>? VerifyCommands = null);
 
 /// <summary>CB-676: one claimed merge turn. <see cref="CredentialHandle"/> names a secret in the OS store, not the secret.</summary>
 public sealed record MergeWorkerTurn(

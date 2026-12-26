@@ -477,5 +477,13 @@ export type Policies = {
 };
 export const getPolicies = () => apiFetch<Policies>(`${BASE}/policies`);
 
+/** CB-3067: one command from the board; cannotAllow says why no yes is possible for it (a sign that is not shown). */
+export type CommandRow = { gate: string; text: string; allowed: boolean; cannotAllow: string | null };
+/** CB-3067: a card, or the merge step ("(merge)"), that was not run here, and what the owner types to allow it. */
+export type CommandsWaiting = { card: string; at: string; approve: string; commands: CommandRow[] };
+/** CB-3067: the commands from the board that the owner of this computer allowed for the project, and what waits. */
+export type CardCommands = { project: string | null; computer: string; allowed: string[]; waiting: CommandsWaiting[] };
+export const getCardCommands = () => apiFetch<CardCommands>(`${BASE}/card-commands`);
+
 
 

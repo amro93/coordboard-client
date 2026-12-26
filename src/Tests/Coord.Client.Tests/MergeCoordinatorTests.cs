@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
 using Shouldly;
 using Xunit;
 
@@ -121,10 +122,26 @@ public sealed class MergeCoordinatorTests : IDisposable
     {
         Branch("agent/A", "a.txt", "a\n");
         var board = new Board(Spec("CB-3", "agent/A", "dotnet --definitely-not-a-flag"));
+        // CB-3067: the owner of this computer allowed the project's merge command.
+        var allowed = new ConfigStore(null, new ClientConfig { Project = "BIM", CardCommandsAllowed = ["dotnet --definitely-not-a-flag"] });
 
-        var outcome = await new MergeCoordinator(new MergeWorker()).RunOnceAsync(board);
+        var outcome = await new MergeCoordinator(new MergeWorker(allowed)).RunOnceAsync(board);
 
         outcome.ShouldBe(MergeOutcome.VerifyFailed);
         board.Verify.ShouldNotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
+    public async Task CB3067_a_turn_with_a_merge_command_the_owner_did_not_allow_is_given_back_with_the_reason_and_nothing_is_merged()
+    {
+        Branch("agent/A", "a.txt", "a\n");
+        var board = new Board(Spec("CB-4", "agent/A", "dotnet --version"));
+
+        var outcome = await new MergeCoordinator(new MergeWorker()).RunOnceAsync(board);
+
+        outcome.ShouldBe(MergeOutcome.NotAllowed);
+        board.Released.ShouldNotBeNull().ShouldContain("\"dotnet --version\" is not allowed on");
+        board.Released.ShouldContain("coordboard-client card-commands approve --merge");
+        (board.Commit, board.Verify, board.Conflict).ShouldBe((null, null, null));
     }
 }

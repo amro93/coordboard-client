@@ -243,7 +243,7 @@ public sealed class SupervisorCheckTests
         h.Api.CardRuns = key =>
         {
             reads++;
-            if (reads == 1) throw new ServerApiException(503, "board busy");
+            if (reads == 2) throw new ServerApiException(503, "board busy"); // the first read is the look at the commands before the turn (CB-3067)
             return healthy(key);
         };
 
@@ -259,7 +259,7 @@ public sealed class SupervisorCheckTests
 
         wake.Outcome.ShouldBe(WakeOutcome.NothingNew);     // a check, not a turn
         h.Runner.Started.Count.ShouldBe(1);
-        reads.ShouldBe(2);
+        reads.ShouldBe(3);
         board.Step.ShouldBe("nudging");                    // the re-check nudged it; the next wake runs the nudge turn
     }
 
@@ -297,7 +297,7 @@ public sealed class SupervisorCheckTests
 
         await TurnAsync(h, ToolCall);
 
-        reads.ShouldBe(0);
+        reads.ShouldBe(1);                                 // only the look at the commands before the turn (CB-3067): no check ran
         board.Step.ShouldBe("running");
         h.Host.Find(Handle)!.Card.ShouldNotBeNull();
         h.Log.Snapshot(e => e.Message.StartsWith("fenced:", StringComparison.Ordinal), 10).ShouldBeEmpty();

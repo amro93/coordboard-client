@@ -96,6 +96,16 @@ test.describe("console logs, audit and policies (CB-420)", () => {
     await expect(agents).toContainText("builder_fullstack");
     await expect(agents).toContainText("D:/work/dev");
 
+    // CB-3067: the commands from the board that may run here, and the card that waits, with what to type. No button.
+    const commands = page.locator("section", { has: page.getByRole("heading", { name: "Commands from the board" }) });
+    await expect(commands).toContainText("run on Office PC only after you allowed their exact text here");
+    await expect(commands.getByTestId("commands-waiting")).toContainText("BIM-12 waits for your yes");
+    await expect(commands.getByTestId("commands-waiting")).toContainText("test: dotnet test --filter Smoke");
+    await expect(commands.getByTestId("commands-waiting")).not.toContainText("build: dotnet build");
+    await expect(commands.getByTestId("commands-waiting")).toContainText("coordboard-client card-commands approve BIM-12");
+    await expect(commands).toContainText("Allowed for this project");
+    await expect(commands.getByRole("button")).toHaveCount(0);
+
     const clis = page.locator("section", { has: page.getByRole("heading", { name: "Agent CLIs" }) });
     await expect(clis).toContainText("Disabled: claude not found");
     await expect(clis).toContainText("kilo 1.2.3");

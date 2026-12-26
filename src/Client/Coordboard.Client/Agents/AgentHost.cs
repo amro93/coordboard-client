@@ -183,7 +183,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         Hosting.SupervisorMetrics? supervisorMetrics = null,
         AgentFolders? folders = null,
         ClaudeWorkCheck? claudeWork = null,
-        ISessionRegistry? sessions = null)
+        ISessionRegistry? sessions = null,
+        CardCommandLedger? cardCommands = null)
     {
         _sessions = sessions ?? new SessionRegistry(clock);
         Supervisor = supervisor;
@@ -208,7 +209,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         _runSettings = new RunSettingsApplier(config, log);
         _clock = clock;
         _log = log;
-        Driver = new SupervisedDriver(api, config, log, clock, _supervisorMetrics, _alertEvents);
+        Driver = new SupervisedDriver(api, config, log, clock, _supervisorMetrics, _alertEvents, cardCommands ?? CardCommandLedger.For(config));
         _store = store ?? AgentStateStore.InMemory();
         _project = config.Current.Project;
         _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
@@ -920,6 +921,19 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 }
 
                 return new WakeResult(WakeOutcome.Fenced);
+            }
+
+            // CB-3067: a command of the card is not allowed on this computer: the card is blocked and says so; no agent run.
+            if (start == TurnStart.Blocked)
+            {
+                _supervisorMetrics.CardBlocked(project, a.App ?? "", "commands");
+                lock (a.Gate)
+                {
+                    a.Card = null;
+                    a.NudgePrompt = null;
+                }
+
+                return new WakeResult(WakeOutcome.CommandsNotAllowed);
             }
 
             driven = card;

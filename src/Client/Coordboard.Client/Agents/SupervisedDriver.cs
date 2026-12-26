@@ -68,6 +68,12 @@ public enum TurnStart
 
     /// <summary>The board refused the fence (the card was reaped, reclaimed or released): the card is dropped, no turn.</summary>
     Fenced,
+
+    /// <summary>
+    /// CB-3067: the card has a command the owner of this computer did not allow (or its commands changed during the run):
+    /// the card was blocked with the reason, no turn and no command.
+    /// </summary>
+    Blocked,
 }
 
 /// <summary>
@@ -81,8 +87,11 @@ public enum TurnStart
 /// nothing else is written for it. The check, nudge and verify steps come with CB-496.
 /// </summary>
 public sealed class SupervisedDriver(IServerApi api, ConfigStore config, ActivityLog log, TimeProvider clock,
-    SupervisorMetrics? metrics = null, SupervisorAlertEvents? alertEvents = null)
+    SupervisorMetrics? metrics = null, SupervisorAlertEvents? alertEvents = null, CardCommandLedger? commands = null)
 {
+    /// <summary>CB-3067: the commands each run started with, and what was refused here.</summary>
+    public CardCommandLedger Commands { get; } = commands ?? new CardCommandLedger();
+
     private readonly SupervisorAlertEvents _alertEvents = alertEvents ?? new SupervisorAlertEvents(clock);
     private SupervisorMetrics? _metrics = metrics;
     private SupervisorMetrics Metrics => _metrics ??= new SupervisorMetrics(_alertEvents);
@@ -192,9 +201,12 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
             if (report?.Status == "done")
             {
                 // CB-510 (sop-v2/08 §1): verify in the agent's worktree before the claim can reach verifying.
-                var failure = await VerifyGates.RunAsync(run.Spec, workDir, ct).ConfigureAwait(false);
+                // CB-3067: the settings are read now, so a yes taken back during the turn counts.
+                var failure = await VerifyGates.RunAsync(run.Spec, workDir,
+                    new CommandCheck(config.Current, card.Key, Commands.StartOf(project, card.Key, card.Fence)), ct).ConfigureAwait(false);
                 if (failure is { Fatal: true })
                 {
+                    if (failure.Refusal is not null) NoteRefused(project, handle, card.Key, run.Spec, failure.Refusal);
                     // CB-681: the secrets gate is the security alert R9; the fatal block itself is unchanged.
                     if (failure.Gate == "secrets") _alertEvents.SecretFound();
                     return await BlockAsync(project, handle, card, $"verify {failure.Gate}: {failure.Output}", ct).ConfigureAwait(false);
@@ -311,13 +323,15 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
         }
 
         var driven = new DrivenCard(card.Key, card.Fence!.Value);
-        if (card.RunStep == Running)
-        {
-            return (TurnStart.Driven, driven);
-        }
-
         try
         {
+            // CB-3067: before the agent starts. A card that can't finish here costs no agent run.
+            if (await RefuseCommandsAsync(project, handle, driven, ct).ConfigureAwait(false)) return (TurnStart.Blocked, null);
+            if (card.RunStep == Running)
+            {
+                return (TurnStart.Driven, driven);
+            }
+
             await AdvanceAsync(project, handle, driven, card.RunStep!, Running, ct).ConfigureAwait(false);
             return (TurnStart.Driven, driven);
         }
@@ -327,6 +341,47 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {driven.Fence}) is no longer this supervisor's; dropped, no turn ({e.Message})");
             return (TurnStart.Fenced, null);
         }
+    }
+
+    /// <summary>
+    /// CB-3067: reads the card's commands from the board and compares them with the list the owner of this computer allowed.
+    /// The first turn under a fence remembers them; a later turn, also after a restart, must find the same ones. True: the card
+    /// was blocked, with the command, the computer and what its owner types to allow it.
+    /// </summary>
+    private async Task<bool> RefuseCommandsAsync(string project, string handle, DrivenCard card, CancellationToken ct)
+    {
+        CardRunDto? run;
+        try
+        {
+            run = await api.GetCardRunAsync(BoardBearer.Device, project, handle, card.Key, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException && e is not ServerApiException { Status: 409 })
+        {
+            // The board can't be read now. The turn goes on: this early look only saves an agent run. The check that counts
+            // is made before any command starts, and without a start held here the allowed list alone decides there.
+            log.Write(LogKinds.Error, handle, $"{card.Key}: its commands could not be read before the turn ({e.Message}); they are checked before any of them runs");
+            return false;
+        }
+
+        if (run is null || run.Fence != card.Fence) return false; // not this claim's any more: the fenced write below says so
+        var list = CardCommands.OfSpec(run.Spec);
+        var refusal = CardCommands.Check(config.Current, card.Key, list, Commands.StartOf(project, card.Key, card.Fence));
+        if (refusal is null)
+        {
+            if (list.Count > 0) Commands.Start(project, card.Key, card.Fence, CardCommands.Fingerprint(list));
+            return false;
+        }
+
+        NoteRefused(project, handle, card.Key, run.Spec, refusal);
+        await BlockAsync(project, handle, card, $"verify {refusal.Gate}: {refusal.Reason}", ct).ConfigureAwait(false);
+        return true;
+    }
+
+    private void NoteRefused(string project, string handle, string card, string? spec, CommandRefusal refusal)
+    {
+        // A changed list waits for no yes: it runs again from To do, with the commands it has then.
+        if (refusal.Command is not null) Commands.Refused(project, card, CardCommands.OfSpec(spec), clock.GetUtcNow());
+        log.Write(LogKinds.Error, handle, $"{card}: no command was started ({refusal.Gate}: {refusal.Reason})");
     }
 
     /// <summary>
