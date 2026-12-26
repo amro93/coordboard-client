@@ -73,6 +73,12 @@ public sealed class AgentFolders(
     /// </summary>
     public Action<string>? Repaired { get; set; }
 
+    /// <summary>
+    /// CB-3386: a folder was refused for a new reason: the doctor reports it at once, not with its next run up to a minute
+    /// later, in which the project's setup would show the agent as online.
+    /// </summary>
+    public event Action<string>? Refused;
+
     private const string LinkFailed = "linking ";
 
     /// <summary>The device's name as the board knows it (the finding and the notice name it).</summary>
@@ -174,7 +180,7 @@ public sealed class AgentFolders(
         var agents = config.Current.Agents;
         foreach (var handle in _problems.Keys.Where(h => agents.GetValueOrDefault(h)?.WorkDir is { Length: > 0 } w && Directory.Exists(w)
                      && FolderProblem(h, w, config.Current) is null
-                     && WorkFolderCheck.BoardLink(agents.GetValueOrDefault(h)?.App, w, config.Current.Project, configPath).OtherProject is null).ToList())
+                     && WorkFolderCheck.BoardLink(AppOf(h), w, config.Current.Project, configPath).OtherProject is null).ToList())
         {
             // given a folder by hand (link, the local page), or its folder repaired: the finding goes
             if (_problems.TryRemove(handle, out var was) && !was.Problem.StartsWith(LinkFailed, StringComparison.Ordinal))
@@ -182,6 +188,10 @@ public sealed class AgentFolders(
                 Repaired?.Invoke(handle);
             }
         }
+
+        // The app the refusal was judged by: client.json's, else the board's.
+        string? AppOf(string handle) => agents.GetValueOrDefault(handle)?.App is { Length: > 0 } recorded ? recorded
+            : _problems.TryGetValue(handle, out var p) ? p.App : null;
 
         var device = Device;
         return
@@ -254,12 +264,14 @@ public sealed class AgentFolders(
     /// <summary>Records why the agent has no folder (logged once per new reason): the doctor sends it as the finding.</summary>
     private AgentFolderResult Problem(string handle, string app, string problem)
     {
-        if (!_problems.TryGetValue(handle, out var last) || last.Problem != problem)
+        var isNew = !_problems.TryGetValue(handle, out var last) || last.Problem != problem;
+        _problems[handle] = (problem, _clock.GetUtcNow(), app);
+        if (isNew)
         {
             log?.Write(LogKinds.Error, handle, $"no work folder on this device, so no run starts: {problem}");
+            Refused?.Invoke($"work folder refused: {handle}");
         }
 
-        _problems[handle] = (problem, _clock.GetUtcNow(), app);
         return new(null, problem, false);
     }
 

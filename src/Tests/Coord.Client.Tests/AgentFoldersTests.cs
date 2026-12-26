@@ -973,4 +973,31 @@ public sealed class AgentFoldersTests : IDisposable
 
         woken.ShouldBeEmpty();
     }
+
+    [Fact]
+    public async Task A_refused_folder_is_said_once_per_reason_and_judged_by_the_boards_app_when_client_json_names_none()
+    {
+        // The doctor's run and the wake have to agree, or the agent is woken and refused in turns.
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        var git = new GitCli();
+        git.Run(own, "init").ShouldNotBeNull();
+        var otherConfig = Path.Combine(_root, "bim-client.json");
+        File.WriteAllText(otherConfig, """{ "project": "BIM" }""");
+        AgentLink.Link("claude", Agent, own, Exe, otherConfig);
+        var config = Config(withBuilder: false);
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own });
+        var folders = new AgentFolders(config, git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        var said = new List<string>();
+        var woken = new List<string>();
+        folders.Refused += said.Add;
+        folders.Repaired = woken.Add;
+
+        (await folders.EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull().ShouldContain("linked to the board for project BIM");
+        folders.HealthFindings().ShouldHaveSingleItem("the finding stays while the folder is refused");
+        await folders.EnsureAsync(Agent, "claude-code");
+
+        said.ShouldBe([$"work folder refused: {Agent}"]);
+        woken.ShouldBeEmpty();
+    }
 }
