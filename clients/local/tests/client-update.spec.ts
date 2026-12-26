@@ -148,6 +148,69 @@ test("CB-2707: leaving the page during an update and coming back shows the same"
   await expect(page.getByTestId("build-update-last")).toContainText("1.4.2 to 10.0.0+bbbbbbb");
 });
 
+test("CB-2707: leaving the page while the new version is still loading and coming back shows no Update button", async ({ page }) => {
+  await page.clock.install();
+  const now = await client(page);
+  let answer = () => {};
+  const answered = new Promise<void>((resolve) => { answer = resolve; });
+  await page.route(/\/api\/local\/update$/, async (route) => {
+    now.posts++;
+    await answered;
+    await route.fulfill({ json: { outcome: "updating", detail: "Updating.", current: "1.4.2", latest: latest.version, newDir: "C:/b/x" } });
+  });
+  await page.goto("/#/devices");
+  await page.getByTestId("build-update-button").click();
+  await page.getByTestId("confirm-yes").click();
+  await expect(page.getByTestId("build-update-progress")).toContainText("Loading the new version");
+  await page.evaluate(() => { window.location.hash = "#/audit"; });
+  await expect(row(page)).toHaveCount(0);
+  await page.evaluate(() => { window.location.hash = "#/devices"; });
+  await expect(row(page)).toBeVisible();
+  await page.clock.runFor(8_000);
+  await expect(page.getByTestId("build-update-button")).toHaveCount(0);
+  await expect(page.getByTestId("build-update-progress")).toBeVisible();
+  answer();
+  Object.assign(now, { version: latest.version, lastUpdate: outcome(latest.version, "updated") });
+  await page.clock.runFor(12_000);
+  await expect(page.getByTestId("build-update-progress")).toHaveCount(0);
+});
+
+test("CB-2707: a build that is refused before the restart is said once, with its reason", async ({ page }) => {
+  await page.clock.install();
+  const now = await client(page);
+  await page.route(/\/api\/local\/update$/, async (route) => {
+    now.posts = 2;
+    now.lastUpdate = outcome(latest.version, "rolled_back", "the new build was tried and did not run");
+    await route.fulfill({ json: { outcome: "failed", detail: "The update was refused: it did not run.", current: "1.4.2", latest: latest.version } });
+  });
+  await page.goto("/#/devices");
+  await page.getByTestId("build-update-button").click();
+  await page.getByTestId("confirm-yes").click();
+  await page.clock.runFor(12_000);
+  await expect(page.getByTestId("build-update-last")).toContainText("the new build was tried and did not run");
+  await expect(page.getByTestId("build-update-result")).toHaveCount(0);
+  await expect(page.getByTestId("build-update-button")).toBeEnabled();
+});
+
+test("CB-2707: a question left open while another window updates does not come back with the next version", async ({ page }) => {
+  await page.clock.install();
+  const now = await client(page);
+  let offered = latest;
+  await page.route(/\/api\/local\/update\/available(\?.*)?$/, (route) =>
+    route.fulfill({ json: { current: now.version, latest: offered, updateAvailable: now.version !== offered.version, updating: false, lastUpdate: now.lastUpdate, error: null } }));
+  await page.goto("/#/devices");
+  await page.getByTestId("build-update-button").click();
+  await expect(question(page)).toBeVisible();
+  Object.assign(now, { version: latest.version, lastUpdate: outcome(latest.version, "updated") });
+  await page.clock.runFor(12_000);
+  await expect(question(page)).toHaveCount(0);
+  offered = { ...latest, version: "10.0.0+ccccccc" };
+  await page.clock.runFor(61_000);
+  await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+  await expect(row(page)).toContainText("Update available: 10.0.0+ccccccc");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
 test("a failed update says why and leaves the button usable", async ({ page }) => {
   await mockConsole(page);
   await offerBuild(page);
