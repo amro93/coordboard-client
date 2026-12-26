@@ -62,9 +62,10 @@ public sealed class AgentFolders(
 
     /// <summary>
     /// CB-1327: the last check of each agent's recorded folder. A good one is kept <see cref="RetryAfter"/>, or until the folder
-    /// changes; CB-3386: a refused folder is looked at again on every wake, so a repair counts at once.
+    /// or the agent's app changes (CB-3444: an app found after connecting needs its own link in the folder); CB-3386: a refused
+    /// folder is looked at again on every wake, so a repair counts at once.
     /// </summary>
-    private readonly ConcurrentDictionary<string, (string Folder, string? Problem, DateTimeOffset At)> _checked = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (string Folder, string App, string? Problem, DateTimeOffset At)> _checked = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// CB-3386: a folder refused before is good now (seen by the doctor's run, once a minute): the host wakes the agent, as
@@ -120,16 +121,17 @@ public sealed class AgentFolders(
                 // CB-1304: a recorded folder that is the main checkout of a repository with worktrees is not the agent's
                 // work folder: nothing is linked there, and the finding says how to give the agent its own worktree.
                 // CB-1327: the check runs before every headless run, so a run never starts in the trunk or in a folder
-                // other agents share; a good verdict is kept for RetryAfter (no git calls on every wake), and a new folder
-                // or one refused before (CB-3386) is checked at once.
+                // other agents share; a good verdict is kept for RetryAfter (no git calls on every wake), and a new folder,
+                // one refused before (CB-3386) or one checked for another app (CB-3444) is checked at once.
                 // CB-1576: and for what a folder on a new device can be wrong about (not a repository, another repository,
                 // another agent's folder, no write access, linked to another project); one that only lacks the board link
                 // is linked here, the others are never changed.
                 var now = _clock.GetUtcNow();
-                if (!_checked.TryGetValue(handle, out var seen) || !GitCheckout.SamePath(seen.Folder, own) || seen.Problem is not null || now - seen.At >= RetryAfter)
+                var ownApp = cfg.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } recordedApp ? recordedApp : appKey;
+                if (!_checked.TryGetValue(handle, out var seen) || !GitCheckout.SamePath(seen.Folder, own) || seen.App != ownApp
+                    || seen.Problem is not null || now - seen.At >= RetryAfter)
                 {
-                    var ownApp = cfg.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } recordedApp ? recordedApp : appKey;
-                    seen = (own, FolderProblem(handle, own, cfg) ?? LinkProblem(handle, ownApp, own, cfg), now);
+                    seen = (own, ownApp, FolderProblem(handle, own, cfg) ?? LinkProblem(handle, ownApp, own, cfg), now);
                     _checked[handle] = seen;
                 }
 
