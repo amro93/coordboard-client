@@ -55,6 +55,9 @@ public sealed class HeadlessPermissionsTests
             var allow = written["allow"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
             var deny = written["deny"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
             allow.ShouldNotContain("Bash(git:*)");
+            allow.ShouldNotContain("Edit", "CB-2919: files change in the work folder only");
+            allow.ShouldNotContain("Write");
+            allow.ShouldContain("Edit(/**)");
             deny.ShouldNotContain("Bash(git push*:*)");
             deny.ShouldNotContain("Bash(git rebase*--exec*)");
             allow.ShouldContain("Read", "the tools the client keeps are still there");

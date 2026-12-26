@@ -338,7 +338,7 @@ public sealed class ClaudeWorkCheckTests : IDisposable
 
         (await pulse.TickAsync(default)).ShouldBeTrue("the change is sent at once");
         var report = reports.Build(h.Host.Find(Agent)!);
-        report.CannotWorkReason.ShouldBe($"Claude Code refused Write ({file}), because no rule allows it");
+        report.CannotWorkReason.ShouldBe($"Claude Code refused Write ({file}), because no rule allows it; it {WorkRules.WaitsReason}");
         JsonSerializer.Serialize(report, new JsonSerializerOptions(JsonSerializerDefaults.Web)).ShouldContain("\"canWork\":false,\"cannotWorkReason\":\"");
 
         Put(_folder, "settings.json", Perms(allow: ["Edit", "Write", "Bash(git commit*)"]));

@@ -130,7 +130,7 @@ public static class DoctorChecks
             yield return new("headless-rules:" + handle, "headless-rules", handle, Severities.Medium,
                 $"{handle}: {why}",
                 $"The rules a headless run in {agent.WorkDir} reads refuse it: {why}. Every edit and command in such a run is refused, and the agent gets no work.",
-                "Approve the standard command rules once for this device; the setup then writes them for this agent.",
+                $"Read the standard command rules and say yes to them once for this device: run {Setup.WorkRules.ApproveCommand} in a terminal here. They are then written for this agent.",
                 FixKinds.Manual, "CB-2304");
         }
     }

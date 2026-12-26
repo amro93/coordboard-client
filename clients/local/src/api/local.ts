@@ -61,7 +61,12 @@ export type ClientState = {
   device: DeviceState; version: string | null; port: number; clis: CliStatus[]; agents: Agent[];
   /** CB-728: the last update from the board (absent before the first one). */
   lastUpdate?: ClientUpdateOutcome | null;
+  /** CB-2919: the agents whose command rules need the person (absent from an older client). */
+  rules?: AgentRules[];
 };
+
+/** CB-2919: a Claude Code agent that waits for the yes, gets no work, or may change files outside its work folder. */
+export type AgentRules = { handle: string; canWork: boolean; why: string | null; waitsForYes: boolean; wider: string | null };
 
 /** CB-728: what the last update did (written by the update helper, reported to the board once). */
 export type ClientUpdateOutcome = {

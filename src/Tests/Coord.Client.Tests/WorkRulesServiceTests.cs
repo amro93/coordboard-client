@@ -319,7 +319,7 @@ public sealed class WorkRulesServiceTests : IDisposable
         var agent = report.Agents.Single();
         agent.Readiness!.Items.Count.ShouldBe(13);
         agent.CanWork.ShouldBe(false);
-        agent.CannotWorkReason.ShouldBe("waits for the yes to its command list");
+        agent.CannotWorkReason.ShouldBe(WorkRules.WaitsReason);
 
         await AllowAndCheck();
         builder.StatusSignature().ShouldNotBe(before, "the next pulse tells the board");
