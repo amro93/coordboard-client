@@ -80,8 +80,9 @@ public static class HeadlessPermissions
     ];
 
     /// <summary>
-    /// CB-2304: the rules earlier builds of this client wrote. Their broad forms (a git prefix, a push with a colon) are
-    /// removed from a folder when the rules are written again, so an old rule cannot stay beside the new ones.
+    /// The allow rules that leave a folder when the rules are written again: the broad forms earlier builds of this client
+    /// wrote (CB-2304), and since CB-2919 every rule that changes files anywhere (New-Item does too), also where a person wrote
+    /// it by hand (the PO's yes to plan-CB-2919). Never used for a deny: see <see cref="RetiredDenies"/>.
     /// </summary>
     public static readonly string[] RetiredRules =
     [
@@ -93,14 +94,21 @@ public static class HeadlessPermissions
         "Bash(git rebase*--exec*)", "PowerShell(git rebase*--exec*)",
         "Bash(git fetch*--upload-pack*)", "PowerShell(git fetch*--upload-pack*)",
         "Bash(git diff*--ext-diff*)", "PowerShell(git diff*--ext-diff*)",
+        .. GeneralEdits,
+        "PowerShell(New-Item:*)",
     ];
 
     /// <summary>
-    /// CB-2919: allow rules that leave the agent's own file, also where a person wrote them by hand (the PO's yes to
-    /// plan-CB-2919): files change in the work folder only, and New-Item writes anywhere. As a deny they stay: a person who
-    /// forbade an agent to change files meant it.
+    /// CB-2919: the only denies that leave a folder: those an earlier build of this client wrote and a later one replaced by a
+    /// wider form. Any other deny is a person's, and a person who forbade something meant it.
     /// </summary>
-    private static readonly string[] RetiredAllows = [.. GeneralEdits, "PowerShell(New-Item:*)"];
+    private static readonly string[] RetiredDenies =
+    [
+        "Bash(git push*:*)", "PowerShell(git push*:*)",
+        "Bash(git rebase*--exec*)", "PowerShell(git rebase*--exec*)",
+        "Bash(git fetch*--upload-pack*)", "PowerShell(git fetch*--upload-pack*)",
+        "Bash(git diff*--ext-diff*)", "PowerShell(git diff*--ext-diff*)",
+    ];
 
     /// <summary>
     /// CB-2304 (review item 2): the spellings a device's agent shell can use for the gate lock script: the home path, the
@@ -173,8 +181,8 @@ public static class HeadlessPermissions
 
         var allowList = allow.ToList();
         var denyList = deny.ToList();
-        RemoveRetired(List(permissions, "allow"), allowList, [.. RetiredAllows, .. replaced ?? []]);
-        RemoveRetired(List(permissions, "deny"), denyList, []);
+        RemoveRetired(List(permissions, "allow"), allowList, [.. RetiredRules, .. replaced ?? []]);
+        RemoveRetired(List(permissions, "deny"), denyList, RetiredDenies);
         AddMissing(List(permissions, "allow"), allowList);
         AddMissing(List(permissions, "deny"), denyList);
         return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
@@ -237,11 +245,11 @@ public static class HeadlessPermissions
     {
         var path = Path.Combine(folder, ".claude", "settings.local.json");
         if (!File.Exists(path)) return Array.Empty<string>();
-        var ours = McpConfigWriter.ClaudeAllowedTools.Concat(AllDenies()).Concat(RetiredRules).ToHashSet(StringComparer.Ordinal);
+        var ours = McpConfigWriter.ClaudeAllowedTools.Concat(AllDenies()).Concat(RetiredDenies).ToHashSet(StringComparer.Ordinal);
         var permissions = ReadPermissions(path);
         var allowed = Strings(permissions?["allow"]);
         var rules = allowed.Concat(Strings(permissions?["deny"]));
-        var has = allowed.Any(r => RetiredAllows.Contains(r, StringComparer.Ordinal)) || rules.Any(r => ours.Contains(r)
+        var has = allowed.Any(r => RetiredRules.Contains(r, StringComparer.Ordinal)) || rules.Any(r => ours.Contains(r)
                                  || r.StartsWith("Bash(git push origin agent/", StringComparison.Ordinal)
                                  || r.StartsWith("PowerShell(git push origin agent/", StringComparison.Ordinal));
         return has ? new[] { path } : Array.Empty<string>();
@@ -425,13 +433,13 @@ public static class HeadlessPermissions
     }
 
     /// <summary>Removes the retired rules this client wrote earlier, unless the new set writes them again.</summary>
-    private static void RemoveRetired(JsonArray list, IEnumerable<string> keep, IReadOnlyList<string> replaced)
+    private static void RemoveRetired(JsonArray list, IEnumerable<string> keep, IReadOnlyList<string> retired)
     {
         var kept = keep.ToHashSet(StringComparer.Ordinal);
         for (var i = list.Count - 1; i >= 0; i--)
         {
             var value = list[i]?.GetValueKind() == JsonValueKind.String ? list[i]!.GetValue<string>() : null;
-            if (value is not null && (RetiredRules.Contains(value, StringComparer.Ordinal) || replaced.Contains(value, StringComparer.Ordinal)) && !kept.Contains(value))
+            if (value is not null && retired.Contains(value, StringComparer.Ordinal) && !kept.Contains(value))
             {
                 list.RemoveAt(i);
             }

@@ -185,6 +185,12 @@ public sealed class RulesOverviewTests : IDisposable
     [InlineData("MultiEdit", true)]
     [InlineData("NotebookEdit", true)]
     [InlineData("PowerShell(New-Item:*)", true)]
+    [InlineData("Bash(git:*)", false)] // git commit stays refused
+    [InlineData("PowerShell(git:*)", true)]
+    [InlineData("Bash(git rebase*)", true)]
+    [InlineData("Bash(git fetch*)", true)]
+    [InlineData("Bash(git merge*)", true)]
+    [InlineData("PowerShell(git merge*)", true)]
     public async Task A_persons_own_prohibition_stays_after_the_yes_and_after_linking(string rule, bool canWork)
     {
         var folder = Agent("a", null);
@@ -199,6 +205,20 @@ public sealed class RulesOverviewTests : IDisposable
             headlessRules: HeadlessPermissions.RulesIfApproved(_store.Current), replacedRules: WorkRules.WrittenBefore(_store.Current));
         Rules(folder).Deny.ShouldContain(rule);
         Read().Single().CanWork.ShouldBe(canWork);
+    }
+
+    [Fact]
+    public async Task Only_the_prohibitions_an_older_client_wrote_itself_are_replaced()
+    {
+        var folder = Agent("a", null);
+        Directory.CreateDirectory(Path.GetDirectoryName(Settings(folder))!);
+        // What the older builds of CB-2304 wrote as a deny and a later one replaced (looked up in this file's history).
+        string[] ours = [.. new[] { "git push*:*", "git rebase*--exec*", "git fetch*--upload-pack*", "git diff*--ext-diff*" }.SelectMany(c => new[] { $"Bash({c})", $"PowerShell({c})" })];
+        File.WriteAllText(Settings(folder), JsonSerializer.Serialize(new { permissions = new { allow = OldList, deny = ours.Append("Bash(make clean)") } }));
+
+        await Approve();
+
+        Rules(folder).Deny.ShouldBe(["Bash(make clean)", .. HeadlessPermissions.AllDenies().Distinct()], ignoreOrder: true);
     }
 
     [Fact]
