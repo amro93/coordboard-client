@@ -37,10 +37,10 @@ test("a missing CLI can be installed after the PO's approval", async ({ page }) 
       },
     });
   });
-  page.on("dialog", (dialog) => dialog.accept());
 
   await page.goto("/#/devices");
   await page.getByTestId("cli-install-kilo").click();
+  await page.getByTestId("confirm-yes").click();
 
   await expect.poll(() => posts.length).toBe(1);
   const result = page.getByTestId("cli-install-result-kilo");
@@ -67,10 +67,10 @@ test("a refused install says nothing was installed", async ({ page }) => {
       },
     }),
   );
-  page.on("dialog", (dialog) => dialog.accept());
 
   await page.goto("/#/devices");
   await page.getByTestId("cli-install-kilo").click();
+  await page.getByTestId("confirm-yes").click();
 
   await expect(page.getByTestId("cli-install-result-kilo")).toContainText("Nothing was installed");
 });
@@ -99,11 +99,11 @@ test("an outdated CLI shows Upgrade and upgrades through the same approval", asy
       },
     });
   });
-  page.on("dialog", (dialog) => dialog.accept());
 
   await page.goto("/#/devices");
   await expect(page.getByTestId("cli-pinned-claude-agent-acp")).toContainText("0.118.1");
   await page.getByTestId("cli-upgrade-claude-agent-acp").click();
+  await page.getByTestId("confirm-yes").click();
 
   await expect.poll(() => posts.length).toBe(1);
   await expect(page.getByTestId("cli-install-result-claude-agent-acp")).toContainText("upgraded from 0.118.0");
@@ -147,12 +147,12 @@ test("the doctor offers the missing Claude ACP adapter with the same install flo
       },
     });
   });
-  page.on("dialog", (dialog) => dialog.accept());
 
   await page.goto("/#/doctor");
   await expect(page.getByTestId("finding-acp-adapter-missing:claude-main")).toContainText("Claude ACP adapter not installed");
   const installButton = page.getByTestId("install-acp-adapter-missing:claude-main");
   await installButton.click();
+  await page.getByTestId("confirm-yes").click();
 
   await expect.poll(() => posts.length).toBe(1);
   await expect(installButton).toBeDisabled();

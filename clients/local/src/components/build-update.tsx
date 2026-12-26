@@ -1,7 +1,9 @@
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { getUpdateAvailable, startUpdate, type ClientUpdateOutcome, type ClientUpdateResult } from "@/api/local";
 import { Button } from "@/components/ui";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 
 /**
  * CB-728: the Devices page's update row. When the board offers a newer client build, one button installs it: the client
@@ -11,6 +13,8 @@ import { Button } from "@/components/ui";
 export function BuildUpdate({ lastUpdate }: { lastUpdate: ClientUpdateOutcome | null }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  // CB-3459: the page's own dialog asks, not the browser's confirm box.
+  const [asking, setAsking] = useState(false);
   const available = useQuery({ queryKey: ["update-available"], queryFn: getUpdateAvailable, staleTime: 60_000 });
   const update = useMutation<ClientUpdateResult, Error>({
     mutationFn: startUpdate,
@@ -34,9 +38,7 @@ export function BuildUpdate({ lastUpdate }: { lastUpdate: ClientUpdateOutcome | 
         <div className="flex flex-wrap items-center gap-2">
           <span>{t("build.updateAvailable", { version: data.latest.version })}</span>
           <Button
-            onClick={() => {
-              if (window.confirm(t("build.updateConfirm", { version: data.latest?.version ?? "" }))) update.mutate();
-            }}
+            onClick={() => setAsking(true)}
             disabled={busy}
             data-testid="build-update-button"
           >
@@ -76,6 +78,20 @@ export function BuildUpdate({ lastUpdate }: { lastUpdate: ClientUpdateOutcome | 
             ? t("build.lastUpdated", { from: last.from, to: last.to, at: new Date(last.at).toLocaleString() })
             : t("build.lastRolledBack", { from: last.from, to: last.to, reason: last.reason ?? "", at: new Date(last.at).toLocaleString() })}
         </p>
+      )}
+      {asking && (
+        <ConfirmDialog
+          action={t("build.updateButton")}
+          title={t("build.updateConfirmTitle")}
+          body={t("build.updateConfirm", { version: data?.latest?.version ?? "" })}
+          confirmLabel={t("build.updateButton")}
+          variant="primary"
+          onConfirm={() => {
+            setAsking(false);
+            update.mutate();
+          }}
+          onCancel={() => setAsking(false)}
+        />
       )}
     </div>
   );

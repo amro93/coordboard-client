@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { addProject, getProjects, PROJECT_PREFIX, removeProject } from "@/api/local";
 import { Button, Card } from "@/components/ui";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { cn } from "@/lib/cn";
 import { projectKeyValid } from "@/lib/project-key";
 
@@ -15,6 +16,8 @@ export function ProjectsPanel() {
   const [server, setServer] = useState("");
   const [project, setProject] = useState("");
   const [tenant, setTenant] = useState("");
+  // CB-3459: the page's own dialog asks, not the browser's confirm box.
+  const [askRemove, setAskRemove] = useState<string | null>(null);
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["projects"] });
   const add = useMutation({
     mutationFn: (body: { server: string; project: string; tenant?: string }) => addProject(body),
@@ -57,9 +60,8 @@ export function ProjectsPanel() {
                   variant="danger"
                   className="ml-auto"
                   disabled={remove.isPending}
-                  onClick={() => {
-                    if (window.confirm(t("projects.removeConfirm", { project: p.project }))) remove.mutate(p.project!);
-                  }}
+                  onClick={() => setAskRemove(p.project!)}
+                  data-testid={`project-remove-${p.project}`}
                 >
                   {t("projects.remove")}
                 </Button>
@@ -98,6 +100,21 @@ export function ProjectsPanel() {
           )}
           {add.error && <p className="text-xs text-status-stuck-text sm:col-span-4">{add.error.message}</p>}
         </form>
+      )}
+      {askRemove && (
+        <ConfirmDialog
+          action={t("projects.remove")}
+          title={t("projects.removeConfirmTitle", { project: askRemove })}
+          body={t("projects.removeConfirm", { project: askRemove })}
+          confirmLabel={t("projects.remove")}
+          onConfirm={() => {
+            // The key goes through mutate(arg), not through the state this callback closes over.
+            const key = askRemove;
+            setAskRemove(null);
+            remove.mutate(key);
+          }}
+          onCancel={() => setAskRemove(null)}
+        />
       )}
     </Card>
   );

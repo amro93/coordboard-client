@@ -184,6 +184,8 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
   const queryClient = useQueryClient();
   const [pending, setPending] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<DoctorFinding | null>(null);
+  // CB-3459: the page's own dialog asks before an install, not the browser's confirm box.
+  const [installAsk, setInstallAsk] = useState<{ findingId: string; cli: string } | null>(null);
   const [fixed, setFixed] = useState<DoctorFixReport | null>(null);
   const [restarted, setRestarted] = useState<AppRestartResult | null>(null);
   const [installed, setInstalled] = useState<CliInstallResult | null>(null);
@@ -281,10 +283,7 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
                   onFix={() => fix.mutate(f.id)}
                   onRestart={() => setConfirm(f)}
                   onInstall={() => {
-                    if (!f.installCli) return;
-                    if (window.confirm(t("build.installConfirm", { cli: f.installCli }))) {
-                      install.mutate({ findingId: f.id, cli: f.installCli });
-                    }
+                    if (f.installCli) setInstallAsk({ findingId: f.id, cli: f.installCli });
                   }}
                 />
               ))}
@@ -335,6 +334,22 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
           action={t("doctor.restartAction", { handle: confirm.agent })}
           onConfirm={() => restart.mutate(confirm)}
           onCancel={() => setConfirm(null)}
+        />
+      )}
+      {installAsk && (
+        <ConfirmDialog
+          action={t("build.install")}
+          title={t("build.installConfirmTitle")}
+          body={t("build.installConfirm", { cli: installAsk.cli })}
+          confirmLabel={t("build.install")}
+          variant="primary"
+          onConfirm={() => {
+            // The finding goes through mutate(arg), not through the state this callback closes over.
+            const ask = installAsk;
+            setInstallAsk(null);
+            install.mutate(ask);
+          }}
+          onCancel={() => setInstallAsk(null)}
         />
       )}
     </div>

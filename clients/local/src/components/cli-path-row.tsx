@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { clearCliPath, installCli, setCliPath, type CliInstallResult, type CliStatus } from "@/api/local";
 import { Button } from "@/components/ui";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 
 /** CB-655: one agent CLI in the Devices and builds card: its self-check and a path setting validated by --version. */
 export function CliPathRow({ cli }: { cli: CliStatus }) {
@@ -11,6 +12,8 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
   const [path, setPath] = useState(cli.path ?? "");
   const [error, setError] = useState<string | null>(null);
   const [install, setInstall] = useState<CliInstallResult | null>(null);
+  // CB-3459: the page's own dialog asks, not the browser's confirm box.
+  const [asking, setAsking] = useState(false);
 
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ["state"] });
@@ -86,12 +89,7 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
         )}
         {(!cli.available || cli.upgradeAvailable) && (
           <Button
-            onClick={() => {
-              const confirmText = cli.upgradeAvailable
-                ? t("build.upgradeConfirm", { cli: cli.name, version: cli.pinnedVersion ?? "" })
-                : t("build.installConfirm", { cli: cli.name });
-              if (window.confirm(confirmText)) installMutation.mutate();
-            }}
+            onClick={() => setAsking(true)}
             disabled={installMutation.isPending}
             data-testid={cli.upgradeAvailable ? `cli-upgrade-${cli.name}` : `cli-install-${cli.name}`}
           >
@@ -125,6 +123,24 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
           <p className={install.ok ? "text-status-ok-text" : "text-status-stuck-text"} data-testid={`cli-install-result-${cli.name}`}>{install.detail}</p>
           {install.signIn && <p className="text-muted-foreground">{install.signIn}</p>}
         </div>
+      )}
+      {asking && (
+        <ConfirmDialog
+          action={cli.upgradeAvailable ? t("build.upgrade") : t("build.install")}
+          title={cli.upgradeAvailable ? t("build.upgradeConfirmTitle") : t("build.installConfirmTitle")}
+          body={
+            cli.upgradeAvailable
+              ? t("build.upgradeConfirm", { cli: cli.name, version: cli.pinnedVersion ?? "" })
+              : t("build.installConfirm", { cli: cli.name })
+          }
+          confirmLabel={cli.upgradeAvailable ? t("build.upgrade") : t("build.install")}
+          variant="primary"
+          onConfirm={() => {
+            setAsking(false);
+            installMutation.mutate();
+          }}
+          onCancel={() => setAsking(false)}
+        />
       )}
     </li>
   );

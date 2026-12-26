@@ -4,11 +4,14 @@ import { useTranslation } from "react-i18next";
 import { enrollDevice, rotateKey, signIn, signOut, type DeviceState } from "@/api/local";
 import { Button, Card, Dl } from "@/components/ui";
 import { SettingsForm } from "@/components/settings-form";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 
 export function DevicePanel({ device }: { device: DeviceState }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState(false);
+  // CB-3459: the page's own dialog asks, not the browser's confirm box.
+  const [askRotate, setAskRotate] = useState(false);
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["state"] });
 
   const signInMutation = useMutation({
@@ -46,11 +49,7 @@ export function DevicePanel({ device }: { device: DeviceState }) {
             </a>
           )}
           {device.status === "approved" && (
-            <Button
-              onClick={() => {
-                if (window.confirm(t("device.rotateConfirm"))) rotateMutation.mutate();
-              }}
-            >
+            <Button onClick={() => setAskRotate(true)} data-testid="device-rotate">
               {t("device.rotate")}
             </Button>
           )}
@@ -78,6 +77,19 @@ export function DevicePanel({ device }: { device: DeviceState }) {
       {device.status === "pending" && <p className="mt-3 text-sm text-status-waiting-text">{t("device.pendingHint")}</p>}
       {device.lastError && <p className="mt-3 whitespace-pre-line text-xs text-status-stuck-text">{device.lastError}</p>}
       {error && <p className="mt-3 whitespace-pre-line text-xs text-status-stuck-text">{t("common.error", { message: error.message })}</p>}
+      {askRotate && (
+        <ConfirmDialog
+          action={t("device.rotate")}
+          title={t("device.rotateConfirmTitle")}
+          body={t("device.rotateConfirm")}
+          confirmLabel={t("device.rotate")}
+          onConfirm={() => {
+            setAskRotate(false);
+            rotateMutation.mutate();
+          }}
+          onCancel={() => setAskRotate(false)}
+        />
+      )}
     </Card>
   );
 }

@@ -22,13 +22,13 @@ test("a newer build on the board shows an Update button that starts the update",
       json: { outcome: "updating", detail: "Updating to 10.0.0+bbbbbbb.", current: "1.4.2", latest: latest.version, newDir: "C:/b/coordboard-cb-client-bbbbbbb" },
     });
   });
-  page.on("dialog", (dialog) => dialog.accept());
   await page.goto("/#/devices");
 
   const row = page.getByTestId("build-update");
   await expect(row).toContainText("Update available: 10.0.0+bbbbbbb");
   await expect(row).not.toContainText(/run the installer again/i);
   await page.getByTestId("build-update-button").click();
+  await page.getByTestId("confirm-yes").click();
 
   await expect(page.getByTestId("build-update-result")).toContainText("Updating to 10.0.0+bbbbbbb");
   await expect(page.getByTestId("build-update-button")).toBeDisabled();
@@ -44,10 +44,10 @@ test("a failed update says why and leaves the button usable", async ({ page }) =
       json: { outcome: "failed", detail: "The downloaded build was refused: its SHA-256 does not match the board's. Nothing was changed.", current: "1.4.2", latest: latest.version },
     }),
   );
-  page.on("dialog", (dialog) => dialog.accept());
   await page.goto("/#/devices");
 
   await page.getByTestId("build-update-button").click();
+  await page.getByTestId("confirm-yes").click();
   await expect(page.getByRole("alert").filter({ hasText: "SHA-256" })).toBeVisible();
   await expect(page.getByTestId("build-update-button")).toBeEnabled();
 });
@@ -60,10 +60,11 @@ test("declining the confirmation starts nothing", async ({ page }) => {
     posted = true;
     return route.fulfill({ json: {} });
   });
-  page.on("dialog", (dialog) => dialog.dismiss());
   await page.goto("/#/devices");
 
   await page.getByTestId("build-update-button").click();
+  await page.getByTestId("confirm-cancel").click();
+  await expect(page.getByTestId("confirm-dialog")).toHaveCount(0);
   await expect(page.getByTestId("build-update-result")).toHaveCount(0);
   expect(posted).toBe(false);
 });
