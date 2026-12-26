@@ -21,7 +21,8 @@ interface Place {
   text: string;
   /** The word on the button that does it. */
   action: string;
-  /** False where the button that asked is switched off once the action has run (it cannot hold the focus then). */
+  /** False where the button that asked is switched off while its action runs, as before this card: it cannot hold the
+   * focus then. Cancel and Esc give the focus back in every place. */
   focusBackAfterConfirm?: boolean;
 }
 
@@ -70,6 +71,7 @@ const PLACES: Place[] = [
     title: "Install an agent app",
     text: "Install kilo? It asks the PO for approval on the board and installs only after Approve. You will sign in yourself afterwards.",
     action: "Install",
+    focusBackAfterConfirm: false,
   },
   {
     name: "install an agent app (Doctor)",
@@ -94,6 +96,7 @@ const PLACES: Place[] = [
     title: "Install an agent app",
     text: "Install claude-agent-acp? It asks the PO for approval on the board and installs only after Approve. You will sign in yourself afterwards.",
     action: "Install",
+    focusBackAfterConfirm: false,
   },
   {
     name: "new device key",
@@ -112,6 +115,7 @@ const PLACES: Place[] = [
     title: "Remove OPS from this computer",
     text: "Stop serving OPS here? Its device key, sign-in and agents are deleted on this machine; the other projects keep running.",
     action: "Remove",
+    focusBackAfterConfirm: false,
   },
 ];
 
