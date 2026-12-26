@@ -201,15 +201,18 @@ public sealed class RulesOverviewTests : IDisposable
         WorkRules.ApprovedFingerprint(_store.Current).ShouldBe(WorkRules.Fingerprint(stands ? ["npm audit fix"] : []));
     }
 
-    [Fact]
-    public void Linking_an_agent_to_a_folder_it_had_before_removes_older_project_commands()
+    [Theory]
+    [InlineData("link")]
+    [InlineData("setup")]
+    public void Linking_an_agent_to_a_folder_it_had_before_removes_older_project_commands(string by)
     {
         var folder = Agent("a", ["Bash(npm audit fix)", "Bash(make all)"]);
         var cfg = new ClientConfig { WorkRulesCommands = ["npm ci"], WorkRulesWritten = ["npm audit fix", "npm ci"] };
         cfg.WorkRulesFingerprint = WorkRules.Fingerprint(cfg.WorkRulesCommands);
 
-        AgentLink.Link("claude", "a", folder, "/opt/coordboard-client", null,
-            headlessRules: HeadlessPermissions.RulesIfApproved(cfg), replacedRules: WorkRules.WrittenBefore(cfg));
+        var rules = HeadlessPermissions.RulesIfApproved(cfg);
+        if (by == "link") AgentLink.Link("claude", "a", folder, "/opt/coordboard-client", null, headlessRules: rules, replacedRules: WorkRules.WrittenBefore(cfg));
+        else McpConfigWriter.Write(AgentApps.Find("claude-code")!, folder, "http://127.0.0.1:7789/mcp", true, "a", rules, WorkRules.WrittenBefore(cfg));
 
         var allow = Rules(folder).Allow;
         allow.ShouldNotContain("Bash(npm audit fix)");
