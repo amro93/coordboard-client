@@ -128,6 +128,25 @@ public static class StatusCommand
         var sb = new StringBuilder();
         sb.Append(CultureInfo.InvariantCulture, $"{handle}: {ModeText(mode, Str(r, "app"))}\n");
         sb.Append(CultureInfo.InvariantCulture, $"  status {Str(r, "status") ?? "-"}{(Str(r, "statusReason") is { } why ? $" ({why})" : "")}\n");
+        // CB-2919: an agent that gets no work, or works with older or wider rules, says so here too.
+        if (r.TryGetProperty("canWork", out var can) && can.ValueKind == JsonValueKind.False)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"  gets no work: {Str(r, "cannotWorkReason") ?? "no reason given"}\n");
+        }
+
+        if (r.TryGetProperty("rulesNotice", out var notice) && notice.ValueKind == JsonValueKind.Object)
+        {
+            if (notice.TryGetProperty("waitsForYes", out var waits) && waits.ValueKind == JsonValueKind.True && can.ValueKind != JsonValueKind.False)
+            {
+                sb.Append(CultureInfo.InvariantCulture, $"  works with old rules, waits for your yes: run {Setup.WorkRules.ApproveCommand} in a terminal on this computer\n");
+            }
+
+            if (Str(notice, "wider") is { } wider)
+            {
+                sb.Append(CultureInfo.InvariantCulture, $"  may change files outside its work folder: {wider}\n");
+            }
+        }
+
         if (Str(r, "workDir") is { } dir)
         {
             sb.Append(CultureInfo.InvariantCulture, $"  folder {dir}{(Str(r, "branch") is { } b ? $" (branch {b})" : "")}\n");

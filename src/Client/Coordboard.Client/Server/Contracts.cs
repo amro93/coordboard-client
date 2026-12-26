@@ -244,7 +244,14 @@ public sealed record AgentReport(
     string? AutoApprove = null, // CB-2176: Kilo auto-approve for a headless session ("on" / "off"); null for other apps
     bool? CanWork = null, // CB-2497: may a client-run Claude Code agent change files? null: not known (another app or mode)
     string? CannotWorkReason = null, // the end of "It can't work yet: ..."
-    ReadinessReport? Readiness = null); // CB-2493
+    ReadinessReport? Readiness = null, // CB-2493
+    RulesNotice? RulesNotice = null); // CB-2919: only for a client-run Claude Code agent with something to say
+
+/// <summary>
+/// CB-2919: an agent that works, but with older or wider rules than the list. <c>WaitsForYes</c>: nobody has said yes to this
+/// client's list, so the rules it had stay. <c>Wider</c>: what lets it change files outside its work folder.
+/// </summary>
+public sealed record RulesNotice(bool WaitsForYes, string? Wider = null);
 
 /// <summary>CB-357: how an agent runs on its client.</summary>
 public static class AgentModes

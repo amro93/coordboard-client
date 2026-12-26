@@ -185,7 +185,8 @@ public sealed class WorkRulesService : IDisposable
 
         if (!FirstCheckDue(handle)) return null;
         if (_checking.ContainsKey(handle)) return "being checked now";
-        if (!WorkRules.IsApproved(_config.Current, Commands())) return "waits for the yes to its command list";
+        // The yes in a terminal is for the standard list: it is no way out for a project that has commands of its own.
+        if (!WorkRules.IsApproved(_config.Current, Commands())) return Commands().Count == 0 ? WorkRules.WaitsReason : "waits for the yes to its command list";
         return _firstTries.TryGetValue(handle, out var last) && last.Why is { } why ? Clean($"waits for its first check: {why}") : "waits for its first check";
     }
 
@@ -656,7 +657,8 @@ public sealed class WorkRulesService : IDisposable
     {
         try
         {
-            HeadlessPermissions.Apply(folder, WorkRules.Allow(commands), sponsorApproved: true, handle, ProjectCommands.Rules(_config.Current.WorkRulesWritten).ToList());
+            HeadlessPermissions.Apply(folder, WorkRules.Allow(commands), sponsorApproved: true, handle, WorkRules.WrittenBefore(_config.Current),
+                copy => _log.Write(LogKinds.Info, handle, $"older rules were taken out of the agent's settings; the old file is kept as {Home(copy)}"));
             return null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)

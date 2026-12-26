@@ -282,10 +282,11 @@ public static class AgentLink
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>
     /// <remarks>
     /// CB-2304 (review item 4): <paramref name="headlessRules"/> are the command rules to write for a Claude agent's folder
-    /// (from <see cref="HeadlessPermissions.RulesIfApproved"/>); null writes none.
+    /// (from <see cref="HeadlessPermissions.RulesIfApproved"/>); null writes none. CB-2919: <paramref name="replacedRules"/> are
+    /// project commands written before (<see cref="WorkRules.WrittenBefore"/>): those the list no longer has leave the folder.
     /// </remarks>
     public static List<string> Link(string app, string handle, string folder, string exe, string? configPath, string? userProfile = null,
-        IReadOnlyList<string>? headlessRules = null)
+        IReadOnlyList<string>? headlessRules = null, IReadOnlyList<string>? replacedRules = null)
     {
         var written = new List<string>();
         void Write(string path, Func<string?, string> make)
@@ -302,7 +303,7 @@ public static class AgentLink
                 Write(Path.Combine(folder, ".claude", "settings.local.json"), ClaudeEnableServer);
                 if (headlessRules is not null)
                 {
-                    HeadlessPermissions.Apply(folder, headlessRules, sponsorApproved: true, handle);
+                    HeadlessPermissions.Apply(folder, headlessRules, sponsorApproved: true, handle, replacedRules);
                 }
 
                 ExcludeFromGit(folder, "/.mcp.json");
@@ -368,7 +369,7 @@ public static class AgentLink
     /// The written settings hold this machine's paths: keep them out of commits (the repository's info/exclude, shared by
     /// its worktrees). Nothing is done outside a git repository.
     /// </summary>
-    private static void ExcludeFromGit(string folder, string pattern)
+    internal static void ExcludeFromGit(string folder, string pattern)
     {
         var gitPath = Path.Combine(folder, ".git");
         string? common = null;

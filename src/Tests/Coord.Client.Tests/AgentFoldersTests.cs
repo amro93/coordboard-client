@@ -367,6 +367,27 @@ public sealed class AgentFoldersTests : IDisposable
     }
 
     [Fact]
+    public async Task A_claude_folder_the_client_links_again_loses_the_project_commands_the_list_no_longer_has()
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        var settings = Path.Combine(own, ".claude", "settings.local.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+        File.WriteAllText(settings, """{"permissions":{"allow":["Bash(npm audit fix)","Bash(make all)"]}}""");
+        config.Update(c =>
+        {
+            c.WorkRulesWritten = ["npm audit fix"];
+            c.WorkRulesFingerprint = WorkRules.Fingerprint([]);
+        });
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+
+        var now = File.ReadAllText(settings);
+        now.ShouldNotContain("npm audit fix", Case.Sensitive, "CB-2919: no yes stands for it any more");
+        now.ShouldContain("Bash(make all)", Case.Sensitive, "a person's own rule stays");
+    }
+
+    [Fact]
     public async Task A_folder_the_client_cannot_write_to_is_refused_with_the_permission_reason()
     {
         var (config, own) = Recorded();

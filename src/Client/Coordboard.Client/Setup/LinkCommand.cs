@@ -92,7 +92,8 @@ public static class LinkCommand
             // CB-905: every app gets the stdio server, Claude Code too: the app starts it itself, and it re-attaches when the
             // client restarts, so an open session keeps its board tools (an HTTP server is connected once and never retried).
             var written = AgentLink.Link(app, handle, folder, exe, configGiven ? Path.GetFullPath(configPath) : null,
-                headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current));
+                // CB-2919: the yes and the commands of the agent's own project, not of the client's first one.
+                headlessRules: Setup.HeadlessPermissions.RulesIfApproved(projectConfig.Current), replacedRules: Setup.WorkRules.WrittenBefore(projectConfig.Current));
             // CB-1254: the linked folder is the agent's work folder when client.json names none, so Open window and headless
             // runs use it. A different folder already recorded is kept unless --force replaces it.
             var (recorded, kept) = RecordFolder(projectConfig, linkedHandle, folder, normalizedApp, force);

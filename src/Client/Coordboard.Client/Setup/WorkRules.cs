@@ -28,11 +28,42 @@ public static class WorkRules
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
     }
 
+    /// <summary>CB-2919: what a person types for the yes, as every place shows it.</summary>
+    public const string ApproveCommand = "`coordboard-client headless-rules approve`";
+
+    /// <summary>CB-2919: why an agent without a yes gets no work, with the command to type.</summary>
+    public const string WaitsReason = "waits for the yes to its command list: run " + ApproveCommand + " in a terminal on its computer";
+
+    /// <summary>What the rules cannot do, said before every yes (the PO's answers to plan-CB-2919).</summary>
+    public static readonly string[] Limits =
+    [
+        "The rules stop mistakes, not an agent that wants to get round them.",
+        "Build and test commands start the project's own code, and an agent can change that code. So they can do whatever this "
+        + "computer's account can do: change files elsewhere, use the network, push to any branch.",
+        "An agent can read every file this account can read.",
+    ];
+
+    /// <summary>The project commands written into folders so far, as rules: a new write takes out those the list no longer has.</summary>
+    public static IReadOnlyList<string> WrittenBefore(ClientConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        return [.. ProjectCommands.Rules(config.WorkRulesWritten)];
+    }
+
+    /// <summary>CB-2919: whether the board's yes still fits this client's list. A client with another standard list has none.</summary>
+    public static bool BoardYesStands(ClientConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        return config.WorkRulesFingerprint is { } approved && approved == Fingerprint(config.WorkRulesCommands);
+    }
+
     /// <summary>The fingerprint the project's yes was given for: the board's yes, else the one typed in a terminal here.</summary>
     public static string? ApprovedFingerprint(ClientConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
-        return config.WorkRulesFingerprint ?? TerminalFingerprint(config);
+        return TerminalFingerprint(config) is { } typed && typed == Fingerprint([]) && !BoardYesStands(config)
+            ? typed
+            : config.WorkRulesFingerprint ?? TerminalFingerprint(config);
     }
 
     private static string? TerminalFingerprint(ClientConfig config) => config.HeadlessPermissionsApproved ? config.HeadlessPermissionsListHash : null;
@@ -52,7 +83,7 @@ public static class WorkRules
     public static IReadOnlyList<string>? IfApproved(ClientConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
-        if (config.WorkRulesFingerprint is { } approved && approved == Fingerprint(config.WorkRulesCommands))
+        if (BoardYesStands(config))
         {
             return Allow(config.WorkRulesCommands);
         }
@@ -76,12 +107,13 @@ public static class WorkRules
     private static string AllowKey(string rule)
     {
         var c = Command(rule);
-        return c.StartsWith("mcp__", StringComparison.Ordinal) ? "board"
+        return rule == HeadlessPermissions.FolderEdit ? "files"
+            : c.StartsWith("mcp__", StringComparison.Ordinal) ? "board"
             : c.StartsWith("git ", StringComparison.Ordinal) ? "git"
             : c.Contains("gate-lock", StringComparison.Ordinal) ? "queue"
             : c is "npm ci" || c.StartsWith("npm ci ", StringComparison.Ordinal) || c.StartsWith("npm install", StringComparison.Ordinal) || c.StartsWith("dotnet restore", StringComparison.Ordinal) ? "packages"
             : !rule.Contains('(', StringComparison.Ordinal) || c.StartsWith("mkdir", StringComparison.Ordinal) || c.StartsWith("ls", StringComparison.Ordinal)
-              || c.StartsWith("New-Item", StringComparison.Ordinal) || c.StartsWith("Get-ChildItem", StringComparison.Ordinal) ? "files"
+              || c.StartsWith("Get-ChildItem", StringComparison.Ordinal) ? "files"
             : "build";
     }
 
@@ -106,7 +138,7 @@ public static class WorkRules
         var user = Environment.UserName;
         return
         [
-            .. rules.Select(Command)
+            .. rules.Select(r => r == HeadlessPermissions.FolderEdit ? "Edit and Write, only in the agent's work folder" : Command(r))
                 .Select(c => c.Replace($"C:/Users/{user}/", "~/", StringComparison.Ordinal).Replace($"/c/Users/{user}/", "~/", StringComparison.Ordinal))
                 .Distinct(StringComparer.Ordinal).Take(MaxCommands).Select(c => c.Length <= MaxLength ? c : c[..MaxLength]),
         ];

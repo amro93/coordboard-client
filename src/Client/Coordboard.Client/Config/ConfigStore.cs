@@ -235,6 +235,15 @@ public sealed class ConfigStore : IDisposable
             SyncFromDisk(text); // a hand edit not seen yet is kept, not overwritten
             next = _current.Clone();
             change(next);
+            // CB-2919: the board's yes is for one project. Another project (or board) in its place starts without it. What was
+            // written into folders stays known (WorkRulesWritten), so the next yes still takes those commands out.
+            if (_current.Project is { } was && (!string.Equals(was, next.Project, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(_current.Server?.TrimEnd('/'), next.Server?.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))
+            {
+                next.WorkRulesFingerprint = null;
+                next.WorkRulesCommands = [];
+            }
+
             _current = next;
             Save(next);
         }

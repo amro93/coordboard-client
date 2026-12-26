@@ -14,13 +14,14 @@ public static class HeadlessRulesCommand
         ExecuteAsync(rest, store, output, error, Console.IsInputRedirected, Console.In);
 
     /// <summary>The testable form: <paramref name="inputRedirected"/> and <paramref name="input"/> stand for the terminal.</summary>
-    public static async Task<int> ExecuteAsync(string[] rest, ConfigStore store, TextWriter output, TextWriter error, bool inputRedirected, TextReader input)
+    public static async Task<int> ExecuteAsync(string[] rest, ConfigStore store, TextWriter output, TextWriter error, bool inputRedirected, TextReader input,
+        string? claudeHome = null)
     {
         var action = rest.Length > 0 && !rest[0].StartsWith('-') ? rest[0] : "show";
         switch (action)
         {
             case "show":
-                await ShowAsync(store, output).ConfigureAwait(false);
+                await ShowAsync(store, output, claudeHome).ConfigureAwait(false);
                 return 0;
 
             case "approve":
@@ -32,7 +33,7 @@ public static class HeadlessRulesCommand
                     return 2;
                 }
 
-                await ShowAsync(store, output).ConfigureAwait(false);
+                await ShowAsync(store, output, claudeHome).ConfigureAwait(false);
                 await output.WriteLineAsync().ConfigureAwait(false);
                 await output.WriteAsync("Type yes to allow these rules for the Claude agents on this device: ").ConfigureAwait(false);
                 var answer = (await input.ReadLineAsync().ConfigureAwait(false))?.Trim();
@@ -42,26 +43,50 @@ public static class HeadlessRulesCommand
                     return 1;
                 }
 
+                var failed = new List<string>();
                 var hash = HeadlessPermissions.ListHash();
                 store.Update(c =>
                 {
                     c.HeadlessPermissionsApproved = true;
                     c.HeadlessPermissionsListHash = hash;
                 });
-                // CB-2493: this yes has no project commands; those of a yes that was taken back go, those of a standing one stay.
-                var old = store.Current.WorkRulesFingerprint is null ? ProjectCommands.Rules(store.Current.WorkRulesWritten).ToList() : [];
-                foreach (var (handle, folder) in ClaudeFolders(store))
+                foreach (var (cfg, handle, agent) in ClaudeAgents(store))
                 {
-                    var result = HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, handle, old);
+                    var folder = agent.WorkDir!;
+                    if (!Directory.Exists(folder)) continue; // its rules are written when it gets a folder
+                    // CB-2493: this yes has no project commands. Those of a board's yes that still stands stay; those of one that was
+                    // taken back, or (CB-2919) that was for another client's list, go.
+                    var old = WorkRules.BoardYesStands(cfg) ? [] : WorkRules.WrittenBefore(cfg);
+                    string? copy = null;
+                    HeadlessPermissionResult result;
+                    try
+                    {
+                        result = HeadlessPermissions.Apply(folder, McpConfigWriter.ClaudeAllowedTools, sponsorApproved: true, handle, old, c => copy = c);
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+                    {
+                        // One folder that can't be written must not keep the others on their old rules.
+                        failed.Add(handle);
+                        await output.WriteLineAsync($"{handle}: not written: {e.Message}").ConfigureAwait(false);
+                        continue;
+                    }
+
                     await output.WriteLineAsync($"{handle}: {(result == HeadlessPermissionResult.Written ? "rules written to" : "not written:")} "
                         + Path.Combine(folder, ".claude", "settings.local.json")).ConfigureAwait(false);
                     if (result != HeadlessPermissionResult.Written) continue;
+                    if (copy is not null) await output.WriteLineAsync($"  older rules were taken out; the old file is kept as {copy}").ConfigureAwait(false);
 
                     // CB-2304 (review item 9): the self-test runs after the write, so its result is shown for the rules just written.
-                    foreach (var test in HeadlessPermissions.SelfTest(folder))
+                    foreach (var test in HeadlessPermissions.SelfTest(folder, claudeHome))
                     {
                         await output.WriteLineAsync($"  self-test {test.Name} ({test.Command}): {(test.Allowed ? "ok" : "refused")}").ConfigureAwait(false);
                     }
+                }
+
+                if (failed.Count > 0)
+                {
+                    await error.WriteLineAsync($"approved, but these agents keep their old rules: {string.Join(", ", failed)}. Put their settings file right and approve again.").ConfigureAwait(false);
+                    return 1;
                 }
 
                 await output.WriteLineAsync("approved. Agents set up later on this device get the same rules.").ConfigureAwait(false);
@@ -85,9 +110,9 @@ public static class HeadlessRulesCommand
                 });
                 await output.WriteLineAsync("revoked: no further rules are written. Files that still hold rules (remove them by hand if you want):").ConfigureAwait(false);
                 var any = false;
-                foreach (var (handle, folder) in ClaudeFolders(store))
+                foreach (var (_, handle, agent) in ClaudeAgents(store))
                 {
-                    foreach (var file in HeadlessPermissions.RemainingRules(folder))
+                    foreach (var file in HeadlessPermissions.RemainingRules(agent.WorkDir!))
                     {
                         any = true;
                         await output.WriteLineAsync($"  {handle}: {file}").ConfigureAwait(false);
@@ -104,7 +129,7 @@ public static class HeadlessRulesCommand
         }
     }
 
-    private static async Task ShowAsync(ConfigStore store, TextWriter output)
+    private static async Task ShowAsync(ConfigStore store, TextWriter output, string? claudeHome)
     {
         var approved = HeadlessPermissions.IsApproved(store.Current);
         await output.WriteLineAsync("Command rules for headless Claude agents on this device").ConfigureAwait(false);
@@ -116,22 +141,34 @@ public static class HeadlessRulesCommand
         await output.WriteLineAsync("Allowed:").ConfigureAwait(false);
         foreach (var rule in McpConfigWriter.ClaudeAllowedTools) await output.WriteLineAsync("  " + rule).ConfigureAwait(false);
         await output.WriteLineAsync("Own branch push only (agent/<handle>-*), for each agent:").ConfigureAwait(false);
-        foreach (var (handle, _) in ClaudeFolders(store)) await output.WriteLineAsync($"  {handle}: " + string.Join(", ", HeadlessPermissions.OwnBranchPush(handle))).ConfigureAwait(false);
+        foreach (var (_, handle, _) in ClaudeAgents(store)) await output.WriteLineAsync($"  {handle}: " + string.Join(", ", HeadlessPermissions.OwnBranchPush(handle))).ConfigureAwait(false);
         await output.WriteLineAsync("Refused (a deny beats an allow):").ConfigureAwait(false);
         foreach (var rule in HeadlessPermissions.AllDenies()) await output.WriteLineAsync("  " + rule).ConfigureAwait(false);
 
-        foreach (var (handle, folder) in ClaudeFolders(store))
+        await output.WriteLineAsync("What the yes changes:").ConfigureAwait(false);
+        await output.WriteLineAsync("  A general rule to change files (Edit, Write) in an agent's own settings file is replaced: only in its work folder. A copy of the old file is kept.").ConfigureAwait(false);
+        await output.WriteLineAsync("What the rules can't do:").ConfigureAwait(false);
+        foreach (var limit in WorkRules.Limits) await output.WriteLineAsync("  " + limit).ConfigureAwait(false);
+
+        foreach (var (cfg, handle, agent) in ClaudeAgents(store))
         {
-            var tests = HeadlessPermissions.SelfTest(folder);
-            var status = HeadlessPermissions.HasRules(folder) ? "can run commands" : "can't run commands: no permissions set";
+            var folder = agent.WorkDir!;
+            var tests = HeadlessPermissions.SelfTest(folder, claudeHome);
+            var rules = RulesOverview.Of(cfg, handle, agent, claudeHome);
+            var status = rules is null ? "its work folder is missing" : !rules.CanWork ? "gets no work: " + rules.Why : rules.WaitsForYes ? "works with old rules, waits for your yes" : "can run commands";
             await output.WriteLineAsync($"{handle} ({folder}): {status}; self-test: "
                 + string.Join(", ", tests.Select(t => $"{t.Name} {(t.Allowed ? "ok" : "refused")}"))).ConfigureAwait(false);
+            if (rules?.Wider is { } wider)
+                await output.WriteLineAsync($"  The limit to the work folder has no effect for it: {wider}. The client does not change that; take it out by hand if you want the limit.").ConfigureAwait(false);
         }
     }
 
-    /// <summary>The Claude Code agents on this device with their folder: the handle without a project prefix.</summary>
-    private static IEnumerable<(string Handle, string Folder)> ClaudeFolders(ConfigStore store) =>
-        store.Current.Agents
+    /// <summary>
+    /// The Claude Code agents on this device (the handle without a project prefix), with their project's settings. CB-2919: of every project the
+    /// client serves, because the yes typed here counts for all of them.
+    /// </summary>
+    private static IEnumerable<(ClientConfig Config, string Handle, AgentLocalConfig Agent)> ClaudeAgents(ConfigStore store) =>
+        RulesOverview.Projects(store.Current).SelectMany(c => c.Agents
             .Where(a => a.Value.App == "claude-code" && !string.IsNullOrWhiteSpace(a.Value.WorkDir))
-            .Select(a => (Handle: a.Key.Contains('/') ? a.Key[(a.Key.IndexOf('/') + 1)..] : a.Key, Folder: a.Value.WorkDir!));
+            .Select(a => (c, a.Key.Contains('/') ? a.Key[(a.Key.IndexOf('/') + 1)..] : a.Key, a.Value)));
 }
