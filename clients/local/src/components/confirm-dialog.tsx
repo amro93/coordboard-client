@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui";
 import { useDialog } from "@/lib/use-dialog";
@@ -13,6 +13,13 @@ export function ConfirmDialog({ action, title, body, confirmLabel, variant = "da
   const { t } = useTranslation();
   const ref = useDialog<HTMLDivElement>(onCancel);
   const titleId = useId();
+  // A double click is one yes. The time, not a flag: a dialog that stays open after a failure can be tried again.
+  const lastYes = useRef(-Infinity);
+  const yes = () => {
+    if (performance.now() - lastYes.current < 500) return;
+    lastYes.current = performance.now();
+    onConfirm();
+  };
   const bodyId = useId();
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4" role="presentation" onClick={onCancel}>
@@ -30,7 +37,7 @@ export function ConfirmDialog({ action, title, body, confirmLabel, variant = "da
         <p id={bodyId} className="mt-1 text-[12.5px] text-muted-foreground">{body ?? t("drawer.confirmBody")}</p>
         <div className="mt-4 flex justify-end gap-2">
           <Button onClick={onCancel} data-autofocus data-testid="confirm-cancel">{t("drawer.cancel")}</Button>
-          <Button variant={variant} onClick={onConfirm} data-testid="confirm-yes">{confirmLabel ?? t("drawer.confirm")}</Button>
+          <Button variant={variant} onClick={yes} data-testid="confirm-yes">{confirmLabel ?? t("drawer.confirm")}</Button>
         </div>
       </div>
     </div>
