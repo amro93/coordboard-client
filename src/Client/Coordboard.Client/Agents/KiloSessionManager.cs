@@ -331,7 +331,7 @@ public sealed class KiloSessionManager(
         }
 
         var password = await credentials.GetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false);
-        return !string.IsNullOrEmpty(password) && await IsServeReachableAsync(port, password, ct).ConfigureAwait(false);
+        return !string.IsNullOrEmpty(password) && await IsServeReachableAsync(port, password, local.WorkDir, ct).ConfigureAwait(false);
     }
 
     public async Task<KiloSessionActionResult> StartOrRestartAsync(
@@ -377,7 +377,7 @@ public sealed class KiloSessionManager(
             var project = config.Current.Project;
             if (local?.KiloSessionPort is { } port && local.WorkDir is { Length: > 0 } workDir && !string.IsNullOrWhiteSpace(project)
                 && await credentials.GetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false) is { Length: > 0 } password
-                && await IsServeReachableAsync(port, password, ct).ConfigureAwait(false))
+                && await IsServeReachableAsync(port, password, workDir, ct).ConfigureAwait(false))
             {
                 var kiloCommand = DefaultAdapters.Resolve(config.Current, "kilo-code").Command;
                 if (string.IsNullOrWhiteSpace(kiloCommand) || _launcher.FindExe(kiloCommand) is not { } kiloExe)
@@ -578,7 +578,7 @@ public sealed class KiloSessionManager(
         if (!restart && local.KiloSessionPort is { } livePort)
         {
             var existingPw = await credentials.GetStringAsync(CredentialKeys.KiloSessionPassword(project, handle), ct).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(existingPw) && await IsServeReachableAsync(livePort, existingPw, ct).ConfigureAwait(false))
+            if (!string.IsNullOrEmpty(existingPw) && await IsServeReachableAsync(livePort, existingPw, local.WorkDir, ct).ConfigureAwait(false))
             {
                 // CB-721 slice 3: the agent runs — any fallback failure is over.
                 ClearFallbackFailure(agent);
@@ -906,14 +906,14 @@ public sealed class KiloSessionManager(
         try
         {
             using var http = CreateKiloClient(port, password);
-            using var statusRes = await http.GetAsync("/session/status", ct).ConfigureAwait(false);
+            using var statusRes = await http.GetAsync($"/session/status?directory={Uri.EscapeDataString(workDir)}", ct).ConfigureAwait(false);
             if (statusRes.IsSuccessStatusCode)
             {
                 using var statusDoc = JsonDocument.Parse(await statusRes.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                 if (IsAnyBusy(statusDoc.RootElement))
                 {
                     // CB-1587: a turn stuck on a permission prompt nobody answers may be replaced; any other running turn not.
-                    if (await KiloSessionPusher.PendingPermissionAsync(http, null, ct).ConfigureAwait(false) is { } stuck)
+                    if (await KiloSessionPusher.PendingPermissionAsync(http, null, workDir, ct).ConfigureAwait(false) is { } stuck)
                     {
                         log.Write(LogKinds.Info, handle, $"kilo-session: the running turn waits on a permission prompt ({stuck.Text}); restarting drops it");
                         return null;
@@ -1060,12 +1060,13 @@ public sealed class KiloSessionManager(
         return false;
     }
 
-    private async Task<bool> IsServeReachableAsync(int port, string password, CancellationToken ct)
+    private async Task<bool> IsServeReachableAsync(int port, string password, string? workDir, CancellationToken ct)
     {
         try
         {
             using var http = CreateKiloClient(port, password);
-            using var res = await http.GetAsync("/session/status", ct).ConfigureAwait(false);
+            var path = workDir is null ? "/session/status" : $"/session/status?directory={Uri.EscapeDataString(workDir)}";
+            using var res = await http.GetAsync(path, ct).ConfigureAwait(false);
             return res.IsSuccessStatusCode;
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
