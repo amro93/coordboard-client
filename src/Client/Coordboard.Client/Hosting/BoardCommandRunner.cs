@@ -108,7 +108,7 @@ public sealed class BoardCommandRunner(
     internal const int SeenKept = 1000;
 
     private readonly Lock _gate = new();
-    private readonly RecentIds _seen = new(SeenKept);
+    private readonly RecentIds<Guid> _seen = new(SeenKept);
 
     // One lane per agent, only while a command of it runs or waits (CB-1969).
     private readonly Dictionary<string, Lane> _lanes = new(StringComparer.OrdinalIgnoreCase);

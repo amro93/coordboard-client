@@ -164,6 +164,12 @@ public sealed class McpProxy(
             await WriteProblem(ctx, StatusCodes.Status404NotFound, e.Message);
             return;
         }
+        catch (SessionEndedException)
+        {
+            // CB-1969: also while the agent is idle; the app starts a new session with initialize.
+            await WriteProblem(ctx, StatusCodes.Status404NotFound, "MCP session not found or ended.");
+            return;
+        }
         catch (InvalidOperationException e)
         {
             await WriteProblem(ctx, StatusCodes.Status409Conflict, e.Message);

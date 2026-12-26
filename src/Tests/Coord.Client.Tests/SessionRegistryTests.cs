@@ -150,6 +150,42 @@ public sealed class SessionRegistryTests
     }
 
     [Fact]
+    public async Task An_ended_MCP_session_neither_attaches_the_agent_nor_takes_it_over()
+    {
+        // The call that passed the address's own check just before the end: the host refuses it too.
+        using var h = new HostHarness();
+        h.AddAgent();
+        var first = await h.Host.EnsureMcpSessionAsync(Agent, "old", isInitialize: true);
+        h.McpSessions.GetOrCreate(first.RunId, Agent, "old");
+        (await h.Host.EndMcpSessionAsync(Agent, "old")).ShouldBeTrue();
+
+        await Should.ThrowAsync<SessionEndedException>(() => h.Host.EnsureMcpSessionAsync(Agent, "old", isInitialize: false));
+        h.Host.Find(Agent)!.Running.ShouldBeFalse();
+
+        var second = await h.Host.EnsureMcpSessionAsync(Agent, "new", isInitialize: true);
+        await Should.ThrowAsync<SessionEndedException>(() => h.Host.EnsureMcpSessionAsync(Agent, "old", isInitialize: false));
+        h.Host.Find(Agent)!.RunId.ShouldBe(second.RunId);
+    }
+
+    [Fact]
+    public void The_last_1000_ended_session_ids_are_remembered_and_no_more()
+    {
+        var store = new McpSessionStore();
+        for (var i = 0; i <= SessionRegistry.EndedKept; i++)
+        {
+            var run = Guid.NewGuid();
+            store.GetOrCreate(run, Agent, $"s-{i}");
+            store.End(run);
+        }
+
+        store.HasEnded(Agent, "s-0").ShouldBeFalse("the oldest is forgotten first");
+        store.HasEnded(Agent, "s-1").ShouldBeTrue();
+        store.HasEnded(Agent, $"s-{SessionRegistry.EndedKept}").ShouldBeTrue();
+        store.HasEnded("another-agent", "s-1").ShouldBeFalse();
+        store.Count.ShouldBe(0);
+    }
+
+    [Fact]
     public async Task The_clients_own_stop_ends_every_entry_and_keeps_the_saved_session()
     {
         var dir = Directory.CreateTempSubdirectory("cb1969").FullName;

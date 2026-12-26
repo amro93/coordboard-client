@@ -222,6 +222,8 @@ public sealed class McpSessionStore(ISessionRegistry? sessions = null)
 {
     private readonly ConcurrentDictionary<Guid, McpSession> _byRunId = new();
     private readonly ConcurrentDictionary<(string Handle, string SessionId), McpSession> _bySessionId = new();
+    private readonly Lock _endedGate = new();
+    private readonly RecentIds<(string Handle, string SessionId)> _ended = new(SessionRegistry.EndedKept);
 
     public McpSession GetOrCreate(Guid runId, string handle, string? requestedSessionId)
     {
@@ -286,10 +288,27 @@ public sealed class McpSessionStore(ISessionRegistry? sessions = null)
     {
         foreach (var kv in _bySessionId.Where(kv => ReferenceEquals(kv.Value, session)).ToList())
         {
+            lock (_endedGate)
+            {
+                _ended.TryAdd(kv.Key); // before it leaves the list: at no moment is the id merely unknown
+            }
+
             _bySessionId.TryRemove(kv);
         }
 
         session.Dispose();
+    }
+
+    /// <summary>
+    /// CB-1969: whether this session id ended while the client was running (the last ones are remembered). An id that is only
+    /// unknown, as after a client restart, has not ended: its app goes on with it.
+    /// </summary>
+    public bool HasEnded(string handle, string sessionId)
+    {
+        lock (_endedGate)
+        {
+            return _ended.Contains((handle, sessionId)) && !_bySessionId.ContainsKey((handle, sessionId));
+        }
     }
 
     public McpSession? FindBySessionId(string handle, string sessionId) =>
