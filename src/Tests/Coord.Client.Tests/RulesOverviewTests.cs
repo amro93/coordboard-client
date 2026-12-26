@@ -142,6 +142,56 @@ public sealed class RulesOverviewTests : IDisposable
     }
 
     [Theory]
+    [InlineData(@"Edit(C:/**)", true)]
+    [InlineData(@"Edit(c:/**)", true)]
+    [InlineData(@"Edit(C:\**)", true)]
+    [InlineData(@"Edit(C:\Users\**)", true)]
+    [InlineData(@"Edit(c:/users/**)", true)]
+    [InlineData(@"Edit(//c/**)", true)]
+    [InlineData(@"Edit(//c/Users/**)", true)]
+    [InlineData(@"Edit(D:/**)", true)] // a whole drive, though not this one
+    [InlineData(@"Edit(//d/**)", true)]
+    [InlineData(@"Edit(D:/notes/**)", false)] // one more folder, given on purpose
+    [InlineData(@"Edit(C:\notes\**)", false)]
+    [InlineData(@"Edit(C:/Users/me/work/**)", false)] // the work folder itself
+    [InlineData(@"Edit(C:/Users/me/work/src/**)", false)]
+    public void A_rule_with_a_drive_is_read_as_Claude_Code_reads_it_on_Windows(string rule, bool wider) =>
+        ClaudeWorkCheck.ReachesOut(rule, @"C:\Users\me\work").ShouldBe(wider);
+
+    [Theory]
+    [InlineData(@"Edit(C:/**)")]
+    [InlineData(@"Edit(d:\**)")]
+    public async Task A_rule_with_a_drive_is_named_wherever_it_stands(string rule)
+    {
+        var folder = Agent("a", OldList);
+        await Approve();
+
+        foreach (var (file, name) in new[]
+        {
+            (Path.Combine(Home, "settings.json"), "the user's Claude settings.json"),
+            (Path.Combine(folder, ".claude", "settings.json"), ".claude/settings.json"),
+        })
+        {
+            Put(file, [rule]);
+            Read().Single().Wider.ShouldBe($"the rule {rule} in {name}");
+            File.Delete(file);
+        }
+
+        ClaudeWorkCheck.WiderThanFolder(folder, Home, ["--allowedTools", rule], null, approved: true).ShouldBe($"the rule {rule} in its start options");
+        Read().Single().Wider.ShouldBeNull();
+
+        Put(Settings(folder), [.. McpConfigWriter.ClaudeAllowedTools, rule]);
+        Read().Single().Wider.ShouldBe($"the rule {rule} in .claude/settings.local.json");
+    }
+
+    [Fact]
+    public void A_rule_for_a_folder_on_another_drive_alone_does_not_let_the_agent_work()
+    {
+        Agent("a", ["Bash(git commit:*)", "Edit(D:/notes/**)"]);
+        Read().Single().CanWork.ShouldBeFalse("its own work folder is not in the rule");
+    }
+
+    [Theory]
     [InlineData("Edit(//**)")]
     [InlineData("Edit(~/**)")]
     public async Task A_wide_path_rule_in_the_agents_own_file_stays_and_is_named(string rule)

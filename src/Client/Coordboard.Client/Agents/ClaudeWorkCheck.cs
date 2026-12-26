@@ -172,17 +172,32 @@ public sealed partial class ClaudeWorkCheck
             ? $"the rule {given} in its start options" : null;
     }
 
-    /// <summary>A bare edit rule, or one for a folder that holds the work folder ("//home/**").</summary>
-    private static bool ReachesOut(string rule, string folder)
+    /// <summary>
+    /// A bare edit rule, or one for a folder that holds the work folder ("//home/**", "C:\Users\**"), or for a whole drive.
+    /// </summary>
+    internal static bool ReachesOut(string rule, string folder)
     {
         if (Setup.HeadlessPermissions.GeneralEdits.Contains(rule, StringComparer.Ordinal)) return true;
-        if (Specifier(rule, "Edit") is not { } s) return false;
-        var root = s.StartsWith("~/", StringComparison.Ordinal) ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Fixed(s[2..]))
-            : s.StartsWith("//", StringComparison.Ordinal) ? Fixed(s[1..]) : null;
-        if (root is null) return false;
+        if (Specifier(rule, "Edit") is not { } s || Root(s) is not { } root) return false;
         string at = Portable(folder), above = Portable(root);
+        // "/c" is a drive when the rule or the work folder is written with one; elsewhere it is a folder like any other.
+        if (above.Length == 2 && (HasDrive(s) || HasDrive(folder))) return true;
         return above.Length == 0 || at.StartsWith(above + "/", StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    /// The folder a path rule names, up to its first wildcard; null for a rule that belongs to the run folder. Claude Code takes
+    /// "~/" (the home folder), "//" (the root of the file system) and on Windows a drive with either slash (CB-3400, tried).
+    /// </summary>
+    private static string? Root(string specifier)
+    {
+        var s = specifier.Replace('\\', '/');
+        return s.StartsWith("~/", StringComparison.Ordinal) ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Fixed(s[2..]))
+            : s.StartsWith("//", StringComparison.Ordinal) ? Fixed(s[1..])
+            : HasDrive(s) ? Fixed(s) : null;
+    }
+
+    private static bool HasDrive(string path) => path.Length > 1 && char.IsAsciiLetter(path[0]) && path[1] == ':';
 
     /// <summary>
     /// The main checkout of a linked git worktree, or null: the worktree's <c>.git</c> is a file that names its git folder,
@@ -289,10 +304,7 @@ public sealed partial class ClaudeWorkCheck
     {
         if (CoversAll(rule, tool)) return true;
         if (Specifier(rule, tool) is not { Length: > 0 } s) return false;
-        if (s.StartsWith("~/", StringComparison.Ordinal))
-            return Under(folder, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Fixed(s[2..])));
-        // "//" starts at the root of the file system; a single "/" at the run folder.
-        return !s.StartsWith("//", StringComparison.Ordinal) || Under(folder, Fixed(s[1..]));
+        return Root(s) is not { } root || Under(folder, root);
     }
 
     private static string? Specifier(string rule, string tool) =>
