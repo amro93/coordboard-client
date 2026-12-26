@@ -984,7 +984,7 @@ public sealed class AgentFoldersTests : IDisposable
         git.Run(own, "init").ShouldNotBeNull();
         var otherConfig = Path.Combine(_root, "bim-client.json");
         File.WriteAllText(otherConfig, """{ "project": "BIM" }""");
-        AgentLink.Link("claude", Agent, own, Exe, otherConfig);
+        AgentLink.Link("opencode", Agent, own, Exe, otherConfig); // not Claude Code, which is taken when no app is named
         var config = Config(withBuilder: false);
         config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own });
         var folders = new AgentFolders(config, git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
@@ -993,9 +993,9 @@ public sealed class AgentFoldersTests : IDisposable
         folders.Refused += said.Add;
         folders.Repaired = woken.Add;
 
-        (await folders.EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull().ShouldContain("linked to the board for project BIM");
+        (await folders.EnsureAsync(Agent, "opencode")).Problem.ShouldNotBeNull().ShouldContain("linked to the board for project BIM");
         folders.HealthFindings().ShouldHaveSingleItem("the finding stays while the folder is refused");
-        await folders.EnsureAsync(Agent, "claude-code");
+        await folders.EnsureAsync(Agent, "opencode");
 
         said.ShouldBe([$"work folder refused: {Agent}"]);
         woken.ShouldBeEmpty();
