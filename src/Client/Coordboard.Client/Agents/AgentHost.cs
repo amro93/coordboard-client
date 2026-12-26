@@ -1048,6 +1048,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 a.SessionStartedAt = now;
                 a.SessionCard = claim.CurrentCard?.Key;
                 a.ForceFresh = false;
+                a.SessionNeverBegan = false;
                 a.LastStartFailed = false;
                 a.StartFailures = 0;
                 a.LastContextTokens = null;
@@ -1613,6 +1614,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 a.LastProgressNote = usage.LastText.Length > 1200 ? usage.LastText[^1200..] : usage.LastText;
             }
+
+            // CB-3424: a new session whose program never started has no conversation; a continued one still has its own.
+            a.SessionNeverBegan = run.FreshSession && a.Process is null;
 
             // CB-32: a continued run that failed fast without the app reporting any session output did not resume; the
             // first is retried in the same session, the second starts fresh (SOP 12).
@@ -3051,13 +3055,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 throw new InvalidOperationException($"Agent '{handle}' is already running.");
             }
 
-            var fresh = a.SessionId is null || a.ForceFresh;
+            var fresh = a.SessionId is null || a.ForceFresh || a.SessionNeverBegan;
             if (fresh)
             {
                 EndTokens(a, null);
                 a.SessionId = Guid.CreateVersion7();
                 a.SessionStartedAt = now;
                 a.ForceFresh = false;
+                a.SessionNeverBegan = false;
             }
 
             a.Running = true;
@@ -3348,13 +3353,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             RefuseEndedSession();
-            var fresh = a.SessionId is null || a.ForceFresh;
+            var fresh = a.SessionId is null || a.ForceFresh || a.SessionNeverBegan;
             if (fresh)
             {
                 EndTokens(a, null);
                 a.SessionId = Guid.CreateVersion7();
                 a.SessionStartedAt = now;
                 a.ForceFresh = false;
+                a.SessionNeverBegan = false;
             }
 
             a.Running = true;
@@ -3931,6 +3937,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 LastContextTokens = a.LastContextTokens,
                 SessionCost = a.SessionCost,
                 ForceFresh = a.ForceFresh,
+                SessionNeverBegan = a.SessionNeverBegan,
                 LastStartFailed = a.LastStartFailed,
                 StartFailures = a.StartFailures,
                 LastProgressNote = a.LastProgressNote,
@@ -4078,6 +4085,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         a.LastContextTokens = s.LastContextTokens;
         a.SessionCost = s.SessionCost;
         a.ForceFresh = s.ForceFresh;
+        a.SessionNeverBegan = s.SessionNeverBegan;
         a.LastStartFailed = s.LastStartFailed;
         a.StartFailures = s.StartFailures is 0 && s.LastStartFailed ? 1 : s.StartFailures; // state saved before CB-32
         a.LastProgressNote = s.LastProgressNote;
