@@ -1,4 +1,6 @@
+using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
+using Coordboard.Client.Config;
 using Coordboard.Client.Doctor;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Security;
@@ -160,6 +162,44 @@ public sealed class DoctorWatchdogTests
 
         await cts.CancelAsync();
         await loop;
+    }
+
+    [Fact]
+    public async Task A_refused_work_folder_is_reported_at_once_not_with_the_next_run_a_minute_later()
+    {
+        // CB-3386: in that minute the project's setup showed the agent as online and closed the connect step.
+        var own = Path.Combine(Path.GetTempPath(), "cb3386-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(own);
+        await File.WriteAllTextAsync(Path.Combine(own, "notes.txt"), "mine");
+        try
+        {
+            using var h = new HostHarness();
+            h.AddAgent("coord-client-1", app: "opencode");
+            h.Config.Update(c => c.Agents["coord-client-1"] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
+            var folders = new AgentFolders(h.Config, new FakeGit(), "coordboard-client", null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+            h.Host.Folders = folders;
+            var store = CredentialVault.InMemory();
+            var keys = new DeviceKeys(store);
+            var device = new DeviceService(h.Api, h.Config, new SignInService(h.Api, h.Config, store, h.Clock), keys, new DeviceTokenSource(h.Api, h.Config, keys, h.Clock), h.Clock, h.Log);
+            var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
+            var doctor = new DoctorService(h.Config, h.Host, device, push, new EmptyProbe(), h.Clock, folders: folders);
+            var watchdog = new DoctorWatchdog(doctor, new DoctorReporter(h.Api, h.DeviceTokens, h.Config, h.Clock, h.Log), push, h.Clock, h.Log, folders: folders);
+            using var cts = new CancellationTokenSource();
+            var loop = watchdog.RunAsync(cts.Token);
+            await HostHarness.Eventually(() => watchdog.Runs == 1); // at start, before anything was refused
+
+            (await h.Host.WakeAsync("coord-client-1", "client start")).Outcome.ShouldBe(WakeOutcome.NeedsFolder);
+            await AdvanceUntilAsync(h, watchdog.Debounce, () => watchdog.Runs >= 2, "the run after the refusal");
+
+            h.Log.Snapshot().ShouldContain(l => l.Message == "doctor run: work folder refused: coord-client-1");
+            doctor.Last.ShouldNotBeNull().Findings.ShouldContain(f => f.Id == "agent-needs-work-folder:coord-client-1");
+            await cts.CancelAsync();
+            await loop;
+        }
+        finally
+        {
+            Directory.Delete(own, true);
+        }
     }
 
     [Fact]

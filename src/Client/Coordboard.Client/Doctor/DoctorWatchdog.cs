@@ -1,3 +1,4 @@
+using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -158,7 +159,7 @@ public sealed class DoctorReporter(IServerApi api, IDeviceTokenSource deviceToke
 /// what it tried, so the board shows "fixed itself" or one item with what was already tried.
 /// </summary>
 public sealed class DoctorWatchdog(DoctorService doctor, DoctorReporter reporter, PushListener push, TimeProvider clock, ActivityLog log,
-    DoctorFixer? fixer = null)
+    DoctorFixer? fixer = null, AgentFolders? folders = null)
 {
     public TimeSpan Interval { get; init; } = TimeSpan.FromSeconds(60);
 
@@ -212,6 +213,7 @@ public sealed class DoctorWatchdog(DoctorService doctor, DoctorReporter reporter
     public async Task RunAsync(CancellationToken ct)
     {
         push.Dropped += Trigger;
+        folders?.Refused += Trigger; // CB-3386
         try
         {
             while (!ct.IsCancellationRequested)
@@ -238,6 +240,7 @@ public sealed class DoctorWatchdog(DoctorService doctor, DoctorReporter reporter
         finally
         {
             push.Dropped -= Trigger;
+            folders?.Refused -= Trigger;
         }
     }
 

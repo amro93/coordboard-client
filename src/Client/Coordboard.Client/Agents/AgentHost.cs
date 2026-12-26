@@ -2373,7 +2373,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
     public Doctor.ISystemProbe? SystemProbe { get; set; }
 
     /// <summary>CB-1254: makes a work folder for a Claude Code agent that has none here (null: runs go as configured).</summary>
-    public AgentFolders? Folders { get; set; }
+    public AgentFolders? Folders
+    {
+        get;
+        set
+        {
+            field = value;
+            field?.Repaired = handle => _ = WakeAsync(handle, "its work folder is repaired"); // CB-3386
+        }
+    }
 
     /// <summary>
     /// CB-2304 (review item 6, round 2): whether a headless Claude run in this folder, with these start options, may work
