@@ -43,7 +43,7 @@ See [`python/README.md`](python/README.md) for the uv commands, checks and singl
 
 Requires the .NET 11 SDK and Node.js. [Build](.github/workflows/build.yml) builds every push, and publishes a release for
 each version tag (`git tag v1.2.3 && git push origin v1.2.3`). [Tests](.github/workflows/tests.yml) runs the client's
-test suite (`src/Tests/Coord.Client.Tests`) on every push and pull request. [Python client](.github/workflows/python.yml)
+test suite (`src/Tests/Coord.Client.Tests`) on Windows and Linux for every push and pull request. [Python client](.github/workflows/python.yml)
 runs ruff, mypy, pytest, the wheel via `uvx` and the single-file binary on Windows, macOS and Linux.
 
 ```bash
