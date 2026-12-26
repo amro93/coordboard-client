@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { addProject, getProjects, PROJECT_PREFIX, removeProject } from "@/api/local";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Button, Card } from "@/components/ui";
 import { cn } from "@/lib/cn";
 import { projectKeyValid } from "@/lib/project-key";
@@ -12,6 +13,7 @@ export function ProjectsPanel() {
   const queryClient = useQueryClient();
   const projects = useQuery({ queryKey: ["projects"], queryFn: getProjects, refetchInterval: 5_000 });
   const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState<string | null>(null);
   const [server, setServer] = useState("");
   const [project, setProject] = useState("");
   const [tenant, setTenant] = useState("");
@@ -57,9 +59,7 @@ export function ProjectsPanel() {
                   variant="danger"
                   className="ml-auto"
                   disabled={remove.isPending}
-                  onClick={() => {
-                    if (window.confirm(t("projects.removeConfirm", { project: p.project }))) remove.mutate(p.project!);
-                  }}
+                  onClick={() => setRemoving(p.project)}
                 >
                   {t("projects.remove")}
                 </Button>
@@ -68,6 +68,18 @@ export function ProjectsPanel() {
           );
         })}
       </ul>
+      {removing && (
+        <ConfirmDialog
+          title={t("projects.removeConfirmTitle", { project: removing })}
+          body={t("projects.removeConfirm")}
+          confirmLabel={t("projects.remove")}
+          onConfirm={() => {
+            setRemoving(null);
+            remove.mutate(removing);
+          }}
+          onCancel={() => setRemoving(null)}
+        />
+      )}
       {adding && (
         <form
           className="mt-3 grid gap-2 sm:grid-cols-4"

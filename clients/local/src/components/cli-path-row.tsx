@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { clearCliPath, installCli, setCliPath, type CliInstallResult, type CliStatus } from "@/api/local";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui";
 
 /** CB-655: one agent CLI in the Devices and builds card: its self-check and a path setting validated by --version. */
@@ -11,6 +12,7 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
   const [path, setPath] = useState(cli.path ?? "");
   const [error, setError] = useState<string | null>(null);
   const [install, setInstall] = useState<CliInstallResult | null>(null);
+  const [asking, setAsking] = useState(false);
 
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ["state"] });
@@ -86,12 +88,7 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
         )}
         {(!cli.available || cli.upgradeAvailable) && (
           <Button
-            onClick={() => {
-              const confirmText = cli.upgradeAvailable
-                ? t("build.upgradeConfirm", { cli: cli.name, version: cli.pinnedVersion ?? "" })
-                : t("build.installConfirm", { cli: cli.name });
-              if (window.confirm(confirmText)) installMutation.mutate();
-            }}
+            onClick={() => setAsking(true)}
             disabled={installMutation.isPending}
             data-testid={cli.upgradeAvailable ? `cli-upgrade-${cli.name}` : `cli-install-${cli.name}`}
           >
@@ -99,6 +96,21 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
           </Button>
         )}
       </div>
+      {asking && (
+        <ConfirmDialog
+          title={cli.upgradeAvailable
+            ? t("build.upgradeConfirmTitle", { cli: cli.name, version: cli.pinnedVersion ?? "" })
+            : t("build.installConfirmTitle", { cli: cli.name })}
+          body={cli.upgradeAvailable ? t("build.upgradeConfirm") : t("build.installConfirm")}
+          confirmLabel={cli.upgradeAvailable ? t("build.upgrade") : t("build.install")}
+          variant="primary"
+          onConfirm={() => {
+            setAsking(false);
+            installMutation.mutate();
+          }}
+          onCancel={() => setAsking(false)}
+        />
+      )}
       {cli.candidates && cli.candidates.length > 0 && (
         <ul className="space-y-1 border-t pt-1.5" data-testid={`cli-candidates-${cli.name}`}>
           {cli.candidates.map((candidate) => (

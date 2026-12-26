@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { enrollDevice, rotateKey, signIn, signOut, type DeviceState } from "@/api/local";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Button, Card, Dl } from "@/components/ui";
 import { SettingsForm } from "@/components/settings-form";
 
@@ -9,6 +10,7 @@ export function DevicePanel({ device }: { device: DeviceState }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState(false);
+  const [rotating, setRotating] = useState(false);
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["state"] });
 
   const signInMutation = useMutation({
@@ -46,18 +48,24 @@ export function DevicePanel({ device }: { device: DeviceState }) {
             </a>
           )}
           {device.status === "approved" && (
-            <Button
-              onClick={() => {
-                if (window.confirm(t("device.rotateConfirm"))) rotateMutation.mutate();
-              }}
-            >
-              {t("device.rotate")}
-            </Button>
+            <Button onClick={() => setRotating(true)}>{t("device.rotate")}</Button>
           )}
           <Button onClick={() => setEditing((e) => !e)}>{t("device.settings")}</Button>
         </>
       }
     >
+      {rotating && (
+        <ConfirmDialog
+          title={t("device.rotateConfirmTitle")}
+          body={t("device.rotateConfirm")}
+          confirmLabel={t("device.rotate")}
+          onConfirm={() => {
+            setRotating(false);
+            rotateMutation.mutate();
+          }}
+          onCancel={() => setRotating(false)}
+        />
+      )}
       {editing ? (
         <SettingsForm onDone={() => setEditing(false)} />
       ) : (

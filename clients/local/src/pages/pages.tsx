@@ -132,7 +132,7 @@ export function DevicesPage({ device, setupRequested, version, port, clis, lastU
           items={[
             [t("build.version"), <code key="v" className="font-mono text-xs">{version ?? t("common.none")}</code>],
             [t("build.port"), <code key="p" className="font-mono text-xs">{port ?? t("common.none")}</code>],
-            [t("build.update"), <BuildUpdate key="u" lastUpdate={lastUpdate} />],
+            [t("build.update"), <BuildUpdate key="u" version={version} lastUpdate={lastUpdate} />],
           ]}
         />
         <h3 className="mt-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("build.clis")}</h3>
