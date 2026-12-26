@@ -47,6 +47,9 @@ export function BuildUpdate({ version, lastUpdate }: { version: string | null; l
   const back = pressed !== null && ((last !== null && last.at !== pressed.lastAt) || version !== pressed.version);
   const running = update.isPending || started || (data?.updating === true && version !== data.latest?.version);
 
+  // Loading the build may take its time; the restart may not.
+  const restarting = running && !update.isPending;
+
   const { reset } = update;
   useEffect(() => {
     if (!back) return;
@@ -58,10 +61,10 @@ export function BuildUpdate({ version, lastUpdate }: { version: string | null; l
 
   useEffect(() => {
     setSlow(false);
-    if (!started) return;
+    if (!restarting) return;
     const timer = setTimeout(() => setSlow(true), SLOW_AFTER_MS);
     return () => clearTimeout(timer);
-  }, [started]);
+  }, [restarting]);
 
   const offered = data?.updateAvailable && data.latest && data.latest.version !== version ? data.latest : null;
   const news = ended !== null && last !== null && last.at !== ended.lastAt;
@@ -100,7 +103,7 @@ export function BuildUpdate({ version, lastUpdate }: { version: string | null; l
           onCancel={() => setAsking(false)}
         />
       )}
-      {running && slow && (
+      {restarting && slow && (
         <p className="text-[11.5px] text-status-stuck-text" role="alert" data-testid="build-update-slow">
           {t("build.updateSlow")} <code className="font-mono">coordboard-client</code>
         </p>

@@ -120,6 +120,34 @@ test("CB-2707: the client may stop before it answers the press: no error stays o
   await expect(page.getByTestId("build-update-last")).toContainText("Updated to 10.0.0+bbbbbbb");
 });
 
+test("CB-2707: leaving the page during an update and coming back shows the same", async ({ page }) => {
+  await page.clock.install();
+  const now = await client(page);
+  await pressUpdate(page);
+  const leaveAndReturn = async () => {
+    await page.evaluate(() => { window.location.hash = "#/audit"; });
+    await expect(row(page)).toHaveCount(0);
+    await page.evaluate(() => { window.location.hash = "#/devices"; });
+    await expect(row(page)).toBeVisible();
+  };
+  await page.clock.runFor(1_000);
+  await leaveAndReturn();
+  await expect(page.getByTestId("build-update-progress")).toContainText("Restarting with 10.0.0+bbbbbbb");
+  await expect(page.getByTestId("build-update-button")).toHaveCount(0);
+
+  now.down = true;
+  await page.clock.runFor(125_000);
+  await expect(page.getByTestId("build-update-slow")).toBeVisible();
+  await leaveAndReturn();
+  await expect(page.getByTestId("build-update-progress")).toBeVisible();
+  Object.assign(now, { down: false, version: latest.version, lastUpdate: outcome(latest.version, "updated") });
+  await page.clock.runFor(60_000);
+  await expect(page.getByTestId("build-update-progress")).toHaveCount(0);
+  await expect(page.getByTestId("build-update-slow")).toHaveCount(0);
+  await expect(page.getByTestId("build-update-button")).toHaveCount(0);
+  await expect(page.getByTestId("build-update-last")).toContainText("1.4.2 to 10.0.0+bbbbbbb");
+});
+
 test("a failed update says why and leaves the button usable", async ({ page }) => {
   await mockConsole(page);
   await offerBuild(page);
