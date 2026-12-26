@@ -110,6 +110,22 @@ public sealed class NeverBegunSessionTests : IDisposable
     }
 
     [Fact]
+    public async Task A_session_that_began_goes_on_after_a_run_that_found_no_command()
+    {
+        using var h = new HostHarness();
+        h.AddAgent();
+        var real = await h.RunOnceAsync(0, ShortRun);
+
+        h.Config.Update(c => c.Adapters["fake"].Command = "");
+        (await RunWithoutProgramAsync(h)).SessionId.ShouldBe(real.SessionId);
+        h.Config.Update(c => c.Adapters["fake"].Command = "fake-agent");
+
+        var next = await h.RunOnceAsync(0, ShortRun);
+        next.FreshSession.ShouldBeFalse();
+        h.Runner.Last.Spec.Args.ShouldBe(["--resume", real.SessionId.ToString()]);
+    }
+
+    [Fact]
     public async Task A_client_restart_does_not_forget_that_the_session_never_began()
     {
         Guid without;
