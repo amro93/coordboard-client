@@ -2,8 +2,8 @@ name: Tests
 
 # Runs the client's test suite (src/Tests/Coord.Client.Tests) and the local page's browser tests (clients/local) on
 # every push and pull request. Both live in this repository with the client they test, so a change is tested where it is
-# made. The client suite runs on Windows: the client is a Windows-first app and part of it reads Windows paths and
-# process command lines.
+# made. The client suite runs on Windows and on Linux (CB-3403): the client runs on both, and a fault can show on one
+# of them only. Tests that need the other system skip themselves.
 
 on:
   push:
@@ -20,9 +20,17 @@ concurrency:
 
 jobs:
   test:
-    name: Client tests
-    runs-on: windows-latest
+    name: Client tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false # a fault on one system must not hide the result of the other
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: Linux
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
