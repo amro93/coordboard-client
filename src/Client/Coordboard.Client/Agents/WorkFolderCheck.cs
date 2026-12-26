@@ -18,8 +18,12 @@ public sealed record FolderLink(bool Linked, string? OtherProject);
 /// </summary>
 public static class WorkFolderCheck
 {
-    /// <summary>The files the client itself writes into a folder when it links it: an otherwise empty folder is still empty.</summary>
-    private static readonly string[] ClientFiles = [".mcp.json", ".claude", "kilo.json"];
+    /// <summary>
+    /// The files and folders the client itself writes into a folder when it links it, for every app it can link (CB-3386:
+    /// OpenCode's was missing, so its own file made the folder a foreign one): an otherwise empty folder is still empty.
+    /// </summary>
+    private static readonly HashSet<string> ClientFiles =
+        AgentAppCatalog.Default.All.SelectMany(a => a.LinkedFiles).Select(f => f.Split('/')[0]).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// 1. Why <paramref name="folder"/> is no work folder when it is not a git repository or worktree; null when it is one. An
@@ -35,7 +39,7 @@ public static class WorkFolderCheck
         }
 
         var entries = Directory.EnumerateFileSystemEntries(folder).Select(Path.GetFileName);
-        return entries.All(e => ClientFiles.Contains(e, StringComparer.OrdinalIgnoreCase))
+        return entries.All(e => ClientFiles.Contains(e!))
             ? null
             : $"{folder} is not a git repository or worktree, so the agent's commits have nowhere to go. Give it a worktree of the project's repository.";
     }

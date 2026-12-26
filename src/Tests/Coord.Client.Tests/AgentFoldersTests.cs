@@ -40,6 +40,12 @@ public sealed class AgentFoldersTests : IDisposable
     {
         try
         {
+            // The tests with the real git leave read-only object files, which Windows refuses to delete.
+            foreach (var file in Directory.EnumerateFiles(_root, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
+
             Directory.Delete(_root, recursive: true);
         }
         catch (IOException)
@@ -112,15 +118,19 @@ public sealed class AgentFoldersTests : IDisposable
     }
 
     [Fact]
-    public async Task With_no_other_agents_an_empty_folder_is_made_under_the_home_projects_folder()
+    public async Task With_no_other_agents_a_repository_is_started_under_the_home_projects_folder_and_the_agent_gets_a_worktree_of_it()
     {
+        _git.RemoteHead = null;
         var config = Config(withBuilder: false);
 
         var made = await Folders(config).EnsureAsync(Agent, null);
 
+        var repository = Path.Combine(_root, "home", "projects", "cb");
         var expected = Path.Combine(_root, "home", "projects", "cb-" + Agent);
         made.Folder.ShouldBe(expected);
-        _git.CallsOf("worktree").ShouldBeEmpty();
+        _git.Calls.ShouldContain(c => c.Dir == repository && c.Args[0] == "init");
+        _git.Calls.ShouldContain(c => c.Dir == repository && c.Args.Contains("commit") && c.Args.Contains("--allow-empty"));
+        _git.CallsOf("worktree", "add").ShouldHaveSingleItem().ShouldBe(["worktree", "add", "-b", $"agent/{Agent}-home", expected, "HEAD"]);
         File.Exists(Path.Combine(expected, ".mcp.json")).ShouldBeTrue("linked to the board");
         config.Current.Agents[Agent].WorkDir.ShouldBe(expected);
         config.Current.Agents[Agent].App.ShouldBe("claude-code", "the default app");
@@ -210,9 +220,8 @@ public sealed class AgentFoldersTests : IDisposable
         finding.Evidence.ShouldBe(refused.Problem);
         finding.Fix.ShouldBe(AgentFolders.FixHint(Agent, "claude-code"));
 
-        // Made a worktree of the project's repository: accepted at the next check (the verdict is kept for RetryAfter).
+        // Made a worktree of the project's repository: accepted at the next wake (CB-3386: a refusal is not kept).
         _git.AddRepo(_repo, _builder, own);
-        _clock.Advance(AgentFolders.RetryAfter);
         (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
         folders.HealthFindings().ShouldBeEmpty();
     }
@@ -398,22 +407,23 @@ public sealed class AgentFoldersTests : IDisposable
     }
 
     [Fact]
-    public async Task A_refused_folder_is_told_to_the_agent_once_per_reason_and_a_changed_folder_is_checked_at_once()
+    public async Task A_refused_folder_is_one_finding_and_one_log_line_no_message_and_a_changed_folder_is_checked_at_once()
     {
         var (config, own) = Recorded();
         File.WriteAllText(Path.Combine(own, "notes.txt"), "not a repository");
-        var folders = Folders(config);
+        var log = new ActivityLog(_clock);
+        var folders = Folders(config, log);
 
         await folders.EnsureAsync(Agent, "claude-code");
         await folders.EnsureAsync(Agent, "claude-code");
         _clock.Advance(AgentFolders.RetryAfter);
         await folders.EnsureAsync(Agent, "claude-code");
 
-        var told = _api.ToolCalls.Where(c => c.Tool == "board_post").Select(c => JsonSerializer.Serialize(c.Args)).ToList();
-        told.ShouldHaveSingleItem("one notice per reason, not per wake");
-        told[0].ShouldContain($"\"to\":\"{Agent}\"");
-        told[0].ShouldContain("\"priority\":\"high\"");
-        told[0].ShouldContain("is not a git repository or worktree");
+        // CB-3386: the board tells the agent's sponsor from the finding. A message of the client's own needed a permission
+        // its device does not have, and an agent that can't run would not have read it.
+        _api.ToolCalls.ShouldNotContain(c => c.Tool == "board_post");
+        folders.HealthFindings().ShouldHaveSingleItem().Evidence.ShouldContain("is not a git repository or worktree");
+        log.Snapshot(e => e.Agent == Agent && e.Kind == LogKinds.Error).ShouldHaveSingleItem("logged once per reason, not per wake");
 
         // Another folder recorded: checked at once, not after the kept verdict.
         var fresh = Path.Combine(_projects, "coordboard-" + Agent + "-2");
@@ -570,7 +580,7 @@ public sealed class AgentFoldersTests : IDisposable
         second.Outcome.ShouldBe(WakeOutcome.NeedsFolder);
         h.Runner.Started.ShouldBeEmpty("no run starts in the trunk");
         h.Api.ClaimCalls.ShouldBeEmpty("nothing is claimed for an agent that cannot run");
-        _git.CallsOf("worktree", "list").Count().ShouldBe(checks, "the verdict is kept: no git calls on every wake");
+        _git.CallsOf("worktree", "list").Count().ShouldBe(2 * checks, "CB-3386: a refused folder is looked at again on every wake, so a repair counts at once");
         var finding = h.Host.Folders.HealthFindings().ShouldHaveSingleItem();
         finding.Agent.ShouldBe(Agent);
         finding.Evidence.ShouldStartWith($"{_repo} is the main checkout of coordboard, not a worktree of its own");
@@ -601,6 +611,11 @@ public sealed class AgentFoldersTests : IDisposable
 
         process.Spec.WorkDir.ShouldBe(own);
         h.Host.Folders.HealthFindings().ShouldBeEmpty();
+
+        // A good verdict is kept: no git calls on every wake.
+        var calls = _git.Calls.Count;
+        (await h.Host.Folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+        _git.Calls.Count.ShouldBe(calls);
     }
 
     [Fact]
@@ -623,10 +638,8 @@ public sealed class AgentFoldersTests : IDisposable
                                  $"runs there overwrite each other's work on the shared branch (CB-1327). Give @{Agent} its own worktree.");
         folders.HealthFindings().ShouldHaveSingleItem().Agent.ShouldBe(Agent);
 
-        // Checked out on a branch of its own: kept, once the kept verdict is due again.
+        // Checked out on a branch of its own: accepted at the next wake.
         _git.Heads[_repo] = "agent/claude-xu-2";
-        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBeNull("the verdict is kept for RetryAfter");
-        _clock.Advance(AgentFolders.RetryAfter);
         (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(_repo);
         folders.HealthFindings().ShouldBeEmpty();
     }
@@ -766,5 +779,135 @@ public sealed class AgentFoldersTests : IDisposable
         recorded.ShouldBeFalse();
         kept.ShouldBe("/work/mine");
         config.Current.Agents[Agent].App.ShouldBe("claude-code", "the app is recorded when missing");
+    }
+
+    // ---- CB-3386: the folder the client makes itself, on a computer with no repository of the project yet ----
+
+    [Fact]
+    public async Task A_second_agent_gets_a_worktree_of_the_repository_the_client_started_and_the_first_one_stays_accepted()
+    {
+        var config = Config(withBuilder: false);
+        var folders = Folders(config);
+        var first = (await folders.EnsureAsync("coord-client-1", "opencode")).Folder.ShouldNotBeNull();
+
+        var second = (await folders.EnsureAsync("coord-client-2", "opencode")).Folder.ShouldNotBeNull();
+
+        second.ShouldBe(Path.Combine(_root, "home", "projects", "cb-coord-client-2"));
+        _git.CallsOf("init").Count().ShouldBe(1, "one repository for the project");
+        _clock.Advance(AgentFolders.RetryAfter);
+        (await folders.EnsureAsync("coord-client-1", "opencode")).Folder.ShouldBe(first, "it is a worktree, not the trunk (CB-1304)");
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("claude-code", ".mcp.json")]
+    [InlineData("kilo-code", "kilo.json")]
+    [InlineData("opencode", "opencode.json")]
+    public async Task A_folder_that_holds_only_the_clients_own_link_file_is_no_foreign_folder(string app, string file)
+    {
+        // An earlier client made it without git, and refused it for OpenCode because of the file it had written itself.
+        var (config, own) = Recorded();
+        config.Update(c => c.Agents[Agent].App = app);
+        AgentLink.Link(app, Agent, own, Exe, null);
+        File.Exists(Path.Combine(own, file)).ShouldBeTrue();
+
+        (await Folders(config).EnsureAsync(Agent, app)).Folder.ShouldBe(own);
+    }
+
+    [Fact]
+    public async Task Without_git_on_the_computer_the_agent_gets_an_empty_folder_as_before_and_the_log_says_so()
+    {
+        _git.Missing = true;
+        var config = Config(withBuilder: false);
+        var log = new ActivityLog(_clock);
+
+        var made = await Folders(config, log).EnsureAsync(Agent, "opencode");
+
+        made.Folder.ShouldBe(Path.Combine(_root, "home", "projects", "cb-" + Agent));
+        Directory.Exists(Path.Combine(_root, "home", "projects", "cb")).ShouldBeFalse("nothing half-made is left");
+        log.Snapshot(e => e.Agent == Agent).ShouldContain(e => e.Message.Contains("without git", StringComparison.Ordinal));
+        (await Folders(config).EnsureAsync(Agent, "opencode")).Folder.ShouldBe(made.Folder, "and it is accepted at the next wake");
+    }
+
+    [Fact]
+    public async Task A_set_up_that_fails_after_the_repository_was_started_takes_the_repository_away_again()
+    {
+        _git.FailWorktreeAdd = true;
+        var config = Config(withBuilder: false);
+
+        var made = await Folders(config).EnsureAsync(Agent, "opencode");
+
+        made.Folder.ShouldBeNull();
+        _git.CallsOf("init").Count().ShouldBe(1);
+        Directory.Exists(Path.Combine(_root, "home")).ShouldBeFalse("nothing half-made is left, the projects folder included");
+        config.Current.Agents.ContainsKey(Agent).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task A_folder_of_somebody_else_with_the_projects_name_is_not_touched()
+    {
+        var theirs = Path.Combine(_root, "home", "projects", "cb");
+        Directory.CreateDirectory(theirs);
+        File.WriteAllText(Path.Combine(theirs, "holiday.txt"), "photos");
+        var config = Config(withBuilder: false);
+
+        var made = await Folders(config).EnsureAsync(Agent, "opencode");
+
+        made.Folder.ShouldNotBeNull();
+        _git.Calls.ShouldNotContain(c => c.Dir == theirs && c.Args[0] == "init");
+        Directory.EnumerateFileSystemEntries(theirs).Select(Path.GetFileName).ShouldBe(["holiday.txt"]);
+        _git.Calls.ShouldContain(c => c.Dir == Path.Combine(_root, "home", "projects", "cb-repository") && c.Args[0] == "init");
+    }
+
+    [Fact]
+    public async Task The_repository_the_client_started_is_used_again_for_an_agent_added_after_the_first_one_left()
+    {
+        var config = Config(withBuilder: false);
+        var folders = Folders(config);
+        await folders.EnsureAsync("coord-client-1", "opencode");
+        _git.FirstCommits[Path.Combine(_root, "home", "projects", "cb", ".git")] = AgentFolders.FirstCommit;
+        config.Update(c => c.Agents.Remove("coord-client-1"));
+
+        (await folders.EnsureAsync("coord-client-2", "opencode")).Folder.ShouldNotBeNull();
+
+        _git.CallsOf("init").Count().ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task On_a_computer_with_no_repository_a_wake_starts_a_run_in_a_folder_real_git_accepts_and_so_does_the_next_one()
+    {
+        // The set-up of CB-2377: a new computer, OpenCode the only app, no repository of the project. With the real git.
+        var home = Path.Combine(_root, "home");
+        using var h = new HostHarness();
+        h.AddAgent("coord-client-1", app: "opencode");
+        var git = new GitCli();
+        h.Host.Folders = new AgentFolders(h.Config, git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: home);
+
+        var (_, process) = await h.StartRunAsync("coord-client-1");
+
+        var own = h.Config.Current.Agents["coord-client-1"].WorkDir.ShouldNotBeNull();
+        process.Spec.WorkDir.ShouldBe(own);
+        git.Run(own, "rev-parse", "--verify", "HEAD").ShouldNotBeNullOrEmpty("it has a first commit");
+        git.Run(own, "status", "--porcelain").ShouldBe("", "the client's own files are not offered for a commit");
+        git.Run(own, "rev-parse", "--abbrev-ref", "HEAD").ShouldBe("agent/coord-client-1-home");
+        (await h.Host.Folders.EnsureAsync("coord-client-1", "opencode")).Folder.ShouldBe(own, "the next wake accepts the folder with its link file in it");
+        h.Host.Folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_folder_repaired_by_hand_is_accepted_at_the_next_wake_with_real_git()
+    {
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        File.WriteAllText(Path.Combine(own, "notes.txt"), "mine");
+        var config = Config(withBuilder: false);
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
+        var git = new GitCli();
+        var folders = new AgentFolders(config, git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        (await folders.EnsureAsync(Agent, "opencode")).Problem.ShouldNotBeNull();
+
+        git.Run(own, "init").ShouldNotBeNull();
+
+        (await folders.EnsureAsync(Agent, "opencode")).Folder.ShouldBe(own);
     }
 }
