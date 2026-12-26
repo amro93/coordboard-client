@@ -122,7 +122,7 @@ public sealed partial class AgentReportBuilder
             var permission = _host.Console?.PendingPermissionSummary(a.Handle) ?? "-";
             // CB-2497: changed rules, or a refusal during a run, reach the board at the next pulse.
             var (canWork, whyNot) = CanWork(a);
-            parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}:{permission}:{(canWork == false ? whyNot : canWork is null ? "-" : "w")}");
+            parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}:{permission}:{(canWork == false ? whyNot : canWork is null ? "-" : "w")}:{Notice(a)}");
         }
 
         if (_rules is not null) parts.Add(_rules.Signature()); // CB-2493: a yes or a finished check shows at the next pulse
@@ -310,7 +310,7 @@ public sealed partial class AgentReportBuilder
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
             null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
-            status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle));
+            status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a));
     }
 
     /// <summary>CB-2497: may the agent change files? Only for a Claude Code agent the client starts itself; else not known.</summary>
@@ -328,11 +328,20 @@ public sealed partial class AgentReportBuilder
         // command permissions approved, or an edit or git commit they refuse) mean the agent can't work yet, with the reason.
         var (allowed, why) = local?.WorkDir is { Length: > 0 } folder ? Setup.HeadlessPermissions.Assess(folder, args, _claudeHome, acpMode) : (true, null);
         // CB-2493: no rules because nobody said yes yet is said in those words, before any rule that is missing is named.
-        if (!allowed && why == Setup.HeadlessPermissions.NoRulesReason && _rules?.WaitsForYes == true) return (false, "waits for the yes to its command list");
-        if (check.CanWork == false) return check;
-        if (!allowed) return (false, why);
+        if (!allowed && why == Setup.HeadlessPermissions.NoRulesReason && _rules?.WaitsForYes == true) return (false, Setup.WorkRules.WaitsReason);
+        if (check.CanWork == false) return (false, Setup.RulesOverview.WithYes(cfg, check.Reason));
+        if (!allowed) return (false, Setup.RulesOverview.WithYes(cfg, why));
 
         return check;
+    }
+
+    /// <summary>CB-2919: older or wider rules than the list, for an agent the client starts itself; null when there is nothing to say.</summary>
+    private RulesNotice? Notice(AgentState a)
+    {
+        var cfg = _config.Current;
+        return cfg.Agents.GetValueOrDefault(a.Handle) is { IsAttachedOnly: false } local
+               && Setup.RulesOverview.Of(cfg, a.Handle, local, _claudeHome) is { } r && (r.WaitsForYes || r.Wider is not null)
+            ? new(r.WaitsForYes, r.Wider) : null;
     }
 
     /// <summary>CB-1310: the running gate when it runs in the agent's work folder (or below it), else null.</summary>

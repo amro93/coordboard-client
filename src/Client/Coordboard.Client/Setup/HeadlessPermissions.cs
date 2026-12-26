@@ -31,6 +31,19 @@ public static class HeadlessPermissions
     public const string NoRulesReason = "can't run commands: no permissions set";
 
     /// <summary>
+    /// CB-2919: files may be changed in the work folder only. An Edit rule counts for every tool that changes files, and "/" is
+    /// the folder the settings file belongs to (tried with Claude Code 2.1.357: a file outside, through a link, in another
+    /// working copy or in the main checkout is refused).
+    /// </summary>
+    public const string FolderEdit = "Edit(/**)";
+
+    /// <summary>
+    /// CB-2919: the rules that let an agent change files anywhere. The bare names only: "Edit(*)" and "Edit(**)" stay in the
+    /// folder the agent works in (tried with Claude Code 2.1.357).
+    /// </summary>
+    public static readonly string[] GeneralEdits = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+    /// <summary>
     /// The refused commands, in the form Claude Code matches (a tool and a glob over its command). A push to main or HEAD,
     /// with a refspec (any colon), forced or deleting is refused whatever else is allowed.
     /// </summary>
@@ -51,13 +64,17 @@ public static class HeadlessPermissions
         "Bash(git diff*--ext*)", "PowerShell(git diff*--ext*)",
         "Bash(git log*--ext*)", "PowerShell(git log*--ext*)",
         "Bash(git show*--ext*)", "PowerShell(git show*--ext*)",
+        // CB-2919: --output writes a file anywhere.
+        "Bash(git diff*--output*)", "PowerShell(git diff*--output*)",
+        "Bash(git log*--output*)", "PowerShell(git log*--output*)",
+        "Bash(git show*--output*)", "PowerShell(git show*--output*)",
         "Bash(git rebase*--exe*)", "PowerShell(git rebase*--exe*)",
         "Bash(git fetch*--upl*)", "PowerShell(git fetch*--upl*)",
         "Bash(bash ~/gate-lock-main.sh run*)", "PowerShell(bash ~/gate-lock-main.sh run*)",
         // CB-2493: an agent never changes its own rules. An Edit rule counts for every tool that edits files (Claude Code's
         // documentation), and "/" is the folder the agent works in.
         "Edit(/.claude/settings.json)", "Edit(/.claude/settings.local.json)",
-        // New-Item is allowed and can overwrite a file, so it is kept away from the settings folder by name.
+        // New-Item is not on the list, but a person's own rule can allow it: it is kept away from the settings folder by name.
         "PowerShell(New-Item*.claude*)",
     ];
 
@@ -75,6 +92,10 @@ public static class HeadlessPermissions
         "Bash(git rebase*--exec*)", "PowerShell(git rebase*--exec*)",
         "Bash(git fetch*--upload-pack*)", "PowerShell(git fetch*--upload-pack*)",
         "Bash(git diff*--ext-diff*)", "PowerShell(git diff*--ext-diff*)",
+        // CB-2919: files change in the work folder only, also where a person wrote the general rule by hand (the PO's yes to
+        // plan-CB-2919). New-Item writes anywhere.
+        .. GeneralEdits,
+        "PowerShell(New-Item:*)",
     ];
 
     /// <summary>
@@ -158,9 +179,11 @@ public static class HeadlessPermissions
     /// <summary>
     /// Writes the rules to <c>folder/.claude/settings.local.json</c> only when the sponsor approved; otherwise writes nothing.
     /// The file is written beside the old one and then renamed over it, so a stop in the middle leaves the old file whole.
-    /// <paramref name="handle"/> names the agent whose own branches it may push; null adds no push.
+    /// <paramref name="handle"/> names the agent whose own branches it may push; null adds no push. When a rule leaves the
+    /// file, the old file is kept beside it (CB-2919) and <paramref name="copied"/> gets its path.
     /// </summary>
-    public static HeadlessPermissionResult Apply(string folder, IEnumerable<string> allow, bool sponsorApproved, string? handle = null, IReadOnlyList<string>? replaced = null)
+    public static HeadlessPermissionResult Apply(string folder, IEnumerable<string> allow, bool sponsorApproved, string? handle = null, IReadOnlyList<string>? replaced = null,
+        Action<string>? copied = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(folder);
         if (!sponsorApproved)
@@ -173,11 +196,32 @@ public static class HeadlessPermissions
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var existing = File.Exists(path) ? File.ReadAllText(path) : null;
         var text = Merge(existing, rules, AllDenies(), replaced);
+        if (existing is not null && LosesARule(existing, text)) copied?.Invoke(KeepCopy(folder, path, existing));
 
         var beside = path + ".new";
         File.WriteAllText(beside, text, new UTF8Encoding(false));
         File.Move(beside, path, overwrite: true);
         return HeadlessPermissionResult.Written;
+    }
+
+    /// <summary>What a kept copy of a settings file is called: its name, this, and the time.</summary>
+    public const string CopySuffix = ".before-";
+
+    /// <summary>The old file under a new name beside it, out of git. An older copy is never replaced.</summary>
+    private static string KeepCopy(string folder, string path, string text)
+    {
+        AgentLink.ExcludeFromGit(folder, "/.claude/settings.local.json" + CopySuffix + "*");
+        var stem = path + CopySuffix + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+        var copy = stem;
+        for (var n = 2; File.Exists(copy); n++) copy = $"{stem}-{n}";
+        File.WriteAllText(copy, text, new UTF8Encoding(false));
+        return copy;
+    }
+
+    private static bool LosesARule(string before, string after)
+    {
+        JsonNode? old = JsonNode.Parse(string.IsNullOrWhiteSpace(before) ? "{}" : before)?["permissions"], now = JsonNode.Parse(after)?["permissions"];
+        return new[] { "allow", "deny" }.Any(name => !Strings(old?[name]).IsSubsetOf(Strings(now?[name])));
     }
 
     /// <summary>
@@ -327,6 +371,8 @@ public static class HeadlessPermissions
         }
 
         var pattern = rule[(open + 1)..^1];
+        // CB-2919: an edit is asked without a path here: "somewhere in the work folder".
+        if (tool == "Edit" && command.Length == 0) return pattern is "/**" or "**" or "*" or "./**" or "**/*";
         // The legacy "prefix:*" suffix means the same as "prefix *" (Claude Code's documentation).
         if (pattern.EndsWith(":*", StringComparison.Ordinal))
         {

@@ -63,6 +63,8 @@ public sealed class ClientUpdateReporter(IServerApi api, IDeviceTokenSource toke
         if (config.Current is not { Project: { } project, DeviceId: { } device }) return false;
         var ok = last.Outcome == ClientUpdateOutcomes.Updated;
         var result = Describe(last);
+        // CB-2919: an update can bring another list. Who goes on, who waits for the yes and who can't work is said with it.
+        if (ok && Setup.RulesOverview.Summary(Setup.RulesOverview.Read(config.Current)) is { } agents) result = Cut($"{result}; {agents}");
         store?.AddAction(project, ConsoleAudit.Device, last.At, Action, result, ok, "client");
         var token = await tokens.GetAsync(ct).ConfigureAwait(false);
         await api.RecordClientActionAsync(token, project, device,
@@ -70,6 +72,11 @@ public sealed class ClientUpdateReporter(IServerApi api, IDeviceTokenSource toke
         ClientBuilds.MarkReported(pointerPath);
         return true;
     }
+
+    /// <summary>The board keeps this much of a result.</summary>
+    private const int MaxResult = 500;
+
+    private static string Cut(string text) => text.Length <= MaxResult ? text : text[..(MaxResult - 1)] + "…";
 
     /// <summary>The one line the board and the console show for an outcome.</summary>
     public static string Describe(ClientUpdateOutcome o)

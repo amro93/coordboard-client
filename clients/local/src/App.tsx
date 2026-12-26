@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ApiRequestError, getState } from "@/api/local";
 import { useLiveMetrics } from "@/api/metrics";
 import { CommandPalette, ShortcutsDialog, type PaletteAction } from "@/components/command-palette";
+import { RulesNotice } from "@/components/rules-notice";
 import { Shell } from "@/components/shell";
 import { NAV_ITEMS, PAGE_SHORTCUTS, goToRoute, useConsoleRoute } from "@/lib/router";
 import { useTheme } from "@/components/theme/theme-provider";
@@ -162,6 +163,7 @@ export function App() {
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
       >
+        {(route === "overview" || route === "agents") && <RulesNotice rules={state.data?.rules ?? []} />}
         {page}
       </Shell>
       {paletteOpen && <CommandPalette actions={actions} onClose={() => setPaletteOpen(false)} />}

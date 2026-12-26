@@ -152,6 +152,38 @@ public sealed partial class ClaudeWorkCheck
         Rules(FilesIn(folder, configDir).Select(f => (f.Name, f.Level, Text: Read(f.Path))).ToList(), folder, args, acpMode);
 
     /// <summary>
+    /// CB-2919: what lets an agent change files outside its work folder although its own rules don't: a general rule in a
+    /// settings file the client does not write (the user's, the project's, the main checkout's) or in its start options, or a
+    /// mode that asks for no permission. Null: nothing. The agent's own settings.local.json is not looked at: the yes sets it.
+    /// </summary>
+    internal static string? WiderThanFolder(string folder, string configDir, IReadOnlyList<string> args, string? acpMode)
+    {
+        var own = Path.Combine(folder, ".claude", "settings.local.json");
+        var mode = Evaluate(folder, configDir, args, acpMode).Mode;
+        if (new[] { mode, acpMode }.FirstOrDefault(m => m is "bypassPermissions" or "auto") is { } free) return $"its permission mode ({free}) asks nobody";
+        foreach (var (name, _, path) in FilesIn(folder, configDir).Where(f => f.Path != own))
+        {
+            if (Rules([(name, Level.User, Read(path))], folder, [], acpMode: null).Allow.FirstOrDefault(r => ReachesOut(r, folder)) is { } rule)
+                return $"the rule {rule} in {name}";
+        }
+
+        return Values(args, many: true, "--allowedTools", "--allowed-tools").SelectMany(SplitTools).FirstOrDefault(r => ReachesOut(r, folder)) is { } given
+            ? $"the rule {given} in its start options" : null;
+    }
+
+    /// <summary>A bare edit rule, or one for a folder that holds the work folder ("//home/**").</summary>
+    private static bool ReachesOut(string rule, string folder)
+    {
+        if (Setup.HeadlessPermissions.GeneralEdits.Contains(rule, StringComparer.Ordinal)) return true;
+        if (Specifier(rule, "Edit") is not { } s) return false;
+        var root = s.StartsWith("~/", StringComparison.Ordinal) ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Fixed(s[2..]))
+            : s.StartsWith("//", StringComparison.Ordinal) ? Fixed(s[1..]) : null;
+        if (root is null) return false;
+        string at = Portable(folder), above = Portable(root);
+        return above.Length == 0 || at.StartsWith(above + "/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// The main checkout of a linked git worktree, or null: the worktree's <c>.git</c> is a file that names its git folder,
     /// and that folder's <c>commondir</c> leads to the repository's own <c>.git</c>. A bare repository has no main checkout.
     /// </summary>
