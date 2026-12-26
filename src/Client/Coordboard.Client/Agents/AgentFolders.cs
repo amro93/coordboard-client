@@ -21,7 +21,9 @@ public sealed record AgentFolderResult(string? Folder, string? Problem, bool Cre
 /// <item>the folder is <c>&lt;projects root&gt;/&lt;repo&gt;-&lt;handle&gt;</c>; the root is the common parent of the device's other
 /// agents' folders, else <c>~/projects</c>;</item>
 /// <item>when another agent's folder is in a git repository, it is a <c>git worktree</c> of that repository on the branch
-/// <c>agent/&lt;handle&gt;-home</c>, made from the remote's default branch; otherwise an empty folder;</item>
+/// <c>agent/&lt;handle&gt;-home</c>, made from the remote's default branch. CB-3386: with no repository on the device yet the
+/// client starts one, <c>&lt;projects root&gt;/&lt;project&gt;</c> with a first commit, and the folder is a worktree of that; without
+/// git on the device it is an empty folder;</item>
 /// <item>a folder already there is reused, never overwritten (a non-empty one is used as it is);</item>
 /// <item>it is linked to the board the way <c>coordboard-client link --folder</c> does (<see cref="AgentLink.Link"/>), and
 /// <c>agents.&lt;handle&gt;.workDir</c> and <c>app</c> are recorded through the config writer;</item>
@@ -48,6 +50,9 @@ public sealed class AgentFolders(
 
     private readonly IAgentAppCatalog _apps = apps ?? AgentAppCatalog.Default;
 
+    /// <summary>The first commit of a repository the client starts, the same as the local page's (ProjectFolder); it tells the client's own again.</summary>
+    public const string FirstCommit = "coordboard: workspace created";
+
     /// <summary>How long a failed set-up waits before the client tries again (a hand fix is seen at once).</summary>
     public static readonly TimeSpan RetryAfter = TimeSpan.FromMinutes(10);
 
@@ -55,7 +60,10 @@ public sealed class AgentFolders(
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly ConcurrentDictionary<string, (string Problem, DateTimeOffset At, string App)> _problems = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>CB-1327: the last check of each agent's recorded folder (kept <see cref="RetryAfter"/>, or until the folder changes).</summary>
+    /// <summary>
+    /// CB-1327: the last check of each agent's recorded folder. A good one is kept <see cref="RetryAfter"/>, or until the folder
+    /// changes; CB-3386: a refused folder is looked at again on every wake, so a repair counts at once.
+    /// </summary>
     private readonly ConcurrentDictionary<string, (string Folder, string? Problem, DateTimeOffset At)> _checked = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The device's name as the board knows it (the finding and the notice name it).</summary>
@@ -88,7 +96,6 @@ public sealed class AgentFolders(
         var appKey = RecordedApp(app);
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         AgentFolderResult result;
-        string? notice = null;
         try
         {
             var cfg = config.Current;
@@ -98,13 +105,13 @@ public sealed class AgentFolders(
                 // CB-1304: a recorded folder that is the main checkout of a repository with worktrees is not the agent's
                 // work folder: nothing is linked there, and the finding says how to give the agent its own worktree.
                 // CB-1327: the check runs before every headless run, so a run never starts in the trunk or in a folder
-                // other agents share; its verdict is kept for RetryAfter (no git calls on every wake), and a new folder
-                // is checked at once.
+                // other agents share; a good verdict is kept for RetryAfter (no git calls on every wake), and a new folder
+                // or one refused before (CB-3386) is checked at once.
                 // CB-1576: and for what a folder on a new device can be wrong about (not a repository, another repository,
                 // another agent's folder, no write access, linked to another project); one that only lacks the board link
                 // is linked here, the others are never changed.
                 var now = _clock.GetUtcNow();
-                if (!_checked.TryGetValue(handle, out var seen) || !GitCheckout.SamePath(seen.Folder, own) || now - seen.At >= RetryAfter)
+                if (!_checked.TryGetValue(handle, out var seen) || !GitCheckout.SamePath(seen.Folder, own) || seen.Problem is not null || now - seen.At >= RetryAfter)
                 {
                     var ownApp = cfg.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } recordedApp ? recordedApp : appKey;
                     seen = (own, FolderProblem(handle, own, cfg) ?? LinkProblem(handle, ownApp, own, cfg), now);
@@ -113,23 +120,21 @@ public sealed class AgentFolders(
 
                 if (seen.Problem is { } refused)
                 {
-                    result = Problem(handle, appKey, refused, out var isNew);
-                    notice = isNew ? $"@{handle} cannot run on {Device}: {refused} Fix: {FixHint(handle, appKey)}." : null;
+                    // CB-3386: no message of the client's own. The doctor's finding reaches the board, and the board tells
+                    // the agent's sponsor and shows it in the project's setup.
+                    return Problem(handle, appKey, refused);
                 }
-                else
-                {
-                    _problems.TryRemove(handle, out _);
-                    return new(own, null, false);
-                }
+
+                _problems.TryRemove(handle, out _);
+                return new(own, null, false);
             }
-            else if (_problems.TryGetValue(handle, out var last) && _clock.GetUtcNow() - last.At < RetryAfter)
+
+            if (_problems.TryGetValue(handle, out var last) && _clock.GetUtcNow() - last.At < RetryAfter)
             {
                 return new(null, last.Problem, false);
             }
-            else
-            {
-                result = SetUp(handle, appKey, cfg, configured);
-            }
+
+            result = SetUp(handle, appKey, cfg, configured);
         }
         finally
         {
@@ -141,11 +146,6 @@ public sealed class AgentFolders(
             var text = $"set up a work folder for @{handle} on {Device}: {result.Folder}";
             log?.Write(LogKinds.Info, handle, text);
             await NoticeAsync(handle, text, ct).ConfigureAwait(false);
-        }
-        else if (notice is not null)
-        {
-            // CB-1576: the agent hears once per new reason that its recorded folder keeps it from running.
-            await NoticeAsync(handle, notice, ct, "high").ConfigureAwait(false);
         }
 
         return result;
@@ -200,6 +200,11 @@ public sealed class AgentFolders(
                 throw new InvalidOperationException(trunk); // CB-1304: never linked
             }
 
+            if (repo is null && IsMissingOrEmpty(folder))
+            {
+                repo = StartRepository(handle, Path.GetDirectoryName(folder)!, FolderName(name), undo);
+            }
+
             MakeFolder(handle, folder, repo, undo);
             if (_apps.For(app).Linkable)
             {
@@ -234,12 +239,9 @@ public sealed class AgentFolders(
     }
 
     /// <summary>Records why the agent has no folder (logged once per new reason): the doctor sends it as the finding.</summary>
-    private AgentFolderResult Problem(string handle, string app, string problem) => Problem(handle, app, problem, out _);
-
-    private AgentFolderResult Problem(string handle, string app, string problem, out bool isNew)
+    private AgentFolderResult Problem(string handle, string app, string problem)
     {
-        isNew = !_problems.TryGetValue(handle, out var last) || last.Problem != problem;
-        if (isNew)
+        if (!_problems.TryGetValue(handle, out var last) || last.Problem != problem)
         {
             log?.Write(LogKinds.Error, handle, $"no work folder on this device, so no run starts: {problem}");
         }
@@ -339,6 +341,68 @@ public sealed class AgentFolders(
     {
         var remote = DefaultRemoteBranch(top);
         return remote.StartsWith("origin/", StringComparison.Ordinal) ? remote["origin/".Length..] : remote;
+    }
+
+    private static bool IsMissingOrEmpty(string folder) => !Directory.Exists(folder) || !Directory.EnumerateFileSystemEntries(folder).Any();
+
+    /// <summary>
+    /// CB-3386: the project's repository on a computer that has none yet: <c>&lt;root&gt;/&lt;project&gt;</c> with a first commit. The
+    /// agents' folders are worktrees of it, as with a repository that was there before: git in the first agent's own folder
+    /// would make that the trunk as soon as a second agent comes, and the first one would be refused (CB-1304). One the
+    /// client started earlier is used again; a folder of somebody else is left alone and the next name is taken. Null when
+    /// git can't start one (not installed): the agent then gets an empty folder, as before.
+    /// </summary>
+    private (string Top, string Name)? StartRepository(string handle, string root, string name, List<Action> undo)
+    {
+        foreach (var top in new[] { Path.Combine(root, name), Path.Combine(root, name + "-repository") })
+        {
+            if (!IsMissingOrEmpty(top))
+            {
+                if (Path.Exists(Path.Combine(top, ".git")) && git.Run(top, "log", "--max-parents=0", "--format=%s", "HEAD") == FirstCommit)
+                {
+                    return (top, name);
+                }
+
+                continue;
+            }
+
+            var made = Directory.Exists(top) ? Path.Combine(top, ".git") : TopMissing(top);
+            Directory.CreateDirectory(top);
+            void Remove() => DeleteTree(made);
+            if (git.Run(top, "init") is not null && Identity(top, "user.name", "coordboard-client") && Identity(top, "user.email", "coordboard-client@localhost")
+                && git.Run(top, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", FirstCommit) is not null)
+            {
+                undo.Add(Remove);
+                log?.Write(LogKinds.Info, handle, $"started a repository for the project in {top}");
+                return (top, name);
+            }
+
+            Try(Remove);
+            break;
+        }
+
+        log?.Write(LogKinds.Info, handle, $"no repository could be started in {root} (is git installed?): @{handle} gets a folder without git");
+        return null;
+    }
+
+    /// <summary>The person's own git name and address stay; only a computer without them gets the client's, for this repository.</summary>
+    private bool Identity(string top, string key, string value) =>
+        git.Run(top, "config", key) is { Length: > 0 } || git.Run(top, "config", key, value) is not null;
+
+    /// <summary>Deletes what the client made; git's object files are read-only, which Windows refuses to delete.</summary>
+    private static void DeleteTree(string dir)
+    {
+        if (!Directory.Exists(dir))
+        {
+            return;
+        }
+
+        foreach (var file in Directory.EnumerateFiles(dir, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+        {
+            File.SetAttributes(file, FileAttributes.Normal);
+        }
+
+        Directory.Delete(dir, recursive: true);
     }
 
     /// <summary>Makes (or adopts) the folder; every step it takes is undone on a later failure.</summary>
@@ -527,7 +591,7 @@ public sealed class AgentFolders(
         }
     }
 
-    private async Task NoticeAsync(string handle, string text, CancellationToken ct, string priority = "info")
+    private async Task NoticeAsync(string handle, string text, CancellationToken ct)
     {
         if (api is null || deviceTokens is null || config.Current.Project is not { } project)
         {
@@ -537,7 +601,7 @@ public sealed class AgentFolders(
         try
         {
             var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-            await api.CallToolAsync(token, project, "board_post", new { to = handle, title = text.Length > 200 ? text[..200] : text, body = text, priority }, ct).ConfigureAwait(false);
+            await api.CallToolAsync(token, project, "board_post", new { to = handle, title = text.Length > 200 ? text[..200] : text, body = text, priority = "info" }, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {

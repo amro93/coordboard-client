@@ -1108,6 +1108,12 @@ public sealed class FakeGit : IGitCommands
 
     public bool FailWorktreeAdd { get; set; }
 
+    /// <summary>CB-3386: no git on this computer: it can't start a repository.</summary>
+    public bool Missing { get; set; }
+
+    /// <summary>CB-3386: the subject of each repository's first commit, by its common git dir.</summary>
+    public Dictionary<string, string> FirstCommits { get; } = new(StringComparer.Ordinal);
+
     /// <summary>CB-1576: each repository's <c>origin</c> address, by its common git dir (worktrees share it); none when not set.</summary>
     public Dictionary<string, string> Remotes { get; } = new(StringComparer.Ordinal);
 
@@ -1174,6 +1180,13 @@ public sealed class FakeGit : IGitCommands
                 return "";
             case ["branch", "-D", var branch]:
                 return Branches.Remove(branch) ? "" : null;
+            case ["init", ..]:
+                if (Missing) return null;
+                Directory.CreateDirectory(Path.Combine(dir, ".git"));
+                Repos[dir] = (dir, Path.Combine(dir, ".git"));
+                return "";
+            case ["log", ..]:
+                return repo.Found ? FirstCommits.GetValueOrDefault(repo.Value.CommonDir) : null;
             default:
                 return "";
         }
