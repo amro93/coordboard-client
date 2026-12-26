@@ -164,7 +164,7 @@ public sealed class WorkRulesTests
     public void An_agent_may_not_change_its_own_rules()
     {
         HeadlessPermissions.AllDenies().ShouldContain("Edit(/.claude/settings.json)");
-        HeadlessPermissions.AllDenies().ShouldContain("Edit(/.claude/settings.local.json)");
+        HeadlessPermissions.AllDenies().ShouldContain("Edit(/.claude/settings.local.json*)", "the copies the yes keeps too");
         HeadlessPermissions.Permits(McpConfigWriter.ClaudeAllowedTools, HeadlessPermissions.AllDenies(), "PowerShell", "New-Item -Force .claude/settings.local.json -Value x").ShouldBeFalse();
         HeadlessPermissions.Permits(McpConfigWriter.ClaudeAllowedTools, HeadlessPermissions.AllDenies(), "PowerShell", "New-Item notes.txt").ShouldBeFalse("New-Item writes anywhere, so it is not on the list");
         // The refusal names those two files only: an edit elsewhere still goes through.

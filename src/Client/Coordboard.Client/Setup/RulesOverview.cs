@@ -47,8 +47,9 @@ public static class RulesOverview
         var args = DefaultAdapters.Resolve(config, agent.App).FreshArgs;
         var mode = agent.AcpMode ?? DefaultAdapters.DefaultAcpMode(agent.App);
         var (allowed, why) = HeadlessPermissions.Assess(agent.WorkDir, args, claudeHome, mode);
-        return new(handle, agent.WorkDir, allowed, allowed ? null : WithYes(config, why), WorkRules.IfApproved(config) is null,
-            ClaudeWorkCheck.WiderThanFolder(agent.WorkDir, claudeHome ?? HeadlessPermissions.DefaultClaudeHome, args, mode));
+        var approved = WorkRules.IfApproved(config) is not null;
+        return new(handle, agent.WorkDir, allowed, allowed ? null : WithYes(config, why), !approved,
+            ClaudeWorkCheck.WiderThanFolder(agent.WorkDir, claudeHome ?? HeadlessPermissions.DefaultClaudeHome, args, mode, approved));
     }
 
     /// <summary>The reason an agent can't work, with what to type as long as nobody has said yes to the list.</summary>

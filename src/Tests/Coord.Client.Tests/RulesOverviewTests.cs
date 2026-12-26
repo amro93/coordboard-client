@@ -141,6 +141,66 @@ public sealed class RulesOverviewTests : IDisposable
         (Read().Single().Wider is not null).ShouldBe(wider);
     }
 
+    [Theory]
+    [InlineData("Edit(//**)")]
+    [InlineData("Edit(~/**)")]
+    public async Task A_wide_path_rule_in_the_agents_own_file_stays_and_is_named(string rule)
+    {
+        // "~" is this account's home, so that agent works in a folder below it.
+        var folder = rule.Contains('~', StringComparison.Ordinal)
+            ? Directory.CreateDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cb2919-test-" + Guid.NewGuid().ToString("N"))).FullName
+            : Folder("a");
+        try
+        {
+            Put(Settings(folder), [.. OldList, rule]);
+            _store.Update(c => c.Agents["a"] = new AgentLocalConfig { WorkDir = folder, App = "claude-code" });
+
+            var said = await Approve();
+
+            Rules(folder).Allow.ShouldContain(rule, "somebody wrote it on purpose");
+            Read().Single().Wider.ShouldBe($"the rule {rule} in .claude/settings.local.json");
+            said.ShouldContain($"the rule {rule} in .claude/settings.local.json");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task A_general_rule_written_into_the_agents_own_file_after_the_yes_is_named()
+    {
+        var folder = Agent("a", OldList);
+        await Approve();
+        Read().Single().Wider.ShouldBeNull();
+
+        Put(Settings(folder), [.. McpConfigWriter.ClaudeAllowedTools, "Edit"]);
+
+        Read().Single().Wider.ShouldBe("the rule Edit in .claude/settings.local.json");
+    }
+
+    [Theory]
+    [InlineData("Edit", false)]
+    [InlineData("Write", false)]
+    [InlineData("MultiEdit", true)]
+    [InlineData("NotebookEdit", true)]
+    [InlineData("PowerShell(New-Item:*)", true)]
+    public async Task A_persons_own_prohibition_stays_after_the_yes_and_after_linking(string rule, bool canWork)
+    {
+        var folder = Agent("a", null);
+        Directory.CreateDirectory(Path.GetDirectoryName(Settings(folder))!);
+        File.WriteAllText(Settings(folder), JsonSerializer.Serialize(new { permissions = new { allow = OldList, deny = new[] { rule } } }));
+
+        await Approve();
+        Rules(folder).Deny.ShouldContain(rule);
+        Read().Single().CanWork.ShouldBe(canWork);
+
+        AgentLink.Link("claude", "a", folder, "/opt/coordboard-client", null,
+            headlessRules: HeadlessPermissions.RulesIfApproved(_store.Current), replacedRules: WorkRules.WrittenBefore(_store.Current));
+        Rules(folder).Deny.ShouldContain(rule);
+        Read().Single().CanWork.ShouldBe(canWork);
+    }
+
     [Fact]
     public void A_mode_that_asks_nobody_is_named()
     {
@@ -238,6 +298,17 @@ public sealed class RulesOverviewTests : IDisposable
         (WorkRules.IfApproved(_store.Current) is null).ShouldBe(gone);
         _store.Current.WorkRulesCommands.Count.ShouldBe(gone ? 0 : 1);
         _store.Current.WorkRulesWritten.ShouldBe(["npm ci"], "the next yes still finds them in the folders");
+    }
+
+    [Fact]
+    public void Another_first_project_starts_without_the_yes_also_when_the_old_one_had_no_commands()
+    {
+        _store.Update(c => c.WorkRulesFingerprint = WorkRules.Fingerprint([]));
+        WorkRules.IfApproved(_store.Current).ShouldNotBeNull();
+
+        _store.Update(c => c.Project = "TWO");
+
+        WorkRules.IfApproved(_store.Current).ShouldBeNull();
     }
 
     // ---- the refused git options ----

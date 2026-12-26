@@ -73,7 +73,8 @@ public static class HeadlessPermissions
         "Bash(bash ~/gate-lock-main.sh run*)", "PowerShell(bash ~/gate-lock-main.sh run*)",
         // CB-2493: an agent never changes its own rules. An Edit rule counts for every tool that edits files (Claude Code's
         // documentation), and "/" is the folder the agent works in.
-        "Edit(/.claude/settings.json)", "Edit(/.claude/settings.local.json)",
+        // The star takes in the copies the yes keeps: a person puts one back as it is.
+        "Edit(/.claude/settings.json)", "Edit(/.claude/settings.local.json*)",
         // New-Item is not on the list, but a person's own rule can allow it: it is kept away from the settings folder by name.
         "PowerShell(New-Item*.claude*)",
     ];
@@ -92,11 +93,14 @@ public static class HeadlessPermissions
         "Bash(git rebase*--exec*)", "PowerShell(git rebase*--exec*)",
         "Bash(git fetch*--upload-pack*)", "PowerShell(git fetch*--upload-pack*)",
         "Bash(git diff*--ext-diff*)", "PowerShell(git diff*--ext-diff*)",
-        // CB-2919: files change in the work folder only, also where a person wrote the general rule by hand (the PO's yes to
-        // plan-CB-2919). New-Item writes anywhere.
-        .. GeneralEdits,
-        "PowerShell(New-Item:*)",
     ];
+
+    /// <summary>
+    /// CB-2919: allow rules that leave the agent's own file, also where a person wrote them by hand (the PO's yes to
+    /// plan-CB-2919): files change in the work folder only, and New-Item writes anywhere. As a deny they stay: a person who
+    /// forbade an agent to change files meant it.
+    /// </summary>
+    private static readonly string[] RetiredAllows = [.. GeneralEdits, "PowerShell(New-Item:*)"];
 
     /// <summary>
     /// CB-2304 (review item 2): the spellings a device's agent shell can use for the gate lock script: the home path, the
@@ -169,7 +173,7 @@ public static class HeadlessPermissions
 
         var allowList = allow.ToList();
         var denyList = deny.ToList();
-        RemoveRetired(List(permissions, "allow"), allowList, replaced ?? []);
+        RemoveRetired(List(permissions, "allow"), allowList, [.. RetiredAllows, .. replaced ?? []]);
         RemoveRetired(List(permissions, "deny"), denyList, []);
         AddMissing(List(permissions, "allow"), allowList);
         AddMissing(List(permissions, "deny"), denyList);
@@ -235,8 +239,9 @@ public static class HeadlessPermissions
         if (!File.Exists(path)) return Array.Empty<string>();
         var ours = McpConfigWriter.ClaudeAllowedTools.Concat(AllDenies()).Concat(RetiredRules).ToHashSet(StringComparer.Ordinal);
         var permissions = ReadPermissions(path);
-        var rules = Strings(permissions?["allow"]).Concat(Strings(permissions?["deny"]));
-        var has = rules.Any(r => ours.Contains(r)
+        var allowed = Strings(permissions?["allow"]);
+        var rules = allowed.Concat(Strings(permissions?["deny"]));
+        var has = allowed.Any(r => RetiredAllows.Contains(r, StringComparer.Ordinal)) || rules.Any(r => ours.Contains(r)
                                  || r.StartsWith("Bash(git push origin agent/", StringComparison.Ordinal)
                                  || r.StartsWith("PowerShell(git push origin agent/", StringComparison.Ordinal));
         return has ? new[] { path } : Array.Empty<string>();

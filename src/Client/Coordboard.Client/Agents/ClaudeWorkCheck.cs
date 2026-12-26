@@ -152,18 +152,19 @@ public sealed partial class ClaudeWorkCheck
         Rules(FilesIn(folder, configDir).Select(f => (f.Name, f.Level, Text: Read(f.Path))).ToList(), folder, args, acpMode);
 
     /// <summary>
-    /// CB-2919: what lets an agent change files outside its work folder although its own rules don't: a general rule in a
-    /// settings file the client does not write (the user's, the project's, the main checkout's) or in its start options, or a
-    /// mode that asks for no permission. Null: nothing. The agent's own settings.local.json is not looked at: the yes sets it.
+    /// CB-2919: what lets an agent change files outside its work folder although the client's list doesn't: a general rule in
+    /// a settings file or in its start options, or a mode that asks for no permission. Null: nothing. Before the yes the bare
+    /// names in the agent's own settings.local.json are left out: the yes takes them out, and the agent is shown as waiting.
     /// </summary>
-    internal static string? WiderThanFolder(string folder, string configDir, IReadOnlyList<string> args, string? acpMode)
+    internal static string? WiderThanFolder(string folder, string configDir, IReadOnlyList<string> args, string? acpMode, bool approved)
     {
         var own = Path.Combine(folder, ".claude", "settings.local.json");
         var mode = Evaluate(folder, configDir, args, acpMode).Mode;
         if (new[] { mode, acpMode }.FirstOrDefault(m => m is "bypassPermissions" or "auto") is { } free) return $"its permission mode ({free}) asks nobody";
-        foreach (var (name, _, path) in FilesIn(folder, configDir).Where(f => f.Path != own))
+        foreach (var (name, _, path) in FilesIn(folder, configDir))
         {
-            if (Rules([(name, Level.User, Read(path))], folder, [], acpMode: null).Allow.FirstOrDefault(r => ReachesOut(r, folder)) is { } rule)
+            var leaves = path == own && !approved ? Setup.HeadlessPermissions.GeneralEdits : [];
+            if (Rules([(name, Level.User, Read(path))], folder, [], acpMode: null).Allow.FirstOrDefault(r => ReachesOut(r, folder) && !leaves.Contains(r, StringComparer.Ordinal)) is { } rule)
                 return $"the rule {rule} in {name}";
         }
 
