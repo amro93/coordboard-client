@@ -206,7 +206,7 @@ test("CB-2707: a question left open while another window updates does not come b
   await expect(question(page)).toHaveCount(0);
   offered = { ...latest, version: "10.0.0+ccccccc" };
   await page.clock.runFor(61_000);
-  await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+  await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange", { bubbles: true })); });
   await expect(row(page)).toContainText("Update available: 10.0.0+ccccccc");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
