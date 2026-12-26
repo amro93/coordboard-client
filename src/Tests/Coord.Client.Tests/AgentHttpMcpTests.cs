@@ -171,6 +171,68 @@ public sealed class AgentHttpMcpTests : IAsyncLifetime
         _host.Runs(Handle).Single(r => r.RunId == secondRunId).ExitCode.ShouldBe(AgentHost.LostExitCode);
     }
 
+    private const string Initialize = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""";
+    private const string ToolsList = """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""";
+
+    private async Task<HttpStatusCode> EndOrStreamAsync(HttpMethod method, string sessionId)
+    {
+        using var req = new HttpRequestMessage(method, $"/agents/{Handle}/mcp");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _secret);
+        req.Headers.Add("Mcp-Session-Id", sessionId);
+        using var res = await _client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+        return res.StatusCode;
+    }
+
+    /// <summary>CB-1969: a call and a stream with this id are refused, the board sees nothing, and the agent stays free.</summary>
+    private async Task ShouldBeForgottenAsync(string sessionId)
+    {
+        _host.Find(Handle)!.Running.ShouldBeFalse();
+        var (seen, runs) = (_board.Calls.Count, _host.Runs(Handle).Count);
+
+        (await _client.SendAsync(PostMcp(Handle, ToolsList, secret: _secret, sessionId: sessionId))).StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        (await EndOrStreamAsync(HttpMethod.Get, sessionId)).ShouldBe(HttpStatusCode.NotFound);
+
+        _board.Calls.Count.ShouldBe(seen);
+        _host.Runs(Handle).Count.ShouldBe(runs);
+        _host.Find(Handle)!.Running.ShouldBeFalse("a late call must not keep the agent attached");
+    }
+
+    [Fact]
+    public async Task A_late_call_after_the_delete_is_refused_and_a_new_initialize_works()
+    {
+        await _client.SendAsync(PostMcp(Handle, Initialize, secret: _secret));
+        (await EndOrStreamAsync(HttpMethod.Delete, "mcp-s-1")).ShouldBe(HttpStatusCode.NoContent);
+
+        await ShouldBeForgottenAsync("mcp-s-1");
+
+        // The app starts again, even when the board hands out the same id once more.
+        (await _client.SendAsync(PostMcp(Handle, Initialize, secret: _secret, sessionId: "mcp-s-1"))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await _client.SendAsync(PostMcp(Handle, ToolsList, secret: _secret, sessionId: "mcp-s-1"))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        _host.Find(Handle)!.Running.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task A_late_call_after_a_takeover_or_after_15_quiet_minutes_is_refused()
+    {
+        await _client.SendAsync(PostMcp(Handle, Initialize, secret: _secret));
+        _board.NextSessionId = "mcp-s-2";
+        await _client.SendAsync(PostMcp(Handle, Initialize, secret: _secret)); // takes the agent over from mcp-s-1
+        _clock.Advance(AgentHost.McpSessionTimeout + TimeSpan.FromSeconds(1));
+        (await _host.ReleaseLostRunsAsync()).ShouldBe(1);
+
+        await ShouldBeForgottenAsync("mcp-s-1");
+        await ShouldBeForgottenAsync("mcp-s-2");
+    }
+
+    [Fact]
+    public async Task A_session_id_that_is_only_unknown_as_after_a_client_restart_goes_on()
+    {
+        (await _client.SendAsync(PostMcp(Handle, ToolsList, secret: _secret, sessionId: "from-before"))).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        _host.Find(Handle)!.Running.ShouldBeTrue();
+        _board.Calls.Count.ShouldBe(1);
+    }
+
     // CB-1084 (muse-builder, 2026-12-09: 12 runs killed "stopped by takeover" in 4 min): two MCP sessions for one agent
     // took it over from each other in a loop. One takeover stays allowed (an app reload); taking it back at once is refused.
     [Fact]

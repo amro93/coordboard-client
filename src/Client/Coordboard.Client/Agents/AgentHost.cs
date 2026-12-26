@@ -3226,9 +3226,20 @@ var readOnly = a.Card?.PlanRequired ?? false;
             throw new KeyNotFoundException($"Agent '{handle}' is not homed on this device.");
         }
 
+        // CB-1969: a late call of a session that has ended neither attaches the agent again nor takes it over. Asked under the
+        // gate, where the agent becomes free: by then the ended session's id is remembered.
+        void RefuseEndedSession()
+        {
+            if (!isInitialize && mcpSessionId is not null && _mcpSessions?.HasEnded(handle, mcpSessionId) == true)
+            {
+                throw new SessionEndedException($"MCP session {mcpSessionId}");
+            }
+        }
+
         var project = _config.Current.Project!;
         lock (a.Gate)
         {
+            RefuseEndedSession();
             if (a.Running && a.RunId is { } existingId && _attached.TryGetValue(existingId, out var active)
                 && !isInitialize
                 && (mcpSessionId is null || active.McpSessionId is null || string.Equals(active.McpSessionId, mcpSessionId, StringComparison.Ordinal)))
@@ -3312,6 +3323,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     }
                 }
 
+                RefuseEndedSession();
                 previous = id;
                 a.PendingWake = false;
             }
@@ -3335,6 +3347,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 throw new InvalidOperationException($"Agent '{handle}' is already running.");
             }
 
+            RefuseEndedSession();
             var fresh = a.SessionId is null || a.ForceFresh;
             if (fresh)
             {

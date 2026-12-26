@@ -2,8 +2,14 @@ using Coordboard.Client.Hosting;
 
 namespace Coordboard.Client.Connection;
 
-/// <summary>CB-1969: a late request for a run that has ended: nothing is started or kept for it any more.</summary>
-public sealed class SessionEndedException(Guid runId) : InvalidOperationException($"run {runId} has ended");
+/// <summary>CB-1969: a late request for a run or an MCP session that has ended: nothing is started or kept for it any more.</summary>
+public sealed class SessionEndedException(string what) : InvalidOperationException($"{what} has ended")
+{
+    public SessionEndedException(Guid runId)
+        : this($"run {runId}")
+    {
+    }
+}
 
 /// <summary>
 /// CB-1969: the one list of what runs in a project: the client's own runs, supervised cards, hand-attached and MCP
@@ -18,7 +24,7 @@ public sealed class SessionRegistry(TimeProvider clock, ActivityLog? log = null)
 
     private readonly Lock _gate = new();
     private readonly Dictionary<Guid, List<(SessionEntry Entry, Func<CancellationToken, ValueTask>? OnEnd)>> _runs = [];
-    private readonly RecentIds _ended = new(EndedKept);
+    private readonly RecentIds<Guid> _ended = new(EndedKept);
 
     public SessionEntry Register(SessionEntry entry, Func<CancellationToken, ValueTask>? onEnd = null)
     {
@@ -123,17 +129,18 @@ public sealed class SessionRegistry(TimeProvider clock, ActivityLog? log = null)
 }
 
 /// <summary>CB-1969: the last ids that were added, at most so many: the oldest is forgotten first. Not thread-safe.</summary>
-internal sealed class RecentIds(int keep)
+internal sealed class RecentIds<T>(int keep)
+    where T : notnull
 {
-    private readonly HashSet<Guid> _ids = [];
-    private readonly Queue<Guid> _order = new();
+    private readonly HashSet<T> _ids = [];
+    private readonly Queue<T> _order = new();
 
     public int Count => _ids.Count;
 
-    public bool Contains(Guid id) => _ids.Contains(id);
+    public bool Contains(T id) => _ids.Contains(id);
 
     /// <summary>False when the id is among the last ones already.</summary>
-    public bool TryAdd(Guid id)
+    public bool TryAdd(T id)
     {
         if (!_ids.Add(id))
         {
