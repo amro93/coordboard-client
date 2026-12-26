@@ -26,16 +26,32 @@ public sealed partial class ProjectFolder(IProcessRunner processes, ActivityLog 
 
     private readonly IGitCommands _git = git ?? new GitCli();
 
-    /// <summary>Where project folders go by default: the person's Documents, then <c>coordboard</c>.</summary>
-    public static string Root()
+    /// <summary>
+    /// Where project folders go by default: the person's Documents, then <c>coordboard</c>. CB-3433: when Documents lies in
+    /// OneDrive (its backup moves it there), the user folder instead: a synced repository is uploaded with every build, and
+    /// sync can lock files while git writes.
+    /// </summary>
+    public static string Root() => Root(PathOf(Environment.SpecialFolder.MyDocuments), PathOf(Environment.SpecialFolder.UserProfile), Environment.GetEnvironmentVariable);
+
+    internal static string Root(string documents, string userFolder, Func<string, string?> variable) =>
+        Path.Combine(documents.Length > 0 && !InOneDrive(documents, variable) ? documents : userFolder, "coordboard");
+
+    private static string PathOf(Environment.SpecialFolder folder) => Environment.GetFolderPath(folder, Environment.SpecialFolderOption.DoNotVerify);
+
+    /// <summary>
+    /// Windows names a person's OneDrive folders in these variables. The usual folder names (<c>OneDrive</c>,
+    /// <c>OneDrive - Company</c>) count too, for a client that was started without the variables.
+    /// </summary>
+    private static bool InOneDrive(string folder, Func<string, string?> variable)
     {
-        var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments, Environment.SpecialFolderOption.DoNotVerify);
-        return Path.Combine(
-            documents is { Length: > 0 } ? documents : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile, Environment.SpecialFolderOption.DoNotVerify),
-            "coordboard");
+        static string Slashes(string path) => path.Replace('\\', '/').TrimEnd('/') + "/";
+        var path = Slashes(folder);
+        return path.Split('/').Any(part => part.Equals("OneDrive", StringComparison.OrdinalIgnoreCase) || part.StartsWith("OneDrive - ", StringComparison.OrdinalIgnoreCase))
+            || new[] { "OneDrive", "OneDriveConsumer", "OneDriveCommercial" }.Select(variable)
+                .Any(root => !string.IsNullOrWhiteSpace(root) && path.StartsWith(Slashes(root), StringComparison.OrdinalIgnoreCase));
     }
 
-    /// <summary>The suggested folder: <c>Documents/coordboard/&lt;project&gt;</c>, with a number when another agent works there.</summary>
+    /// <summary>The suggested folder: the project's name in <see cref="Root()"/>, with a number when another agent works there.</summary>
     public static string Suggested(ClientConfig cfg, string? root = null)
     {
         ArgumentNullException.ThrowIfNull(cfg);
