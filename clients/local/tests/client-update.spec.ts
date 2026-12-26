@@ -12,28 +12,112 @@ async function offerBuild(page: Page) {
   );
 }
 
-test("a newer build on the board shows an Update button that starts the update", async ({ page }) => {
+const stamp = (version: string) => new Date(Date.UTC(2026, 11, 26, 20, 27, version.length)).toISOString();
+const outcome = (to: string, result: "updated" | "rolled_back", reason: string | null = null) =>
+  ({ from: "1.4.2", to, outcome: result, reason, at: stamp(to), reported: true });
+
+/** A client that is updated: what it answers is changed by the test. `down` is a client that is stopped. */
+async function client(page: Page) {
+  const now = { version: "1.4.2", lastUpdate: null as unknown, down: false, posts: 0 };
   await mockConsole(page);
-  await offerBuild(page);
-  const posts: string[] = [];
+  await page.route(/\/api\/local\/state(\?.*)?$/, (route) =>
+    now.down ? route.abort() : route.fulfill({ json: { ...stateWith(1), version: now.version, lastUpdate: now.lastUpdate } }),
+  );
+  await page.route(/\/api\/local\/update\/available(\?.*)?$/, (route) =>
+    now.down
+      ? route.abort()
+      : route.fulfill({
+          json: { current: now.version, latest, updateAvailable: now.version !== latest.version, updating: now.posts === 1 && now.version === "1.4.2" && !now.lastUpdate, lastUpdate: now.lastUpdate, error: null },
+        }),
+  );
   await page.route(/\/api\/local\/update$/, async (route) => {
-    posts.push(route.request().method());
+    now.posts++;
     await route.fulfill({
       json: { outcome: "updating", detail: "Updating to 10.0.0+bbbbbbb.", current: "1.4.2", latest: latest.version, newDir: "C:/b/coordboard-cb-client-bbbbbbb" },
     });
   });
-  page.on("dialog", (dialog) => dialog.accept());
+  return now;
+}
+
+const row = (page: Page) => page.getByTestId("build-update");
+const question = (page: Page) => page.getByRole("dialog", { name: "Update the client to 10.0.0+bbbbbbb?" });
+
+async function pressUpdate(page: Page) {
   await page.goto("/#/devices");
-
-  const row = page.getByTestId("build-update");
-  await expect(row).toContainText("Update available: 10.0.0+bbbbbbb");
-  await expect(row).not.toContainText(/run the installer again/i);
+  await expect(row(page)).toContainText("Update available: 10.0.0+bbbbbbb");
   await page.getByTestId("build-update-button").click();
+  await expect(question(page)).toBeVisible();
+  await page.getByTestId("confirm-yes").click();
+  await expect(question(page)).toHaveCount(0);
+  await expect(page.getByTestId("build-update-progress")).toContainText("Restarting with 10.0.0+bbbbbbb");
+}
 
-  await expect(page.getByTestId("build-update-result")).toContainText("Updating to 10.0.0+bbbbbbb");
-  await expect(page.getByTestId("build-update-button")).toBeDisabled();
-  await expect(page.getByTestId("build-update-button")).toHaveText("Updating…");
-  expect(posts).toEqual(["POST"]);
+test("CB-2707: after the restart the page shows by itself that the client is updated, in one line", async ({ page }) => {
+  await page.clock.install();
+  const now = await client(page);
+  await pressUpdate(page);
+  await expect(row(page)).not.toContainText("Update available");
+  await expect(page.getByTestId("build-update-button")).toHaveCount(0);
+  expect(now.posts).toBe(1);
+
+  now.down = true;
+  await page.clock.runFor(12_000);
+  await expect(page.getByTestId("build-update-progress")).toBeVisible();
+  Object.assign(now, { down: false, version: latest.version });
+  await page.clock.runFor(12_000);
+  // The new client answers before the outcome is written.
+  await expect(page.getByTestId("build-update-progress")).toHaveCount(0);
+  now.lastUpdate = outcome(latest.version, "updated");
+  await page.clock.runFor(6_000);
+  await expect(page.getByTestId("build-update-last")).toContainText("Updated to 10.0.0+bbbbbbb");
+  await expect(row(page).locator("> *")).toHaveCount(1);
+
+  // An hour later on the same page it is still right.
+  await page.clock.runFor(130_000);
+  await expect(page.getByTestId("build-update-slow")).toHaveCount(0);
+  await expect(row(page).locator("> *")).toHaveCount(1);
+});
+
+test("CB-2707: a rollback is said with its reason, and Update can be pressed again", async ({ page }) => {
+  await page.clock.install();
+  const now = await client(page);
+  await pressUpdate(page);
+  now.lastUpdate = outcome(latest.version, "rolled_back", "the new build did not answer on port 7788 within 90 seconds");
+  await page.clock.runFor(12_000);
+  await expect(page.getByTestId("build-update-last")).toContainText("was rolled back to 1.4.2");
+  await expect(page.getByTestId("build-update-last")).toContainText("did not answer on port 7788");
+  await expect(page.getByTestId("build-update-progress")).toHaveCount(0);
+  await expect(page.getByTestId("build-update-button")).toBeEnabled();
+});
+
+test("CB-2707: a client that does not come back is said after two minutes, with the command", async ({ page }) => {
+  await page.clock.install();
+  const now = await client(page);
+  await pressUpdate(page);
+  now.down = true;
+  await page.clock.runFor(110_000);
+  await expect(page.getByTestId("build-update-slow")).toHaveCount(0);
+  await page.clock.runFor(15_000);
+  await expect(page.getByTestId("build-update-slow")).toContainText("has not finished after 2 minutes");
+  await expect(page.getByTestId("build-update-slow")).toContainText("coordboard-client");
+  Object.assign(now, { down: false, version: latest.version, lastUpdate: outcome(latest.version, "updated") });
+  await page.clock.runFor(60_000);
+  await expect(page.getByTestId("build-update-slow")).toHaveCount(0);
+  await expect(page.getByTestId("build-update-last")).toContainText("Updated to 10.0.0+bbbbbbb");
+});
+
+test("CB-2707: the client may stop before it answers the press: no error stays once it is back", async ({ page }) => {
+  await page.clock.install();
+  const now = await client(page);
+  await page.route(/\/api\/local\/update$/, (route) => route.abort());
+  await page.goto("/#/devices");
+  await page.getByTestId("build-update-button").click();
+  await page.getByTestId("confirm-yes").click();
+  await expect(page.getByTestId("build-update-result")).toBeVisible();
+  Object.assign(now, { version: latest.version, lastUpdate: outcome(latest.version, "updated") });
+  await page.clock.runFor(12_000);
+  await expect(page.getByTestId("build-update-result")).toHaveCount(0);
+  await expect(page.getByTestId("build-update-last")).toContainText("Updated to 10.0.0+bbbbbbb");
 });
 
 test("a failed update says why and leaves the button usable", async ({ page }) => {
@@ -44,28 +128,12 @@ test("a failed update says why and leaves the button usable", async ({ page }) =
       json: { outcome: "failed", detail: "The downloaded build was refused: its SHA-256 does not match the board's. Nothing was changed.", current: "1.4.2", latest: latest.version },
     }),
   );
-  page.on("dialog", (dialog) => dialog.accept());
   await page.goto("/#/devices");
 
   await page.getByTestId("build-update-button").click();
+  await page.getByTestId("confirm-yes").click();
   await expect(page.getByRole("alert").filter({ hasText: "SHA-256" })).toBeVisible();
   await expect(page.getByTestId("build-update-button")).toBeEnabled();
-});
-
-test("declining the confirmation starts nothing", async ({ page }) => {
-  await mockConsole(page);
-  await offerBuild(page);
-  let posted = false;
-  await page.route(/\/api\/local\/update$/, (route) => {
-    posted = true;
-    return route.fulfill({ json: {} });
-  });
-  page.on("dialog", (dialog) => dialog.dismiss());
-  await page.goto("/#/devices");
-
-  await page.getByTestId("build-update-button").click();
-  await expect(page.getByTestId("build-update-result")).toHaveCount(0);
-  expect(posted).toBe(false);
 });
 
 test("up to date: no Update button; the last update's rollback is shown with its reason", async ({ page }) => {

@@ -184,6 +184,7 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
   const queryClient = useQueryClient();
   const [pending, setPending] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<DoctorFinding | null>(null);
+  const [installing, setInstalling] = useState<{ findingId: string; cli: string } | null>(null);
   const [fixed, setFixed] = useState<DoctorFixReport | null>(null);
   const [restarted, setRestarted] = useState<AppRestartResult | null>(null);
   const [installed, setInstalled] = useState<CliInstallResult | null>(null);
@@ -280,12 +281,7 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
                   pending={pending === f.id}
                   onFix={() => fix.mutate(f.id)}
                   onRestart={() => setConfirm(f)}
-                  onInstall={() => {
-                    if (!f.installCli) return;
-                    if (window.confirm(t("build.installConfirm", { cli: f.installCli }))) {
-                      install.mutate({ findingId: f.id, cli: f.installCli });
-                    }
-                  }}
+                  onInstall={() => f.installCli && setInstalling({ findingId: f.id, cli: f.installCli })}
                 />
               ))}
             </ul>
@@ -330,6 +326,19 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
       <FindingTrend metrics={metrics} />
       <SunsetTable />
 
+      {installing && (
+        <ConfirmDialog
+          title={t("build.installConfirmTitle", { cli: installing.cli })}
+          body={t("build.installConfirm")}
+          confirmLabel={t("build.install")}
+          variant="primary"
+          onConfirm={() => {
+            setInstalling(null);
+            install.mutate(installing);
+          }}
+          onCancel={() => setInstalling(null)}
+        />
+      )}
       {confirm && (
         <ConfirmDialog
           action={t("doctor.restartAction", { handle: confirm.agent })}
