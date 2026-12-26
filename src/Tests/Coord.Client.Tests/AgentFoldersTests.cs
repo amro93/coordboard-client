@@ -910,4 +910,46 @@ public sealed class AgentFoldersTests : IDisposable
 
         (await folders.EnsureAsync(Agent, "opencode")).Folder.ShouldBe(own);
     }
+
+    [Fact]
+    public async Task What_waited_for_a_refused_folder_starts_by_itself_once_the_folder_is_repaired()
+    {
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        File.WriteAllText(Path.Combine(own, "notes.txt"), "mine");
+        using var h = new HostHarness();
+        h.AddAgent(Agent, app: "opencode");
+        h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
+        var git = new GitCli();
+        h.Host.Folders = new AgentFolders(h.Config, git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        h.Api.Claims.Enqueue(FakeServerApi.Batch("f1", "CB-1", 1));
+        (await h.Host.WakeAsync(Agent, "push")).Outcome.ShouldBe(WakeOutcome.NeedsFolder);
+        h.Host.Folders.HealthFindings().ShouldHaveSingleItem("the doctor's run while it is still refused");
+        h.Api.ClaimCalls.ShouldBeEmpty("a folder still refused wakes nobody");
+
+        git.Run(own, "init").ShouldNotBeNull();
+        h.Host.Folders.HealthFindings().ShouldBeEmpty("the doctor's next run sees the repair");
+
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Started.ShouldHaveSingleItem().Spec.WorkDir.ShouldBe(own);
+    }
+
+    [Fact]
+    public async Task A_folder_whose_board_link_cannot_be_written_does_not_wake_its_agent_every_minute()
+    {
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(Path.Combine(own, "opencode.json")); // a folder where the link file belongs
+        var config = Config(withBuilder: false);
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
+        var git = new GitCli();
+        git.Run(own, "init").ShouldNotBeNull();
+        var folders = new AgentFolders(config, git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        var woken = new List<string>();
+        folders.Repaired = woken.Add;
+        (await folders.EnsureAsync(Agent, "opencode")).Problem.ShouldNotBeNull().ShouldStartWith("linking ");
+
+        folders.HealthFindings();
+
+        woken.ShouldBeEmpty();
+    }
 }

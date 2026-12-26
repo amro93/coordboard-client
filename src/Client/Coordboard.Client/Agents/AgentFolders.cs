@@ -66,6 +66,15 @@ public sealed class AgentFolders(
     /// </summary>
     private readonly ConcurrentDictionary<string, (string Folder, string? Problem, DateTimeOffset At)> _checked = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// CB-3386: a folder refused before is good now (seen by the doctor's run, once a minute): the host wakes the agent, as
+    /// nothing else does for the work that waited. Not after a failed link: only the next wake itself can tell whether that is
+    /// repaired, so it would wake the agent every minute.
+    /// </summary>
+    public Action<string>? Repaired { get; set; }
+
+    private const string LinkFailed = "linking ";
+
     /// <summary>The device's name as the board knows it (the finding and the notice name it).</summary>
     private string Device => config.Current.DeviceName is { Length: > 0 } name ? name : Environment.MachineName;
 
@@ -167,7 +176,11 @@ public sealed class AgentFolders(
                      && FolderProblem(h, w, config.Current) is null
                      && WorkFolderCheck.BoardLink(agents.GetValueOrDefault(h)?.App, w, config.Current.Project, configPath).OtherProject is null).ToList())
         {
-            _problems.TryRemove(handle, out _); // given a folder by hand (link, the local page): the finding goes
+            // given a folder by hand (link, the local page), or its folder repaired: the finding goes
+            if (_problems.TryRemove(handle, out var was) && !was.Problem.StartsWith(LinkFailed, StringComparison.Ordinal))
+            {
+                Repaired?.Invoke(handle);
+            }
         }
 
         var device = Device;
@@ -289,7 +302,7 @@ public sealed class AgentFolders(
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            return $"linking {folder} to the board failed: {e.Message}";
+            return $"{LinkFailed}{folder} to the board failed: {e.Message}";
         }
     }
 
