@@ -55,6 +55,11 @@ public static class SessionContinuity
             return (true, "fresh session requested");
         }
 
+        if (a.SessionNeverBegan)
+        {
+            return (true, "the last session never began"); // CB-3424: Claude Code refuses to resume a conversation it never had
+        }
+
         if (a.StartFailures >= StartFailuresBeforeFresh)
         {
             return (true, $"the session failed to start {a.StartFailures} times in a row");

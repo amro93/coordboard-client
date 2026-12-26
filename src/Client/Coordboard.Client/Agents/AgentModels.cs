@@ -354,6 +354,13 @@ public sealed class AgentState(string handle)
 
     public bool ForceFresh { get; set; }
 
+    /// <summary>
+    /// CB-3424: the session was new and its run ended before any program started (no app yet, or its program can't be
+    /// started): there is no conversation to resume, so the next run or window starts a new session. Unlike
+    /// <see cref="ForceFresh"/> it does not make a wake run when nothing is new.
+    /// </summary>
+    public bool SessionNeverBegan { get; set; }
+
     public bool LastStartFailed { get; set; }
 
     /// <summary>CB-32: failed starts in a row of the current session (the first is retried in it, the second starts fresh).</summary>

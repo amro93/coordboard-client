@@ -28,6 +28,7 @@ public sealed class SavedAgent
     /// <summary>CB-2624: the session's cost so far, so the first run after a restart does not get all of it.</summary>
     public SessionCostMark? SessionCost { get; set; }
     public bool ForceFresh { get; set; }
+    public bool SessionNeverBegan { get; set; }
     public bool LastStartFailed { get; set; }
 
     public int StartFailures { get; set; }
