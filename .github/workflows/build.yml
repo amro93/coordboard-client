@@ -56,6 +56,8 @@ jobs:
             macos: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the build's number counts the commits since the last release tag
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -70,8 +72,8 @@ jobs:
       - name: Version
         id: version
         run: |
-          # A tag v1.2.3 is version 1.2.3; any other build is 0.0.0 plus its commit.
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0"; fi
+          # A tag v1.2.3 is version 1.2.3; any other build is 1.2.3.<commits since that release> (CB-3000).
+          v="$(bash deploy/release/build-version.sh)"
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "file=coordboard-client-${v}-${{ matrix.rid }}.zip" >> "$GITHUB_OUTPUT"
 

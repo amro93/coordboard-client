@@ -918,6 +918,10 @@ public static class LocalApi
             if (result is IStatusCodeHttpResult { StatusCode: 409 })
             {
                 watchdog.Trigger($"attach refused: {req.Handle}"); // CB-371
+                if (host.Find(req.Handle) is not null && result is Microsoft.AspNetCore.Http.HttpResults.ProblemHttpResult { ProblemDetails.Detail: { Length: > 0 } why })
+                {
+                    host.NoteAttachRefused(req.Handle, why); // CB-3389: Open window and Restart say it
+                }
             }
             else
             {

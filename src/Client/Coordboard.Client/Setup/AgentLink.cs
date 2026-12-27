@@ -279,6 +279,28 @@ public static class AgentLink
         }
     }
 
+    /// <summary>
+    /// CB-3389: true when the folder's <c>.mcp.json</c> has a board server that also works in a window: one Claude Code starts
+    /// itself (<see cref="ClaudeMcpJson"/>). The setup page's (<see cref="McpConfigWriter"/>) needs variables a window hasn't got.
+    /// </summary>
+    public static bool FolderLinksWindow(string? folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder)) return false;
+        try
+        {
+            var path = Path.Combine(folder, ".mcp.json");
+            return File.Exists(path)
+                && JsonNode.Parse(File.ReadAllText(path)) is JsonObject root
+                && root["mcpServers"] is JsonObject servers
+                && servers[ServerName] is JsonObject server
+                && !string.IsNullOrWhiteSpace(StringOf(server["command"]));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Writes the app's setting for the agent and returns the files written (paths for the summary).</summary>
     /// <remarks>
     /// CB-2304 (review item 4): <paramref name="headlessRules"/> are the command rules to write for a Claude agent's folder

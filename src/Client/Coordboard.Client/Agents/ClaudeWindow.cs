@@ -1,0 +1,119 @@
+using Coordboard.Client.Config;
+using Coordboard.Client.Doctor;
+using Coordboard.Client.Setup;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>
+/// CB-3389: how a Claude Code window (Open window, Restart) joins the board as its agent, for every kind of folder.
+/// A folder linked by command starts <c>coordboard-client mcp &lt;handle&gt;</c> itself. The setup page's <c>.mcp.json</c> reads its
+/// address and key from variables only a run without a window gets, and a card's worktree has no board server at all: there
+/// the window is given <c>coordboard-client mcp</c> with <c>--mcp-config</c>, which Claude Code takes over the folder's server of
+/// the same name. Neither the file nor the command line holds a key.
+/// </summary>
+/// <param name="Args">The arguments of <c>claude</c>.</param>
+/// <param name="File">The setting <see cref="Write"/> makes for the window; null when the folder's own link serves it.</param>
+/// <param name="Content">What that file holds.</param>
+public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, string? Content)
+{
+    /// <summary>
+    /// The window's plan; nothing is written yet. Null, with the reason, when the window could never join the board: this
+    /// client can't name its own program and the folder has no link that works in a window.
+    /// </summary>
+    public static ClaudeWindow? Plan(ConfigStore config, string handle, string folder, string? conversation, string? clientExe, out string? refusal)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        refusal = null;
+        List<string> args = conversation is null ? [] : [.. AppConversationLocator.ResumeArgs("claude-code", conversation)];
+        string? file = null;
+        string? content = null;
+        if (!AgentLink.FolderLinksWindow(folder))
+        {
+            var cfg = config.Current;
+            // CB-342: an agent of a further project is named PROJECT/handle, or it would attach in the first project.
+            var address = cfg.EnrolmentKey is null ? handle : new AgentAddress(cfg.Project, handle).ToString();
+            if (clientExe is null)
+            {
+                refusal = $"a Claude Code window can't join the board from {folder}: the folder has no board link that works in a window, and this client " +
+                    $"does not run as coordboard-client, so it can't give the window one. Link the folder: coordboard-client link {address} --app claude --folder \"{folder}\"";
+                return null;
+            }
+
+            // A file, not the JSON inline: the JSON is indented (newlines) and quoted, and a shell-executed claude.cmd
+            // (npm) would cut the command line at the first newline (CB-1145 review).
+            file = Path.Combine(SettingsFolder(config), $"{address.Replace('/', '-')}.mcp.json");
+            content = AgentLink.ClaudeMcpJson(null, clientExe, address, config.FilePath);
+            args.AddRange(["--mcp-config", file]);
+        }
+
+        args.AddRange(["--allowedTools", TemplateAdapter.BoardToolsAllow]);
+        return new(args, file, content);
+    }
+
+    /// <summary>Writes the window's setting, when it needs one.</summary>
+    public void Write()
+    {
+        if (File is null) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(File)!);
+        System.IO.File.WriteAllText(File, Content);
+    }
+
+    /// <summary>
+    /// Why the window opened at <paramref name="since"/> is not on the board, from what this device can see: the client refused
+    /// its board connection, the connection runs but did not attach, the window closed, or Claude Code waits in it.
+    /// </summary>
+    public static async Task<string> WhyNotAttachedAsync(AgentHost host, IAppProcesses processes, string handle, int windowPid, DateTimeOffset since,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        ArgumentNullException.ThrowIfNull(processes);
+        if (host.AttachRefusedSince(handle, since) is { } refused)
+        {
+            return $"the client refused its board connection: {refused}";
+        }
+
+        SystemSnapshot snapshot;
+        try
+        {
+            snapshot = await processes.SnapshotAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return $"the reason is not known (the processes of this device could not be read: {e.Message})";
+        }
+
+        if (snapshot.Error is { } error)
+        {
+            return $"the reason is not known (the processes of this device could not be read: {error})";
+        }
+
+        // Process start times are rounded on some systems: a little slack.
+        var connection = snapshot.Processes.FirstOrDefault(p => (p.StartedAt is not { } at || at >= since.AddSeconds(-2))
+            && ClientProcess.From(p) is { Mode: "mcp", Handle: { } name }
+            && string.Equals(AgentAddress.Parse(name).Handle, handle, StringComparison.OrdinalIgnoreCase));
+        if (connection is not null)
+        {
+            return $"its board connection runs (coordboard-client mcp, pid {connection.Pid}) but did not reach the client; /mcp in that window shows its state";
+        }
+
+        const string Waits = "waits for an answer in that window (sign in, or trust the folder)";
+        if (snapshot.Find(windowPid) is not null)
+        {
+            return $"Claude Code has not started its board connection: it {Waits}";
+        }
+
+        // On Windows the process is the window. Elsewhere some terminals hand the window to another process and end.
+        return OperatingSystem.IsWindows()
+            ? "the window closed before Claude Code joined the board"
+            : $"Claude Code has not started its board connection: the window closed, or Claude Code {Waits}";
+    }
+
+    /// <summary>
+    /// <c>windows</c> next to the client's config. CB-1178: without a config file the folder is per process: a shared temp path
+    /// made concurrent runs write the same file at once, and Windows refused the second writer.
+    /// </summary>
+    private static string SettingsFolder(ConfigStore config) =>
+        config.FilePath is { Length: > 0 } f && Path.GetDirectoryName(f) is { Length: > 0 } d
+            ? Path.Combine(d, "windows")
+            : Path.Combine(Path.GetTempPath(), $"coordboard-windows-{Environment.ProcessId}");
+}
