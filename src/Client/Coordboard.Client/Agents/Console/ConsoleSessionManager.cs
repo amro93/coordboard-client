@@ -1674,12 +1674,40 @@ public sealed class ConsoleSessionManager(
     public void ReportBoardLost(AgentBinding binding, string reason)
     {
         ArgumentNullException.ThrowIfNull(binding);
+        ReportLost(binding.Handle, reason);
+    }
+
+    /// <summary>
+    /// CB-3489: the agent's local tokens were dropped (a revoke, a retirement). The console's calls no longer reach the check
+    /// that sees a refusal, so the page is told here. A console without a session of its own has no token to lose.
+    /// </summary>
+    public void ReportBoardRevoked(string handle, string reason) => ReportLost(handle, reason, onlyWithToken: true);
+
+    /// <summary>CB-3489: why the open console with this local token lost the board; null when it is no such token.</summary>
+    public string? BoardLostReason(string? token)
+    {
+        if (string.IsNullOrEmpty(token)) return null;
+        List<OpenConsole> all;
+        lock (_gate) all = [.. _open.Values];
+        foreach (var open in all)
+        {
+            lock (open.Gate)
+            {
+                if (open.LocalToken == token) return open.BoardLost;
+            }
+        }
+
+        return null;
+    }
+
+    private void ReportLost(string handle, string reason, bool onlyWithToken = false)
+    {
         OpenConsole? open;
-        lock (_gate) _open.TryGetValue(binding.Handle, out open);
+        lock (_gate) _open.TryGetValue(handle, out open);
         if (open is null) return;
         lock (open.Gate)
         {
-            if (open.Closed || open.BoardLost == reason) return;
+            if (open.Closed || open.BoardLost == reason || (onlyWithToken && open.LocalToken is null)) return;
             open.BoardLost = reason;
         }
 
