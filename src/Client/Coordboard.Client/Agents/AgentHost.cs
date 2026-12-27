@@ -141,6 +141,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
     private readonly ConcurrentDictionary<Guid, AttachedEntry> _attached = new();
 
+    /// <summary>CB-3389: the last refused board connection per agent, so a window that can't join the board names the reason.</summary>
+    private readonly ConcurrentDictionary<string, (DateTimeOffset At, string Reason)> _attachRefused = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Hand-started runs saved before the start, by run id, until their agent is restored (SOP 25).</summary>
     private ConcurrentDictionary<Guid, AttachedRunRow> _savedAttached;
     private readonly AgentStateStore _store;
@@ -2877,6 +2880,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     /// <summary>CB-417: the sessions that ended lately (newest first), with the reason.</summary>
     public IReadOnlyList<EndedSession> EndedSessions() => [.. _ended.Reverse()];
+
+    /// <summary>CB-3389: remembers why an agent's board connection was refused.</summary>
+    public void NoteAttachRefused(string handle, string reason) => _attachRefused[handle] = (_clock.GetUtcNow(), reason);
+
+    /// <summary>CB-3389: why the agent's board connection was refused at or after <paramref name="since"/>, or null.</summary>
+    public string? AttachRefusedSince(string handle, DateTimeOffset since) =>
+        _attachRefused.TryGetValue(handle, out var last) && last.At >= since ? last.Reason : null;
 
     /// <summary>CB-368: the hand-started runs attached right now (for the doctor).</summary>
     public IReadOnlyList<Doctor.AttachedRunInfo> AttachedRuns() =>
