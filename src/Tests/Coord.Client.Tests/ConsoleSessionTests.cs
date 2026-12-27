@@ -48,7 +48,7 @@ public sealed class ConsoleSessionTests
     }
 
     private static string TokenOf(FakeAcp acp) =>
-        acp.Opens.First().Servers.First().Headers["Authorization"].Replace("Bearer ", "", StringComparison.Ordinal);
+        acp.Opens.Last().Servers.First().Headers["Authorization"].Replace("Bearer ", "", StringComparison.Ordinal);
 
     [Fact]
     public async Task A_kilo_console_session_writes_auto_approve_before_opening_its_acp_process()
@@ -553,13 +553,14 @@ public sealed class ConsoleSessionTests
         }
 
         private readonly Upstream _board = new();
+        private readonly Guid _participant;
         private readonly Coordboard.Client.Connection.TokenProvider _tokens;
         private readonly HttpClient _http;
 
         public BoardRig()
         {
             H = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = Directory.CreateTempSubdirectory("cb3489-").FullName, Acp = "fake-acp" });
-            H.AddAgent(Handle);
+            _participant = H.AddAgent(Handle);
             _tokens = new Coordboard.Client.Connection.TokenProvider(H.Clock);
             Source = new Coordboard.Client.Auth.AgentTokenSource(H.Api, H.Config, H.Clock, _tokens);
             Manager = new ConsoleSessionManager(Acp, H.Host, H.Config, H.LocalTokens, Source, H.Api, H.DeviceTokens, H.Log, H.Clock);
@@ -594,6 +595,12 @@ public sealed class ConsoleSessionTests
         {
             H.LocalTokens.TryResolve(token, out var binding).ShouldBeTrue();
             return binding.SessionId;
+        }
+
+        public void Revoke(bool fromTheBoard)
+        {
+            if (fromTheBoard) H.Host.HandleControl(new PushEvent("control", Json.Parse($$"""{"kind":"revoke-agent","participantId":"{{_participant}}"}""")));
+            else H.Host.RevokeToken(Handle).ShouldBeTrue();
         }
 
         public void ExpireBoardToken() => H.Clock.Advance(TimeSpan.FromMinutes(11));
@@ -681,6 +688,68 @@ public sealed class ConsoleSessionTests
         await HostHarness.Eventually(() => rig.Lost.Count > 0);
         await rig.Manager.CloseAsync(Handle, "test");
         rig.Lost.ShouldHaveSingleItem().Data.GetProperty("message").GetString()!.ShouldStartWith($"the agent has lost the board: {refusal}.");
+    }
+
+    [Theory]
+    [InlineData(true)] // the board's push: a revoke, a retirement or a move to another computer
+    [InlineData(false)] // Revoke token on the client's local page
+    public async Task CB3489_a_revoke_is_shown_at_once_and_a_call_afterwards_names_it(bool fromTheBoard)
+    {
+        using var rig = new BoardRig();
+        var token = await rig.OpenAsync(Guid.NewGuid());
+        (await rig.CallAsync(token)).Status.ShouldBe(200);
+        var sent = rig.Sent;
+
+        rig.Revoke(fromTheBoard);
+
+        // Without any call of the agent.
+        await HostHarness.Eventually(() => rig.Lost.Count > 0);
+        var why = fromTheBoard ? "the board ended its access (revoked, retired or moved to another computer)" : "its token was revoked on this computer";
+        rig.Lost.Single().Data.GetProperty("message").GetString()!.ShouldStartWith($"the agent has lost the board: {why}.");
+
+        // The client doesn't let it back in, and the refusal says why.
+        for (var n = 0; n < 2; n++)
+        {
+            var (status, text) = await rig.CallAsync(token);
+            status.ShouldBe(401);
+            text.ShouldContain("This agent has lost the board");
+        }
+
+        rig.Revoke(fromTheBoard); // a second push says nothing new
+        rig.Sent.ShouldBe(sent);
+        await rig.Manager.CloseAsync(Handle, "test");
+        rig.Lost.Count.ShouldBe(1);
+        (await rig.CallAsync(token)).Text.ShouldContain("Unknown or missing agent token");
+    }
+
+    [Fact]
+    public async Task CB3489_a_new_console_session_after_a_revoke_has_the_board_and_its_own_next_loss_is_shown()
+    {
+        using var rig = new BoardRig();
+        await rig.OpenAsync(Guid.NewGuid());
+        rig.Revoke(fromTheBoard: true);
+        await rig.Manager.CloseAsync(Handle, "test");
+
+        var token = await rig.OpenAsync(Guid.NewGuid());
+        (await rig.CallAsync(token)).Status.ShouldBe(200);
+        rig.Revoke(fromTheBoard: true);
+
+        await rig.Manager.CloseAsync(Handle, "test");
+        rig.Lost.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task CB3489_a_revoke_of_another_agent_says_nothing_on_this_console()
+    {
+        using var rig = new BoardRig();
+        var token = await rig.OpenAsync(Guid.NewGuid());
+        rig.H.AddAgent("claude-web-2");
+
+        rig.H.Host.RevokeToken("claude-web-2").ShouldBeTrue();
+
+        (await rig.CallAsync(token)).Status.ShouldBe(200);
+        await rig.Manager.CloseAsync(Handle, "test");
+        rig.Lost.ShouldBeEmpty();
     }
 
     [Fact]

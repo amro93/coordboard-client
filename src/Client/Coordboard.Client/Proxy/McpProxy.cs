@@ -76,7 +76,10 @@ public sealed class McpProxy(
         if (!localTokens.TryResolve(token, out var binding)
             && (host is null || !host.TryRestoreSavedToken(token, out binding)))
         {
-            await WriteProblem(ctx, StatusCodes.Status401Unauthorized, "Unknown or missing agent token. Start the agent through coordboard-client (COORDBOARD_AGENT_TOKEN).");
+            // CB-3489: a console that was cut off gets the reason, as its page does.
+            await WriteProblem(ctx, StatusCodes.Status401Unauthorized, host?.Console?.BoardLostReason(token) is { } lost
+                ? $"This agent has lost the board: {lost}. Only a new console session can give it back."
+                : "Unknown or missing agent token. Start the agent through coordboard-client (COORDBOARD_AGENT_TOKEN).");
             return;
         }
 

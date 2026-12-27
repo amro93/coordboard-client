@@ -2051,7 +2051,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         : "fresh session on the next wake";
 
     /// <summary>Cuts the agent's current session off now: local tokens and cached agent JWTs are dropped, the run is killed.</summary>
-    public bool RevokeToken(string handle)
+    public bool RevokeToken(string handle, string why = "its token was revoked on this computer")
     {
         if (!_agents.TryGetValue(handle, out var a))
         {
@@ -2079,6 +2079,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         ForgetAttached(handle);
+        Console?.ReportBoardRevoked(handle, why); // CB-3489: an open console says so now, not only at the agent's next call
         _log.Write(LogKinds.Info, handle, $"agent token revoked ({n} local token(s))");
         return true;
     }
@@ -2125,7 +2126,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 _ = WakeAsync(target.Handle, "resumed by the board");
                 break;
             case "revoke-agent" when target is not null:
-                RevokeToken(target.Handle);
+                // The board sends the same for a revoke, a retirement and a move to another computer.
+                RevokeToken(target.Handle, "the board ended its access (revoked, retired or moved to another computer)");
                 break;
             case "revoke-device":
                 StopAll("device revoked");
