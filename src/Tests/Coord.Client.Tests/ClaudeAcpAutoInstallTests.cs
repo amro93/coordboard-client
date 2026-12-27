@@ -178,6 +178,27 @@ public sealed class ClaudeAcpAutoInstallTests
     }
 
     [Fact]
+    public async Task CB3387_the_automatic_install_leaves_the_found_apps_in_the_list()
+    {
+        using var t = new Bench();
+        var claude = t.InstallClaudeCode();
+        t.Config.Update(c => c.AgentClis["claude-code"] = new AgentCliPath { Path = claude });
+        await t.Clis.EnsureCheckedAsync();
+        t.Clis.IsAvailable("claude-code").ShouldBeTrue();
+
+        await t.Auto.EnsureAsync();
+
+        t.Machine.Installs.Count.ShouldBe(1);
+        // At once, while the new check may still run, and also when it has ended.
+        Available().ShouldBe([AcpRegistry.ClaudeAdapter, "claude-code"]);
+        await t.Clis.EnsureCheckedAsync();
+        await t.Clis.EnsureRecipesCheckedAsync();
+        Available().ShouldBe([AcpRegistry.ClaudeAdapter, "claude-code"]);
+
+        IEnumerable<string> Available() => t.Clis.AllStatuses.Where(s => s.Available).Select(s => s.Name);
+    }
+
+    [Fact]
     public async Task The_clients_own_older_copy_follows_the_pin()
     {
         using var t = new Bench();
