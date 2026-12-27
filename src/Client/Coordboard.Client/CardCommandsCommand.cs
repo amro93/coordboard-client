@@ -66,9 +66,12 @@ public static class CardCommandsCommand
                 if (overview.Waiting.Count == 0) await output.WriteLineAsync("Nothing waits for your yes.").ConfigureAwait(false);
                 foreach (var w in overview.Waiting)
                 {
-                    await output.WriteLineAsync($"Waits for your yes: {(w.Card == CardCommandLedger.MergeKey ? "the merge step" : w.Card)}").ConfigureAwait(false);
-                    foreach (var c in w.Commands.Where(c => !c.Allowed)) await output.WriteLineAsync($"  {c.Gate}: {Shown(c)}").ConfigureAwait(false);
-                    await output.WriteLineAsync($"  to allow: {w.Approve}{ProjectArg(store, cfg)}").ConfigureAwait(false);
+                    // The key, the names and the line to type come from the running client, which read them from the board: each
+                    // is printed only when every sign of it is shown, as the commands are.
+                    var key = CardCommands.Unshowable(w.Card) is null ? w.Card : null;
+                    await output.WriteLineAsync($"Waits for your yes: {(w.Card == CardCommandLedger.MergeKey ? "the merge step" : key ?? "(a card whose key is not shown)")}").ConfigureAwait(false);
+                    foreach (var c in w.Commands.Where(c => !c.Allowed)) await output.WriteLineAsync($"  {CardCommands.ShownName(c.Gate)}: {Shown(c)}").ConfigureAwait(false);
+                    if (key is not null) await output.WriteLineAsync($"  to allow: {CardCommandsLocal.ApproveFor(key)}{ProjectArg(store, cfg)}").ConfigureAwait(false);
                 }
 
                 return 0;
@@ -97,7 +100,9 @@ public static class CardCommandsCommand
                     return LocalClientMessage.ExitCode;
                 }
 
-                var what = merge ? $"the merge step of {cfg.Project}" : answer.Card;
+                // The card as the owner typed it when the answer's key has a sign that is not shown: nothing of the answer is printed unchecked.
+                var shownCard = merge || CardCommands.Unshowable(answer.Card) is null ? answer.Card : card!;
+                var what = merge ? $"the merge step of {cfg.Project}" : shownCard;
                 if (answer.Problem is not null)
                 {
                     await error.WriteLineAsync($"not approved: {answer.Problem}").ConfigureAwait(false);
@@ -107,16 +112,16 @@ public static class CardCommandsCommand
                 var missing = answer.Commands.Where(c => !c.Allowed).ToList();
                 await output.WriteLineAsync($"Commands of {what}, {(answer.Source == "board" ? "as the board has them now" : "as this client read them when it refused them")}:").ConfigureAwait(false);
                 foreach (var c in answer.Commands)
-                    await output.WriteLineAsync($"  {c.Gate}: {Shown(c)}{(c.Allowed ? "   (already allowed)" : "")}").ConfigureAwait(false);
+                    await output.WriteLineAsync($"  {CardCommands.ShownName(c.Gate)}: {Shown(c)}{(c.Allowed ? "   (already allowed)" : "")}").ConfigureAwait(false);
                 if (answer.Commands.Count == 0)
                 {
                     await output.WriteLineAsync("  none: nothing to allow.").ConfigureAwait(false);
                     return 0;
                 }
 
-                if (missing.FirstOrDefault(c => c.CannotAllow is not null) is { } hidden)
+                if (missing.FirstOrDefault(c => Hidden(c) is not null) is { } hidden)
                 {
-                    await error.WriteLineAsync($"not approved: {hidden.Gate} can't be allowed, {hidden.CannotAllow}. Have it changed on the board first.").ConfigureAwait(false);
+                    await error.WriteLineAsync($"not approved: {CardCommands.ShownName(hidden.Gate)} can't be allowed, {Hidden(hidden)}. Have it changed on the board first.").ConfigureAwait(false);
                     return 1;
                 }
 
@@ -141,7 +146,7 @@ public static class CardCommandsCommand
                 project.Update(c => c.CardCommandsAllowed = [.. c.CardCommandsAllowed.Union(texts, StringComparer.Ordinal)]);
                 await output.WriteLineAsync(merge
                     ? "approved. The merge step runs at its next turn."
-                    : $"approved. Move {answer.Card} to To do on the board: it runs at its next claim.").ConfigureAwait(false);
+                    : $"approved. Move {shownCard} to To do on the board: it runs at its next claim.").ConfigureAwait(false);
                 return 0;
             }
 
@@ -160,7 +165,10 @@ public static class CardCommandsCommand
         }
     }
 
-    private static string Shown(CommandRow c) => c.CannotAllow is null ? c.Text : $"(not shown: {c.CannotAllow})";
+    /// <summary>Why this row's text can't be allowed: what the running client said, and this terminal's own check of the text.</summary>
+    private static string? Hidden(CommandRow c) => c.CannotAllow ?? CardCommands.Unshowable(c.Text);
+
+    private static string Shown(CommandRow c) => Hidden(c) is { } why ? $"(not shown: {why})" : c.Text;
 
     private static string ProjectArg(ConfigStore store, ClientConfig cfg) =>
         string.Equals(cfg.Project, store.Current.Project, StringComparison.OrdinalIgnoreCase) ? "" : $" --project {cfg.Project}";

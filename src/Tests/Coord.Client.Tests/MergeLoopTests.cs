@@ -195,7 +195,9 @@ public sealed class MergeLoopTests : IDisposable
         return (new MergeLoop(new MergeCoordinator(new MergeWorker(config)), board, config, NullLogger<MergeLoop>.Instance), server, config, ledger);
     }
 
-    private string Marker => Path.Combine(Path.GetTempPath(), "cb3067-merge-" + Path.GetFileName(_work) + ".txt");
+    // This test's own file, inside its own folder (removed with it): one name shared by every test stayed behind after the
+    // test that runs the command, and the tests that expect no run then failed, depending on their order.
+    private string Marker => Path.Combine(_root, "cb3067-merge-ran.txt");
 
     private string Marks => $"echo ran>>{Marker}";
 

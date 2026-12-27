@@ -24,7 +24,14 @@ public static class CardCommands
 
     public const string MergeGate = "merge";
 
-    /// <summary>The commands of a card's spec in the order they run: build, test, then each acceptance command.</summary>
+    /// <summary>What the terminal prints in the place of a name it was handed and can't show in full.</summary>
+    public const string NameNotShown = "(name not shown)";
+
+    /// <summary>
+    /// The commands of a card's spec in the order they run: build, test, then each acceptance command. The name of an
+    /// acceptance command is the card author's text as well: it goes to the owner's terminal, the block reason and the log,
+    /// so a name the owner could not see in full (<see cref="Unshowable"/>) is replaced by the command's place, as a missing one is.
+    /// </summary>
     public static IReadOnlyList<CardCommand> Of(VerifySpec? spec)
     {
         if (spec is null) return [];
@@ -32,9 +39,12 @@ public static class CardCommands
         if (!string.IsNullOrWhiteSpace(spec.Build)) list.Add(new("build", spec.Build));
         if (!string.IsNullOrWhiteSpace(spec.Test)) list.Add(new("test", spec.Test));
         var i = 0;
-        foreach (var (name, command) in spec.Acceptance) list.Add(new(name.Length == 0 ? $"acceptance[{++i}]" : name, command));
+        foreach (var (name, command) in spec.Acceptance) list.Add(new(Unshowable(name) is null ? name : $"acceptance[{++i}]", command));
         return list;
     }
+
+    /// <summary>A gate name as it may be printed: itself when every sign of it is shown, else <see cref="NameNotShown"/>.</summary>
+    public static string ShownName(string? gate) => Unshowable(gate) is null ? gate! : NameNotShown;
 
     public static IReadOnlyList<CardCommand> OfSpec(string? specJson) => Of(VerifySpec.FromCardSpec(specJson));
 
@@ -49,8 +59,9 @@ public static class CardCommands
     public static string? Unshowable(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return "it is empty";
-        foreach (var ch in text)
+        for (var at = 0; at < text.Length; at++)
         {
+            var ch = text[at];
             if (ch is '\n' or '\r') return "it has a line break";
             if (char.IsControl(ch)) return "it has a control character";
             switch (char.GetUnicodeCategory(ch))
@@ -61,7 +72,19 @@ public static class CardCommands
                 case UnicodeCategory.PrivateUse:
                 case UnicodeCategory.OtherNotAssigned:
                     return "it has a sign that is not shown";
+                // A space other than the space key's looks like it, or like nothing, and is another character to a shell.
+                case UnicodeCategory.SpaceSeparator when ch != ' ':
+                    return "it has a sign that is not shown";
+                // A mark that sits on the letter before it is shown with that letter; with no letter before it, it is not.
+                case UnicodeCategory.NonSpacingMark:
+                case UnicodeCategory.SpacingCombiningMark:
+                case UnicodeCategory.EnclosingMark:
+                    if (at == 0 || char.IsWhiteSpace(text[at - 1])) return "it has a sign that is not shown";
+                    break;
             }
+
+            // Letters that are shown as nothing: the Hangul fillers and the empty braille pattern.
+            if (ch is '\u115F' or '\u1160' or '\u3164' or '\uFFA0' or '\u2800') return "it has a sign that is not shown";
         }
 
         // A half of a pair on its own is shown as nothing, or as something else, depending on the terminal.

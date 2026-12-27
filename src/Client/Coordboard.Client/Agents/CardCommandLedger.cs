@@ -4,7 +4,10 @@ using Coordboard.Client.Config;
 namespace Coordboard.Client.Agents;
 
 /// <summary>CB-3067: the commands a card's run started with (their fingerprint), kept with the claim's fence.</summary>
-public sealed record CommandStart(long Fence, string Fingerprint);
+/// <param name="Fence">The fence of the claim the run belongs to.</param>
+/// <param name="Fingerprint">The name of the command list the run started with.</param>
+/// <param name="Order">When it was written, counted up: the oldest starts make room first.</param>
+public sealed record CommandStart(long Fence, string Fingerprint, long Order = 0);
 
 /// <summary>CB-3067: a card (or the merge step, <see cref="CardCommandLedger.MergeKey"/>) that waits for the owner's yes, with the commands it asked for.</summary>
 public sealed record CommandsWaiting(string Project, string Card, IReadOnlyList<CardCommand> Commands, DateTimeOffset At);
@@ -29,6 +32,8 @@ public sealed class CardCommandLedger
     private sealed class State
     {
         public Dictionary<string, CommandStart> Starts { get; set; } = new(StringComparer.Ordinal);
+        /// <summary>The order number of the newest start. A dictionary keeps no order of its own once an entry was removed.</summary>
+        public long LastOrder { get; set; }
         public List<CommandsWaiting> Waiting { get; set; } = [];
     }
 
@@ -70,10 +75,14 @@ public sealed class CardCommandLedger
         {
             var key = Key(project, card);
             if (_state.Starts.TryGetValue(key, out var s) && s.Fence == fence) return s.Fingerprint;
-            _state.Starts[key] = new CommandStart(fence, fingerprint);
+            _state.Starts[key] = new CommandStart(fence, fingerprint, ++_state.LastOrder);
             if (_state.Starts.Count > KeepStarts)
             {
-                foreach (var old in _state.Starts.Keys.Take(_state.Starts.Count - KeepStarts).ToList()) _state.Starts.Remove(old);
+                // The oldest by their order number, never by the dictionary's own order: it puts a new key into the place of
+                // a removed one, so the start just written was the one dropped (review of CB-3067).
+                var oldest = _state.Starts.Where(kv => kv.Key != key).OrderBy(kv => kv.Value.Order).ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                    .Take(_state.Starts.Count - KeepStarts).Select(kv => kv.Key).ToList();
+                foreach (var old in oldest) _state.Starts.Remove(old);
             }
 
             _state.Waiting.RemoveAll(w => Same(w, project, card)); // it runs: it no longer waits
@@ -141,7 +150,10 @@ public sealed class CardCommandLedger
         if (path is null || !File.Exists(path)) return new State();
         try
         {
-            return JsonSerializer.Deserialize<State>(File.ReadAllText(path), Json) ?? new State();
+            var state = JsonSerializer.Deserialize<State>(File.ReadAllText(path), Json) ?? new State();
+            // A file written before the order was kept, or by hand: no new start gets a number an old one has.
+            if (state.Starts.Count > 0) state.LastOrder = Math.Max(state.LastOrder, state.Starts.Values.Max(s => s.Order));
+            return state;
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
