@@ -217,6 +217,30 @@ public sealed class RestartTests : IDisposable
     }
 
     [Fact]
+    public async Task A_board_that_never_answers_the_report_does_not_hold_the_stop()
+    {
+        var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var h = new HostHarness();
+        h.Host.ReportWait = TimeSpan.FromMilliseconds(200);
+        h.AddAgent();
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-1", "BIM-1", 7);
+        h.Api.OnRunReport = _ =>
+        {
+            sending.TrySetResult();
+            return never.Task;
+        };
+        var (_, process) = await h.StartRunAsync();
+        process.ExitWith(0);
+        await sending.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        // Far below the stop's own limit: only the report's short wait may end it.
+        await h.Host.ShutdownAsync(TimeSpan.FromMinutes(5), TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        h.Log.Snapshot().ShouldContain(e => e.Message.Contains("sent again after the start", StringComparison.Ordinal));
+        never.SetResult();
+    }
+
+    [Fact]
     public void A_hand_edit_of_client_json_is_picked_up_and_never_overwritten()
     {
         var path = Path.Combine(_dir, "client.json");

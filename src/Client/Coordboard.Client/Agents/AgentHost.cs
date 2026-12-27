@@ -1679,6 +1679,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             a.Activity = RunActivity.None;
+            Interlocked.Increment(ref _reporting); // CB-1354: before the run stops counting as running, so a stop sees one or the other
             a.Running = false;
             ReleaseSlot(a);
             if (usage.LimitHit && usage.LimitUntil is { } pauseUntil)
@@ -1720,8 +1721,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
-        Save(); // the run's end is on disk before it is reported
-        await ReportAsync(run);
+        await SaveAndReportAsync(run);
         if (lost is not null && run.Card is { } lostCard)
         {
             Task SendNoteAsync() => SendCardNoteAsync(a.Handle, lostCard, lost.CardNote());
@@ -3670,6 +3670,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         var pending = false;
+        Interlocked.Increment(ref _reporting); // CB-1354
         if (_agents.TryGetValue(run.Handle, out var a))
         {
             lock (a.Gate)
@@ -3684,8 +3685,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
-        Save();
-        await ReportAsync(run);
+        await SaveAndReportAsync(run);
         // CB-841: a run that ends on its own (not taken over, not revoked) hands the agent back to the newest session it
         // displaced whose process is still open, so the app's session stays attached and `wait` keeps working.
         if (exitCode != TakenOverExitCode && exitCode != RevokedExitCode && !_stopping && entry.Displaced.Count > 0)
@@ -3795,6 +3795,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     // ───────────────────────── stop, save, restore (SOP 25) ─────────────────────────
 
+    /// <summary>CB-1354: run reports on their way to the board (their runs have ended).</summary>
+    private int _reporting;
+
+    /// <summary>
+    /// CB-1354: how long a stop waits for those reports once the runs have ended: an unreachable board must not use up the
+    /// time the client has left to give its device back. Tests shorten it.
+    /// </summary>
+    public TimeSpan ReportWait { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <summary>
     /// The client is stopping: no new wakes, running runs are stopped and recorded as interrupted (resumed in the same
     /// session after the start), the board gets their reports, and the state is saved.
@@ -3840,6 +3849,26 @@ var readOnly = a.Card?.PlanRequired ?? false;
         if (_agents.Values.Any(Busy))
         {
             _log.Write(LogKinds.Error, null, "stop: a run did not end in time; it is resumed after the start");
+        }
+
+        // CB-1354: the reports of the runs that ended are on their way: the board gets them before the client goes.
+        var reportUntil = DateTime.UtcNow + ReportWait;
+        if (until < reportUntil) reportUntil = until;
+        while (Volatile.Read(ref _reporting) > 0 && DateTime.UtcNow < reportUntil && !ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(20, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+
+        if (Volatile.Read(ref _reporting) > 0)
+        {
+            _log.Write(LogKinds.Error, null, "stop: the board did not answer a run's report in time; it is sent again after the start");
         }
 
         Save();
@@ -3982,6 +4011,23 @@ var readOnly = a.Card?.PlanRequired ?? false;
     }
 
     /// <summary>Reports a run once: marked reported (and saved) only when the board accepted it (CB-85: retried in the background).</summary>
+    /// <summary>
+    /// The run's end is on disk before it is reported. The caller has counted it in <see cref="_reporting"/> before the run
+    /// stopped counting as running; it is taken off here, once the board has the report or it waits for a retry.
+    /// </summary>
+    private async Task SaveAndReportAsync(RunRecord run)
+    {
+        try
+        {
+            Save();
+            await ReportAsync(run);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _reporting);
+        }
+    }
+
     private async Task ReportAsync(RunRecord run)
     {
         var report = ToReport(run);
