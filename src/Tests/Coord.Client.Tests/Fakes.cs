@@ -424,8 +424,8 @@ public sealed class FakeServerApi : IServerApi
     public async IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, long? lastSeq,
         [EnumeratorCancellation] CancellationToken ct)
     {
+        lock (PushLastSeq) PushLastSeq.Add(lastSeq); // CB-1354: before the count, which the tests wait for
         var n = Interlocked.Increment(ref PushConnects);
-        lock (PushLastSeq) PushLastSeq.Add(lastSeq);
         var channel = PushFactory?.Invoke(n) ?? throw new HttpRequestException("push refused");
         await foreach (var e in channel.Reader.ReadAllAsync(ct))
         {
