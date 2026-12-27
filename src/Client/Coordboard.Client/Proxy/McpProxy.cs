@@ -122,6 +122,7 @@ public sealed class McpProxy(
         try
         {
             await tokens.GetAsync(TokenKind.Agent, TokenScope.ForAgent(binding.Handle, binding.SessionId), ct);
+            host?.Console?.ReportBoardBack(binding);
             return null;
         }
         catch (Server.ServerApiException e) when (Auth.AgentTokenSource.MayRenew(e))
@@ -130,6 +131,7 @@ public sealed class McpProxy(
             if (localTokens.TryMove(token, binding.SessionId, next))
             {
                 log.Write(LogKinds.Info, binding.Handle, $"the console's board session {binding.SessionId} had ended: it goes on with {next}");
+                host?.Console?.ReportBoardBack(binding); // an earlier pause is over: the board names the session now
             }
 
             // Not moved: a call at the same time renewed it already, or the token was revoked meanwhile.
@@ -137,7 +139,7 @@ public sealed class McpProxy(
         }
         catch (Server.ServerApiException e) when (e.Status is >= 400 and < 500 and not 408 and not 429)
         {
-            host?.Console?.ReportBoardLost(binding, e.Message);
+            host?.Console?.ReportBoardLost(binding, e.Words);
             return null;
         }
         catch (Exception e) when (e is Server.ServerApiException or HttpRequestException)

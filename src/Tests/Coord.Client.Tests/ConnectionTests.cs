@@ -102,6 +102,8 @@ public sealed class ConnectionTests
 
         e.Message.ShouldContain(words);
         e.Message.ShouldNotContain("ended or revoked");
+        e.Message.ShouldContain("/api/v1/");
+        e.Words.ShouldBe(words);
         AgentTokenSource.IsEndedSession(e).ShouldBeTrue();
         AgentTokenSource.MayRenew(e).ShouldBe(renewable);
     }

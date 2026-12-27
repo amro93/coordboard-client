@@ -569,7 +569,11 @@ public sealed class ConsoleSessionTests
             H.Api.AgentTokenSessionFailure = s => Refusal?.Invoke(s) ?? (Ended.Contains(s) ? SessionEnded : null);
         }
 
-        public static ServerApiException SessionEnded => new(400, "this session of claude-web-1 has ended, a newer session took its place", "session_ended");
+        public static ServerApiException SessionEnded => Refused("this session of claude-web-1 has ended, a newer session took its place", "session_ended");
+
+        /// <summary>A refusal with the text HttpServerApi.FailAsync makes of the board's answer (ConnectionTests checks that one).</summary>
+        public static ServerApiException Refused(string words, string? code = null) =>
+            new(400, $"POST /api/v1/coord/projects/BIM/agents/claude-web-1/token → 400: {words}", code);
 
         public HostHarness H { get; }
         public FakeAcp Acp { get; } = new();
@@ -667,7 +671,7 @@ public sealed class ConsoleSessionTests
         using var rig = new BoardRig();
         var session = Guid.NewGuid();
         var token = await rig.OpenAsync(session);
-        rig.Refusal = _ => new ServerApiException(400, refusal, code);
+        rig.Refusal = _ => BoardRig.Refused(refusal, code);
 
         (await rig.CallAsync(token)).Status.ShouldBe(502);
         (await rig.CallAsync(token)).Status.ShouldBe(502);
@@ -676,7 +680,88 @@ public sealed class ConsoleSessionTests
         rig.Sent.ShouldBe(0);
         await HostHarness.Eventually(() => rig.Lost.Count > 0);
         await rig.Manager.CloseAsync(Handle, "test");
-        rig.Lost.ShouldHaveSingleItem().Data.GetProperty("message").GetString()!.ShouldContain(refusal);
+        rig.Lost.ShouldHaveSingleItem().Data.GetProperty("message").GetString()!.ShouldStartWith($"the agent has lost the board: {refusal}.");
+    }
+
+    [Fact]
+    public async Task CB3489_a_second_pause_after_a_resume_is_shown_again()
+    {
+        using var rig = new BoardRig();
+        var token = await rig.OpenAsync(Guid.NewGuid());
+        for (var n = 0; n < 2; n++)
+        {
+            rig.Refusal = _ => BoardRig.Refused("claude-web-1 is paused: resume it to wake it");
+            rig.ExpireBoardToken();
+            (await rig.CallAsync(token)).Status.ShouldBe(502);
+            (await rig.CallAsync(token)).Status.ShouldBe(502);
+            rig.Refusal = null;
+            (await rig.CallAsync(token)).Status.ShouldBe(200);
+        }
+
+        await rig.Manager.CloseAsync(Handle, "test");
+        await HostHarness.Eventually(() => rig.Lost.Count >= 2);
+        rig.Lost.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task CB3489_a_pause_right_after_a_renewal_is_shown_again()
+    {
+        using var rig = new BoardRig();
+        var opened = Guid.NewGuid();
+        var token = await rig.OpenAsync(opened);
+        var paused = BoardRig.Refused("claude-web-1 is paused: resume it to wake it");
+        rig.Refusal = _ => paused;
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+
+        // Resumed, but a newer session took the console's place; paused again before the renewed one got a token.
+        rig.Refusal = s => s == opened ? BoardRig.SessionEnded : paused;
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+        rig.SessionOf(token).ShouldNotBe(opened);
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+
+        await rig.Manager.CloseAsync(Handle, "test");
+        await HostHarness.Eventually(() => rig.Lost.Count >= 2);
+        rig.Lost.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task CB3489_calls_at_the_same_time_renew_once()
+    {
+        using var rig = new BoardRig();
+        var opened = Guid.NewGuid();
+        var token = await rig.OpenAsync(opened);
+        var asked = new System.Collections.Concurrent.ConcurrentDictionary<Guid, bool>();
+        rig.Refusal = s =>
+        {
+            asked[s] = true;
+            return s == opened ? BoardRig.SessionEnded : null;
+        };
+
+        var all = await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => Task.Run(() => rig.CallAsync(token))));
+
+        all.ShouldAllBe(r => r.Status == 200);
+        asked.Keys.Where(s => s != opened).ShouldHaveSingleItem().ShouldBe(rig.SessionOf(token));
+        await rig.Manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB3489_a_renewed_session_that_is_revoked_stays_out()
+    {
+        using var rig = new BoardRig();
+        var opened = Guid.NewGuid();
+        var token = await rig.OpenAsync(opened);
+        rig.Ended.Add(opened);
+        (await rig.CallAsync(token)).Status.ShouldBe(200);
+        var renewed = rig.SessionOf(token);
+        var sent = rig.Sent;
+
+        rig.Refusal = _ => BoardRig.Refused("the board access of this session of claude-web-1 was revoked", "session_revoked");
+        rig.ExpireBoardToken();
+
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+        rig.SessionOf(token).ShouldBe(renewed);
+        rig.Sent.ShouldBe(sent);
+        await rig.Manager.CloseAsync(Handle, "test");
     }
 
     [Fact]

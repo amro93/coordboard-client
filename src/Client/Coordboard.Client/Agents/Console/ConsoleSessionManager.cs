@@ -147,7 +147,7 @@ public sealed class ConsoleSessionManager(
         public string? LostReason { get; set; }
         public string? LocalToken { get; set; }
 
-        /// <summary>CB-3489: the last refusal shown as "lost the board", so the same one is not shown at every call.</summary>
+        /// <summary>CB-3489: the refusal shown as "lost the board", so it is not shown at every call; null once the board answers again.</summary>
         public string? BoardLost { get; set; }
         public Action<AcpSessionUpdateEvent>? OnUpdate { get; set; }
         public Queue<QueuedPrompt> Queue { get; } = new();
@@ -1657,7 +1657,20 @@ public sealed class ConsoleSessionManager(
         }
     }
 
-    /// <summary>CB-3489: the board refuses this console's agent and the client may not renew it: the page says so, once per reason.</summary>
+    /// <summary>CB-3489: the board gives this console's agent a token again, so its next refusal is news, also for the same reason.</summary>
+    public void ReportBoardBack(AgentBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        OpenConsole? open;
+        lock (_gate) _open.TryGetValue(binding.Handle, out open);
+        if (open is null) return;
+        lock (open.Gate) open.BoardLost = null;
+    }
+
+    /// <summary>
+    /// CB-3489: the board refuses this console's agent and the client may not renew it: the page says so, once per reason
+    /// until the board answers again (<see cref="ReportBoardBack"/>).
+    /// </summary>
     public void ReportBoardLost(AgentBinding binding, string reason)
     {
         ArgumentNullException.ThrowIfNull(binding);
