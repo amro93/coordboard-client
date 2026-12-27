@@ -104,7 +104,46 @@ public sealed class McpProxy(
             body = buffer.ToArray();
         }
 
+        if (binding.Console && await RenewConsoleAsync(token!, binding, ct) is { } renewed)
+        {
+            binding = renewed;
+        }
+
         await ForwardToBoardAsync(ctx, binding, project, body, ct);
+    }
+
+    /// <summary>
+    /// CB-3489: a console outlives its board session (a fresh wake, or a console reopened later). When the board says that
+    /// the session has ended, the console's token gets a new one; a revoked, paused or retired agent stays refused, and the
+    /// console page says so. Null: nothing was renewed (a refusal is answered by the call that follows).
+    /// </summary>
+    private async Task<AgentBinding?> RenewConsoleAsync(string token, AgentBinding binding, CancellationToken ct)
+    {
+        try
+        {
+            await tokens.GetAsync(TokenKind.Agent, TokenScope.ForAgent(binding.Handle, binding.SessionId), ct);
+            return null;
+        }
+        catch (Server.ServerApiException e) when (Auth.AgentTokenSource.MayRenew(e))
+        {
+            var next = Guid.CreateVersion7();
+            if (localTokens.TryMove(token, binding.SessionId, next))
+            {
+                log.Write(LogKinds.Info, binding.Handle, $"the console's board session {binding.SessionId} had ended: it goes on with {next}");
+            }
+
+            // Not moved: a call at the same time renewed it already, or the token was revoked meanwhile.
+            return localTokens.TryResolve(token, out var now) ? now : null;
+        }
+        catch (Server.ServerApiException e) when (e.Status is >= 400 and < 500 and not 408 and not 429)
+        {
+            host?.Console?.ReportBoardLost(binding, e.Message);
+            return null;
+        }
+        catch (Exception e) when (e is Server.ServerApiException or HttpRequestException)
+        {
+            return null;
+        }
     }
 
     /// <summary>

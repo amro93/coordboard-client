@@ -693,7 +693,7 @@ public static class LocalApi
             {
                 "pause" => (host.Pause(handle), "paused"),
                 "resume" => (host.Resume(handle), "resumed"),
-                "fresh" => (host.RequestFreshSession(handle), "fresh session on the next wake"),
+                "fresh" => (host.RequestFreshSession(handle), host.FreshSessionResult(handle)),
                 "revoke-token" => (host.RevokeToken(handle), "token revoked"),
                 "stop" => (host.StopAgent(handle, kill: false), "stopped"),
                 "kill" => (host.StopAgent(handle, kill: true), "killed"),

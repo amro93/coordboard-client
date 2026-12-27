@@ -589,6 +589,10 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
                 : doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() ?? detail
                 : doc.RootElement.TryGetProperty("error_description", out var ed) ? ed.GetString() ?? detail
                 : errorCode ?? detail;
+            // CB-3489: "detail" keeps the old words for older clients; "message" says which of the two it was.
+            if (errorCode is Auth.AgentTokenSource.SessionEndedCode or Auth.AgentTokenSource.SessionRevokedCode
+                && doc.RootElement.TryGetProperty("message", out var said) && said.ValueKind == JsonValueKind.String)
+                detail = said.GetString() ?? detail;
         }
         catch (JsonException)
         {

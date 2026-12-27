@@ -87,6 +87,25 @@ public sealed class ConnectionTests
         board.Requests[1].Body!.ShouldContain(session.ToString());
     }
 
+    [Theory]
+    [InlineData("session_ended", "a newer session took its place", true)]
+    [InlineData("session_revoked", "was revoked", false)]
+    public async Task CB3489_a_refused_session_keeps_the_boards_code_and_words(string code, string words, bool renewable)
+    {
+        var board = new Board((_, _) => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent($$"""{"error":"{{code}}","message":"{{words}}","detail":"this session was ended or revoked: start a fresh session"}"""),
+        });
+
+        var e = await Should.ThrowAsync<ServerApiException>(() =>
+            Api(board, Provider(new CountingDeviceTokens())).GetAgentTokenAsync(BoardBearer.Device, "BIM", "claude-web-1", Guid.NewGuid(), ["coord.*"], default));
+
+        e.Message.ShouldContain(words);
+        e.Message.ShouldNotContain("ended or revoked");
+        AgentTokenSource.IsEndedSession(e).ShouldBeTrue();
+        AgentTokenSource.MayRenew(e).ShouldBe(renewable);
+    }
+
     [Fact]
     public async Task A_second_401_reaches_the_caller_without_a_third_send()
     {

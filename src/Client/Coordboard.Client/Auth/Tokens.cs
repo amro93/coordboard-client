@@ -171,7 +171,24 @@ public sealed class AgentTokenSource : IAgentTokenSource
     public static bool IsEndedSession(ServerApiException e)
     {
         ArgumentNullException.ThrowIfNull(e);
-        return e.Status is 400 or 409 && e.Message.Contains("ended or revoked", StringComparison.OrdinalIgnoreCase);
+        return e.ErrorCode is SessionEndedCode or SessionRevokedCode
+            || (e.Status is 400 or 409 && e.Message.Contains("ended or revoked", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>CB-3489: a newer session took this one's place; the client may ask again with a new session id.</summary>
+    public const string SessionEndedCode = "session_ended";
+
+    /// <summary>CB-3489: the agent was cut off on purpose; the client never renews it by itself.</summary>
+    public const string SessionRevokedCode = "session_revoked";
+
+    /// <summary>
+    /// CB-3489: whether the session may be renewed. Only the board's own code says so: an older board answers "ended or
+    /// revoked" for both, and a revoked agent must stay out.
+    /// </summary>
+    public static bool MayRenew(ServerApiException e)
+    {
+        ArgumentNullException.ThrowIfNull(e);
+        return e.ErrorCode == SessionEndedCode;
     }
 
     public void Invalidate(string handle, Guid sessionId) => _tokens.Invalidate(TokenKind.Agent, TokenScope.ForAgent(handle, sessionId));
