@@ -6,7 +6,7 @@ type Sent = { app: string; folder: string; handle?: string; source: string; clon
 
 const ROOT = "C:\\Users\\ada\\Documents\\coordboard";
 
-async function open(page: Page, options: { agents?: { handle: string; app: string; workDir: string | null }[]; refuse?: string } = {}) {
+async function open(page: Page, options: { agents?: { handle: string; app: string; workDir: string | null }[]; refuse?: string; hasGit?: boolean } = {}) {
   await mockConsole(page);
   await page.route(/\/api\/local\/setup(\?.*)?$/, (route) =>
     route.fulfill({
@@ -28,7 +28,7 @@ async function open(page: Page, options: { agents?: { handle: string; app: strin
     if (state.refuse) return route.fulfill({ status: 409, json: { detail: state.refuse } });
     return route.fulfill({
       json: {
-        handle: req.handle ?? "claude-builder-1", app: req.app, folder: req.folder, created: req.source === "create", gitInit: req.source === "create",
+        handle: req.handle ?? "claude-builder-1", app: req.app, folder: req.folder, created: req.source === "create", gitInit: req.source === "create" || (req.source === "choose" && !options.hasGit),
         cloned: req.source === "clone", configFile: ".mcp.json", test: { ok: true, detail: "ping answered" },
       },
     });
@@ -50,6 +50,7 @@ test("a person with no repository keeps the suggestion and connects with one pre
   await connect(page).click();
 
   await expect(page.getByTestId("setup-result")).toContainText("MCP setting written: .mcp.json");
+  await expect(page.getByTestId("setup-result")).toContainText("The client made the folder and keeps its versions with git.");
   expect(sent).toEqual([{ app: "claude-code", folder: `${ROOT}\\bim`, source: "create" }]);
 });
 
@@ -83,6 +84,22 @@ test("a folder is chosen in the computer's own window; closing it or having none
   await expect(page.getByTestId("setup-result")).toBeVisible();
   expect(sent).toEqual([{ app: "claude-code", folder: "D:\\work\\shop", source: "choose" }]);
 });
+
+// CB-2980: the page said "The client made the folder" about a folder the person already had.
+for (const [name, hasGit] of [["without git", false], ["with git", true]] as const) {
+  test(`a folder the person has, ${name}, is not called made by the client`, async ({ page }) => {
+    await open(page, { hasGit });
+    await page.getByRole("radio", { name: /Use a folder I have/ }).check();
+    await page.getByLabel("Your folder").fill("D:\\work\\shop");
+    await connect(page).click();
+
+    const result = page.getByTestId("setup-result");
+    await expect(result).toContainText("works in D:\\work\\shop.");
+    await expect(result).not.toContainText("made the folder");
+    const kept = result.getByText("Your folder is used as it is. The client now keeps its versions with git.");
+    await expect(kept).toHaveCount(hasGit ? 0 : 1);
+  });
+}
 
 test("a project is copied from its address; a wrong one says why and is corrected in place", async ({ page }) => {
   const { sent, state } = await open(page, { refuse: "There is no project at https://git.example.test/ada/shpo. Check the address and try again." });

@@ -120,7 +120,9 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
           <div className="grid gap-1 rounded-md border p-3" data-testid="setup-result">
             <p>{t("setup.registered", { handle: result.handle, folder: result.folder })}</p>
             {result.cloned && <p className="text-xs text-muted-foreground">{t("setup.cloned")}</p>}
-            {(result.created || result.gitInit) && !result.cloned && <p className="text-xs text-muted-foreground">{t("setup.created")}</p>}
+            {(result.created || result.gitInit) && !result.cloned && (
+              <p className="text-xs text-muted-foreground">{t(result.created ? "setup.created" : "setup.versionsStarted")}</p>
+            )}
             <p className="text-xs text-muted-foreground">{t("setup.configWritten", { file: result.configFile })}</p>
             <p className={result.test.ok ? "text-status-working-text" : "text-status-stuck-text"}>
               {result.test.ok ? t("setup.testOk") : t("setup.testFailed", { detail: result.test.detail })}
