@@ -481,7 +481,7 @@ public sealed class AppRestarter(
 
         var why = window is null
             ? $"check the app's MCP setting (coordboard-client link {handle})"
-            : await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, startedAt, ct).ConfigureAwait(false);
+            : await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, newPid, startedAt, ct).ConfigureAwait(false);
         return new(handle, RestartOutcomes.NotVerified,
             $"started pid {newPid} on conversation {conversation}, but its board connection did not attach in time: {why}",
             t.App, conversation, old?.Pid, newPid, line);

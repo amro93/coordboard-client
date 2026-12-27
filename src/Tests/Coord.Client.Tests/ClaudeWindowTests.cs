@@ -233,7 +233,7 @@ public sealed class ClaudeWindowTests : IDisposable
     }
 
     [Fact]
-    public async Task A_window_without_a_board_connection_says_claude_code_did_not_start_it_or_that_it_runs()
+    public async Task A_window_without_a_board_connection_says_it_closed_or_waits_or_that_the_connection_runs()
     {
         Folder(SetupPage);
         using var h = Harness();
@@ -241,13 +241,17 @@ public sealed class ClaudeWindowTests : IDisposable
         h.Clock.Advance(TimeSpan.FromMinutes(1));
         var apps = new FakeApps();
 
-        var none = await Opener(h, apps).OpenAsync(Agent);
+        var closed = await Opener(h, apps).OpenAsync(Agent);
+        apps.Running.Add(new(9000, 1, "claude.exe", "claude.exe"));
+        var waits = await Opener(h, apps).OpenAsync(Agent);
         apps.OnStart = () => apps.Running.Add(new(9002, 9000, "coordboard-client.exe", $"coordboard-client.exe mcp {Agent}", h.Clock.GetUtcNow()));
         var runs = await Opener(h, apps).OpenAsync(Agent);
 
-        none.Detail.ShouldContain("Claude Code has not started its board connection");
-        none.Detail.ShouldNotContain("older refusal");
-        none.Detail.ShouldNotContain("MCP approval");
+        closed.Detail.ShouldContain("the window closed");
+        closed.Detail.ShouldNotContain("older refusal");
+        closed.Detail.ShouldNotContain("MCP approval");
+        waits.Detail.ShouldContain("Claude Code has not started its board connection: it waits for an answer in that window (sign in, or trust the folder)");
+        waits.Detail.ShouldNotContain("closed");
         runs.Detail.ShouldContain("its board connection runs (coordboard-client mcp, pid 9002)");
     }
 

@@ -60,9 +60,10 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
 
     /// <summary>
     /// Why the window opened at <paramref name="since"/> is not on the board, from what this device can see: the client refused
-    /// its board connection, the connection runs but did not attach, or Claude Code never started it.
+    /// its board connection, the connection runs but did not attach, the window closed, or Claude Code waits in it.
     /// </summary>
-    public static async Task<string> WhyNotAttachedAsync(AgentHost host, IAppProcesses processes, string handle, DateTimeOffset since, CancellationToken ct)
+    public static async Task<string> WhyNotAttachedAsync(AgentHost host, IAppProcesses processes, string handle, int windowPid, DateTimeOffset since,
+        CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(host);
         ArgumentNullException.ThrowIfNull(processes);
@@ -90,9 +91,21 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
         var connection = snapshot.Processes.FirstOrDefault(p => (p.StartedAt is not { } at || at >= since.AddSeconds(-2))
             && ClientProcess.From(p) is { Mode: "mcp", Handle: { } name }
             && string.Equals(AgentAddress.Parse(name).Handle, handle, StringComparison.OrdinalIgnoreCase));
-        return connection is not null
-            ? $"its board connection runs (coordboard-client mcp, pid {connection.Pid}) but did not reach the client; /mcp in that window shows its state"
-            : "Claude Code has not started its board connection: it closed, or it waits for an answer in that window (sign in, or trust the folder)";
+        if (connection is not null)
+        {
+            return $"its board connection runs (coordboard-client mcp, pid {connection.Pid}) but did not reach the client; /mcp in that window shows its state";
+        }
+
+        const string Waits = "waits for an answer in that window (sign in, or trust the folder)";
+        if (snapshot.Find(windowPid) is not null)
+        {
+            return $"Claude Code has not started its board connection: it {Waits}";
+        }
+
+        // On Windows the process is the window. Elsewhere some terminals hand the window to another process and end.
+        return OperatingSystem.IsWindows()
+            ? "the window closed before Claude Code joined the board"
+            : $"Claude Code has not started its board connection: the window closed, or Claude Code {Waits}";
     }
 
     /// <summary>
