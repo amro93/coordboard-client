@@ -260,6 +260,9 @@ public static class ClientApp
         s.TryAddSingleton<IAcpTransportFactory, StdioAcpTransportFactory>();
         s.TryAddSingleton<IAcpSessionClient, AcpSessionClient>();
         s.AddSingleton<Agents.Acp.AcpDiscovery>(); // CB-1202/CB-2205: which agents speak ACP v1, told to the board (per project)
+        // CB-3067: what each run's commands were, and what was refused here; the board's audit is told of every yes and refusal.
+        s.AddSingleton(sp => CardCommandReporter.Attach(CardCommandLedger.For(config), config, sp.GetRequiredService<IServerApi>(),
+            sp.GetRequiredService<ActivityLog>()));
         s.AddSingleton<AgentHost>();
         // CB-2080: attaching the console to the agent's live Kilo session (kilo serve), no second agent process.
         s.TryAddSingleton<IKiloServeAttach>(sp => new KiloServeAttach(sp.GetRequiredService<AgentHost>(), sp.GetRequiredService<ICredentialVault>(),
@@ -291,10 +294,10 @@ public static class ClientApp
         s.AddSingleton<HandoverPreflight>(); // CB-1262
         s.AddSingleton<TrunkVerifier>();
         // CB-676: the client takes a merge turn only when mergeWorker.enabled is on and the board names this device.
-        s.AddSingleton<MergeWorker>();
+        s.AddSingleton(_ => new MergeWorker(config)); // CB-3067: with this project's settings, which hold the allowed commands
         s.AddSingleton<MergeCoordinator>();
         s.AddSingleton(sp => new MergeBoardApi(sp.GetRequiredService<IServerApi>(),
-            config, sp.GetRequiredService<ICredentialVault>()));
+            config, sp.GetRequiredService<ICredentialVault>(), sp.GetRequiredService<CardCommandLedger>(), sp.GetRequiredService<TimeProvider>()));
         s.AddSingleton<MergeLoop>();
         s.AddSingleton(sp => new KiloPortProbe(sp.GetRequiredService<TimeProvider>())); // CB-1739/CB-1589: shared so a successful start can reset the port health probe
         // CB-357: how each agent runs here (the board's Connected client page and the local page).
@@ -462,6 +465,9 @@ public static class ClientApp
                               // CB-559: coordboard-client status reads the agent list, an agent's report and its runs. Read-only,
                               // like the doctor report: none of them carries a secret (the report redacts its commands).
                               || (HttpMethods.IsGet(ctx.Request.Method) && IsStatusRead(path.Value))
+                              // CB-3067: coordboard-client card-commands reads what a card asks to run here (read-only; the yes
+                              // itself is typed in the terminal and never passes through here).
+                              || (HttpMethods.IsGet(ctx.Request.Method) && path.StartsWithSegments("/api/local/card-commands", StringComparison.OrdinalIgnoreCase))
                               // CB-681: the alerts read for `coordboard-client alerts` (read-only).
                               || (HttpMethods.IsGet(ctx.Request.Method) && path.Equals("/api/local/alerts", StringComparison.OrdinalIgnoreCase))
                               // CB-728: coordboard-client update asks the running client to update itself from the board's build.

@@ -522,6 +522,15 @@ public sealed class FakeServerApi : IServerApi
 
     public Func<Exception?>? BlockFailure { get; set; }
 
+    /// <summary>CB-3067: what this computer told the board's audit about commands.</summary>
+    public List<CardCommandsReport> CardCommandReports { get; } = [];
+
+    public Task ReportCardCommandsAsync(string deviceToken, string project, Guid deviceId, CardCommandsReport report, CancellationToken ct)
+    {
+        lock (CardCommandReports) CardCommandReports.Add(report);
+        return Task.CompletedTask;
+    }
+
     public Task<CardRunDto?> GetCardRunAsync(string deviceToken, string project, string handle, string cardKey, CancellationToken ct) =>
         Task.FromResult(CardRuns?.Invoke(cardKey));
 

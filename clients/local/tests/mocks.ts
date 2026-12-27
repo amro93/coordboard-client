@@ -216,6 +216,24 @@ export const policies = {
   ],
 };
 
+/** CB-3067: the commands the owner allowed here, and a card that waits for a yes. */
+export const cardCommands = {
+  project: "BIM",
+  computer: "Office PC",
+  allowed: ["dotnet build"],
+  waiting: [
+    {
+      card: "BIM-12",
+      at: "2026-12-26T10:00:00Z",
+      approve: "coordboard-client card-commands approve BIM-12",
+      commands: [
+        { gate: "build", text: "dotnet build", allowed: true, cannotAllow: null },
+        { gate: "test", text: "dotnet test --filter Smoke", allowed: false, cannotAllow: null },
+      ],
+    },
+  ],
+};
+
 /** One ended run, so the Agents page's run history (RunsTable) has a row. */
 export const run = {
   runId: "r-1",
@@ -331,6 +349,7 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
     return route.fulfill({ json: rows });
   });
   await page.route(/\/api\/local\/policies(\?.*)?$/, (route) => route.fulfill({ json: policies }));
+  await page.route(/\/api\/local\/card-commands(\?.*)?$/, (route) => route.fulfill({ json: cardCommands }));
   // CB-728: by default the board offers no client build (the Devices page keeps the "how to update" note).
   await page.route(/\/api\/local\/update\/available(\?.*)?$/, (route) =>
     route.fulfill({ json: { current: "1.4.2", latest: null, updateAvailable: false, updating: false, lastUpdate: null, error: null } }),

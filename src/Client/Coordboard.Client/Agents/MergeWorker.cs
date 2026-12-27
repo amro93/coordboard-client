@@ -27,7 +27,13 @@ public sealed class MergeCredential(string header)
     public override string ToString() => "MergeCredential(redacted)";
 }
 
-public enum MergeOutcome { Merged, AlreadyMerged, Conflict, VerifyFailed, PushFailed, LockedOut }
+public enum MergeOutcome
+{
+    Merged, AlreadyMerged, Conflict, VerifyFailed, PushFailed, LockedOut,
+
+    /// <summary>CB-3067: a merge command is not allowed on this computer: nothing was fetched, run or pushed.</summary>
+    NotAllowed,
+}
 
 public sealed record MergeResult(MergeOutcome Outcome, string? MergeCommit, string Detail);
 
@@ -38,7 +44,11 @@ public sealed record MergeResult(MergeOutcome Outcome, string? MergeCommit, stri
 /// AlreadyMerged on the next run. Build/test commands are the caller's verify commands; no push credential lives in the agent
 /// process (the caller supplies the remote/credential before the push).
 /// </summary>
-public sealed class MergeWorker
+/// <remarks>
+/// CB-3067: the board's merge commands run here only when the owner of this computer allowed each of them
+/// (<see cref="CardCommands"/>). The check is the first thing a merge does, and a worker without settings allows nothing.
+/// </remarks>
+public sealed class MergeWorker(Coordboard.Client.Config.ConfigStore? config = null)
 {
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> Locks = new(StringComparer.Ordinal);
     public TimeSpan LockTimeout { get; init; } = TimeSpan.FromMinutes(30);
@@ -47,6 +57,9 @@ public sealed class MergeWorker
     public async Task<MergeResult> MergeAsync(MergeSpec spec, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(spec);
+        // CB-3067: before the lock, the fetch and the first process. The settings are read now, so a yes taken back counts.
+        if (CardCommands.CheckMerge(config?.Current, spec.VerifyCommands) is { } refusal)
+            return new MergeResult(MergeOutcome.NotAllowed, null, $"{refusal.Gate}: {refusal.Reason}");
         var lockKey = $"{spec.Repo}:{spec.TargetBranch}";
         var gate = Locks.GetOrAdd(lockKey, _ => new SemaphoreSlim(1, 1));
         if (!await gate.WaitAsync(LockTimeout, ct).ConfigureAwait(false))

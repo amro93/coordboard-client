@@ -407,6 +407,15 @@ public static class LocalApi
             }, Json);
         });
 
+        // CB-3067: the commands the owner of this computer allowed for this project's cards and merge step, and the cards
+        // that wait for a yes. Read-only: the yes is typed in a terminal (coordboard-client card-commands approve).
+        api.MapGet("/card-commands", (ConfigStore config, CardCommandLedger ledger) =>
+            Results.Json(CardCommandsLocal.Overview(config.Current, ledger), Json));
+        api.MapGet("/card-commands/merge", async (ConfigStore config, CardCommandLedger ledger, IServerApi server, CancellationToken ct) =>
+            Results.Json(await CardCommandsLocal.ForMergeAsync(config.Current, ledger, server, ct), Json));
+        api.MapGet("/card-commands/cards/{card}", async (string card, ConfigStore config, CardCommandLedger ledger, IServerApi server, CancellationToken ct) =>
+            Results.Json(await CardCommandsLocal.ForCardAsync(card, config.Current, ledger, server, ct), Json));
+
         // CB-417: the console's Live sessions page: every session lease with its heartbeat, process tree and output tail,
         // and the sessions that ended lately with why. The stream sends a new snapshot when the sessions change (checked
         // every 2 s) and at least every 10 s, so the page never polls.

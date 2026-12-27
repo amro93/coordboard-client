@@ -30,6 +30,9 @@ public enum WakeOutcome
 
     /// <summary>CB-1254: the agent has no work folder here and none could be made: nothing claimed, no run, a finding says why.</summary>
     NeedsFolder,
+
+    /// <summary>CB-3067: the card has a command the owner of this computer did not allow: the card was blocked, no run.</summary>
+    CommandsNotAllowed,
 }
 
 public sealed record WakeResult(WakeOutcome Outcome, Task<RunRecord>? Run = null);

@@ -178,10 +178,11 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
 
     // CB-676: the client merge worker. The device token only; the board stores the credential handle, never the secret.
     public Task<MergeWorkerQueue?> GetMergeQueueAsync(string deviceToken, string project, CancellationToken ct) =>
-        GetAsync<MergeWorkerQueue?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/queue", deviceToken, ct);
+        // CB-3067: commandCheck says this client runs the merge commands only after the owner of its computer allowed them.
+        GetAsync<MergeWorkerQueue?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/queue?commandCheck=true", deviceToken, ct);
 
     public Task<MergeWorkerTurn?> ClaimMergeAsync(string deviceToken, string project, string credentialHandle, CancellationToken ct) =>
-        PostAsync<MergeWorkerTurn?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/claim", deviceToken, new { credentialHandle }, ct);
+        PostAsync<MergeWorkerTurn?>($"/api/v1/coord/projects/{Esc(project)}/client/merge/claim", deviceToken, new { credentialHandle, commandCheck = true }, ct);
 
     public Task ReportMergeDoneAsync(string deviceToken, string project, string card, string mergeCommit, string rebased, string? gate,
         string? migrations, CancellationToken ct) =>
@@ -258,6 +259,9 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
 
     public Task ReportHealthAsync(string deviceToken, string project, Guid deviceId, HealthReport report, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/health", deviceToken, report, ct);
+
+    public Task ReportCardCommandsAsync(string deviceToken, string project, Guid deviceId, CardCommandsReport report, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/card-commands", deviceToken, report, ct);
 
     public Task RecordClientActionAsync(string deviceToken, string project, Guid deviceId, ClientActionReport action, CancellationToken ct) =>
         PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/actions", deviceToken, action, ct);

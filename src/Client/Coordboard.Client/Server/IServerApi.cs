@@ -132,6 +132,13 @@ public interface IServerApi
     Task RecordClientActionAsync(string deviceToken, string project, Guid deviceId, ClientActionReport action, CancellationToken ct) =>
         Task.CompletedTask;
 
+    /// <summary>
+    /// CB-3067: POST /devices/{deviceId}/card-commands: this computer allowed, refused or took back commands, for the board's
+    /// audit. The board is only told; it decides nothing about what runs here. An older board has no such address.
+    /// </summary>
+    Task ReportCardCommandsAsync(string deviceToken, string project, Guid deviceId, CardCommandsReport report, CancellationToken ct) =>
+        Task.CompletedTask;
+
     /// <summary>CB-583: GET /devices/{deviceId}/actions: this device's actions on the board (Audit page online).</summary>
     Task<IReadOnlyList<ClientActionDto>> GetClientActionsAsync(string deviceToken, string project, Guid deviceId, string? agent,
         int max, CancellationToken ct) =>

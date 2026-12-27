@@ -147,6 +147,13 @@ public sealed class ClientConfig
     public List<string> WorkRulesWritten { get; set; } = [];
 
     /// <summary>
+    /// CB-3067: the commands of this project's cards, and of its merge step, that the owner of this computer allowed to run
+    /// here (<c>coordboard-client card-commands approve</c>, typed in a terminal on this computer). Each entry is the exact
+    /// text of one command; a command that is not in the list is never started. It is each project's own.
+    /// </summary>
+    public List<string> CardCommandsAllowed { get; set; } = [];
+
+    /// <summary>
     /// CB-342: the other projects this client serves. The top-level server, tenant, project and device are the first
     /// enrolment (an existing single-project client.json keeps working as it is); each entry here is one more, with its
     /// own device, keys, tokens, agents and state. Machine settings (port, adapters, run slots, limits) stay top level.
@@ -218,7 +225,10 @@ public sealed class EnrolmentConfig
 
     public List<string> WorkRulesWritten { get; set; } = [];
 
-/// <summary>This project's agents (handles repeat across projects).</summary>
+    /// <summary>CB-3067: the commands allowed to run here for this project (see <see cref="ClientConfig.CardCommandsAllowed"/>).</summary>
+    public List<string> CardCommandsAllowed { get; set; } = [];
+
+    /// <summary>This project's agents (handles repeat across projects).</summary>
     public Dictionary<string, AgentLocalConfig> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>"server/tenant/project": names the enrolment's credentials.</summary>

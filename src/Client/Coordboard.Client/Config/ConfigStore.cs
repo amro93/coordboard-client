@@ -106,6 +106,7 @@ public sealed class ConfigStore : IDisposable
         view.WorkRulesFingerprint = e.WorkRulesFingerprint; // CB-2493: a yes counts for its own project only
         view.WorkRulesCommands = [.. e.WorkRulesCommands];
         view.WorkRulesWritten = [.. e.WorkRulesWritten];
+        view.CardCommandsAllowed = [.. e.CardCommandsAllowed]; // CB-3067: a yes counts for its own project only
         view.Projects = [];
         view.EnrolmentKey = key;
         return view;
@@ -123,6 +124,7 @@ public sealed class ConfigStore : IDisposable
         e.WorkRulesFingerprint = view.WorkRulesFingerprint;
         e.WorkRulesCommands = view.WorkRulesCommands;
         e.WorkRulesWritten = view.WorkRulesWritten;
+        e.CardCommandsAllowed = view.CardCommandsAllowed;
         machine.HeadlessPermissionsApproved = view.HeadlessPermissionsApproved; // CB-2493: taking the yes back holds for the terminal's too
         machine.HeadlessPermissionsListHash = view.HeadlessPermissionsListHash;
         // Machine settings changed through a project view are the machine's.
@@ -242,6 +244,7 @@ public sealed class ConfigStore : IDisposable
             {
                 next.WorkRulesFingerprint = null;
                 next.WorkRulesCommands = [];
+                next.CardCommandsAllowed = []; // CB-3067: the yes to a project's commands is for that project
             }
 
             _current = next;
