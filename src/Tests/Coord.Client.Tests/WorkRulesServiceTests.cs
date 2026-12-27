@@ -482,8 +482,20 @@ public sealed class WorkRulesServiceTests : IDisposable
     {
         _service.Dispose();
         _h.Dispose();
-        foreach (var f in Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
-        Directory.Delete(_root, recursive: true);
+        // CB-1354: an agent whose check has ended is woken in the background, and that wake still runs git in its folder.
+        for (var left = 100; ; left--)
+        {
+            try
+            {
+                foreach (var f in Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+                Directory.Delete(_root, recursive: true);
+                return;
+            }
+            catch (Exception e) when (left > 0 && e is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(100);
+            }
+        }
     }
 
     private string Settings => Path.Combine(_folder, ".claude", "settings.local.json");
