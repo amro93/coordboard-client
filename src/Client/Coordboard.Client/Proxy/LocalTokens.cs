@@ -6,7 +6,14 @@ using Coordboard.Client.Security;
 namespace Coordboard.Client.Proxy;
 
 /// <summary>What a local agent token stands for: one run of one agent session in one project.</summary>
-public sealed record AgentBinding(string Project, string Handle, Guid SessionId, Guid RunId);
+public sealed record AgentBinding(string Project, string Handle, Guid SessionId, Guid RunId)
+{
+    /// <summary>
+    /// CB-3489: the token of an open console. When the board has ended its session, the client gives the console a new one by
+    /// itself. A run or an attached chat is not renewed: a newer session took its place on purpose.
+    /// </summary>
+    public bool Console { get; init; }
+}
 
 /// <summary>
 /// Random local tokens handed to agent processes through <c>COORDBOARD_AGENT_TOKEN</c>. They are
@@ -53,6 +60,17 @@ public sealed class LocalTokenRegistry
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// CB-3489: the token stands for another board session of the same agent from now on. False when the token is gone
+    /// (revoked) or was moved already.
+    /// </summary>
+    public bool TryMove(string token, Guid from, Guid to)
+    {
+        var hash = Hash(token);
+        return _byHash.TryGetValue(hash, out var held) && held.SessionId == from
+            && _byHash.TryUpdate(hash, held with { SessionId = to }, held);
     }
 
     public void Revoke(string token) => _byHash.TryRemove(Hash(token), out _);

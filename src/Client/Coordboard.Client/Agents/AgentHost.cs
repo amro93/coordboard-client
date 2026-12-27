@@ -2045,6 +2045,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     public bool RequestFreshSession(string handle) => Update(handle, a => a.ForceFresh = true, "next wake starts a fresh session");
 
+    /// <summary>CB-3489: what Fresh session does. An open console takes the wakes and keeps its conversation, so it says that.</summary>
+    public string FreshSessionResult(string handle) => Console?.IsOpen(handle) == true
+        ? "a console is open and keeps its conversation; close it first, then the next wake starts a fresh one"
+        : "fresh session on the next wake";
+
     /// <summary>Cuts the agent's current session off now: local tokens and cached agent JWTs are dropped, the run is killed.</summary>
     public bool RevokeToken(string handle)
     {

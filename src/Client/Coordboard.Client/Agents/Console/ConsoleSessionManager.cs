@@ -146,6 +146,9 @@ public sealed class ConsoleSessionManager(
         /// <summary>Why the last session was lost (null: none was); the reopen reports it.</summary>
         public string? LostReason { get; set; }
         public string? LocalToken { get; set; }
+
+        /// <summary>CB-3489: the refusal shown as "lost the board", so it is not shown at every call; null once the board answers again.</summary>
+        public string? BoardLost { get; set; }
         public Action<AcpSessionUpdateEvent>? OnUpdate { get; set; }
         public Queue<QueuedPrompt> Queue { get; } = new();
         /// <summary>CB-1943: why the prompts in Queue wait: <c>turn</c>, <c>wake</c> or <c>attached</c>.</summary>
@@ -987,7 +990,7 @@ public sealed class ConsoleSessionManager(
             }
         }
 
-        var token = localTokens.Issue(new AgentBinding(cfg.Project ?? "", handle, open.SessionId, Guid.NewGuid()));
+        var token = localTokens.Issue(new AgentBinding(cfg.Project ?? "", handle, open.SessionId, Guid.NewGuid()) { Console = true });
         var mcp = new AcpMcpServer("coordboard", _host.McpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
         string? resume;
         string? lostReason;
@@ -1645,8 +1648,42 @@ public sealed class ConsoleSessionManager(
             catch (Exception e) when (e is not OperationCanceledException) { _log.Write(LogKinds.Info, null, $"console session dispose failed: {e.Message}"); }
         }
 
-        if (open.LocalToken is { } token) localTokens.Revoke(token);
-        if (open.LocalToken is not null) agentTokens.EndSession(open.Handle, open.SessionId); // CB-1965
+        if (open.LocalToken is { } token)
+        {
+            // CB-3489: the console may go on with a newer board session than the one it was opened with.
+            var board = localTokens.TryResolve(token, out var binding) ? binding.SessionId : open.SessionId;
+            localTokens.Revoke(token);
+            agentTokens.EndSession(open.Handle, board); // CB-1965
+        }
+    }
+
+    /// <summary>CB-3489: the board gives this console's agent a token again, so its next refusal is news, also for the same reason.</summary>
+    public void ReportBoardBack(AgentBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        OpenConsole? open;
+        lock (_gate) _open.TryGetValue(binding.Handle, out open);
+        if (open is null) return;
+        lock (open.Gate) open.BoardLost = null;
+    }
+
+    /// <summary>
+    /// CB-3489: the board refuses this console's agent and the client may not renew it: the page says so, once per reason
+    /// until the board answers again (<see cref="ReportBoardBack"/>).
+    /// </summary>
+    public void ReportBoardLost(AgentBinding binding, string reason)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        OpenConsole? open;
+        lock (_gate) _open.TryGetValue(binding.Handle, out open);
+        if (open is null) return;
+        lock (open.Gate)
+        {
+            if (open.Closed || open.BoardLost == reason) return;
+            open.BoardLost = reason;
+        }
+
+        open.Uploader.Enqueue("error", new { message = $"the agent has lost the board: {Short(reason)}. Its board tools don't work in this console; after a pause they work again once the agent is resumed, otherwise open a new console session." });
     }
 
     private sealed class ConsoleAgentProcess : IAgentProcess

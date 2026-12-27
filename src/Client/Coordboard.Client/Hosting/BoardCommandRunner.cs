@@ -440,7 +440,9 @@ public sealed class ClientBoardCommandActions(
     }
 
     public string Fresh(string handle) =>
-        host.RequestFreshSession(handle) ? $"@{handle} starts a fresh conversation on its next wake" : $"@{handle} is not homed here";
+        !host.RequestFreshSession(handle) ? $"@{handle} is not homed here"
+        : host.Console?.IsOpen(handle) == true ? $"@{handle}: {host.FreshSessionResult(handle)}"
+        : $"@{handle} starts a fresh conversation on its next wake";
 
     public async Task<BoardCommandOutcome> FixAsync(CancellationToken ct)
     {

@@ -372,6 +372,20 @@ public sealed class ServerApiException(int status, string message, string? error
     /// <summary>CB-2168: the OAuth/OIDC <c>error</c> code from the JSON answer (e.g. authorization_pending, slow_down).</summary>
     public string? ErrorCode { get; } = errorCode;
 
+    /// <summary>
+    /// CB-3489: the board's own words, for a person to read: the message without the request line that
+    /// <see cref="HttpServerApi"/> puts in front of it (<c>POST /path → 400: </c>).
+    /// </summary>
+    public string Words
+    {
+        get
+        {
+            var line = $" → {Status}: ";
+            var at = Message.IndexOf(line, StringComparison.Ordinal);
+            return at < 0 ? Message : Message[(at + line.Length)..];
+        }
+    }
+
     public bool IsUnauthorized => Status is 401;
 
     public bool IsForbidden => Status is 403;

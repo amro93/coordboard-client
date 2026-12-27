@@ -538,6 +538,256 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
+    /// <summary>CB-3489: a console with the real token store and proxy; the fake board ends or refuses sessions as asked.</summary>
+    private sealed class BoardRig : IDisposable
+    {
+        private sealed class Upstream : HttpMessageHandler
+        {
+            public List<string?> Bearers { get; } = [];
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                lock (Bearers) Bearers.Add(request.Headers.Authorization?.Parameter);
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("""{"jsonrpc":"2.0","id":1,"result":{}}""") });
+            }
+        }
+
+        private readonly Upstream _board = new();
+        private readonly Coordboard.Client.Connection.TokenProvider _tokens;
+        private readonly HttpClient _http;
+
+        public BoardRig()
+        {
+            H = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = Directory.CreateTempSubdirectory("cb3489-").FullName, Acp = "fake-acp" });
+            H.AddAgent(Handle);
+            _tokens = new Coordboard.Client.Connection.TokenProvider(H.Clock);
+            Source = new Coordboard.Client.Auth.AgentTokenSource(H.Api, H.Config, H.Clock, _tokens);
+            Manager = new ConsoleSessionManager(Acp, H.Host, H.Config, H.LocalTokens, Source, H.Api, H.DeviceTokens, H.Log, H.Clock);
+            H.Host.AttachConsole(Manager);
+            _http = new HttpClient(_board) { Timeout = Timeout.InfiniteTimeSpan };
+            Proxy = new McpProxy(_http, H.Config, H.LocalTokens, _tokens, H.Loops, H.Log, host: H.Host);
+            H.Api.AgentTokenSessionFailure = s => Refusal?.Invoke(s) ?? (Ended.Contains(s) ? SessionEnded : null);
+        }
+
+        public static ServerApiException SessionEnded => Refused("this session of claude-web-1 has ended, a newer session took its place", "session_ended");
+
+        /// <summary>A refusal with the text HttpServerApi.FailAsync makes of the board's answer (ConnectionTests checks that one).</summary>
+        public static ServerApiException Refused(string words, string? code = null) =>
+            new(400, $"POST /api/v1/coord/projects/BIM/agents/claude-web-1/token → 400: {words}", code);
+
+        public HostHarness H { get; }
+        public FakeAcp Acp { get; } = new();
+        public Coordboard.Client.Auth.AgentTokenSource Source { get; }
+        public ConsoleSessionManager Manager { get; }
+        public McpProxy Proxy { get; }
+        public HashSet<Guid> Ended { get; } = [];
+        public Func<Guid, ServerApiException?>? Refusal { get; set; }
+        public int Sent { get { lock (_board.Bearers) return _board.Bearers.Count; } }
+
+        public async Task<string> OpenAsync(Guid session)
+        {
+            (await Manager.OpenAsync(Handle, session)).Status.ShouldBe("done");
+            return TokenOf(Acp);
+        }
+
+        public Guid SessionOf(string token)
+        {
+            H.LocalTokens.TryResolve(token, out var binding).ShouldBeTrue();
+            return binding.SessionId;
+        }
+
+        public void ExpireBoardToken() => H.Clock.Advance(TimeSpan.FromMinutes(11));
+
+        public async Task<(int Status, string Text)> CallAsync(string token)
+        {
+            var ctx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            ctx.Request.Method = "POST";
+            ctx.Request.Path = "/mcp";
+            ctx.Request.QueryString = new Microsoft.AspNetCore.Http.QueryString("?project=BIM");
+            ctx.Request.ContentType = "application/json";
+            ctx.Request.Headers.Authorization = $"Bearer {token}";
+            ctx.Request.Body = new MemoryStream("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""u8.ToArray());
+            var answer = new MemoryStream();
+            ctx.Response.Body = answer;
+            await Proxy.HandleAsync(ctx);
+            return (ctx.Response.StatusCode, System.Text.Encoding.UTF8.GetString(answer.ToArray()));
+        }
+
+        public List<ConsoleEventUpload> Lost => [.. Uploaded(H.Api).Where(e => e.Kind == "error" && e.Data.GetProperty("message").GetString()!.Contains("lost the board", StringComparison.Ordinal))];
+
+        public void Dispose()
+        {
+            _http.Dispose();
+            H.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task CB3489_the_consoles_board_tools_work_on_after_a_fresh_wake_ended_its_board_session()
+    {
+        using var rig = new BoardRig();
+        var opened = Guid.NewGuid();
+        var token = await rig.OpenAsync(opened);
+        (await rig.CallAsync(token)).Status.ShouldBe(200);
+
+        // "Fresh session", then a wake: the board starts a new session for it and ends the console's.
+        rig.H.Host.RequestFreshSession(Handle).ShouldBeTrue();
+        var wake = await rig.H.Host.WakeAsync(Handle, "test");
+        wake.Outcome.ShouldBe(WakeOutcome.Started);
+        (await wake.Run!).FreshSession.ShouldBeTrue();
+        rig.Acp.Opens.Count.ShouldBe(1, "the wake used the open console");
+        rig.Ended.Add(opened);
+        rig.ExpireBoardToken();
+
+        (await rig.CallAsync(token)).Status.ShouldBe(200);
+        var renewed = rig.SessionOf(token);
+        renewed.ShouldNotBe(opened);
+        (await rig.CallAsync(token)).Status.ShouldBe(200);
+        rig.SessionOf(token).ShouldBe(renewed, "one renewal, not one per call");
+        rig.Lost.ShouldBeEmpty();
+        await rig.Manager.CloseAsync(Handle, "test");
+        (await rig.CallAsync(token)).Status.ShouldBe(401);
+    }
+
+    [Fact]
+    public async Task CB3489_a_console_reopened_with_an_ended_board_session_connects()
+    {
+        using var rig = new BoardRig();
+        var ended = Guid.NewGuid();
+        rig.Ended.Add(ended);
+
+        (await rig.CallAsync(await rig.OpenAsync(ended))).Status.ShouldBe(200);
+
+        await rig.Manager.CloseAsync(Handle, "test");
+    }
+
+    [Theory]
+    [InlineData("session_revoked", "the board access of this session of claude-web-1 was revoked")]
+    [InlineData(null, "claude-web-1 is paused: resume it to wake it")]
+    [InlineData(null, "claude-web-1 is retired: restore it before it can act again")]
+    [InlineData(null, "this session was ended or revoked: start a fresh session")] // a board from before the codes: it may be a revoke
+    public async Task CB3489_a_console_the_board_cut_off_stays_out_and_its_page_says_so_once(string? code, string refusal)
+    {
+        using var rig = new BoardRig();
+        var session = Guid.NewGuid();
+        var token = await rig.OpenAsync(session);
+        rig.Refusal = _ => BoardRig.Refused(refusal, code);
+
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+
+        rig.SessionOf(token).ShouldBe(session);
+        rig.Sent.ShouldBe(0);
+        await HostHarness.Eventually(() => rig.Lost.Count > 0);
+        await rig.Manager.CloseAsync(Handle, "test");
+        rig.Lost.ShouldHaveSingleItem().Data.GetProperty("message").GetString()!.ShouldStartWith($"the agent has lost the board: {refusal}.");
+    }
+
+    [Fact]
+    public async Task CB3489_a_second_pause_after_a_resume_is_shown_again()
+    {
+        using var rig = new BoardRig();
+        var token = await rig.OpenAsync(Guid.NewGuid());
+        for (var n = 0; n < 2; n++)
+        {
+            rig.Refusal = _ => BoardRig.Refused("claude-web-1 is paused: resume it to wake it");
+            rig.ExpireBoardToken();
+            (await rig.CallAsync(token)).Status.ShouldBe(502);
+            (await rig.CallAsync(token)).Status.ShouldBe(502);
+            rig.Refusal = null;
+            (await rig.CallAsync(token)).Status.ShouldBe(200);
+        }
+
+        await rig.Manager.CloseAsync(Handle, "test");
+        await HostHarness.Eventually(() => rig.Lost.Count >= 2);
+        rig.Lost.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task CB3489_a_pause_right_after_a_renewal_is_shown_again()
+    {
+        using var rig = new BoardRig();
+        var opened = Guid.NewGuid();
+        var token = await rig.OpenAsync(opened);
+        var paused = BoardRig.Refused("claude-web-1 is paused: resume it to wake it");
+        rig.Refusal = _ => paused;
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+
+        // Resumed, but a newer session took the console's place; paused again before the renewed one got a token.
+        rig.Refusal = s => s == opened ? BoardRig.SessionEnded : paused;
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+        rig.SessionOf(token).ShouldNotBe(opened);
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+
+        await rig.Manager.CloseAsync(Handle, "test");
+        await HostHarness.Eventually(() => rig.Lost.Count >= 2);
+        rig.Lost.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task CB3489_calls_at_the_same_time_renew_once()
+    {
+        using var rig = new BoardRig();
+        var opened = Guid.NewGuid();
+        var token = await rig.OpenAsync(opened);
+        var asked = new System.Collections.Concurrent.ConcurrentDictionary<Guid, bool>();
+        rig.Refusal = s =>
+        {
+            asked[s] = true;
+            return s == opened ? BoardRig.SessionEnded : null;
+        };
+
+        var all = await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => Task.Run(() => rig.CallAsync(token))));
+
+        all.ShouldAllBe(r => r.Status == 200);
+        asked.Keys.Where(s => s != opened).ShouldHaveSingleItem().ShouldBe(rig.SessionOf(token));
+        await rig.Manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB3489_a_renewed_session_that_is_revoked_stays_out()
+    {
+        using var rig = new BoardRig();
+        var opened = Guid.NewGuid();
+        var token = await rig.OpenAsync(opened);
+        rig.Ended.Add(opened);
+        (await rig.CallAsync(token)).Status.ShouldBe(200);
+        var renewed = rig.SessionOf(token);
+        var sent = rig.Sent;
+
+        rig.Refusal = _ => BoardRig.Refused("the board access of this session of claude-web-1 was revoked", "session_revoked");
+        rig.ExpireBoardToken();
+
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+        rig.SessionOf(token).ShouldBe(renewed);
+        rig.Sent.ShouldBe(sent);
+        await rig.Manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB3489_a_run_whose_session_was_replaced_is_not_renewed()
+    {
+        using var rig = new BoardRig();
+        var session = Guid.NewGuid();
+        var token = rig.H.LocalTokens.Issue(new AgentBinding("BIM", Handle, session, Guid.NewGuid()));
+        rig.Ended.Add(session);
+
+        (await rig.CallAsync(token)).Status.ShouldBe(502);
+
+        rig.SessionOf(token).ShouldBe(session);
+        rig.Sent.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CB3489_fresh_session_says_that_an_open_console_keeps_its_conversation()
+    {
+        using var rig = new BoardRig();
+        rig.H.Host.FreshSessionResult(Handle).ShouldBe("fresh session on the next wake");
+        await rig.OpenAsync(Guid.NewGuid());
+        rig.H.Host.FreshSessionResult(Handle).ShouldContain("keeps its conversation");
+        await rig.Manager.CloseAsync(Handle, "test");
+    }
+
     private static readonly AcpModels TwoModels = new("sonnet", [new AcpModelChoice("sonnet", "Sonnet"), new AcpModelChoice("opus", "Opus")], "set_model");
 
     private static ConsoleEventUpload Last(FakeServerApi api, string kind) => Uploaded(api).Last(e => e.Kind == kind);
