@@ -1052,6 +1052,9 @@ public static class LocalApi
     /// </summary>
     private static async Task<IReadOnlyList<CliStatus>> CliStatusesAsync(AgentCliRegistry clis, CliPathService paths, CancellationToken ct)
     {
+        // CB-3387: an app installed since the start is checked now and is in a next answer (the page asks every few seconds);
+        // no answer waits for it, nor for the first check.
+        if (clis.HasChecked) _ = clis.EnsureCheckedAsync(CancellationToken.None);
         var list = clis.AllStatuses.ToList();
         foreach (var recipe in CliInstallCatalog.All)
         {

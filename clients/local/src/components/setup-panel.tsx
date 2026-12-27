@@ -42,8 +42,10 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
   // CB-1450: approving the computer already made its agent (CB-2168): the one agent here gets the folder, not a second one.
   const only = data.agents.length === 1 ? data.agents[0] : null;
   const chosenAgent = data.agents.find((a) => a.handle === (agent ?? only?.handle)) ?? null;
-  const agentApp = found.find((a) => a.key === chosenAgent?.app)?.key;
-  const chosenApp = app ?? agentApp ?? found[0]?.key ?? null;
+  // CB-3387: an app this page can't connect is not selectable, and its agent isn't moved to another app unasked.
+  const usable = found.filter((a) => !a.byHand);
+  const agentApp = found.find((a) => a.key === chosenAgent?.app);
+  const chosenApp = app ?? (agentApp ? (agentApp.byHand ? null : agentApp.key) : (usable[0]?.key ?? null));
   const choice = folder ?? firstFolderChoice(data);
   const request = folderRequest(data, choice);
   const shown = { ...choice, copied: choice.copied || copyFolder(data, choice.url) };
@@ -58,18 +60,27 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
         <fieldset className="grid gap-2">
           <legend className="mb-1 font-medium">{t("setup.app")}</legend>
           {data.apps.map((a) => (
-            <label
-              key={a.key}
-              className={cn(
-                "flex items-center gap-2 rounded-md border px-3 py-2",
-                !a.found && "opacity-60",
-                chosenApp === a.key && "border-primary bg-muted",
+            <div key={a.key} className="grid gap-1">
+              <label
+                className={cn(
+                  "flex items-center gap-2 rounded-md border px-3 py-2",
+                  (!a.found || a.byHand) && "opacity-60",
+                  chosenApp === a.key && "border-primary bg-muted",
+                )}
+              >
+                <input type="radio" name="app" value={a.key} disabled={!a.found || !!a.byHand} checked={chosenApp === a.key} onChange={() => setApp(a.key)} />
+                <span className="font-medium">{a.name}</span>
+                <span className="truncate text-xs text-muted-foreground">{a.found ? a.path : t("setup.notInstalled", { command: a.key })}</span>
+              </label>
+              {a.found && a.byHand && (
+                <div className="grid gap-1 px-3 text-xs" data-testid={`setup-by-hand-${a.key}`}>
+                  <p>{t(chosenAgent ? "setup.byHand" : "setup.byHandNew", { name: a.name })}</p>
+                  <code className="break-all rounded-md border bg-muted px-2 py-1 font-mono">
+                    {`coordboard-client link ${chosenAgent?.handle ?? "<handle>"} --app ${a.byHand} --folder "${request?.folder ?? "<folder>"}"`}
+                  </code>
+                </div>
               )}
-            >
-              <input type="radio" name="app" value={a.key} disabled={!a.found} checked={chosenApp === a.key} onChange={() => setApp(a.key)} />
-              <span className="font-medium">{a.name}</span>
-              <span className="truncate text-xs text-muted-foreground">{a.found ? a.path : t("setup.notInstalled", { command: a.key })}</span>
-            </label>
+            </div>
           ))}
           {found.length === 0 && <p className="text-status-stuck-text">{t("setup.noApps")}</p>}
         </fieldset>

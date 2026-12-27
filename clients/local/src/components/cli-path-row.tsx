@@ -60,7 +60,13 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
         <span className="text-xs text-muted-foreground">{cli.provider}</span>
         <code className="font-mono text-xs">{cli.version ?? "?"}</code>
         <span className={cli.available ? "text-status-ok-text" : "text-status-stuck-text"}>
-          {cli.available ? t("build.found") : t("build.missing")}
+          {cli.available
+            ? t("build.found")
+            : cli.path
+              ? t("build.foundNotReady", { reason: cli.reason ?? t("build.candidateFailed") })
+              : cli.candidates?.length
+                ? t("build.foundNotReady", { reason: t("build.candidateFailed") })
+                : t("build.missing")}
         </span>
         {cli.upgradeAvailable && cli.pinnedVersion && (
           <span className="text-xs text-status-waiting-text" data-testid={`cli-pinned-${cli.name}`}>

@@ -17,7 +17,7 @@ public sealed class PrFourFollowupTests
     [InlineData("codex", false)]
     [InlineData("kilo-code", false)]
     [InlineData("goose", true)]
-    [InlineData("opencode", true)]
+    [InlineData("opencode", false)]
     [InlineData("antigravity", true)]
     public void Setup_refuses_apps_it_cannot_wire_before_anything_is_registered(string app, bool refused)
     {

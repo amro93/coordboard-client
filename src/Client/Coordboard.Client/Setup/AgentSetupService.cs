@@ -84,7 +84,7 @@ public sealed class AgentSetupService(
 
         var app = AgentApps.Find(req.App) ?? throw new InvalidOperationException($"Unknown agent app '{req.App}': one of {string.Join(", ", AgentApps.Known.Select(a => a.Key))}.");
         // Before any folder, git init or board registration: an app the writer cannot wire must not leave an agent behind.
-        if (McpConfigWriter.SetupRefusal(app) is { } unsupported) throw new InvalidOperationException(unsupported);
+        if (McpConfigWriter.SetupRefusal(app, req.Handle, req.Folder) is { } unsupported) throw new InvalidOperationException(unsupported);
         if (string.IsNullOrWhiteSpace(req.Folder) || !Path.IsPathFullyQualified(req.Folder.Trim()))
         {
             throw new InvalidOperationException("Choose the project folder as a full path (e.g. C:\\Users\\me\\Documents\\my-project or /home/me/my-project).");
@@ -98,7 +98,7 @@ public sealed class AgentSetupService(
         var registered = await RegisterAsync(userToken, cfg.Project!, app, req.Handle, deviceId, req.HomeExisting, ct);
         var rules = HeadlessPermissions.RulesIfApproved(cfg);
         var approved = rules is not null;
-        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{cfg.Port}{cfg.LocalPrefix}/mcp", approved, registered, rules, WorkRules.WrittenBefore(cfg));
+        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{cfg.Port}{cfg.LocalPrefix}/mcp", approved, registered, rules, WorkRules.WrittenBefore(cfg), config.FilePath);
         if (app.Key == "claude-code" && !approved)
         {
             // CB-2304 (review item 1): a new agent gets no command rules until the sponsor says yes on this device.

@@ -67,6 +67,56 @@ public sealed class CliPathTests
     }
 
     [Fact]
+    public async Task CB3387_an_app_installed_after_the_start_is_found_without_a_restart()
+    {
+        using var scope = CommandResolver.Isolate();
+        string? installed = null;
+        var starts = 0;
+        var runner = new Runner(spec =>
+        {
+            Interlocked.Increment(ref starts);
+            var p = new FakeProcess(spec);
+            p.Emit("2.6.7");
+            p.ExitWith(0);
+            return p;
+        });
+        var registry = new AgentCliRegistry([new OpenCodeCli()], runner, _ => installed, installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]));
+        (await registry.EnsureCheckedAsync()).Single().Available.ShouldBeFalse();
+        (await registry.EnsureCheckedAsync()).Single().Available.ShouldBeFalse();
+
+        installed = "/usr/local/bin/opencode";
+
+        var status = (await registry.EnsureCheckedAsync()).Single();
+        (status.Available, status.Path, status.Version).ShouldBe((true, "/usr/local/bin/opencode", "2.6.7"));
+        registry.IsAvailable("opencode").ShouldBeTrue();
+        await registry.EnsureCheckedAsync();
+        starts.ShouldBe(1, "what was found is not started again at every look");
+    }
+
+    [Fact]
+    public async Task CB3387_an_app_that_does_not_run_is_not_tried_again_at_every_look()
+    {
+        using var scope = CommandResolver.Isolate();
+        string? installed = null;
+        var starts = 0;
+        var runner = new Runner(spec =>
+        {
+            Interlocked.Increment(ref starts);
+            var p = new FakeProcess(spec);
+            p.ExitWith(3);
+            return p;
+        });
+        var registry = new AgentCliRegistry([new OpenCodeCli()], runner, _ => installed, installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]));
+        await registry.EnsureCheckedAsync();
+        installed = "/usr/local/bin/opencode";
+
+        for (var i = 0; i < 3; i++) await registry.EnsureCheckedAsync();
+
+        registry.Statuses.Single().Reason.ShouldBe("--version exited 3");
+        starts.ShouldBe(1);
+    }
+
+    [Fact]
     public async Task Setting_a_working_path_is_saved_and_clearing_it_falls_back_to_PATH()
     {
         using var temp = new TempDir();
