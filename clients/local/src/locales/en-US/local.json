@@ -191,6 +191,7 @@
   "setup.copying": "Copying the project… A large one takes some minutes.",
   "setup.registered": "{{handle}} is registered and works in {{folder}}.",
   "setup.created": "The client made the folder and keeps its versions with git.",
+  "setup.versionsStarted": "Your folder is used as it is. The client now keeps its versions with git.",
   "setup.cloned": "The project was copied from its web address.",
   "setup.configWritten": "MCP setting written: {{file}}",
   "setup.testOk": "Connection test passed: the board answered through this client.",
