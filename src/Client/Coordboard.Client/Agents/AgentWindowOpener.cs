@@ -132,7 +132,23 @@ public sealed class AgentWindowOpener(
             return new(Refused, AgentFolders.NoFolderRefusal(handle, "claude-code"));
         }
 
-        var args = WindowArgs(handle, folder, conversation, out var line);
+        // CB-3389: the window's own board connection; a window that could never join the board is refused before anything stops.
+        if (ClaudeWindow.Plan(config, handle, folder, conversation, clientExe ?? CurrentClientExe(), out var refusal) is not { } window)
+        {
+            return new(Refused, refusal!, conversation, folder);
+        }
+
+        try
+        {
+            window.Write();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return new(Failed, $"could not write the window's board setting {window.File}: {e.Message}", conversation, folder);
+        }
+
+        var args = window.Args;
+        var line = $"claude {AppProcesses.JoinArgs(args)} (in {folder})";
 
         // Nothing has been touched so far. From here: hold the agent on this device, end a headless turn, start the window.
         var wasPaused = host.IsLocallyPaused(handle);
@@ -178,8 +194,9 @@ public sealed class AgentWindowOpener(
                 }
             }
 
-            return new(Failed, $"a window opened (pid {pid}), but it did not attach to the board in time; the client runs @{handle} again. " +
-                $"Check Claude Code's MCP approval in that window, or run by hand: {line}", conversation, folder, pid);
+            var why = await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, before, ct).ConfigureAwait(false);
+            return new(Failed, $"a window opened (pid {pid}), but it did not attach to the board in time: {why}. The client runs @{handle} again. " +
+                $"To run it by hand: {line}", conversation, folder, pid);
         }
         finally
         {
@@ -189,44 +206,6 @@ public sealed class AgentWindowOpener(
                 host.Unpause(handle, wake: !attached);
             }
         }
-    }
-
-    /// <summary>
-    /// <c>claude [--resume &lt;id&gt;]</c> with the board server for the agent, unless the folder's <c>.mcp.json</c> already
-    /// has it (a card worktree has none), and the board tools allowed. Public for tests.
-    /// </summary>
-    public IReadOnlyList<string> WindowArgs(string handle, string folder, string? conversation, out string line)
-    {
-        List<string> args = conversation is null ? [] : [.. AppConversationLocator.ResumeArgs("claude-code", conversation)];
-        if (!AgentLink.FolderLinksBoard(folder) && (clientExe ?? CurrentClientExe()) is { } client)
-        {
-            // A file, not the JSON inline: the JSON is indented (newlines) and quoted, and a shell-executed claude.cmd
-            // (npm) would cut the command line at the first newline (CB-1145 review).
-            args.Add("--mcp-config");
-            args.Add(WriteMcpConfig(handle, client));
-        }
-
-        args.Add("--allowedTools");
-        args.Add(TemplateAdapter.BoardToolsAllow);
-        line = $"claude {AppProcesses.JoinArgs(args)} (in {folder})";
-        return args;
-    }
-
-    /// <summary>
-    /// The window's board server, <c>coordboard-client mcp &lt;handle&gt;</c>, in a file next to the client's config
-    /// (<c>windows/&lt;handle&gt;.mcp.json</c>; a folder of its own in temp, per process, when the client has no config file). It holds no secret.
-    /// </summary>
-    private string WriteMcpConfig(string handle, string client)
-    {
-        // CB-1178: without a config file the folder is per process: a shared temp path made concurrent runs (tests, or
-        // two clients without a config) write the same file at once, and Windows refused the second writer.
-        var dir = config.FilePath is { Length: > 0 } f && Path.GetDirectoryName(f) is { Length: > 0 } d
-            ? Path.Combine(d, "windows")
-            : Path.Combine(Path.GetTempPath(), $"coordboard-windows-{Environment.ProcessId}");
-        Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, $"{handle}.mcp.json");
-        File.WriteAllText(path, AgentLink.ClaudeMcpJson(null, client, handle, config.FilePath));
-        return path;
     }
 
     internal static string? CurrentClientExe()

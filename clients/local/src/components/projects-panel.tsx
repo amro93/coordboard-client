@@ -22,7 +22,8 @@ export function ProjectsPanel() {
     mutationFn: (body: { server: string; project: string; tenant?: string }) => addProject(body),
     onSuccess: (r) => {
       setAdding(false);
-      window.location.assign(`${r.path}/?setup=1`); // sign in and enrol the new project on its own page
+      // CB-3389: the new project's own page, on Devices, where the sign-in and enrolment are (r.path ends with a slash).
+      window.location.assign(`${r.path.replace(/\/+$/, "")}/?setup=1#/devices`);
     },
   });
   const remove = useMutation({ mutationFn: (key: string) => removeProject(key), onSuccess: refresh });

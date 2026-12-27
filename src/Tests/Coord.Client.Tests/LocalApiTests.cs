@@ -107,6 +107,8 @@ public sealed class LocalApiTests : IAsyncLifetime
         res.StatusCode.ShouldBe(HttpStatusCode.Conflict);
         var problem = await res.Content.ReadFromJsonAsync<JsonElement>();
         problem.GetProperty("title").GetString().ShouldBe(AttachRefusals.WrongFolder);
+        _app.Services.GetRequiredService<AgentHost>().AttachRefusedSince("claude-web-1", DateTimeOffset.MinValue)
+            .ShouldBe(problem.GetProperty("detail").GetString()); // CB-3389: Open window and Restart say it
         problem.GetProperty("detail").GetString().ShouldBe(
             $"claude-web-1 works in {worktree} on this device; this session runs in the main checkout {trunk}. " +
             $"Open claude-web-1 from its own worktree, or run coordboard-client link claude-web-1 --app claude --folder {trunk} --force to move it.");

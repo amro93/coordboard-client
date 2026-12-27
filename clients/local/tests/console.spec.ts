@@ -250,5 +250,10 @@ test.describe("devices and builds", () => {
     await expect(page.getByText("A project key is 2-10 letters or digits (for example BIM).")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Add a project" }).last()).toBeEnabled();
     expect(posted).toBe(0);
+
+    // CB-3389: adding it opens the new project's own page on Devices, where the setup form is (it landed on the Overview).
+    await page.getByRole("button", { name: "Add a project" }).last().click();
+    await expect(page).toHaveURL(/\/projects\/EXPENS\/\?setup=1#\/devices$/);
+    expect(posted).toBe(1);
   });
 });

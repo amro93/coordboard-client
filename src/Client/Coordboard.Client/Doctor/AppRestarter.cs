@@ -272,7 +272,8 @@ public sealed class AppRestarter(
     IAppProcesses processes,
     TimeProvider clock,
     ActivityLog log,
-    Func<string, string?>? find = null)
+    Func<string, string?>? find = null,
+    string? clientExe = null)
 {
     private static readonly HashSet<string> Shells = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -375,7 +376,18 @@ public sealed class AppRestarter(
             return Refuse($"{t.App} is not installed here ({command} was not found)", t.App, conversation);
         }
 
-        var args = AppConversationLocator.ResumeArgs(t.App, conversation);
+        // CB-3389: a Claude Code window gets its own board connection, as Open window gives it.
+        ClaudeWindow? window = null;
+        if (t.App == "claude-code")
+        {
+            window = ClaudeWindow.Plan(config, handle, t.WorkDir, conversation, clientExe ?? AgentWindowOpener.CurrentClientExe(), out var refusal);
+            if (window is null)
+            {
+                return Refuse(refusal!, t.App, conversation);
+            }
+        }
+
+        var args = window?.Args ?? AppConversationLocator.ResumeArgs(t.App, conversation);
         var line = $"{exe} {AppProcesses.JoinArgs(args)} (in {t.WorkDir})";
         var snapshot = await processes.SnapshotAsync(ct).ConfigureAwait(false);
         var apps = AppProcessesOf(snapshot, handle, exe, out var unidentified);
@@ -409,6 +421,15 @@ public sealed class AppRestarter(
         {
             return new(handle, RestartOutcomes.NeedsConfirm, $"would {plan}: confirm with --yes (or set agents.{handle}.allowRestart)",
                 t.App, conversation, old?.Pid, null, line);
+        }
+
+        try
+        {
+            window?.Write();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return Refuse($"could not write the window's board setting {window!.File}: {e.Message}", t.App, conversation);
         }
 
         var before = host.AttachedFor(handle)?.RunId; // the old app's board connection: the new app must attach a new one
@@ -458,8 +479,11 @@ public sealed class AppRestarter(
             }
         }
 
+        var why = window is null
+            ? $"check the app's MCP setting (coordboard-client link {handle})"
+            : await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, startedAt, ct).ConfigureAwait(false);
         return new(handle, RestartOutcomes.NotVerified,
-            $"started pid {newPid} on conversation {conversation}, but its board connection did not attach in time: check the app's MCP setting (coordboard-client link {handle})",
+            $"started pid {newPid} on conversation {conversation}, but its board connection did not attach in time: {why}",
             t.App, conversation, old?.Pid, newPid, line);
     }
 

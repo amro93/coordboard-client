@@ -82,7 +82,8 @@ public sealed class AppRestartTests : IDisposable
     }
 
     private AppRestarter Restarter(HostHarness h, IAppProcesses processes, AppConversationLocator locator) =>
-        new(h.Config, h.Host, _store, locator, processes, h.Clock, h.Log, cmd => cmd switch { "kilo" => Kilo, "claude" => Claude, _ => null })
+        new(h.Config, h.Host, _store, locator, processes, h.Clock, h.Log, cmd => cmd switch { "kilo" => Kilo, "claude" => Claude, _ => null },
+            @"C:\Tools\coordboard-client\coordboard-client.exe")
         {
             VerifyReads = 3,
             VerifyDelay = TimeSpan.Zero,
@@ -163,7 +164,7 @@ public sealed class AppRestartTests : IDisposable
         result.Outcome.ShouldBe(RestartOutcomes.Restarted, result.Detail);
         result.Conversation.ShouldBe(current.ToString());
         processes.Killed.ShouldBe([700]);
-        processes.Started.Single().Args.ShouldBe(["--resume", current.ToString()]);
+        processes.Started.Single().Args.Take(2).ShouldBe(["--resume", current.ToString()]);
         processes.Started.Single().File.ShouldBe(Claude);
     }
 
