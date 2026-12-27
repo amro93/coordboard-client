@@ -4010,7 +4010,6 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
-    /// <summary>Reports a run once: marked reported (and saved) only when the board accepted it (CB-85: retried in the background).</summary>
     /// <summary>
     /// The run's end is on disk before it is reported. The caller has counted it in <see cref="_reporting"/> before the run
     /// stopped counting as running; it is taken off here, once the board has the report or it waits for a retry.
@@ -4028,6 +4027,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
+    /// <summary>Reports a run once: marked reported (and saved) only when the board accepted it (CB-85: retried in the background).</summary>
     private async Task ReportAsync(RunRecord run)
     {
         var report = ToReport(run);
