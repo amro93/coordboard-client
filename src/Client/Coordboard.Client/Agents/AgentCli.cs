@@ -1360,7 +1360,8 @@ public sealed class AgentCliRegistry
 
     /// <summary>
     /// CB-557: the machine's self-check, run once whoever asks first (every project's worker asks; one check runs). A
-    /// failed or cancelled check is run again on the next call.
+    /// failed or cancelled check is run again on the next call. CB-3387: an app that was not there and is now (installed
+    /// after the client started) is checked on the next call, so no list keeps saying "not found" until a restart.
     /// </summary>
     public Task<IReadOnlyList<CliStatus>> EnsureCheckedAsync(CancellationToken ct = default)
     {
@@ -1370,9 +1371,37 @@ public sealed class AgentCliRegistry
             {
                 _check = Task.Run(() => CheckAllAsync(ct), CancellationToken.None);
             }
+            else if (_check.IsCompletedSuccessfully && AppearedSince() is { Count: > 0 } appeared)
+            {
+                _check = Task.Run(() => CheckAgainAsync(appeared), CancellationToken.None);
+            }
 
             return _check;
         }
+    }
+
+    /// <summary>CB-3387: true once the start-up check has ended, so a caller that must not wait for it can tell.</summary>
+    public bool HasChecked
+    {
+        get
+        {
+            lock (_checkGate) return _check?.IsCompleted == true;
+        }
+    }
+
+    /// <summary>The apps nothing was found of at the last check and that are on PATH now. One that is there and fails is not tried again.</summary>
+    private List<IAgentCli> AppearedSince() =>
+        [.. _clis.Values.Where(c => _statuses.TryGetValue(c.Name, out var s) && !s.Available && s.Path is null && s.Candidates is null or { Count: 0 }
+            && _find(c.Command) is not null)];
+
+    private async Task<IReadOnlyList<CliStatus>> CheckAgainAsync(List<IAgentCli> clis)
+    {
+        foreach (var cli in clis)
+        {
+            _statuses[cli.Name] = CliInstallCatalog.WithPin(await CheckOneAsync(cli, CancellationToken.None).ConfigureAwait(false));
+        }
+
+        return Statuses;
     }
 
     public async Task<IReadOnlyList<CliStatus>> CheckAllAsync(CancellationToken ct = default)

@@ -142,7 +142,10 @@ export type Settings = {
 export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "stop" | "kill" | "interrupt" | "send-message";
 
 /** Setup wizard step 3 (SOP 30): an agent app the client knows, found on PATH or not. */
-export type DetectedApp = { key: string; name: string; configFile: string; command: string | null; path: string | null; found: boolean };
+export type DetectedApp = { key: string; name: string; configFile: string; command: string | null; path: string | null; found: boolean;
+  /** CB-3387: the app's name for `link --app` when this page can't connect it; an older client does not send it. */
+  byHand?: string | null;
+};
 
 export type SetupInfo = {
   server: string | null;

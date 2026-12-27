@@ -12,6 +12,9 @@ public sealed record AgentApp(string Key, string Name, string HandlePrefix, IRea
 public sealed record DetectedApp(string Key, string Name, string ConfigFile, string? Command, string? Path)
 {
     public bool Found => Path is not null;
+
+    /// <summary>CB-3387: the app's name for <c>link --app</c> when only that command connects it; null when the page can.</summary>
+    public string? ByHand => McpConfigWriter.CanWrite(Key) ? null : AgentAppCatalog.Default.LinkArgument(Key);
 }
 
 /// <summary>Finds commands on PATH (tests replace it).</summary>
@@ -72,26 +75,31 @@ public static class McpConfigWriter
     private static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true };
 
     /// <summary>The apps whose project MCP settings this writer can produce (see <see cref="Write"/>).</summary>
-    private static readonly HashSet<string> Writable = ["claude-code", "gemini-cli", "codex", "kilo-code"];
+    private static readonly HashSet<string> Writable = ["claude-code", "gemini-cli", "codex", "kilo-code", "opencode"];
+
+    /// <summary>True when the setup can write this app's MCP settings into a project folder.</summary>
+    public static bool CanWrite(string appKey) => Writable.Contains(appKey);
 
     /// <summary>
     /// Why the setup cannot write this app's MCP settings into a project folder, or null when it can. Checked before an
     /// agent is registered on the board, so an app the writer cannot wire never leaves a registered agent behind.
+    /// CB-3387: <paramref name="handle"/> and <paramref name="folder"/>, when known, complete the command it names.
     /// </summary>
-    public static string? SetupRefusal(AgentApp app)
+    public static string? SetupRefusal(AgentApp app, string? handle = null, string? folder = null)
     {
         ArgumentNullException.ThrowIfNull(app);
-        if (Writable.Contains(app.Key)) return null;
-        var link = $"`coordboard-client link <handle> --app {app.Key}`";
+        if (CanWrite(app.Key)) return null;
+        var link = $"`coordboard-client link {(string.IsNullOrWhiteSpace(handle) ? "<handle>" : handle.Trim())} --app {app.Key}" +
+                   (string.IsNullOrWhiteSpace(folder) ? "`" : $" --folder \"{folder.Trim()}\"`");
         return app.Key == "goose"
             ? "Goose's MCP settings are YAML in ~/.config/goose/config.yaml and are not rewritten by the client: run " + link +
               " for the exact manual step, or use ACP (`goose acp`), which receives the board's MCP server from the client."
-            : $"{app.Name} is not set up from this page or the setup wizard yet: add the agent on the board, then run {link} in its folder.";
+            : $"{app.Name} is not set up from this page or the setup wizard yet: add the agent on the board, then run {link}{(string.IsNullOrWhiteSpace(folder) ? " in its folder" : "")}.";
     }
 
     /// <summary>Writes (or updates) the setting and returns its path relative to the folder.</summary>
     public static string Write(AgentApp app, string folder, string localMcpUrl, bool headlessPermissionsApproved = false, string? handle = null,
-        IReadOnlyList<string>? headlessRules = null, IReadOnlyList<string>? replacedRules = null)
+        IReadOnlyList<string>? headlessRules = null, IReadOnlyList<string>? replacedRules = null, string? clientConfig = null)
     {
         if (SetupRefusal(app) is { } refusal && app.Key != "goose") throw new InvalidOperationException(refusal);
         if (app.Key == "goose")
@@ -101,6 +109,13 @@ public static class McpConfigWriter
                 "Goose's MCP settings are YAML in ~/.config/goose/config.yaml and are not rewritten by the client: run " +
                 "`coordboard-client link <handle> --app goose` for the exact manual step, or use ACP (`goose acp`), which " +
                 "receives the board's MCP server from the client in session/new.");
+        }
+
+        if (app.Key == "opencode")
+        {
+            // CB-3387: the verified OpenCode 2 setting of `link`; inside a run of the client its server uses the run's own token.
+            AgentLink.Link(app.Key, handle ?? throw new ArgumentNullException(nameof(handle)), folder, Environment.ProcessPath ?? "coordboard-client", clientConfig);
+            return app.ConfigFile;
         }
 
         var path = System.IO.Path.Combine(folder, app.ConfigFile.Replace('/', System.IO.Path.DirectorySeparatorChar));
