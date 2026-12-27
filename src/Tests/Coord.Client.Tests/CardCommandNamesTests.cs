@@ -128,6 +128,47 @@ public sealed class CardCommandNamesTests
         CardCommands.IsAllowed(new ClientConfig { CardCommandsAllowed = [text] }, text).ShouldBeFalse();
     }
 
+    // Review round 2 (claude-ba): signs above U+FFFF are two halves in a .NET string, so they are looked at as one sign,
+    // and the signs Unicode calls "default ignorable" are refused by name: some of them count as marks on a letter.
+    [Theory]
+    [InlineData("dotnet test\U000E0041")] // a tag letter
+    [InlineData("dotnet test\U000E0001")] // the language tag
+    [InlineData("dotnet test\U000E0100")] // a variation selector of the supplement
+    [InlineData("dotnet test\U000F0000")] // private use, plane 15
+    [InlineData("dotnet test\U00100000")] // private use, plane 16
+    [InlineData("dotnet test\U0001D173")] // a musical format sign
+    [InlineData("dotnet test\U000E0FFF")] // not assigned, in the ignorable block
+    [InlineData("dotnet test\U0003FFFD")] // not assigned, up there
+    [InlineData("dotnet test\uFE0F")] // a variation selector on a letter
+    [InlineData("dotnet t\u034Fest")] // the combining grapheme joiner
+    [InlineData("dotnet test\u180B")] // a Mongolian variation selector
+    [InlineData("dotnet test\u17B4")] // a Khmer vowel that is not shown
+    [InlineData("dotnet test\u200B")] // a character of no width (was refused before too)
+    [InlineData("dotnet\u00ADtest")] // a soft hyphen
+    [InlineData("dotnet test\U0001BCA0")] // a shorthand format sign
+    public void A_sign_that_is_not_shown_is_refused_also_above_the_first_plane_and_when_it_counts_as_a_mark(string text)
+    {
+        CardCommands.Unshowable(text).ShouldBe("it has a sign that is not shown");
+        CardCommands.IsAllowed(new ClientConfig { CardCommandsAllowed = [text] }, text).ShouldBeFalse();
+        CardCommands.OfSpec(Spec(text)).Last().Gate.ShouldBe("acceptance[1]"); // the same for a name
+    }
+
+    [Fact]
+    public void Half_of_a_pair_on_its_own_is_refused()
+    {
+        CardCommands.Unshowable("dotnet test\uD83D").ShouldBe("it has a sign that is not shown");
+        CardCommands.Unshowable("\uDE80dotnet test").ShouldBe("it has a sign that is not shown");
+    }
+
+    [Theory]
+    [InlineData("echo 🚀 && make")] // a sign above U+FFFF that is shown, without a selector
+    [InlineData("echo 𝒳")] // a mathematical letter up there
+    [InlineData("echo 𠀀")] // a Han letter of plane 2
+    public void A_sign_above_the_first_plane_that_is_shown_can_still_be_allowed(string text)
+    {
+        CardCommands.Unshowable(text).ShouldBeNull();
+    }
+
     [Theory]
     [InlineData("dotnet test -c Release")]
     [InlineData("./prüfe.sh --größe 3")] // letters with marks written as one sign

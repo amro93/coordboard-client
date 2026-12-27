@@ -58,34 +58,8 @@ public static class CardCommands
     /// </summary>
     public static string? Unshowable(string? text)
     {
+        const string notShown = "it has a sign that is not shown";
         if (string.IsNullOrWhiteSpace(text)) return "it is empty";
-        for (var at = 0; at < text.Length; at++)
-        {
-            var ch = text[at];
-            if (ch is '\n' or '\r') return "it has a line break";
-            if (char.IsControl(ch)) return "it has a control character";
-            switch (char.GetUnicodeCategory(ch))
-            {
-                case UnicodeCategory.Format:
-                case UnicodeCategory.LineSeparator:
-                case UnicodeCategory.ParagraphSeparator:
-                case UnicodeCategory.PrivateUse:
-                case UnicodeCategory.OtherNotAssigned:
-                    return "it has a sign that is not shown";
-                // A space other than the space key's looks like it, or like nothing, and is another character to a shell.
-                case UnicodeCategory.SpaceSeparator when ch != ' ':
-                    return "it has a sign that is not shown";
-                // A mark that sits on the letter before it is shown with that letter; with no letter before it, it is not.
-                case UnicodeCategory.NonSpacingMark:
-                case UnicodeCategory.SpacingCombiningMark:
-                case UnicodeCategory.EnclosingMark:
-                    if (at == 0 || char.IsWhiteSpace(text[at - 1])) return "it has a sign that is not shown";
-                    break;
-            }
-
-            // Letters that are shown as nothing: the Hangul fillers and the empty braille pattern.
-            if (ch is '\u115F' or '\u1160' or '\u3164' or '\uFFA0' or '\u2800') return "it has a sign that is not shown";
-        }
 
         // A half of a pair on its own is shown as nothing, or as something else, depending on the terminal.
         for (var i = 0; i < text.Length; i++)
@@ -96,11 +70,51 @@ public static class CardCommands
                 continue;
             }
 
-            if (char.IsSurrogate(text[i])) return "it has a sign that is not shown";
+            if (char.IsSurrogate(text[i])) return notShown;
+        }
+
+        // Sign by sign, not half by half: a sign above U+FFFF is two halves in a string, and a half has no category of its own.
+        Rune? before = null;
+        foreach (var sign in text.EnumerateRunes())
+        {
+            if (sign.Value is '\n' or '\r') return "it has a line break";
+            if (Rune.IsControl(sign)) return "it has a control character";
+            if (Ignorable(sign.Value)) return notShown;
+            switch (Rune.GetUnicodeCategory(sign))
+            {
+                case UnicodeCategory.Format:
+                case UnicodeCategory.LineSeparator:
+                case UnicodeCategory.ParagraphSeparator:
+                case UnicodeCategory.PrivateUse:
+                case UnicodeCategory.OtherNotAssigned:
+                    return notShown;
+                // A space other than the space key's looks like it, or like nothing, and is another character to a shell.
+                case UnicodeCategory.SpaceSeparator when sign.Value != ' ':
+                    return notShown;
+                // A mark that sits on the letter before it is shown with that letter; with no letter before it, it is not.
+                case UnicodeCategory.NonSpacingMark:
+                case UnicodeCategory.SpacingCombiningMark:
+                case UnicodeCategory.EnclosingMark:
+                    if (before is not { } letter || Rune.IsWhiteSpace(letter)) return notShown;
+                    break;
+            }
+
+            before = sign;
         }
 
         return null;
     }
+
+    /// <summary>
+    /// The signs Unicode says a screen leaves out by default (Default_Ignorable_Code_Point), and the empty braille pattern.
+    /// Named here because their category does not give them away: variation selectors, the grapheme joiner and two Khmer
+    /// vowels count as marks on a letter, and the fillers as letters.
+    /// </summary>
+    private static bool Ignorable(int sign) => sign is
+        0x00AD or 0x034F or 0x061C or 0x115F or 0x1160 or 0x17B4 or 0x17B5
+        or (>= 0x180B and <= 0x180F) or (>= 0x200B and <= 0x200F) or (>= 0x202A and <= 0x202E) or (>= 0x2060 and <= 0x206F)
+        or 0x2800 or 0x3164 or (>= 0xFE00 and <= 0xFE0F) or 0xFEFF or 0xFFA0 or (>= 0xFFF0 and <= 0xFFF8)
+        or (>= 0x1BCA0 and <= 0x1BCA3) or (>= 0x1D173 and <= 0x1D17A) or (>= 0xE0000 and <= 0xE0FFF);
 
     /// <summary>Whether this project's owner allowed exactly this text on this computer.</summary>
     public static bool IsAllowed(ClientConfig? config, string? text) =>
