@@ -278,6 +278,56 @@ public sealed class AgentSetupTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CB3387_OpenCode_is_set_up_from_the_page_with_the_setting_link_writes()
+    {
+        var folder = Path.Combine(_temp, "opencode");
+        Directory.CreateDirectory(Path.Combine(folder, ".git"));
+        await File.WriteAllTextAsync(Path.Combine(folder, "opencode.json"), """{"model":"x/y"}""");
+
+        var r = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "opencode", folder }));
+
+        r.StatusCode.ShouldBe(HttpStatusCode.OK, await r.Content.ReadAsStringAsync());
+        var j = await r.Content.ReadFromJsonAsync<JsonElement>();
+        j.GetProperty("handle").GetString().ShouldBe("opencode-builder-1");
+        j.GetProperty("configFile").GetString().ShouldBe("opencode.json");
+        j.GetProperty("test").GetProperty("ok").GetBoolean().ShouldBeTrue();
+        _api.Registrations.Single().Request.App.ShouldBe("opencode");
+        var text = await File.ReadAllTextAsync(Path.Combine(folder, "opencode.json"));
+        text.ShouldNotContain("agent-jwt");
+        var written = JsonNode.Parse(text)!;
+        written["model"]!.GetValue<string>().ShouldBe("x/y");
+        var command = written["mcp"]!["servers"]!["coordboard"]!["command"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+        command[1..].ShouldBe(["mcp", "opencode-builder-1"]);
+        (await File.ReadAllTextAsync(Path.Combine(folder, ".git", "info", "exclude"))).ShouldContain("/opencode.json");
+        _config.Current.Agents["opencode-builder-1"].App.ShouldBe("opencode");
+    }
+
+    [Fact]
+    public async Task CB3387_the_page_is_told_which_apps_it_cannot_set_up()
+    {
+        var body = await (await _client.SendAsync(Req(HttpMethod.Get, "/api/local/setup"))).Content.ReadAsStringAsync();
+
+        var byHand = JsonDocument.Parse(body).RootElement.GetProperty("apps").EnumerateArray()
+            .Where(a => a.TryGetProperty("byHand", out var h) && h.ValueKind == JsonValueKind.String)
+            .ToDictionary(a => a.GetProperty("key").GetString()!, a => a.GetProperty("byHand").GetString());
+        byHand.ShouldBe(new Dictionary<string, string?> { ["antigravity"] = "antigravity", ["goose"] = "goose" }, ignoreOrder: true, body);
+    }
+
+    [Fact]
+    public async Task CB3387_a_refused_app_gets_the_whole_command_and_makes_nothing()
+    {
+        var folder = Path.Combine(_temp, "goose work");
+
+        var r = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "goose", folder, handle = "goose-1" }));
+
+        r.StatusCode.ShouldBe(HttpStatusCode.Conflict);
+        (await r.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("detail").GetString()!
+            .ShouldContain($"coordboard-client link goose-1 --app goose --folder \"{folder}\"");
+        Directory.Exists(folder).ShouldBeFalse();
+        _api.Registrations.ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task Refuses_unknown_apps_and_relative_folders()
     {
         var bad = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "notepad", folder = _temp }));
