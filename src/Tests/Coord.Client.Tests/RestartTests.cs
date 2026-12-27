@@ -192,6 +192,31 @@ public sealed class RestartTests : IDisposable
     }
 
     [Fact]
+    public async Task A_clean_stop_waits_for_the_report_of_a_run_that_has_just_ended()
+    {
+        // CB-1354: the run no longer counts as running while its report is on the way; the stop left before the board had it.
+        var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var h = new HostHarness();
+        h.AddAgent();
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-1", "BIM-1", 7);
+        h.Api.OnRunReport = _ =>
+        {
+            sending.TrySetResult();
+            return answer.Task;
+        };
+        var (_, process) = await h.StartRunAsync();
+        process.ExitWith(0);
+        await sending.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        var stop = h.Host.ShutdownAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        stop.IsCompleted.ShouldBeFalse("the report is not at the board yet");
+        answer.SetResult();
+        await stop;
+        h.Api.Runs.Count.ShouldBe(1);
+    }
+
+    [Fact]
     public void A_hand_edit_of_client_json_is_picked_up_and_never_overwritten()
     {
         var path = Path.Combine(_dir, "client.json");
