@@ -1565,12 +1565,24 @@ public sealed class AgentCliRegistry
         return status;
     }
 
-    /// <summary>CB-655: a path change invalidates the cached self-check, so the next status uses it.</summary>
+    /// <summary>
+    /// CB-655: a path change invalidates the cached self-check. CB-3387: every check that had been started runs again by
+    /// itself, once the one still running has ended (so an old answer never comes last), and the apps keep their last known
+    /// status until then: dropping them made every other app "not found" for as long as the client ran.
+    /// </summary>
     public void Invalidate()
     {
-        lock (_checkGate) { _check = null; _recipeCheck = null; }
-        _statuses.Clear();
-        _recipeStatuses.Clear();
+        lock (_checkGate)
+        {
+            if (_check is { } check) _check = Task.Run(() => AfterAsync(check, () => CheckAllAsync()));
+            if (_recipeCheck is { } recipes) _recipeCheck = Task.Run(() => AfterAsync(recipes, () => CheckRecipesAsync()));
+        }
+    }
+
+    private static async Task<IReadOnlyList<CliStatus>> AfterAsync(Task earlier, Func<Task<IReadOnlyList<CliStatus>>> check)
+    {
+        await earlier.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return await check().ConfigureAwait(false);
     }
 
     private Task<CliStatus> CheckPathAsync(IAgentCli cli, string path, string source, CancellationToken ct) =>

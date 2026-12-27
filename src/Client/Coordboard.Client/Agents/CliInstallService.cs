@@ -149,7 +149,6 @@ public sealed class CliInstallService(
         // CB-2286: npm upgraded the global package; the client's own older copy must not stay the saved path.
         if (upgrade && IsOwnCopy(present!.Path)) paths.Clear(name);
         var (status, savedPath) = await LocateAndSaveAsync(recipe, ct).ConfigureAwait(false);
-        clis.Invalidate();
         var refreshed = await CurrentAsync(name, ct).ConfigureAwait(false);
         var version = refreshed?.Version ?? status?.Version ?? recipe.Version;
         var path = savedPath ?? refreshed?.Path;
@@ -324,8 +323,9 @@ public sealed class CliInstallService(
     private async Task<(CliStatus? Status, string? Path)> LocateAndSaveAsync(CliInstallRecipe recipe, CancellationToken ct)
     {
         clis.Invalidate();
-        var statuses = (await clis.CheckAllAsync(ct).ConfigureAwait(false))
-            .Concat(await clis.CheckRecipesAsync(ct).ConfigureAwait(false))
+        // The reset has started these checks again: wait for them instead of starting every app a second time.
+        var statuses = (await clis.EnsureCheckedAsync(ct).ConfigureAwait(false))
+            .Concat(await clis.EnsureRecipesCheckedAsync(ct).ConfigureAwait(false))
             .ToList();
         var status = statuses.FirstOrDefault(s => Same(s.Name, recipe.Cli) && s.Available && s.Path is not null);
         if (status?.Path is { } found)
