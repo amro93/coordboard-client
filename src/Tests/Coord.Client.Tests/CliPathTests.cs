@@ -117,6 +117,83 @@ public sealed class CliPathTests
     }
 
     [Fact]
+    public async Task CB3387_saving_or_clearing_one_path_keeps_the_other_apps_and_checks_all_of_them_again()
+    {
+        // The test of CB-3387 found it: with two apps here, one saved path made the list say "not found" for the other.
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var exe = Path.Combine(temp.Path, "claude.exe");
+        await File.WriteAllTextAsync(exe, "");
+        var starts = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var runner = new Runner(spec =>
+        {
+            starts.Enqueue(spec.FileName);
+            var p = new FakeProcess(spec);
+            p.Emit("2.6.7");
+            p.ExitWith(0);
+            return p;
+        });
+        using var config = new ConfigStore(Path.Combine(temp.Path, "client.json"));
+        var registry = new AgentCliRegistry([new ClaudeCodeCli(), new OpenCodeCli()], runner, name => "/usr/local/bin/" + name,
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]));
+        var service = new CliPathService(config, registry);
+        CliStatus Of(string name) => registry.Statuses.Single(s => s.Name == name);
+        int OpenCodeStarts() => starts.Count(f => f == "/usr/local/bin/opencode");
+        await registry.EnsureCheckedAsync();
+        OpenCodeStarts().ShouldBe(1);
+
+        await service.SetAsync("claude-code", exe);
+
+        registry.Statuses.Select(s => (s.Name, s.Available)).ShouldBe([("claude-code", true), ("opencode", true)], "no app is missing while all are checked again");
+        await HostHarness.Eventually(() => OpenCodeStarts() == 2); // nobody asked for it
+        await registry.EnsureCheckedAsync();
+        (Of("claude-code").Path, Of("claude-code").Source).ShouldBe((exe, "setting"));
+
+        service.Clear("claude-code");
+
+        registry.Statuses.Count.ShouldBe(2);
+        await HostHarness.Eventually(() => Of("claude-code").Source == "PATH" && OpenCodeStarts() == 3);
+        Of("opencode").Available.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task CB3387_a_check_that_was_running_when_a_path_changed_does_not_have_the_last_word()
+    {
+        using var scope = CommandResolver.Isolate();
+        FakeProcess? old = null;
+        var runner = new Runner(spec =>
+        {
+            var p = new FakeProcess(spec);
+            if (spec.FileName == "/old/opencode" && old is null)
+            {
+                old = p; // answers later
+                return p;
+            }
+
+            p.Emit("2.6.7");
+            p.ExitWith(0);
+            return p;
+        });
+        string? setting = null;
+        var registry = new AgentCliRegistry([new OpenCodeCli()], runner, _ => "/old/opencode", configuredPath: _ => setting,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]));
+        var first = registry.EnsureCheckedAsync();
+        await HostHarness.Eventually(() => old is not null);
+
+        setting = "/new/opencode";
+        registry.Invalidate();
+        var again = registry.EnsureCheckedAsync();
+        await Task.Delay(100); // time for a check that would not wait for the old one
+        old!.Emit("1.0.0");
+        old.ExitWith(0);
+        await first;
+        await again;
+
+        registry.Statuses.Single().Path.ShouldBe("/new/opencode");
+    }
+
+    [Fact]
     public async Task Setting_a_working_path_is_saved_and_clearing_it_falls_back_to_PATH()
     {
         using var temp = new TempDir();
