@@ -41,6 +41,7 @@ public sealed class CliPathService(ConfigStore config, AgentCliRegistry clis, IP
         if (name == Acp.AcpRegistry.ClaudeAdapter) CommandResolver.UsesInstalledClaude = false; // CB-2286: another adapter is tried as it is
         // CB-655 MUST: runs and lookups resolve through CommandResolver; keep it on the saved path.
         if (CommandOf(name) is { } command) CommandResolver.SetConfigured(command, status.Path);
+        clis.Remember(status);
         clis.Invalidate();
         return status;
     }

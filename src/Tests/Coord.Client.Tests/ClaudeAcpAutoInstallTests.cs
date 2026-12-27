@@ -189,7 +189,13 @@ public sealed class ClaudeAcpAutoInstallTests
         await t.Auto.EnsureAsync();
 
         t.Machine.Installs.Count.ShouldBe(1);
-        t.Clis.AllStatuses.Where(s => s.Available).Select(s => s.Name).ShouldBe([AcpRegistry.ClaudeAdapter, "claude-code"]);
+        // At once, while the new check may still run, and also when it has ended.
+        Available().ShouldBe([AcpRegistry.ClaudeAdapter, "claude-code"]);
+        await t.Clis.EnsureCheckedAsync();
+        await t.Clis.EnsureRecipesCheckedAsync();
+        Available().ShouldBe([AcpRegistry.ClaudeAdapter, "claude-code"]);
+
+        IEnumerable<string> Available() => t.Clis.AllStatuses.Where(s => s.Available).Select(s => s.Name);
     }
 
     [Fact]

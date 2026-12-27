@@ -1566,6 +1566,18 @@ public sealed class AgentCliRegistry
     }
 
     /// <summary>
+    /// CB-3387: a path that was just checked and saved is the app's status at once, also for an app without a run adapter (the
+    /// Claude ACP adapter): the new check only follows, and until then the list said "not installed" right after its install.
+    /// </summary>
+    public void Remember(CliStatus status)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        var name = DefaultAdapters.NormalizeApp(status.Name);
+        if (_clis.TryGetValue(name, out var cli)) _statuses[cli.Name] = CliInstallCatalog.WithPin(status);
+        else if (_recipes.TryGetValue(name, out var recipe)) _recipeStatuses[recipe.Cli] = CliInstallCatalog.WithPin(status);
+    }
+
+    /// <summary>
     /// CB-655: a path change invalidates the cached self-check. CB-3387: every check that had been started runs again by
     /// itself, once the one still running has ended (so an old answer never comes last), and the apps keep their last known
     /// status until then: dropping them made every other app "not found" for as long as the client ran.
