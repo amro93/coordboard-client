@@ -72,6 +72,9 @@ public sealed class RunRecord
 
     public decimal? CostUsd { get; set; }
 
+    /// <summary>CB-3760: <see cref="CostUsd"/> is money charged for use (true) or covered by a subscription (false); null: not known.</summary>
+    public bool? PaidByUse { get; set; }
+
     public string? TranscriptPath { get; set; }
 
     public int? ExitCode { get; set; }

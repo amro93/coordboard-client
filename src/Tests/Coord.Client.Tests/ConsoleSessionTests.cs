@@ -1320,6 +1320,41 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB3762_a_permission_that_waits_in_the_console_does_not_hide_a_refused_folder_behind_applied_settings()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var root = Directory.CreateTempSubdirectory("cb3762-").FullName;
+        var refused = Path.Combine(root, "typed-by-hand");
+        Directory.CreateDirectory(refused);
+        await File.WriteAllTextAsync(Path.Combine(refused, "notes.txt"), "mine");
+        h.Host.Folders = new AgentFolders(h.Config, new FakeGit(), "/opt/coordboard-client", null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(root, "home"));
+        var reports = new AgentReportBuilder(h.Host, h.Config, new NoBranchProbe(), h.Clock, _ => null, root);
+        var a = h.Host.Find(Handle)!;
+        var session = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, session)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Permissions is not null);
+        var (answer, asked) = await AskAsync(h, acp, "edit", "Edit");
+
+        h.Host.SyncAgents([new AgentInfo(a.ParticipantId, Handle, Handle, a.App, null, ["web"], false, false, null) { WorkDir = refused, SettingsVersion = 1 }]);
+        await HostHarness.Eventually(() => h.Host.Folders!.Refusal(Handle) is not null && !h.Host.CheckingFolder(Handle));
+
+        var hidden = reports.Build(a);
+        hidden.Status.ShouldBe("waiting");
+        hidden.StatusReason!.ShouldStartWith("waiting for approval");
+        hidden.SettingsVersion.ShouldBe(0, "the board's edit window goes on waiting");
+
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(asked), "deny", "alice")).Status.ShouldBe("done");
+        (await answer).ShouldBeFalse();
+        await HostHarness.Eventually(() => manager.PendingPermissionSummary(Handle) is null);
+
+        var told = reports.Build(a);
+        told.Status.ShouldBe("no work folder");
+        told.SettingsVersion.ShouldBe(1);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task CB2177_pending_permission_reports_waiting_with_its_tool_and_risk_until_answered()
     {
         var (h, manager, acp) = Make();

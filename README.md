@@ -142,6 +142,15 @@ stream-json`; OpenCode defaults to ACP (`opencode acp`) and falls back to `openc
 Codex runs `codex exec --json -` (resumed with `exec resume <id> --json -`). Headless Codex cannot route tool
 permissions through the board (its sandbox and `-a never` only) — that is a known gap.
 
+**What a run costs, and whether you pay for it.** With each run the client sends the cost the app reports, a figure at API
+prices also under a subscription, and whether the run is paid by use: yes, no, or not known. The board's monthly spending
+limit counts only the yes. The client never guesses it from the amount, and never sends which key is used or where it is.
+
+| App | Paid by use |
+|---|---|
+| Claude Code, run without a window | yes with an API key, no with a subscription; not known with Bedrock, Vertex or another server, and while a subscription charges extra usage |
+| Claude Code over ACP, and every other app | not known: their output doesn't say it |
+
 ## Claude Code's own start options
 
 Each agent that runs Claude Code can have start options of its own on this computer, for example how hard Claude thinks
