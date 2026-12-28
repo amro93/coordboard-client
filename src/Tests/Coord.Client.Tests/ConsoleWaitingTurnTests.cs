@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Agents.Acp;
-using Coordboard.Client.Agents.Console;
+using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Config;
 using Shouldly;
 using Xunit;

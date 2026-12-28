@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Coordboard.Client.Config;
 
-namespace Coordboard.Client.Agents.Console;
+namespace Coordboard.Client.Agents.AgentConsole;
 
 /// <summary>
 /// CB-3484: what the running turn does, read from its steps (tool calls), so a person's message can be told apart from an
