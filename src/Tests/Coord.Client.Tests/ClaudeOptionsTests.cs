@@ -28,7 +28,7 @@ namespace Coord.Client.Tests;
 public sealed class ClaudeOptionsTests : IDisposable
 {
     private const string Handle = "claude-dev";
-    private const string ReadOnly = "Edit Write MultiEdit NotebookEdit Bash";
+    private const string ReadOnly = "Edit Write MultiEdit NotebookEdit Bash PowerShell";
     private readonly string _root = Path.Combine(Path.GetTempPath(), "cb3616-" + Guid.NewGuid().ToString("N"));
     private readonly string _work;
     private readonly string _docs;

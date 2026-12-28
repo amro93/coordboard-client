@@ -458,7 +458,7 @@ public static class DefaultAdapters
             // write plan-<KEY> nor call approval_request. The board MCP server is already allowed by every run's
             // args (CB-588); disallow wins over a folder's own allow (spiked on 2.1.331). The board's hand-over gate
             // is the real enforcement.
-            ReadOnlyArgs = ["--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash"],
+            ReadOnlyArgs = ["--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash PowerShell"],
             PromptVia = "stdin",
             Parser = "claude-stream-json",
         },

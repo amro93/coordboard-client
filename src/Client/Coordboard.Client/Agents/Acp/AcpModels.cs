@@ -9,6 +9,15 @@ public sealed record AcpAgentCommand(string Executable, IReadOnlyList<string> Ar
     /// <summary>CB-3616: the <c>_meta</c> that goes with session/new and session/load (the Claude adapter's options); never logged.</summary>
     public System.Text.Json.Nodes.JsonObject? SessionMeta { get; init; }
 
+    /// <summary>CB-3615: the command with what a Claude Code start adds: the session's options and the git lock's environment.</summary>
+    public AcpAgentCommand For(Claude.ClaudeStartArgs claude)
+    {
+        ArgumentNullException.ThrowIfNull(claude);
+        var env = new Dictionary<string, string>(Environment ?? new Dictionary<string, string>());
+        foreach (var (name, value) in claude.Env) env[name] = value;
+        return this with { SessionMeta = claude.Meta, Environment = env.Count == 0 ? Environment : env };
+    }
+
     public override string ToString() => Arguments.Count == 0 ? Executable : $"{Executable} {string.Join(' ', Arguments)}";
 
     /// <summary>CB-1204: a command line ("agy acp") split on spaces; null when it is empty.</summary>

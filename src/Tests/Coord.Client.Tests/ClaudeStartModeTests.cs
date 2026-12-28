@@ -1,0 +1,432 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.Acp;
+using Coordboard.Client.Agents.AgentConsole;
+using Coordboard.Client.Agents.Claude;
+using Coordboard.Client.Config;
+using Coordboard.Client.Server;
+using Shouldly;
+using Xunit;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-3615: how a Claude Code agent starts, with permission checks or in bypass mode, is what a person chose on the board. The
+/// client asks before every start and says the answer on the command line; anything but a clear yes is "with checks".
+/// </summary>
+public sealed class ClaudeStartModeTests : IDisposable
+{
+    private const string Handle = "claude-dev";
+    private static readonly StartModeAnswer Bypass = new(StartModeAnswer.Bypass, "chosen", "Amr", new DateTimeOffset(2026, 12, 28, 9, 0, 0, TimeSpan.Zero));
+    private static readonly StartModeAnswer Checks = new(StartModeAnswer.Checks, "chosen");
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "cb3615-" + Guid.NewGuid().ToString("N"));
+    private readonly string _work;
+    private readonly string _home;
+
+    public ClaudeStartModeTests()
+    {
+        _work = Directory.CreateDirectory(Path.Combine(_root, "work")).FullName;
+        _home = Directory.CreateDirectory(Path.Combine(_root, "home")).FullName;
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            foreach (var f in Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+            Directory.Delete(_root, recursive: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // a locked temp file is left for the OS to clean
+        }
+    }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static string? ModeOf(IEnumerable<string> args) => args.Single(a => a.StartsWith("--permission-mode"))["--permission-mode=".Length..];
+
+    private static Dictionary<string, JsonElement> Option(string name, object value) => new() { [name] = JsonSerializer.SerializeToElement(value) };
+
+    private HostHarness Harness(StartModeAnswer? answer, string app = "claude-code", string? acp = "none", Action<AgentLocalConfig>? agent = null, Action<AdapterConfig>? adapter = null)
+    {
+        var program = Path.Combine(_root, "claude-here.exe");
+        File.WriteAllText(program, "");
+        var h = new HostHarness(cfg =>
+        {
+            var claude = DefaultAdapters.Resolve(new ClientConfig(), "claude-code");
+            var own = new AdapterConfig
+            {
+                Command = program, FreshArgs = [.. claude.FreshArgs], ResumeArgs = [.. claude.ResumeArgs], ModelArgs = claude.ModelArgs,
+                ReadOnlyArgs = claude.ReadOnlyArgs, PromptVia = claude.PromptVia, Parser = claude.Parser,
+            };
+            adapter?.Invoke(own);
+            cfg.Adapters["claude-code"] = own;
+            var local = new AgentLocalConfig { WorkDir = _work, Acp = acp };
+            agent?.Invoke(local);
+            cfg.Agents[Handle] = local;
+        }, claudeHome: _home);
+        h.AddAgent(Handle, app: app);
+        h.Api.StartMode = _ => answer;
+        return h;
+    }
+
+    private static async Task<IReadOnlyList<string>> RunAsync(HostHarness h)
+    {
+        var (_, process) = await h.StartRunAsync(Handle);
+        var args = process.Spec.Args;
+        process.ExitWith(0);
+        return args;
+    }
+
+    private void UserSettings(string mode) =>
+        File.WriteAllText(Path.Combine(_home, "settings.json"), JsonSerializer.Serialize(new { permissions = new { defaultMode = mode } }));
+
+    [Theory]
+    [InlineData("checks", "manual")]
+    [InlineData("bypass", "bypassPermissions")]
+    public async Task A_run_starts_as_the_board_says_and_is_asked_about_once(string answer, string mode)
+    {
+        using var h = Harness(answer == "bypass" ? Bypass : Checks);
+
+        ModeOf(await RunAsync(h)).ShouldBe(mode);
+
+        h.Api.StartAsks.ShouldHaveSingleItem().ShouldBe((Handle, "run", false, false));
+        h.Host.Find(Handle)!.StartMode.ShouldBe(answer);
+    }
+
+    [Fact]
+    public async Task Every_start_asks_again_so_going_back_counts_from_the_next_one()
+    {
+        using var h = Harness(Bypass);
+        ModeOf(await RunAsync(h)).ShouldBe("bypassPermissions");
+        await HostHarness.Eventually(() => !h.Host.Find(Handle)!.Running);
+
+        // Back to checks, bypass switched off for the project, a person who no longer answers for the computer: the board says "checks".
+        h.Api.StartMode = _ => new StartModeAnswer(StartModeAnswer.Checks, "setting_off");
+        ModeOf((await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct)).Before(["-p"])).ShouldBe("manual");
+    }
+
+    [Theory]
+    [InlineData("no answer")]
+    [InlineData("not reachable")]
+    [InlineData("refused")]
+    [InlineData("too slow")]
+    [InlineData("a word this client does not know")]
+    public async Task Without_a_clear_yes_a_run_is_with_checks_whatever_was_said_before(string board)
+    {
+        using var h = Harness(null);
+        h.Host.Find(Handle)!.StartMode = StartModeAnswer.Bypass; // the last word before the client was started again
+        h.Api.StartMode = _ => board switch
+        {
+            "no answer" => null,
+            "not reachable" => throw new HttpRequestException("no route"),
+            "refused" => throw new InvalidOperationException("the device is not approved"),
+            "too slow" => throw new OperationCanceledException(),
+            _ => new StartModeAnswer("free", "?"),
+        };
+
+        ModeOf(await RunAsync(h)).ShouldBe("manual");
+    }
+
+    [Theory]
+    [InlineData("--dangerously-skip-permissions")]
+    [InlineData("--allow-dangerously-skip-permissions")]
+    [InlineData("--permission-mode bypassPermissions")]
+    [InlineData("--permission-mode=acceptEdits")]
+    public async Task A_mode_set_by_hand_never_wins_over_the_answer(string own)
+    {
+        UserSettings("bypassPermissions");
+        using var h = Harness(Checks, agent: a => a.AcpMode = "bypassPermissions", adapter: a => a.FreshArgs = [.. a.FreshArgs, .. own.Split(' ')]);
+
+        var args = await RunAsync(h);
+
+        ModeOf(args).ShouldBe("manual");
+        args.ShouldNotContain(a => a.Contains("skip-permissions") || a.Contains("bypass") || a == "acceptEdits");
+        h.Api.StartAsks.Single().ByHand.ShouldBeTrue("the board hears it, to show it and to keep the agent going where the project allows it");
+    }
+
+    [Fact]
+    public void Bypass_set_by_hand_is_found_in_each_place_and_only_for_claude_code()
+    {
+        using (var none = Harness(null)) none.Host.BypassSetByHand(Handle).ShouldBeFalse();
+        using (var local = Harness(null, agent: a => a.AcpMode = "bypassPermissions")) local.Host.BypassSetByHand(Handle).ShouldBeTrue();
+        using (var args = Harness(null, adapter: a => a.ResumeArgs = [.. a.ResumeArgs, "--dangerously-skip-permissions"])) args.Host.BypassSetByHand(Handle).ShouldBeTrue();
+        UserSettings("bypassPermissions");
+        using (var user = Harness(null)) user.Host.BypassSetByHand(Handle).ShouldBeTrue();
+        using (var other = Harness(null, app: "fake")) other.Host.BypassSetByHand(Handle).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Another_app_is_not_asked_about_and_starts_as_before()
+    {
+        using var h = Harness(Bypass, app: "fake");
+        (await RunAsync(h)).ShouldNotContain(a => a.StartsWith("--permission-mode"));
+        h.Api.StartAsks.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("plan")]
+    [InlineData("dontAsk")]
+    public void A_stricter_mode_of_this_computer_stays_with_checks(string mode)
+    {
+        var start = ClaudeStartArgs.None.WithMode(bypass: false, root: false);
+        start.Before(["-p", "--permission-mode", mode]).ShouldBe(["-p", $"--permission-mode={mode}"]);
+        start.Before(["-p", $"--permission-mode={mode}"]).ShouldBe(["-p", $"--permission-mode={mode}"]);
+    }
+
+    [Fact]
+    public async Task Bypass_against_a_mode_chosen_for_the_agent_starts_nothing_and_says_so()
+    {
+        using var h = Harness(Bypass, agent: a => a.ClaudeOptions = Option("permission-mode", "plan"));
+        var run = await (await h.Host.WakeAsync(Handle, "test")).Run!;
+
+        run.Error.ShouldNotBeNull().ShouldContain("permission-mode plan");
+        h.Runner.Started.ShouldBeEmpty();
+        h.Api.StartAsks.ShouldAllBe(a => a.Peek); // the board must not record a start that never was
+
+        h.Api.StartMode = _ => Checks;
+        ModeOf((await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct)).Before(["-p"])).ShouldBe("plan");
+        h.Api.StartAsks.Last().Peek.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void As_root_bypass_is_refused_with_the_reason_and_checks_start()
+    {
+        ClaudeStartArgs.None.WithMode(bypass: true, root: true).Error.ShouldNotBeNull().ShouldContain("root");
+        ClaudeStartArgs.None.WithMode(bypass: false, root: true).Before([]).ShouldBe(["--permission-mode=manual"]);
+        ClaudeStartArgs.None.WithMode(bypass: true, root: false).Before([]).ShouldBe(["--permission-mode=bypassPermissions"]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_plan_first_run_loses_every_editing_tool_in_both_modes_also_with_an_older_settings_file(bool bypass)
+    {
+        var claude = DefaultAdapters.Resolve(new ClientConfig(), "claude-code");
+        foreach (var refused in new[] { claude.ReadOnlyArgs, ["--allowedTools", "mcp__coordboard", "--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash"] })
+        {
+            var template = new AdapterConfig { Command = "claude", FreshArgs = claude.FreshArgs, ReadOnlyArgs = refused, PromptVia = "stdin", Parser = claude.Parser };
+            var args = new TemplateAdapter("claude-code", template).Build(new RunContext(Handle, "CB", null, Guid.NewGuid(), true, "p", _work, "t", "http://127.0.0.1:1/mcp",
+                ReadOnly: true, Claude: ClaudeStartArgs.None.WithMode(bypass, root: false))).Args.ToList();
+            args[args.IndexOf("--disallowedTools") + 1].Split(' ').ShouldBe(["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"]);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, "bypassPermissions")]
+    [InlineData(false, "manual")]
+    public async Task A_window_gets_the_mode_and_the_git_lock_from_a_file(bool bypass, string mode)
+    {
+        using var h = Harness(bypass ? Bypass : Checks);
+        var chosen = await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Window, null, ct: Ct);
+
+        var window = ClaudeWindow.Plan(new ConfigStore(Path.Combine(_root, "client.json"), h.Config.Current), Handle, _work, "c1", "/opt/coordboard-client", out _, chosen).ShouldNotBeNull();
+        window.Write();
+
+        ModeOf(window.Args).ShouldBe(mode);
+        var file = window.Args[window.Args.ToList().IndexOf("--settings") + 1];
+        JsonDocument.Parse(File.ReadAllText(file)).RootElement.GetProperty("env").EnumerateObject().Select(p => p.Value.GetString()).ShouldContain("core.hooksPath");
+        h.Api.StartAsks.ShouldHaveSingleItem().Start.ShouldBe("window");
+    }
+
+    [Fact]
+    public async Task The_console_opens_in_the_mode_and_goes_back_to_checks_with_the_next_turn()
+    {
+        var (h, manager, acp) = Console(Bypass, "bypassPermissions");
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        acp.AskedModes.ShouldBe(["bypassPermissions"]);
+        acp.Opens[0].Command.Environment!.Values.ShouldContain("core.hooksPath");
+
+        (await manager.PromptAsync(Handle, null, "go on", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
+        acp.Session!.ModeAsks.ShouldBeEmpty("the answer is the same");
+
+        h.Api.StartMode = _ => Checks;
+        await HostHarness.Eventually(() => !manager.IsTurnRunning(Handle));
+        (await manager.PromptAsync(Handle, null, "and on", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 2);
+        acp.Session.ModeAsks.ShouldBe(["default"]);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task A_console_that_cannot_go_back_to_checks_runs_no_turn()
+    {
+        var (h, manager, acp) = Console(Bypass, "bypassPermissions", refuse: "no");
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        h.Api.StartMode = _ => Checks;
+
+        await manager.PromptAsync(Handle, null, "go on", "alice");
+
+        await HostHarness.Eventually(() =>
+        {
+            lock (h.Api.ConsoleUploads) return h.Api.ConsoleUploads.SelectMany(u => u.Request.Events).Any(e => e.Kind == "error" && e.Data.GetRawText().Contains("permission checks"));
+        });
+        acp.Session!.Prompts.ShouldBeEmpty();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Theory]
+    [InlineData("acceptEdits")]
+    [InlineData("auto")]
+    public async Task The_console_offers_nothing_between_checks_and_bypass(string mode)
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = h;
+        var session = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, session)).Status.ShouldBe("done");
+
+        (await manager.SetModeAsync(Handle, session, mode, "alice")).Status.ShouldBe("refused");
+
+        acp.Session!.ModeAsks.ShouldBeEmpty();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    private (HostHarness H, ConsoleSessionManager Manager, ConsoleSessionTests.FakeAcp Acp) Console(StartModeAnswer answer, string current, string? refuse = null)
+    {
+        var h = Harness(answer, acp: "claude-agent-acp");
+        var acp = new ConsoleSessionTests.FakeAcp
+        {
+            RefuseMode = refuse,
+            Modes = new AcpModes(current, [new("default", "Default", null), new("plan", "Plan", null), new("bypassPermissions", "Bypass", null)]),
+        };
+        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        h.Host.AttachConsole(manager);
+        return (h, manager, acp);
+    }
+
+    [Theory]
+    [InlineData(true, "bypassPermissions")]
+    [InlineData(false, "default")]
+    public async Task A_wake_over_acp_gets_the_mode_and_a_run_in_its_place_the_same_one(bool bypass, string mode)
+    {
+        using var h = Harness(bypass ? Bypass : Checks, acp: "claude-agent-acp");
+        var acp = new ConsoleSessionTests.FakeAcp();
+        acp.FailOpens.Enqueue(AcpFailure.Handshake);
+        h.Host.AcpClient = acp;
+
+        ModeOf(await RunAsync(h)).ShouldBe(bypass ? "bypassPermissions" : "manual");
+
+        acp.AskedModes.ShouldBe([mode]);
+        h.Api.StartAsks.ShouldHaveSingleItem("one start, one line in the audit log");
+    }
+
+    [Fact]
+    public async Task The_clients_own_page_takes_with_checks_and_nothing_more()
+    {
+        using var h = Harness(Bypass);
+        h.Host.Find(Handle)!.StartMode = StartModeAnswer.Bypass;
+        h.Host.View(h.Host.Find(Handle)!).StartMode.ShouldBe("bypass");
+
+        (await h.Host.ChooseChecksAsync(Handle, Ct)).ShouldBeTrue();
+
+        h.Api.ChecksChosen.ShouldBe([Handle]);
+        h.Host.StartsInBypass(Handle).ShouldBeFalse();
+        using var other = Harness(Bypass, app: "fake");
+        (await other.Host.ChooseChecksAsync(Handle, Ct)).ShouldBeFalse();
+        other.Host.View(other.Host.Find(Handle)!).StartMode.ShouldBeNull();
+    }
+
+    [Fact]
+    public void The_report_says_who_can_ask_and_what_was_set_by_hand()
+    {
+        new ClientReport("1", 0, null, []).StartModes.ShouldBeTrue();
+        UserSettings("bypassPermissions");
+        using var h = Harness(Checks);
+        var report = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, x => x, _home).Build(h.Host.Find(Handle)!);
+        report.StartModeByHand.ShouldBeTrue();
+        report.Command.ShouldNotBeNull().ShouldContain("--permission-mode=manual");
+        report.CanWork.ShouldBe(false, "the file's bypass mode does not count, and there are no command rules");
+        h.Host.Find(Handle)!.StartMode = StartModeAnswer.Bypass;
+        new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, x => x, _home).Build(h.Host.Find(Handle)!).CanWork.ShouldNotBe(false);
+    }
+
+    // The second lock, with the real git: what a run gets in its environment, in a repository of its own.
+    [Theory]
+    [InlineData("push origin agent/x", true)]
+    [InlineData("push origin agent/x:refs/heads/agent/y", true)]
+    [InlineData("push origin HEAD:main", false)]
+    [InlineData("-C . push origin agent/x:refs/heads/main", false)]
+    [InlineData("push origin HEAD^{/two}:refs/heads/main", false)]
+    [InlineData("p", false)] // an alias
+    [InlineData("push origin HEAD:master", false)]
+    [InlineData("push origin --delete agent/old", false)]
+    [InlineData("push origin :agent/old", false)]
+    [InlineData("push --force origin HEAD~1:refs/heads/agent/old", false)]
+    [InlineData("push origin +HEAD~1:refs/heads/agent/old", false)]
+    public void Git_itself_refuses_a_push_to_main_a_deletion_and_a_forced_push(string command, bool goes)
+    {
+        var env = GitLock.Install(Path.Combine(_root, "hooks"), _ => null);
+        Repository();
+
+        var (code, text) = Git(env, command.Split(' '));
+
+        code.ShouldBe(goes ? 0 : 1, text);
+        text.Contains("coordboard: this push is refused").ShouldBe(!goes, text);
+        if (goes) text.ShouldContain("own hook ran", customMessage: "the project's own hook still runs");
+    }
+
+    [Fact]
+    public void The_projects_own_hook_can_still_stop_a_commit_and_a_push()
+    {
+        var env = GitLock.Install(Path.Combine(_root, "hooks"), _ => null);
+        Repository();
+        Git(null, "config", "core.hooksPath", "tools");
+        Hook(Path.Combine(_work, "tools", "pre-commit"), "echo stopped; exit 1");
+        Hook(Path.Combine(_work, "tools", "pre-push"), "echo stopped; exit 1");
+
+        Git(env, "commit", "-q", "--allow-empty", "-m", "four").Text.ShouldContain("stopped");
+        Git(env, "push", "origin", "agent/x").Text.ShouldContain("stopped");
+    }
+
+    [Fact]
+    public void Git_settings_the_environment_already_holds_stay_and_a_second_client_adds_nothing_twice()
+    {
+        var folder = Path.Combine(_root, "hooks");
+        var had = new Dictionary<string, string> { ["GIT_CONFIG_COUNT"] = "2" };
+        var first = GitLock.Install(folder, had.GetValueOrDefault);
+        first["GIT_CONFIG_COUNT"].ShouldBe("3");
+        first["GIT_CONFIG_KEY_2"].ShouldBe("core.hooksPath");
+        GitLock.Install(folder, first.GetValueOrDefault).ShouldBe(first);
+    }
+
+    private void Repository()
+    {
+        var server = Path.Combine(_root, "server.git");
+        Git(null, "init", "-q", "--bare", server);
+        Git(null, "init", "-q", "-b", "main");
+        Git(null, "config", "user.name", "t");
+        Git(null, "config", "user.email", "t@example.test");
+        Git(null, "remote", "add", "origin", server);
+        Git(null, "config", "alias.p", "!git push origin HEAD:main");
+        foreach (var name in new[] { "one", "two", "three" }) Git(null, "commit", "-q", "--allow-empty", "-m", name);
+        Git(null, "push", "-q", "origin", "main~2:refs/heads/main", "main:refs/heads/agent/old").Code.ShouldBe(0);
+        Git(null, "checkout", "-q", "-b", "agent/x");
+        Hook(Path.Combine(_work, ".git", "hooks", "pre-push"), "echo own hook ran");
+    }
+
+    private static void Hook(string path, string script)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, $"#!/bin/sh\n{script}\n");
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    private (int Code, string Text) Git(IReadOnlyDictionary<string, string>? env, params string[] args)
+    {
+        var psi = new ProcessStartInfo("git") { WorkingDirectory = _work, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        // Not what this test run itself was started with.
+        foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("GIT_", StringComparison.Ordinal) || k == GitLock.Before).ToList()) psi.Environment.Remove(key);
+        foreach (var (k, v) in env ?? new Dictionary<string, string>()) psi.Environment[k] = v;
+        using var p = Process.Start(psi)!;
+        var error = p.StandardError.ReadToEndAsync(Ct);
+        var output = p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        return (p.ExitCode, output + error.GetAwaiter().GetResult());
+    }
+}

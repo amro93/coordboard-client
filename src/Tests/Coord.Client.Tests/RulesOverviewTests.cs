@@ -276,7 +276,8 @@ public sealed class RulesOverviewTests : IDisposable
     {
         Agent("a", OldList);
         File.WriteAllText(Path.Combine(Home, "settings.json"), """{"permissions":{"defaultMode":"bypassPermissions"}}""");
-        Read().Single().Wider!.ShouldContain("bypassPermissions");
+        Read().Single().Wider.ShouldBeNull("CB-3615: the client says the mode itself, so the file changes nothing");
+        RulesOverview.Of(_store.Current, "a", _store.Current.Agents["a"], Home, bypass: true)!.Wider!.ShouldContain("bypassPermissions");
     }
 
     [Fact]

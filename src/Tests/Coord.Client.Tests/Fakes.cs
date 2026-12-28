@@ -38,6 +38,25 @@ public sealed class FakeServerApi : IServerApi
         return Task.FromResult(status == "received" ? ReceivedAnswer : new DeviceCommandProgressAnswer(status is "working", status, null));
     }
 
+    /// <summary>CB-3615: what the board answers before a start (null: with checks), and every question it got.</summary>
+    public Func<string, StartModeAnswer?>? StartMode { get; set; }
+
+    public ConcurrentQueue<(string Handle, string Start, bool ByHand, bool Peek)> StartAsks { get; } = new();
+
+    public ConcurrentQueue<string> ChecksChosen { get; } = new();
+
+    public Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, CancellationToken ct)
+    {
+        StartAsks.Enqueue((handle, start, setByHand, peek));
+        return Task.FromResult(StartMode?.Invoke(handle));
+    }
+
+    public Task ChooseChecksAsync(string deviceToken, string project, string handle, CancellationToken ct)
+    {
+        ChecksChosen.Enqueue(handle);
+        return Task.CompletedTask;
+    }
+
     public List<(string Handle, RunReport Report)> Runs { get; } = [];
 
     /// <summary>CB-85: the nth run report fails with this exception (1-based); null when it goes through.</summary>

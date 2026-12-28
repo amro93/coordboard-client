@@ -179,7 +179,7 @@ a window and for the console. With one wrong value the agent does not start, and
   chosen option that limits the agent (another `permission-mode`, `--dangerously-skip-permissions`, other `tools`, another
   `max-budget-usd`), the agent does not start and the sentence names the option. For the others the own argument is used.
 - The console gets the `permission-mode` right after its session opens, and you can change it there. A run that uses the open console
-  takes the mode the console has then. When the console's adapter refuses the mode, the session does not open: `claude-agent-acp`
+  starts with the last answer about permission checks (below); *plan* stays until you change it. When the console's adapter refuses the mode, the session does not open: `claude-agent-acp`
   0.118.0 takes `plan` and `manual`, but not `dontAsk`.
 - An option the installed Claude Code doesn't have is left out. If it limits the agent (`disallowedTools`, `tools`,
   `max-budget-usd`, `strict-mcp-config`, `permission-mode`), the agent does not start instead.
@@ -187,6 +187,21 @@ a window and for the console. With one wrong value the agent does not start, and
   version of Claude Code.
 - Only the signed-in local page changes the options, through `/api/local/agents/{handle}/claude-options` (`GET`, `PUT`, `POST …/preview`
   for the whole command with secrets hidden, `POST …/old-args`). The board and the agents have no way to do it.
+
+### With permission checks or in bypass mode
+
+The client asks the board before every start of Claude Code: a run, a window, the console. A person's last answer there counts,
+and the client says it on the command line: `--permission-mode=manual` or `bypassPermissions`. A mode in Claude Code's settings,
+in `acpMode` or in `adapters.claude-code` does not count, except the stricter `plan` and `dontAsk`.
+
+- **With checks** when there is no answer, or the board can't be reached within 10 seconds.
+- **This page** asks before *Start* and *Fresh session*. It takes *with checks* itself and opens the board for bypass mode, because
+  only the board knows who you are.
+- **Bypass does not start** as root on Linux or macOS, or when the agent has a `permission-mode` of its own. The sentence says which.
+- **Git hooks.** Every such agent gets `core.hooksPath` in its environment (for a window through `--settings`), set to the folder
+  `git-hooks` beside `client.json`. The hook refuses a push to `main` or `master`, a deletion and a forced push, and then runs the
+  project's own hook. No repository and no git setting is changed. `--no-verify` gets past it.
+- **Claude Code** must know the mode `manual`; if it says it doesn't, update it.
 
 ## Claude Code cloud sessions (and other containers)
 

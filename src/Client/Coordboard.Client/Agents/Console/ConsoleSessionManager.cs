@@ -31,6 +31,9 @@ public interface IConsoleHost
     Task<Claude.ClaudeStartArgs> ClaudeStartAsync(string handle, Claude.ClaudeStartKind start, string? program) =>
         Task.FromResult(Claude.ClaudeStartArgs.None);
 
+    /// <summary>CB-3615: whether a console session that is open already works in bypass mode from its next turn on; peek: only asked.</summary>
+    Task<bool> ConsoleInBypassAsync(string handle, bool peek, CancellationToken ct = default) => Task.FromResult(false);
+
     void NotifyConsoleTurnEnded(string handle);
 
     string? AppOf(string handle);
@@ -1084,7 +1087,7 @@ public sealed class ConsoleSessionManager(
             try
             {
                 var claude = await _host.ClaudeStartAsync(handle, Claude.ClaudeStartKind.Console, Claude.ClaudeOptions.AcpProgram(command)).ConfigureAwait(false);
-                command = command! with { SessionMeta = claude.Meta };
+                command = command!.For(claude);
                 mode = claude.Mode;
             }
             catch (InvalidOperationException e)
@@ -1449,6 +1452,8 @@ public sealed class ConsoleSessionManager(
                 open.LastActivityAt = _clock.GetUtcNow();
         }
 
+        if (early is null && wanted is ("acceptEdits" or "auto") && DefaultAdapters.NormalizeApp(AppFor(handle)) == Claude.ClaudeOptions.App)
+            early = "a Claude Code agent asks as usual or runs in bypass mode; there is nothing in between"; // CB-3615
         if (early is null && session is null) early = "the ACP session is not open";
         if (early is null && session!.Modes is null) early = "this agent offers no session modes over ACP";
         if (early is not null) return RefuseMode(open, session, wanted, early, by);
@@ -1490,6 +1495,30 @@ public sealed class ConsoleSessionManager(
         return new ConsoleOutcome("refused", reason);
     }
 
+    /// <summary>
+    /// CB-3615: a Claude Code session works in the mode a person chose last: with checks, or bypass. A stricter mode (plan) stays;
+    /// a mode Claude Code went into by itself (its plan was accepted with "edits without asking") ends with the turn. The reason
+    /// when the checks can't be switched on again: then the turn does not start.
+    /// </summary>
+    private async Task<string?> KeepModeAsync(OpenConsole open, IAcpSession session, CancellationToken ct)
+    {
+        if (DefaultAdapters.NormalizeApp(AppFor(open.Handle)) != Claude.ClaudeOptions.App || session.Modes?.Current is not { } now || now is "plan" or "dontAsk") return null;
+        var bypass = await _host.ConsoleInBypassAsync(open.Handle, peek: true, ct).ConfigureAwait(false);
+        var wanted = bypass ? Claude.ClaudeStartArgs.BypassMode : "default";
+        if (now == wanted) return null;
+        if (bypass && !await _host.ConsoleInBypassAsync(open.Handle, peek: false, ct).ConfigureAwait(false)) return null;
+        var switched = await session.SetModeAsync(wanted, ct).ConfigureAwait(false);
+        ReportModes(open, session);
+        if (switched.Ok)
+        {
+            if (!bypass) await _host.ConsoleInBypassAsync(open.Handle, peek: false, ct).ConfigureAwait(false); // the board shows the mode it runs in
+            _log.Write(LogKinds.Info, open.Handle, $"console mode is {wanted} from this turn on");
+            return null;
+        }
+
+        return bypass ? null : $"the permission checks could not be switched on again ({Short(switched.Error)}): close the console session and open a new one";
+    }
+
     private async Task<AcpDelivery> RunTurnAsync(OpenConsole open, string prompt, string? by, TimeSpan timeout, bool isWake, CancellationToken ct)
     {
         var session = open.Session ?? throw new InvalidOperationException("no open ACP session");
@@ -1507,6 +1536,13 @@ public sealed class ConsoleSessionManager(
             {
                 _memory.TurnStarted(open.Handle, new RememberedConsole(open.SessionId, open.Uploader.LastSequence, open.LastAcpSessionId, _clock.GetUtcNow()));
             }
+        }
+
+        // CB-3615: "back to checks" counts from the next turn, also in a session that has been open since before.
+        if (await KeepModeAsync(open, session, linked.Token).ConfigureAwait(false) is { } wrongMode)
+        {
+            open.Uploader.Enqueue("error", new { message = wrongMode });
+            return AcpDelivery.Failed(AcpFailure.Refused, wrongMode);
         }
 
         open.Uploader.Enqueue("turn.started", new { source = isWake ? "wake" : "console", by });

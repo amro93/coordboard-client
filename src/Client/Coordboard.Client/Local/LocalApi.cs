@@ -242,6 +242,8 @@ public static class LocalApi
                     signInState = signedIn ? "Signed in" : signIn.SignedOutReason is not null ? SignInService.SignedOutText : "Not signed in",
                     signInNotice = signIn.SignedOutReason,
                     approvalUrl = device.ApprovalUrl(),
+                    // CB-3615: the project on the board, where bypass mode is chosen.
+                    projectUrl = cfg.ServerUri is { } web && cfg.Project is { } key ? $"{web.GetLeftPart(UriPartial.Authority)}/projects/{Uri.EscapeDataString(key)}" : null,
                     credentialStore = store.StoreName,
                     contextLimitTokens = cfg.ContextLimitTokens,
                     maxRunMinutes = cfg.MaxRunMinutes,
@@ -254,7 +256,7 @@ public static class LocalApi
                 clis = await CliStatusesAsync(clis, paths, ct),
                 agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal),
                 // CB-2919: the agents that wait for the yes to the command list, can't work, or may change files elsewhere.
-                rules = Setup.RulesOverview.Read(cfg).Where(r => r.WaitsForYes || !r.CanWork || r.Wider is not null)
+                rules = Setup.RulesOverview.Read(cfg, bypass: host.StartsInBypass).Where(r => r.WaitsForYes || !r.CanWork || r.Wider is not null)
                     .Select(r => new { r.Handle, r.CanWork, r.Why, r.WaitsForYes, r.Wider }),
                 // CB-728: the last update from the board (updated, or rolled back with its reason).
                 lastUpdate = Update.ClientBuilds.Read(Update.ClientBuilds.PathFor(config.FilePath))?.LastUpdate,
@@ -707,6 +709,8 @@ public static class LocalApi
                 "interrupt" => (host.Interrupt(handle, message!), "interrupted; the next turn starts with the message"),
                 "send-message" => (await host.SendMessageAsync(handle, message!, ct), "message sent (next turn, or the inbox for an assist session)"),
                 "wake" => await WakeAsync(handle, host),
+                // CB-3615: the answer "with permission checks". Bypass is chosen on the board only, where the person is known.
+                "with-checks" => await ChecksAsync(handle, host, ct),
                 _ => (false, "unknown action"),
             };
             Record(store, config, clock, handle, action, result, ok, queue);
@@ -1136,6 +1140,19 @@ public static class LocalApi
     {
         var w = await host.WakeByHandAsync(handle);
         return (w.Outcome != WakeOutcome.Unknown, w.Outcome.ToString());
+    }
+
+    /// <summary>CB-3615: the board keeps the answer, so without the board there is none; a start is with checks then anyway.</summary>
+    private static async Task<(bool Ok, string Result)> ChecksAsync(string handle, AgentHost host, CancellationToken ct)
+    {
+        try
+        {
+            return await host.ChooseChecksAsync(handle, ct) ? (true, "starts with permission checks from now on") : (false, "not a Claude Code agent of this computer");
+        }
+        catch (Exception e) when (e is ServerApiException or HttpRequestException or InvalidOperationException)
+        {
+            return (true, $"the board could not store the answer: {e.Message}. A start asks the board again and is with checks while the board can't be reached");
+        }
     }
 
     private static void OpenFolder(string path)

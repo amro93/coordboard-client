@@ -225,6 +225,17 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task<ConsoleWatchersAnswer> GetConsoleWatchersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
         GetAsync<ConsoleWatchersAnswer>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/console/watchers", deviceToken, ct);
 
+    public async Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, CancellationToken ct) =>
+        await PostAsync<StartModeAnswer?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/agents/{Esc(handle)}/start-mode", deviceToken,
+            new { start, setByHand, peek }, ct).ConfigureAwait(false);
+
+    public async Task ChooseChecksAsync(string deviceToken, string project, string handle, CancellationToken ct)
+    {
+        using var req = Request(HttpMethod.Put, $"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/start-mode", deviceToken);
+        req.Content = JsonContent.Create(new { mode = StartModeAnswer.Checks }, options: Json);
+        using var _ = await SendAsync(req, ct).ConfigureAwait(false);
+    }
+
     public Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct) =>
         GetAsync<MergeCommits>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/merge-commits{(string.IsNullOrWhiteSpace(card) ? "" : "?card=" + Esc(card))}", deviceToken, ct);
 
