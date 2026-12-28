@@ -1,0 +1,95 @@
+name: Update trial on Windows
+
+# Before the board offers a new client: the update from the version people have, on an empty Windows computer, against a
+# stand-in for the board (no account, key or agent app). Start it by hand with two released versions (CB-3586).
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: The version people have, for example 1.2.0
+        required: true
+      to:
+        description: The new version, for example 1.2.1
+        required: true
+  pull_request:
+    paths: ["deploy/update-trial/**", ".github/workflows/update-trial.yml"]
+
+permissions:
+  contents: read
+
+env:
+  # A pull request that changes the trial runs it with these.
+  FROM: ${{ inputs.from || '1.2.0' }}
+  TO: ${{ inputs.to || '1.2.1' }}
+
+jobs:
+  trial:
+    name: ${{ matrix.install }}, ${{ matrix.case }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        install: [folder, tool]
+        case: [good, cant-serve, hangs]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Both versions as published
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for v in "$FROM" "$TO"; do
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a released version: $v"; exit 1; }
+            gh release download "v$v" --repo "$GITHUB_REPOSITORY" --dir "zips/$v" --pattern "*-win-x64.zip" --pattern SHA256SUMS.txt
+            (cd "zips/$v" && grep -- "-win-x64.zip" SHA256SUMS.txt | sha256sum -c)
+            echo "v$v is commit $(gh api "repos/$GITHUB_REPOSITORY/commits/v$v" --jq .sha)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: What presses the button
+        working-directory: clients/local
+        run: npm ci --no-audit --no-fund
+
+      # Installed as a program folder: the published zip, where the installer puts it, on a computer without .NET.
+      - name: Install the old version (program folder)
+        if: matrix.install == 'folder'
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\coordboard-client"
+          Expand-Archive "zips\$env:FROM\coordboard-client-$env:FROM-win-x64.zip" $dir
+          "OLD_EXE=$dir\coordboard-client.exe" >> $env:GITHUB_ENV
+          Rename-Item 'C:\Program Files\dotnet' 'dotnet-away'
+          if (Test-Path "$env:USERPROFILE\.dotnet") { Rename-Item "$env:USERPROFILE\.dotnet" '.dotnet-away' }
+
+      # Installed as a .NET tool: no package is published, so it is packed from the version's tag, as the README says.
+      - uses: actions/checkout@v4
+        if: matrix.install == 'tool'
+        with:
+          ref: v${{ env.FROM }}
+          path: old-source
+      - uses: actions/setup-dotnet@v4
+        if: matrix.install == 'tool'
+        with:
+          global-json-file: old-source/global.json
+      - name: Install the old version (.NET tool)
+        if: matrix.install == 'tool'
+        shell: pwsh
+        working-directory: old-source
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location clients/local; npm ci --no-audit --no-fund; npm run build; Pop-Location
+          dotnet pack src/Client/Coordboard.Client -c Release -o artifacts "-p:Version=$env:FROM" "-p:SourceRevisionId=$(git rev-parse HEAD)"
+          dotnet tool install -g coordboard-client --version $env:FROM --add-source artifacts
+          "OLD_EXE=$env:USERPROFILE\.dotnet\tools\coordboard-client.exe" >> $env:GITHUB_ENV
+
+      - name: Update
+        shell: pwsh
+        run: |
+          ./deploy/update-trial/trial.ps1 -Case ${{ matrix.case }} -Install ${{ matrix.install }} -OldExe $env:OLD_EXE `
+            -NewZip "zips\$env:TO\coordboard-client-$env:TO-win-x64.zip"
