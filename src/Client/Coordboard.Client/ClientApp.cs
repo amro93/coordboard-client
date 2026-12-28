@@ -189,6 +189,7 @@ public static class ClientApp
         s.AddSingleton(sp => ClaudeAcpInstallState.For(config, sp.GetRequiredService<TimeProvider>())); // CB-2286
         AddProjectServices(s, config);
         s.AddSingleton<Enrolments>();
+        s.AddSingleton<Setup.DeviceConnect>(); // CB-3224: the sign-in of connect, also asked for from another window
         // CB-583: reports console actions to the board without blocking the console (offline drops them; the local log keeps them).
         // CB-1959: each to its own project's board and device token (the first here, the others through Enrolments).
         s.AddSingleton<ClientActionQueue>();
@@ -489,6 +490,9 @@ public static class ClientApp
                               || (HttpMethods.IsGet(ctx.Request.Method) && path.Equals("/api/local/alerts", StringComparison.OrdinalIgnoreCase))
                               // CB-728: coordboard-client update asks the running client to update itself from the board's build.
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Equals("/api/local/update", StringComparison.OrdinalIgnoreCase))
+                              // CB-3224: connect from another window: a code for this computer, and how it ended.
+                              || (HttpMethods.IsPost(ctx.Request.Method) && path.Equals(ConnectCommand.Path, StringComparison.OrdinalIgnoreCase))
+                              || (HttpMethods.IsGet(ctx.Request.Method) && path.StartsWithSegments(ConnectCommand.Path, StringComparison.OrdinalIgnoreCase))
                               // CB-1202: coordboard-client acp-check runs ACP discovery now (a handshake, no prompt; it reports only
                               // whether each agent speaks ACP).
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Equals("/api/local/acp-check", StringComparison.OrdinalIgnoreCase))

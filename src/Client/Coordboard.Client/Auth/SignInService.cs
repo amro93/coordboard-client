@@ -151,6 +151,9 @@ public sealed class SignInService
             now.AddSeconds(Math.Max(1, answer.ExpiresIn)), Math.Max(0, answer.Interval));
     }
 
+    /// <summary>CB-3224: what to do for a new code. The board's setup wizard says the same (steps.json, step "client").</summary>
+    public const string NewCode = "For a new code, open a new terminal window and run the same connect command there; the client keeps running.";
+
     /// <summary>CB-2374: the longest pause between two tries while the board can't be reached.</summary>
     private static readonly TimeSpan MaxOutagePause = TimeSpan.FromSeconds(30);
 
@@ -210,9 +213,9 @@ public sealed class SignInService
             {
                 var message = e.ErrorCode switch
                 {
-                    "access_denied" => "The sign-in was denied in the browser (access_denied). Run connect again for a new code.",
-                    "expired_token" => "The code expired before it was approved (expired_token). Run connect again for a new code.",
-                    _ => $"The code is no longer valid ({e.ErrorCode}). Run connect again for a new code.",
+                    "access_denied" => $"The sign-in was denied in the browser (access_denied). {NewCode}",
+                    "expired_token" => $"The code expired before it was approved (expired_token). {NewCode}",
+                    _ => $"The code is no longer valid ({e.ErrorCode}). {NewCode}",
                 };
                 throw new DeviceSignInException(e.ErrorCode, message);
             }
@@ -223,7 +226,7 @@ public sealed class SignInService
             return new DeviceSignInResult(project, agent);
         }
 
-        throw new DeviceSignInException("expired_token", "The code expired before it was approved (expired_token). Run connect again for a new code.");
+        throw new DeviceSignInException("expired_token", $"The code expired before it was approved (expired_token). {NewCode}");
     }
 
     /// <summary>CB-2374: no answer from the board itself: no connection, a timeout, or a 5xx (from it or a proxy in front).</summary>
