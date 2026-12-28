@@ -99,7 +99,7 @@ public sealed partial class AgentReportBuilder
     {
         var now = _clock.GetUtcNow();
         var parts = new List<string>();
-        var gate = _gates?.Current();
+        var gate = _gates?.Running() ?? [];
         var queue = _gates?.Queue() ?? [];
         foreach (var a in _host.Agents.OrderBy(x => x.Handle, StringComparer.Ordinal))
         {
@@ -179,7 +179,7 @@ public sealed partial class AgentReportBuilder
             : null;
         // CB-1310: a test gate running in the agent's work folder is work, whatever the mode: an attached session running a
         // long gate makes no board call for half an hour, and its card must keep its claim lease.
-        var gate = GateFor(_gates?.Current(), a.Handle);
+        var gate = GateFor(_gates?.Running() ?? [], a.Handle);
         // CB-1708: an agent whose work folder is gone can't run: the board's sync view says so and how to fix it.
         if (workDir is not null && status is "idle" or "listening" or "no session" && !_probe.FolderExists(workDir))
         {
@@ -359,12 +359,12 @@ public sealed partial class AgentReportBuilder
             ? new(r.WaitsForYes, r.Wider) : null;
     }
 
-    /// <summary>CB-1310: the running gate when it runs in the agent's work folder (or below it), else null.</summary>
-    private GateProbe.Gate? GateFor(GateProbe.Gate? gate, string handle)
+    /// <summary>CB-1310: the running gate that runs in the agent's work folder (or below it), else null. CB-3533: in any place.</summary>
+    private GateProbe.Gate? GateFor(IReadOnlyList<GateProbe.Gate> gates, string handle)
     {
-        if (gate is null) return null;
+        if (gates.Count == 0) return null;
         var workDir = _config.Current.Agents.GetValueOrDefault(handle)?.WorkDir;
-        return string.IsNullOrWhiteSpace(workDir) || !GateProbe.InFolder(gate.Dir, workDir) ? null : gate;
+        return string.IsNullOrWhiteSpace(workDir) ? null : gates.FirstOrDefault(g => GateProbe.InFolder(g.Dir, workDir));
     }
 
     /// <summary>CB-1764: the agent's queue ticket when it waits in the gate queue for its work folder, else null.</summary>
