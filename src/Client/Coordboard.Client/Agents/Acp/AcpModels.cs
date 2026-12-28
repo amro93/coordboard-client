@@ -6,6 +6,9 @@ namespace Coordboard.Client.Agents.Acp;
 /// </summary>
 public sealed record AcpAgentCommand(string Executable, IReadOnlyList<string> Arguments, IReadOnlyDictionary<string, string>? Environment = null)
 {
+    /// <summary>CB-3616: the <c>_meta</c> that goes with session/new and session/load (the Claude adapter's options); never logged.</summary>
+    public System.Text.Json.Nodes.JsonObject? SessionMeta { get; init; }
+
     public override string ToString() => Arguments.Count == 0 ? Executable : $"{Executable} {string.Join(' ', Arguments)}";
 
     /// <summary>CB-1204: a command line ("agy acp") split on spaces; null when it is empty.</summary>

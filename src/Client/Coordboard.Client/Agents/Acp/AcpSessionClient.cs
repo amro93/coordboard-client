@@ -88,7 +88,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             _options = options;
             _logger = logger;
             _permissions = permissions;
-            _guard = new FrameGuard(transport, options.NoiseLinesTolerated, logger, command.Executable);
+            _guard = new FrameGuard(transport, options.NoiseLinesTolerated, logger, command.Executable) { SessionMeta = command.SessionMeta };
             _ended = WatchEndAsync();
             _client = new AcpClient(_guard, null, null, null);
             _client.PermissionRequestReceived += OnPermissionRequest;
@@ -883,10 +883,29 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         {
         }
 
-        public Task<bool> SendMessageAsync(string message, CancellationToken ct = default) => _inner.SendMessageAsync(message, ct);
+        public Task<bool> SendMessageAsync(string message, CancellationToken ct = default) => _inner.SendMessageAsync(WithMeta(message), ct);
 
         public Task<bool> SendMessageAsync(string message, AcpTransportSendOptions options, CancellationToken ct = default) =>
-            _inner.SendMessageAsync(message, options, ct);
+            _inner.SendMessageAsync(WithMeta(message), options, ct);
+
+        /// <summary>CB-3616: added to session/new and session/load on their way out; the library has no field for it.</summary>
+        public System.Text.Json.Nodes.JsonObject? SessionMeta { get; init; }
+
+        private string WithMeta(string message)
+        {
+            if (SessionMeta is null || !message.Contains("\"session/", StringComparison.Ordinal)) return message;
+            if (System.Text.Json.Nodes.JsonNode.Parse(message) is not System.Text.Json.Nodes.JsonObject frame
+                || frame["method"]?.GetValue<string>() is not ("session/new" or "session/load")
+                || frame["params"] is not System.Text.Json.Nodes.JsonObject parameters)
+            {
+                return message;
+            }
+
+            var meta = parameters["_meta"] as System.Text.Json.Nodes.JsonObject ?? [];
+            foreach (var (name, value) in SessionMeta) meta[name] = value?.DeepClone();
+            parameters["_meta"] = meta.DeepClone();
+            return frame.ToJsonString();
+        }
 
         private Frame Inspect(string? raw)
         {

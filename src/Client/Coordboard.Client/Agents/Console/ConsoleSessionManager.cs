@@ -27,6 +27,10 @@ public interface IConsoleHost
     /// </summary>
     Task<RunTakeover> TakeOverRunAsync(string handle, string reason, CancellationToken ct = default);
 
+    /// <summary>CB-3616: the agent's own start options for Claude Code; a wrong one throws <see cref="InvalidOperationException"/>.</summary>
+    Task<Claude.ClaudeStartArgs> ClaudeStartAsync(string handle, Claude.ClaudeStartKind start, string? program) =>
+        Task.FromResult(Claude.ClaudeStartArgs.None);
+
     void NotifyConsoleTurnEnded(string handle);
 
     string? AppOf(string handle);
@@ -1071,6 +1075,21 @@ public sealed class ConsoleSessionManager(
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
             {
                 _log.Write(LogKinds.Error, handle, $"console session: could not update kilo.json for auto-approve: {e.Message}");
+            }
+        }
+
+        if (appKey == Claude.ClaudeOptions.App)
+        {
+            try
+            {
+                var claude = await _host.ClaudeStartAsync(handle, Claude.ClaudeStartKind.Console, Claude.ClaudeOptions.AcpProgram(command)).ConfigureAwait(false);
+                command = command! with { SessionMeta = claude.Meta };
+            }
+            catch (InvalidOperationException e)
+            {
+                _log.Write(LogKinds.Error, handle, $"console session not opened: {e.Message}");
+                open.Uploader.Enqueue("session.open_failed", new { failure = "StartOption", message = Short(e.Message), after = (string?)null });
+                return false;
             }
         }
 

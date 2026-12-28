@@ -297,8 +297,9 @@ public sealed partial class AgentReportBuilder
         string? fresh = null, resume = null, foundAt = null, via = null;
         if (!string.IsNullOrWhiteSpace(template.Command))
         {
-            fresh = Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: true, a.Model);
-            resume = template.ResumeArgs.Count > 0 ? Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: false, a.Model) : null;
+            var claude = appKey == Claude.ClaudeOptions.App ? _host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(template.Command)) : null;
+            fresh = Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: true, a.Model, claude);
+            resume = template.ResumeArgs.Count > 0 ? Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: false, a.Model, claude) : null;
             foundAt = _find(template.Command);
             if (foundAt is not null)
             {
@@ -398,11 +399,13 @@ public sealed partial class AgentReportBuilder
     private DateTimeOffset Since(string handle, string status, string? reason, DateTimeOffset now) =>
         _since.AddOrUpdate(handle, _ => (status, reason, now), (_, old) => old.Status == status && old.Reason == reason ? old : (status, reason, now)).Since;
 
-    private static string? Line(AdapterConfig template, string handle, string project, Guid? session, string? workDir, bool freshSession, string? model)
+    private static string? Line(AdapterConfig template, string handle, string project, Guid? session, string? workDir, bool freshSession, string? model,
+        Claude.ClaudeStartArgs? claude = null)
     {
         var spec = new TemplateAdapter("report", template).Build(new RunContext(
             handle, project, model, session ?? Guid.Empty, freshSession, "<prompt>", workDir, LocalToken: "", McpUrl: "<mcp-url>"));
-        var line = ReportRedactor.CommandLine(spec.FileName, spec.Args);
+        // CB-3616: the agent's own start options, without the text a person added to its instructions.
+        var line = ReportRedactor.CommandLine(spec.FileName, (claude?.Before(spec.Args) ?? spec.Args).Select(x => Claude.ClaudeStartArgs.Show(x)));
         // No session yet: show where its id goes rather than a zero guid.
         return session is null ? line?.Replace(Guid.Empty.ToString(), "<session>", StringComparison.Ordinal) : line;
     }

@@ -1,0 +1,498 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Coordboard.Client.Config;
+
+namespace Coordboard.Client.Agents.Claude;
+
+/// <summary>An option the client does not know: its value (null: none) and the Claude Code version a person confirmed it for.</summary>
+public sealed class ClaudeExtraOption
+{
+    public string? Value { get; set; }
+
+    public string? Version { get; set; }
+}
+
+/// <summary>What is wrong with an option, or why it was left out.</summary>
+public sealed record ClaudeOptionNote(string Option, string Message);
+
+/// <summary>Everything the checks need besides the options themselves.</summary>
+/// <param name="Config">The client's settings (the folders agents may work in).</param>
+/// <param name="ConfigFile">The settings file, whose folder no agent gets.</param>
+/// <param name="Start">The kind of start.</param>
+/// <param name="BoardModel">The model the board set for the agent; it wins.</param>
+/// <param name="Program">The full path of the program that will run; null when it is not known.</param>
+/// <param name="Help">What that program says about its options; null when it could not say.</param>
+public sealed record ClaudeStartContext(ClientConfig Config, string? ConfigFile, ClaudeStartKind Start, string? BoardModel = null, string? Program = null, ClaudeHelpText? Help = null);
+
+/// <summary>
+/// CB-3616: an agent's chosen options, checked and turned into what one kind of start takes. The one place that does it, so a run
+/// without a window, a window, the console and the preview can't drift apart. Every option is one argument
+/// (<c>--name=value</c>): Claude Code reads a value that looks like an option as a value then, and a list never swallows the next one.
+/// </summary>
+/// <param name="Args">The arguments of <c>claude</c>; empty for the console.</param>
+/// <param name="Meta">The console's <c>_meta</c> of session/new and session/load; null when there is nothing to say.</param>
+/// <param name="Program">The program to start instead of a <c>claude.cmd</c>, which would read the arguments a second time.</param>
+/// <param name="StrictMcp">Only servers given on the command line count, so the board's has to be given there.</param>
+/// <param name="Problems">Why the agent must not start.</param>
+/// <param name="Notes">What was left out, and why.</param>
+public sealed partial record ClaudeStartArgs(
+    IReadOnlyList<string> Args,
+    JsonObject? Meta,
+    string? Program,
+    bool StrictMcp,
+    IReadOnlyList<ClaudeOptionNote> Problems,
+    IReadOnlyList<ClaudeOptionNote> Notes)
+{
+    public const int MaxLength = 8000;
+
+    public static ClaudeStartArgs None { get; } = new([], null, null, false, [], []);
+
+    /// <summary>The problems in one sentence each; null when the agent may start.</summary>
+    public string? Error => Problems.Count == 0 ? null : string.Join(' ', Problems.Select(p => p.Message));
+
+    public static ClaudeStartArgs Build(
+        IReadOnlyDictionary<string, JsonElement>? options, IReadOnlyDictionary<string, ClaudeExtraOption>? extras, ClaudeStartContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(ctx);
+        if (options is not { Count: > 0 } && extras is not { Count: > 0 }) return None;
+
+        var problems = new List<ClaudeOptionNote>();
+        var notes = new List<ClaudeOptionNote>();
+        var chosen = new Dictionary<ClaudeOption, IReadOnlyList<string>>();
+        foreach (var (name, value) in options ?? new Dictionary<string, JsonElement>())
+        {
+            if (value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) continue;
+            if (Refusal(name, out var option) is { } refusal)
+            {
+                problems.Add(new(name, refusal));
+            }
+            else if (chosen.ContainsKey(option!))
+            {
+                problems.Add(new(option!.Name, $"{option.Name}: it is set twice."));
+            }
+            else if (Values(option!, value, ctx, out var values) is { } wrong)
+            {
+                problems.Add(new(option!.Name, $"{option.Name}: {wrong}"));
+            }
+            else
+            {
+                chosen[option!] = values;
+            }
+        }
+
+        var confirmed = new SortedDictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var (name, extra) in extras ?? new Dictionary<string, ClaudeExtraOption>())
+        {
+            if (ExtraProblem(name, extra?.Value) is { } wrong)
+            {
+                problems.Add(new(name, wrong));
+            }
+            else if (ctx.Help is null || !ctx.Help.Options.Contains(name))
+            {
+                notes.Add(new(name, $"{name}: left out, because {(ctx.Help is null ? "Claude Code's own list of options could not be read" : $"{Installed(ctx.Help)} doesn't have it")}."));
+            }
+            else if (extra!.Version is null || extra.Version != ctx.Help.Version)
+            {
+                notes.Add(new(name, $"{name}: left out, because it was not confirmed for {Installed(ctx.Help)}. Confirm it again on the client's page."));
+            }
+            else
+            {
+                confirmed[name] = extra.Value;
+            }
+        }
+
+        var real = RealProgram(ctx.Program);
+        var batch = OperatingSystem.IsWindows() && ctx.Start != ClaudeStartKind.Console && IsBatch(real);
+        var args = new List<string>();
+        var console = new JsonObject();
+        var extraArgs = new JsonObject();
+        string? added = null;
+        foreach (var option in ClaudeOptionCatalog.Options.Where(chosen.ContainsKey))
+        {
+            var values = chosen[option];
+            if (option.Kind == ClaudeOptionKind.Flag && values[0] == "false" && option.Negative is null) continue;
+            if (!option.Starts.HasFlag(ctx.Start))
+            {
+                notes.Add(new(option.Name, $"{option.Name}: it has no effect in {Words(ctx.Start)}."));
+                continue;
+            }
+
+            if (option.Name == "model" && !string.IsNullOrWhiteSpace(ctx.BoardModel))
+            {
+                notes.Add(new(option.Name, $"model: the model set on the board ({ctx.BoardModel}) wins."));
+                continue;
+            }
+
+            var written = option.Kind == ClaudeOptionKind.Flag && values[0] == "false" ? option.Negative! : option.Name;
+            if (ctx.Help is { } help && !help.Options.Contains(written))
+            {
+                if (option.Limits)
+                {
+                    problems.Add(new(option.Name, $"{option.Name}: {Installed(help)} doesn't have it. It limits the agent, so the agent does not start without it: update Claude Code or take the option out."));
+                }
+                else
+                {
+                    notes.Add(new(option.Name, $"{option.Name}: left out, {Installed(help)} doesn't have it."));
+                }
+
+                continue;
+            }
+
+            if (batch && values.Any(v => v.AsSpan().IndexOfAny("\r\n\"%&|<>^!") >= 0))
+            {
+                problems.Add(new(option.Name, $"{option.Name}: Claude Code starts through {Path.GetFileName(real)} here, which can't take a line break, a quote or one of % & | < > ^ ! in a value."));
+                continue;
+            }
+
+            if (ctx.Start == ClaudeStartKind.Console)
+            {
+                if (option.Name == "append-system-prompt") added = values[0];
+                else AddToConsole(option, values, console, extraArgs);
+            }
+            else if (option.Kind == ClaudeOptionKind.Flag)
+            {
+                args.Add("--" + written);
+            }
+            else if (option.Repeat)
+            {
+                args.AddRange(values.Select(v => $"--{written}={v}"));
+            }
+            else
+            {
+                args.Add($"--{written}={string.Join(',', values)}");
+            }
+        }
+
+        foreach (var (name, value) in confirmed)
+        {
+            if (batch && value is not null && value.AsSpan().IndexOfAny("\r\n\"%&|<>^!") >= 0)
+            {
+                problems.Add(new(name, $"{name}: Claude Code starts through {Path.GetFileName(real)} here, which can't take a quote or one of % & | < > ^ ! in a value."));
+            }
+            else if (ctx.Start == ClaudeStartKind.Console)
+            {
+                extraArgs[name] = value;
+            }
+            else
+            {
+                args.Add(value is null ? "--" + name : $"--{name}={value}");
+            }
+        }
+
+        // One wrong value: nothing of the options is used.
+        if (problems.Count > 0) return new([], null, null, false, problems, notes);
+
+        if (extraArgs.Count > 0) console["extraArgs"] = extraArgs;
+        JsonObject? meta = null;
+        if (console.Count > 0) meta = new JsonObject { ["claudeCode"] = new JsonObject { ["options"] = console } };
+        if (added is not null) (meta ??= [])["systemPrompt"] = new JsonObject { ["append"] = added };
+        return new(args, meta, args.Count > 0 && !string.Equals(real, ctx.Program, StringComparison.Ordinal) ? real : null,
+            args.Contains("--strict-mcp-config"), problems, notes);
+    }
+
+    /// <summary>Why the option <paramref name="name"/> can't be chosen in the list; null with the option when it can.</summary>
+    public static string? Refusal(string name, out ClaudeOption? option)
+    {
+        option = ClaudeOptionCatalog.Find(name);
+        if (option is null)
+        {
+            return ClaudeOptionCatalog.FindRelated(name) is { } related
+                ? $"{Short(name)}: use {related.Name} and its own value."
+                : $"{Short(name)}: this client doesn't know this option. It can be given as an unknown option on the client's page.";
+        }
+
+        return option.Group == ClaudeOptionGroup.Free ? null : $"{option.Name}: it can't be chosen. {option.Reason}";
+    }
+
+    /// <summary>What is wrong with an option the client does not know; null when it may be given (once confirmed).</summary>
+    public static string? ExtraProblem(string name, string? value)
+    {
+        if (ClaudeOptionCatalog.FindRelated(name) is { } known)
+        {
+            return known.Group == ClaudeOptionGroup.Free
+                ? $"{known.Name}: this client knows this option. Choose it in the list."
+                : $"{known.Name}: it can't be chosen. {known.Reason}";
+        }
+
+        if (!OptionName().IsMatch(name)) return $"{Short(name)}: not an option name. Expected: small letters, digits and single dashes, like some-option.";
+        if (name.Contains("danger", StringComparison.Ordinal) || name.Contains("bypass", StringComparison.Ordinal))
+        {
+            return $"{name}: its name says that it switches checks off. It can't be chosen.";
+        }
+
+        return value is null ? null : TextProblem(value, lines: false) is { } wrong ? $"{name}: {wrong}" : null;
+    }
+
+    /// <summary>The program behind npm's <c>claude.cmd</c>; any other program is itself.</summary>
+    public static string? RealProgram(string? program)
+    {
+        if (!OperatingSystem.IsWindows() || !IsBatch(program)) return program;
+        var real = Path.Combine(Path.GetDirectoryName(program) ?? "", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+        return File.Exists(real) ? real : program;
+    }
+
+    /// <summary>
+    /// The chosen options before the client's own arguments. An option the client (or this computer's adapter setting) gives
+    /// itself is not given twice: of two values Claude Code takes the last. Lists of allowed and refused tools add up.
+    /// </summary>
+    public IReadOnlyList<string> Before(IReadOnlyList<string> own)
+    {
+        ArgumentNullException.ThrowIfNull(own);
+        return [.. Args.Where(a => Named(a) is var name && (name is "--allowedTools" or "--disallowedTools" or "--add-dir" or "--betas"
+            || !own.Any(o => Named(o) == name))), .. own];
+
+        static string Named(string a) => a.IndexOf('=', StringComparison.Ordinal) is > 0 and var at ? a[..at] : a;
+    }
+
+    /// <summary>
+    /// A command line for a person to read or for the board: secrets masked, and the text added to the instructions left out
+    /// (<paramref name="withText"/>: kept, for the preview on this computer).
+    /// </summary>
+    public static string Show(string arg, bool withText = false)
+    {
+        ArgumentNullException.ThrowIfNull(arg);
+        const string Added = "--append-system-prompt=";
+        return !withText && arg.StartsWith(Added, StringComparison.Ordinal) ? Added + "…" : ReportRedactor.RedactKeepLines(arg);
+    }
+
+    private static string? Values(ClaudeOption option, JsonElement value, ClaudeStartContext ctx, out IReadOnlyList<string> values)
+    {
+        values = [];
+        switch (option.Kind)
+        {
+            case ClaudeOptionKind.Flag:
+                if (value.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return "expected yes or no (true or false).";
+                values = [value.ValueKind == JsonValueKind.True ? "true" : "false"];
+                return null;
+            case ClaudeOptionKind.Number:
+                if (value.ValueKind != JsonValueKind.Number || !value.TryGetDecimal(out var number) || number <= 0) return "expected a number above 0.";
+                values = [number.ToString("0.######", CultureInfo.InvariantCulture)];
+                return values[0] == "0" ? "expected a number above 0." : null;
+            case ClaudeOptionKind.List:
+                List<string> items = [];
+                foreach (var item in value.ValueKind == JsonValueKind.Array ? value.EnumerateArray().ToArray() : [value])
+                {
+                    if (item.ValueKind != JsonValueKind.String) return "expected a list of texts.";
+                    items.Add(item.GetString()!.Trim());
+                }
+
+                if (items.Count == 0) return "the list is empty.";
+                for (var i = 0; i < items.Count; i++)
+                {
+                    var use = items[i];
+                    if ((TextProblem(items[i], lines: false) ?? ItemProblem(option.Name, items[i], ctx, out use)) is { } wrong) return wrong;
+                    items[i] = use;
+                }
+
+                if (items.Sum(i => i.Length) > MaxLength) return $"longer than {MaxLength} characters.";
+                values = [.. items.Distinct(StringComparer.Ordinal)];
+                return null;
+            default:
+                var text = value.ValueKind == JsonValueKind.Number && option.Name == "autocompact" ? value.GetRawText()
+                    : value.ValueKind == JsonValueKind.String ? value.GetString()! : null;
+                if (text is null) return "expected a text.";
+                if (option.Kind == ClaudeOptionKind.Choice)
+                {
+                    values = [text];
+                    if (option.Choices!.Contains(text, StringComparer.Ordinal)) return null;
+                    return option.Name == "permission-mode" && text is "bypassPermissions" or "acceptEdits" or "auto"
+                        ? $"'{text}' asks less than normal and can't be chosen. Expected one of {string.Join(", ", option.Choices!)}."
+                        : $"'{Short(text)}' is not one of {string.Join(", ", option.Choices!)}.";
+                }
+
+                var added = option.Name == "append-system-prompt";
+                if ((TextProblem(text, lines: added, dash: added) ?? ItemProblem(option.Name, text, ctx, out text)) is { } bad) return bad;
+                values = [text];
+                return null;
+        }
+    }
+
+    private static string? TextProblem(string text, bool lines, bool dash = false)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "the value is empty.";
+        if (text.Length > MaxLength) return $"longer than {MaxLength} characters.";
+        if (text.Any(c => char.IsControl(c) && !(lines && c is '\n' or '\r' or '\t'))) return lines ? "it holds a control character." : "it holds a line break or a control character.";
+        return !dash && text.StartsWith('-') ? "a value can't start with a dash." : null;
+    }
+
+    private static string? ItemProblem(string option, string item, ClaudeStartContext ctx, out string use)
+    {
+        use = item;
+        switch (option)
+        {
+            case "model" or "fallback-model":
+                return ModelName().IsMatch(item) ? null : $"'{Short(item)}' is not a model name. Expected for example opus.";
+            case "agent":
+                return AgentName().IsMatch(item) ? null : $"'{Short(item)}' is not the name of an agent.";
+            case "betas":
+                return AgentName().IsMatch(item) ? null : $"'{Short(item)}' is not the name of a test feature.";
+            case "name":
+                return item.Length <= 200 ? null : "longer than 200 characters.";
+            case "autocompact":
+                return item == "auto" || (long.TryParse(item, NumberStyles.None, CultureInfo.InvariantCulture, out var size) && size is >= 100_000 and <= 100_000_000)
+                    ? null : $"'{Short(item)}' is neither auto nor a number from 100000.";
+            case "tools":
+                return ToolName().IsMatch(item) ? null : $"'{Short(item)}' is not the name of a built-in tool. Expected for example Read.";
+            case "allowedTools":
+                return NarrowAllow().IsMatch(item) ? null
+                    : $"'{Short(item)}' would allow too much without asking. Allowed here: Read, Grep, Glob, LS, TodoWrite, WebSearch, WebFetch(domain:example.com) " +
+                      "or one MCP tool by its whole name (mcp__server__tool). Commands are allowed with the command rules (coordboard-client headless-rules).";
+            case "disallowedTools":
+                if (!RefuseRule().IsMatch(item)) return $"'{Short(item)}' is not a tool rule. Expected for example WebFetch or Bash(git push *).";
+                return item.StartsWith("mcp__coordboard", StringComparison.OrdinalIgnoreCase) || item.StartsWith("mcp__*", StringComparison.Ordinal)
+                    ? $"'{Short(item)}' would cut the agent off the board." : null;
+            case "add-dir":
+                return FolderProblem(item, ctx, out use);
+            case "debug-file":
+                return LogProblem(item, out use);
+            default:
+                return null;
+        }
+    }
+
+    private static string? FolderProblem(string folder, ClaudeStartContext ctx, out string full)
+    {
+        full = folder;
+        if (!Path.IsPathFullyQualified(folder)) return $"'{Short(folder)}' is not a whole path. Expected for example {(OperatingSystem.IsWindows() ? @"D:\Repos\docs" : "/home/me/docs")}.";
+        string real;
+        try
+        {
+            full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+            if (!Directory.Exists(full)) return $"the folder '{Short(full)}' does not exist.";
+            real = RealFolder(full);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return $"the folder '{Short(folder)}' can't be read.";
+        }
+
+        // The place itself and the place behind its links: both must be fine.
+        foreach (var place in new[] { full, real }.Distinct(StringComparer.Ordinal))
+        {
+            if (Path.GetPathRoot(place) is { } root && Path.TrimEndingDirectorySeparator(root) == Path.TrimEndingDirectorySeparator(place)) return "a whole drive can't be given.";
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (home.Length > 0 && Contains(place, home)) return "the home folder can't be given.";
+            if (ctx.ConfigFile is { Length: > 0 } file && Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } settings
+                && (Contains(place, settings) || Contains(settings, place)))
+            {
+                return "the client's own settings folder can't be given.";
+            }
+
+            if (!RunSettingsApplier.InsideWorkRoot(ctx.Config, place))
+            {
+                return $"the folder '{Short(place)}' is outside the folders agents may work in ({(RunSettingsApplier.WorkRoots(ctx.Config) is { Count: > 0 } roots ? string.Join(", ", roots) : "none is set")}).";
+            }
+        }
+
+        return null;
+    }
+
+    private static bool Contains(string outer, string inner)
+    {
+        var how = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        outer = Path.TrimEndingDirectorySeparator(outer);
+        inner = Path.TrimEndingDirectorySeparator(inner);
+        return string.Equals(outer, inner, how) || inner.StartsWith(outer + Path.DirectorySeparatorChar, how);
+    }
+
+    /// <summary>The folder with every link on the way to it followed.</summary>
+    private static string RealFolder(string full)
+    {
+        var root = Path.GetPathRoot(full) ?? "";
+        var place = root;
+        foreach (var part in full[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            place = Path.Combine(place, part);
+            if (new DirectoryInfo(place).ResolveLinkTarget(returnFinalTarget: true) is { } target) place = target.FullName;
+        }
+
+        return Path.TrimEndingDirectorySeparator(place);
+    }
+
+    /// <summary>The client's log folder, the only place a debug log is written to.</summary>
+    public static string LogFolder =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
+
+    private static string? LogProblem(string item, out string full)
+    {
+        full = item;
+        try
+        {
+            full = Path.GetFullPath(item, LogFolder);
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException)
+        {
+            return $"'{Short(item)}' is not a file name.";
+        }
+
+        return Contains(LogFolder, full) && Path.GetExtension(full) is ".log" or ".txt" && Path.GetFileName(full).IndexOfAny(Path.GetInvalidFileNameChars()) < 0
+            ? null : $"'{Short(item)}' is not a .log or .txt file in the client's log folder ({LogFolder}). A name alone is enough.";
+    }
+
+    /// <summary>The adapter's fields (claude-agent-acp, <c>_meta.claudeCode.options</c>); what has none goes in as an extra argument.</summary>
+    private static void AddToConsole(ClaudeOption option, IReadOnlyList<string> values, JsonObject console, JsonObject extraArgs)
+    {
+        switch (option.Name)
+        {
+            case "model" or "effort" or "agent":
+                console[option.Name] = values[0];
+                break;
+            case "add-dir":
+                console["additionalDirectories"] = List();
+                break;
+            case "allowedTools" or "disallowedTools" or "tools" or "betas":
+                console[option.Name] = List();
+                break;
+            case "max-budget-usd":
+                console["maxBudgetUsd"] = decimal.Parse(values[0], CultureInfo.InvariantCulture);
+                break;
+            case "strict-mcp-config":
+                console["strictMcpConfig"] = true;
+                break;
+            default:
+                extraArgs[option.Name] = option.Kind == ClaudeOptionKind.Flag ? null : string.Join(',', values);
+                break;
+        }
+
+        JsonArray List() => new([.. values.Select(v => (JsonNode)v)]);
+    }
+
+    private static bool IsBatch(string? program) =>
+        Path.GetExtension(program) is { } e && (e.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || e.Equals(".bat", StringComparison.OrdinalIgnoreCase));
+
+    private static string Installed(ClaudeHelpText help) => help.Version is null ? "the installed Claude Code" : $"this Claude Code ({help.Version})";
+
+    private static string Words(ClaudeStartKind start) => start switch
+    {
+        ClaudeStartKind.Run => "a run without a window",
+        ClaudeStartKind.Window => "a window",
+        _ => "the console",
+    };
+
+    /// <summary>A value for a message: masked and cut.</summary>
+    private static string Short(string value)
+    {
+        var s = ReportRedactor.RedactKeepLines(new string([.. value.Select(c => char.IsControl(c) ? ' ' : c)]));
+        return s.Length > 100 ? s[..100] + "…" : s;
+    }
+
+    [GeneratedRegex(@"\A[a-z][a-z0-9]*(-[a-z0-9]+)*\z")]
+    private static partial Regex OptionName();
+
+    [GeneratedRegex(@"\A[A-Za-z0-9][\w.:/@-]*(\[\w+\])?\z")]
+    private static partial Regex ModelName();
+
+    [GeneratedRegex(@"\A[A-Za-z0-9][\w.:@/-]*\z")]
+    private static partial Regex AgentName();
+
+    [GeneratedRegex(@"\A[A-Za-z][A-Za-z0-9_]*\z")]
+    private static partial Regex ToolName();
+
+    [GeneratedRegex(@"\A(Read|Grep|Glob|LS|TodoWrite|WebSearch|WebFetch\(domain:[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+\)|mcp__[A-Za-z0-9-]+(_[A-Za-z0-9-]+)*__[A-Za-z0-9-]+(_+[A-Za-z0-9-]+)*)\z", RegexOptions.CultureInvariant)]
+    private static partial Regex NarrowAllow();
+
+    [GeneratedRegex(@"\A([A-Za-z][A-Za-z0-9_]*(\([^()]+\))?|mcp__[A-Za-z0-9_-]+(__\*)?|mcp__\*.*)\z")]
+    private static partial Regex RefuseRule();
+}

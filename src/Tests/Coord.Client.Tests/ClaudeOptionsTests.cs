@@ -1,0 +1,688 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Coordboard.Client;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.Acp;
+using Coordboard.Client.Agents.AgentConsole;
+using Coordboard.Client.Agents.Claude;
+using Coordboard.Client.Config;
+using Coordboard.Client.Doctor;
+using Coordboard.Client.Local;
+using Coordboard.Client.Proxy;
+using Coordboard.Client.Security;
+using Coordboard.Client.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-3616: Claude Code's start options an agent has on this computer: what may be chosen, what each kind of start gets, and that a
+/// wrong or forbidden one starts nothing, also when it was written into the settings by hand.
+/// </summary>
+public sealed class ClaudeOptionsTests : IDisposable
+{
+    private const string Handle = "claude-dev";
+    private const string ReadOnly = "Edit Write MultiEdit NotebookEdit Bash";
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "cb3616-" + Guid.NewGuid().ToString("N"));
+    private readonly string _work;
+    private readonly string _docs;
+    private readonly ClientConfig _config;
+
+    public ClaudeOptionsTests()
+    {
+        _work = Path.Combine(_root, "repos", "app");
+        _docs = Path.Combine(_root, "repos", "my docs, all");
+        Directory.CreateDirectory(_work);
+        Directory.CreateDirectory(_docs);
+        Directory.CreateDirectory(Path.Combine(_root, "settings"));
+        _config = new ClientConfig { AgentWorkRoots = [Path.Combine(_root, "repos")] };
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(_root, recursive: true);
+        }
+        catch (IOException)
+        {
+            // a locked temp file is left for the OS to clean
+        }
+    }
+
+    private static Dictionary<string, JsonElement> Options(object options) =>
+        JsonSerializer.SerializeToElement(options).EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone());
+
+    private static Dictionary<string, JsonElement> One(string name, object value) => new() { [name] = JsonSerializer.SerializeToElement(value) };
+
+    private static ClaudeHelpText Help(string version = "2.1.348", params string[] without) =>
+        new(version, ClaudeOptionCatalog.Options.SelectMany(o => new[] { o.Name, o.Negative }).OfType<string>().Append("new-thing").Except(without).ToHashSet());
+
+    private ClaudeStartContext Context(ClaudeStartKind start = ClaudeStartKind.Run, string? model = null, ClaudeHelpText? help = null, string? program = null) =>
+        new(_config, Path.Combine(_root, "settings", "client.json"), start, model, program, help);
+
+    private ClaudeStartArgs Build(Dictionary<string, JsonElement> options, ClaudeStartKind start = ClaudeStartKind.Run, string? model = null, ClaudeHelpText? help = null) =>
+        ClaudeStartArgs.Build(options, null, Context(start, model, help));
+
+    /// <summary>Every option of the first group, with a value.</summary>
+    private Dictionary<string, JsonElement> Everything() => new()
+    {
+        ["model"] = JsonSerializer.SerializeToElement("opus"),
+        ["effort"] = JsonSerializer.SerializeToElement("high"),
+        ["fallback-model"] = JsonSerializer.SerializeToElement(new[] { "sonnet", "haiku" }),
+        ["name"] = JsonSerializer.SerializeToElement("My \"reviews\" & more"),
+        ["add-dir"] = JsonSerializer.SerializeToElement(new[] { _docs }),
+        ["append-system-prompt"] = JsonSerializer.SerializeToElement("Short.\n--dangerously-skip-permissions \"x\" %PATH%"),
+        ["autocompact"] = JsonSerializer.SerializeToElement(200000),
+        ["disallowedTools"] = JsonSerializer.SerializeToElement(new[] { "WebFetch", "Bash(git push *)" }),
+        ["allowedTools"] = JsonSerializer.SerializeToElement(new[] { "Read", "WebFetch(domain:example.com)" }),
+        ["tools"] = JsonSerializer.SerializeToElement(new[] { "Read", "Grep" }),
+        ["max-budget-usd"] = JsonSerializer.SerializeToElement(2.5),
+        ["agent"] = JsonSerializer.SerializeToElement("reviewer"),
+        ["betas"] = JsonSerializer.SerializeToElement(new[] { "one-2026", "two-2026" }),
+        ["chrome"] = JsonSerializer.SerializeToElement(false),
+        ["disable-slash-commands"] = JsonSerializer.SerializeToElement(true),
+        ["exclude-dynamic-system-prompt-sections"] = JsonSerializer.SerializeToElement(true),
+        ["ide"] = JsonSerializer.SerializeToElement(true),
+        ["ax-screen-reader"] = JsonSerializer.SerializeToElement(true),
+        ["debug-file"] = JsonSerializer.SerializeToElement("claude.log"),
+        ["strict-mcp-config"] = JsonSerializer.SerializeToElement(true),
+        ["permission-mode"] = JsonSerializer.SerializeToElement("manual"),
+    };
+
+    [Fact]
+    public void Every_option_that_can_be_chosen_has_a_sentence_an_example_and_a_start_it_works_for()
+    {
+        var free = ClaudeOptionCatalog.Options.Where(o => o.Group == ClaudeOptionGroup.Free).ToList();
+        free.ShouldAllBe(o => o.What.Length > 0 && o.Example != null && o.Starts != ClaudeStartKind.None);
+        free.Select(o => o.Name).ShouldBe(Everything().Keys, ignoreOrder: true);
+        ClaudeOptionCatalog.Options.Where(o => o.Group != ClaudeOptionGroup.Free).ShouldAllBe(o => !string.IsNullOrEmpty(o.Reason));
+    }
+
+    [Fact]
+    public void A_run_gets_each_option_as_one_argument()
+    {
+        var built = Build(Everything(), help: Help());
+
+        built.Error.ShouldBeNull();
+        built.Args.ShouldBe(
+        [
+            "--model=opus", "--effort=high", "--fallback-model=sonnet,haiku", "--name=My \"reviews\" & more", "--add-dir=" + _docs,
+            "--append-system-prompt=Short.\n--dangerously-skip-permissions \"x\" %PATH%", "--autocompact=200000",
+            "--disallowedTools=WebFetch,Bash(git push *)", "--allowedTools=Read,WebFetch(domain:example.com)", "--tools=Read,Grep",
+            "--max-budget-usd=2.5", "--agent=reviewer", "--betas=one-2026", "--betas=two-2026", "--no-chrome", "--disable-slash-commands",
+            "--exclude-dynamic-system-prompt-sections", "--debug-file=" + Path.Combine(ClaudeStartArgs.LogFolder, "claude.log"),
+            "--strict-mcp-config", "--permission-mode=manual",
+        ]);
+        built.Notes.Select(n => n.Option).ShouldBe(["ide", "ax-screen-reader"]);
+    }
+
+    [Fact]
+    public void A_window_gets_the_screen_options_and_no_budget()
+    {
+        var built = Build(Everything(), ClaudeStartKind.Window, help: Help());
+
+        built.Args.ShouldContain("--ide");
+        built.Args.ShouldContain("--ax-screen-reader");
+        built.Args.ShouldNotContain(a => a.StartsWith("--max-budget-usd"));
+        built.Notes.Select(n => n.Option).ShouldBe(["max-budget-usd"]);
+    }
+
+    [Fact]
+    public void The_console_gets_the_adapters_fields_and_the_rest_as_extra_arguments()
+    {
+        var built = Build(Everything(), ClaudeStartKind.Console);
+
+        built.Args.ShouldBeEmpty();
+        var options = built.Meta!["claudeCode"]!["options"]!;
+        options["model"]!.GetValue<string>().ShouldBe("opus");
+        options["effort"]!.GetValue<string>().ShouldBe("high");
+        options["additionalDirectories"]!.ToJsonString().ShouldBe(JsonSerializer.Serialize(new[] { _docs }));
+        options["disallowedTools"]!.AsArray().Count.ShouldBe(2);
+        options["tools"]!.AsArray().Count.ShouldBe(2);
+        options["maxBudgetUsd"]!.GetValue<decimal>().ShouldBe(2.5m);
+        options["strictMcpConfig"]!.GetValue<bool>().ShouldBeTrue();
+        options["extraArgs"]!["fallback-model"]!.GetValue<string>().ShouldBe("sonnet,haiku");
+        options["extraArgs"]!.AsObject().ContainsKey("disable-slash-commands").ShouldBeTrue();
+        options["extraArgs"]!["disable-slash-commands"].ShouldBeNull();
+        built.Meta["systemPrompt"]!["append"]!.GetValue<string>().ShouldStartWith("Short.");
+        built.Meta.ToJsonString().ShouldNotContain("permission-mode"); // the adapter manages it
+        built.Notes.Select(n => n.Option).ShouldBe(["chrome", "ide", "ax-screen-reader", "permission-mode"]);
+    }
+
+    [Fact]
+    public void Without_options_nothing_is_added()
+    {
+        Build([]).ShouldBe(ClaudeStartArgs.None);
+        ClaudeStartArgs.Build(null, null, Context()).Args.ShouldBeEmpty();
+        foreach (var start in new[] { ClaudeStartKind.Run, ClaudeStartKind.Window, ClaudeStartKind.Console })
+        {
+            var off = Build(One("strict-mcp-config", false), start);
+            off.Args.ShouldBeEmpty();
+            off.Meta.ShouldBeNull();
+            off.Error.ShouldBeNull();
+        }
+    }
+
+    public static TheoryData<string> Forbidden()
+    {
+        var data = new TheoryData<string>();
+        foreach (var name in ClaudeOptionCatalog.Options.Where(o => o.Group != ClaudeOptionGroup.Free).SelectMany(o => (o.OtherNames ?? []).Prepend(o.Name)))
+        {
+            data.Add(name);
+            data.Add((name.Length == 1 ? "-" : "--") + name);
+            data.Add(name.ToUpperInvariant());
+            data.Add(name.Replace('-', '_'));
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(Forbidden))]
+    public void An_option_the_client_sets_or_that_skips_the_checks_is_refused_however_it_is_written(string name)
+    {
+        Build(One(name, "x")).Error.ShouldNotBeNull().ShouldContain("can't be chosen");
+        Build(One(name, true)).Error.ShouldNotBeNull();
+        ClaudeStartArgs.ExtraProblem(name, null).ShouldNotBeNull();
+        // Written into the settings by hand as an unknown option with a confirmation: refused at the start too.
+        var byHand = new Dictionary<string, ClaudeExtraOption> { [name] = new() { Version = "2.1.348" } };
+        var built = ClaudeStartArgs.Build(null, byHand, Context(help: Help()));
+        built.Error.ShouldNotBeNull();
+        built.Args.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("bypassPermissions")]
+    [InlineData("acceptEdits")]
+    [InlineData("auto")]
+    [InlineData("Plan")]
+    [InlineData("default")]
+    public void Only_the_three_modes_that_ask_no_less_can_be_chosen(string mode) =>
+        Build(One("permission-mode", mode)).Error.ShouldNotBeNull().ShouldContain("plan, manual, dontAsk");
+
+    [Theory]
+    [InlineData("Read", true)]
+    [InlineData("WebSearch", true)]
+    [InlineData("WebFetch(domain:docs.example.com)", true)]
+    [InlineData("mcp__github__get_issue", true)]
+    [InlineData("Bash", false)]
+    [InlineData("Bash(*)", false)]
+    [InlineData("Bash(git status)", false)]
+    [InlineData("PowerShell", false)]
+    [InlineData("Edit", false)]
+    [InlineData("Write", false)]
+    [InlineData("NotebookEdit", false)]
+    [InlineData("Task", false)]
+    [InlineData("WebFetch", false)]
+    [InlineData("WebFetch(domain:*)", false)]
+    [InlineData("WebFetch(domain:*.example.com)", false)]
+    [InlineData("mcp__github", false)]
+    [InlineData("mcp__github__*", false)]
+    [InlineData("mcp__*", false)]
+    [InlineData("*", false)]
+    [InlineData("read", false)]
+    [InlineData("SomethingNew", false)]
+    [InlineData("Read,Bash", false)]
+    [InlineData("Read Bash", false)]
+    [InlineData("Read\n", true)] // cut at its ends, like every item
+    public void Only_narrow_tools_work_without_asking(string rule, bool allowed) =>
+        (Build(One("allowedTools", new[] { rule })).Error is null).ShouldBe(allowed);
+
+    [Theory]
+    [InlineData("effort", "hihg", "low, medium, high, xhigh, max")]
+    [InlineData("model", "--dangerously-skip-permissions", "dash")]
+    [InlineData("model", "opus --dangerously-skip-permissions", "not a model name")]
+    [InlineData("model", "", "empty")]
+    [InlineData("autocompact", "5", "100000")]
+    [InlineData("name", "a\nb", "line break")]
+    [InlineData("name", "a\0b", "control character")]
+    [InlineData("append-system-prompt", "a\0b", "control character")]
+    [InlineData("tools", "Read,Bash", "built-in tool")]
+    [InlineData("disallowedTools", "mcp__coordboard", "off the board")]
+    [InlineData("disallowedTools", "mcp__coordboard__task_claim", "off the board")]
+    [InlineData("disallowedTools", "mcp__*", "off the board")]
+    [InlineData("debug-file", "../x.log", "log folder")]
+    [InlineData("debug-file", "settings.json", "log folder")]
+    [InlineData("add-dir", "docs", "whole path")]
+    public void A_wrong_value_is_named_with_what_is_expected(string name, string value, string says)
+    {
+        var built = Build(new Dictionary<string, JsonElement>(One(name, value)) { ["disable-slash-commands"] = JsonSerializer.SerializeToElement(true) });
+
+        built.Error.ShouldNotBeNull().ShouldContain(says);
+        built.Error.ShouldStartWith(name);
+        built.Args.ShouldBeEmpty("one wrong value: nothing of the options is used");
+    }
+
+    [Fact]
+    public void A_value_of_the_wrong_kind_or_too_long_is_refused()
+    {
+        Build(One("max-budget-usd", "5")).Error.ShouldNotBeNull().ShouldContain("number above 0");
+        Build(One("max-budget-usd", -1)).Error.ShouldNotBeNull();
+        Build(One("max-budget-usd", 0)).Error.ShouldNotBeNull();
+        Build(One("strict-mcp-config", "yes")).Error.ShouldNotBeNull().ShouldContain("true or false");
+        Build(One("tools", new[] { 1 })).Error.ShouldNotBeNull().ShouldContain("list of texts");
+        Build(One("tools", Array.Empty<string>())).Error.ShouldNotBeNull().ShouldContain("empty");
+        Build(One("append-system-prompt", new string('a', ClaudeStartArgs.MaxLength + 1))).Error.ShouldNotBeNull().ShouldContain("8000");
+        Build(new() { ["effort"] = JsonSerializer.SerializeToElement("low"), ["--Effort"] = JsonSerializer.SerializeToElement("max") }).Error.ShouldNotBeNull().ShouldContain("twice");
+    }
+
+    [Fact]
+    public void A_folder_must_exist_and_lie_where_agents_may_work()
+    {
+        Build(One("add-dir", _docs)).Error.ShouldBeNull();
+        Build(One("add-dir", Path.Combine(_root, "repos", "nothere"))).Error.ShouldNotBeNull().ShouldContain("does not exist");
+        Build(One("add-dir", Path.GetPathRoot(_root)!)).Error.ShouldNotBeNull().ShouldContain("whole drive");
+        Build(One("add-dir", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))).Error.ShouldNotBeNull().ShouldContain("home folder");
+        Build(One("add-dir", Path.Combine(_root, "settings"))).Error.ShouldNotBeNull().ShouldContain("settings folder");
+        Build(One("add-dir", _root)).Error.ShouldNotBeNull().ShouldContain("settings folder"); // it holds the settings
+        Build(One("add-dir", Path.Combine(_docs, "..", "..", "settings"))).Error.ShouldNotBeNull();
+        var outside = Path.Combine(_root, "elsewhere");
+        Directory.CreateDirectory(outside);
+        Build(One("add-dir", outside)).Error.ShouldNotBeNull().ShouldContain("outside the folders");
+    }
+
+    [Fact]
+    public void A_link_out_of_the_agents_folders_is_refused()
+    {
+        var link = Path.Combine(_root, "repos", "link");
+        try
+        {
+            Directory.CreateSymbolicLink(link, Path.Combine(_root, "settings"));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Assert.Skip("this account can't make links");
+        }
+
+        Build(One("add-dir", link)).Error.ShouldNotBeNull().ShouldContain("settings folder");
+    }
+
+    [Fact]
+    public void The_boards_model_wins()
+    {
+        Build(One("model", "opus")).Args.ShouldBe(["--model=opus"]);
+        var built = Build(One("model", "opus"), model: "haiku");
+        built.Args.ShouldBeEmpty();
+        built.Notes.ShouldHaveSingleItem().Message.ShouldContain("haiku");
+    }
+
+    [Fact]
+    public void An_option_the_installed_version_lacks_is_left_out_unless_it_limits_the_agent()
+    {
+        var left = Build(One("betas", "x"), help: Help("2.0.1", without: "betas"));
+        left.Error.ShouldBeNull();
+        left.Args.ShouldBeEmpty();
+        left.Notes.ShouldHaveSingleItem().Message.ShouldContain("2.0.1");
+        foreach (var name in new[] { "disallowedTools", "tools", "max-budget-usd", "strict-mcp-config", "permission-mode" })
+        {
+            Build(new() { [name] = Everything()[name] }, help: Help("2.0.1", without: name)).Error.ShouldNotBeNull().ShouldContain("does not start");
+        }
+    }
+
+    [Fact]
+    public void An_unknown_option_needs_the_installed_program_and_a_confirmation_for_its_version()
+    {
+        Dictionary<string, ClaudeExtraOption> Extra(string? version) => new() { ["new-thing"] = new() { Value = "a b", Version = version } };
+        ClaudeStartArgs.Build(null, Extra("2.1.348"), Context(help: Help())).Args.ShouldBe(["--new-thing=a b"]);
+        ClaudeStartArgs.Build(null, Extra("2.1.348"), Context(help: Help("2.2.0"))).Args.ShouldBeEmpty();
+        ClaudeStartArgs.Build(null, Extra(null), Context(help: Help())).Args.ShouldBeEmpty();
+        ClaudeStartArgs.Build(null, Extra("2.1.348"), Context()).Notes.ShouldHaveSingleItem().Message.ShouldContain("could not be read");
+        ClaudeStartArgs.Build(null, Extra("2.1.348"), Context(help: Help(without: "new-thing"))).Args.ShouldBeEmpty();
+        ClaudeStartArgs.ExtraProblem("new-thing", "--x").ShouldNotBeNull();
+        ClaudeStartArgs.ExtraProblem("new thing", null).ShouldNotBeNull();
+        ClaudeStartArgs.ExtraProblem("new-thing=1", null).ShouldNotBeNull();
+        ClaudeStartArgs.ExtraProblem("dangerously-do-it", null).ShouldNotBeNull();
+        ClaudeStartArgs.ExtraProblem("effort", "high").ShouldNotBeNull().ShouldContain("in the list");
+        ClaudeStartArgs.ExtraProblem("no-settings", null).ShouldNotBeNull();
+    }
+
+    [Fact]
+    public void The_help_text_gives_the_names_at_the_start_of_its_lines_only()
+    {
+        const string Text = """
+            Usage: claude [options]
+              --add-dir <directories...>            More directories
+              --allowedTools, --allowed-tools <tools...>
+              -c, --continue                        Continue the most recent
+                                                    --resume <session-id>, continues that
+              --prompt-suggestions [value]          Turn on. See --not-an-option
+            """;
+        ClaudeHelp.Parse(Text).ShouldBe(["add-dir", "allowedTools", "allowed-tools", "continue", "prompt-suggestions"], ignoreOrder: true);
+        ClaudeHelp.Parse(null).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task The_help_is_read_once_per_version_and_a_failed_read_again_later()
+    {
+        var program = Path.Combine(_root, "claude.exe");
+        await File.WriteAllTextAsync(program, "one", TestContext.Current.CancellationToken);
+        var asked = 0;
+        var fails = false;
+        var clock = new FakeTimeProvider(HostHarness.Start);
+        var help = new ClaudeHelp((_, what, _) =>
+        {
+            Interlocked.Increment(ref asked);
+            return fails ? throw new IOException("busy") : Task.FromResult<string?>(what == "--version" ? "2.1.348 (Claude Code)" : "  --effort <level>  How hard");
+        }, clock);
+
+        help.Known(program).ShouldBeNull();
+        (await help.ReadAsync(program, TestContext.Current.CancellationToken))!.Version.ShouldBe("2.1.348");
+        await help.ReadAsync(program, TestContext.Current.CancellationToken);
+        asked.ShouldBe(2);
+        help.Known(program)!.Options.ShouldBe(["effort"]);
+
+        fails = true;
+        await File.WriteAllTextAsync(program, "an update", TestContext.Current.CancellationToken);
+        (await help.ReadAsync(program, TestContext.Current.CancellationToken)).ShouldBeNull();
+        await help.ReadAsync(program, TestContext.Current.CancellationToken);
+        asked.ShouldBe(4);
+        fails = false;
+        clock.Advance(ClaudeHelp.RetryAfter);
+        (await help.ReadAsync(program, TestContext.Current.CancellationToken)).ShouldNotBeNull();
+        (await help.ReadAsync(null, TestContext.Current.CancellationToken)).ShouldBeNull();
+    }
+
+    private ProcessSpec Spec(ClaudeStartArgs? chosen, bool fresh = true, bool readOnly = false, string? model = null) =>
+        new TemplateAdapter("claude-code", DefaultAdapters.Resolve(_config, "claude-code")).Build(
+            new RunContext(Handle, "BIM", model, Guid.Empty, fresh, "hi", _work, "token", "http://127.0.0.1:7788/mcp", ReadOnly: readOnly, Claude: chosen));
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_options_stand_before_the_clients_own_arguments_which_stay(bool fresh)
+    {
+        var plain = Spec(null, fresh, readOnly: true, model: "haiku");
+        Spec(ClaudeStartArgs.None, fresh, readOnly: true, model: "haiku").Args.ShouldBe(plain.Args);
+
+        var chosen = Build(Everything(), model: "haiku", help: Help());
+        var full = Spec(chosen, fresh, readOnly: true, model: "haiku");
+
+        full.Args.ShouldBe([.. chosen.Args, .. plain.Args]);
+        full.Args.Count(a => a == "--model" || a.StartsWith("--model=")).ShouldBe(1);
+        full.Args[full.Args.ToList().IndexOf("--disallowedTools") + 1].ShouldBe(ReadOnly, "a plan-first run keeps its editing tools off");
+    }
+
+    [Fact]
+    public void An_option_this_computers_adapter_setting_already_gives_is_not_given_twice()
+    {
+        var chosen = Build(new() { ["effort"] = Everything()["effort"], ["disallowedTools"] = Everything()["disallowedTools"], ["agent"] = Everything()["agent"] });
+        chosen.Before(["-p", "--effort", "low", "--disallowedTools", "Edit"]).ShouldBe(
+            ["--disallowedTools=WebFetch,Bash(git push *)", "--agent=reviewer", "-p", "--effort", "low", "--disallowedTools", "Edit"]);
+    }
+
+    [Fact]
+    public void With_only_the_boards_servers_the_board_is_given_on_the_command_line()
+    {
+        // The folder is linked for this agent, so a run without options takes the board from there.
+        File.WriteAllText(Path.Combine(_work, ".mcp.json"), Coordboard.Client.Setup.AgentLink.ClaudeMcpJson(null, "coordboard-client", Handle, null));
+        Spec(Build(One("strict-mcp-config", true))).Args.ShouldContain("--mcp-config");
+
+        var config = new ConfigStore(null, _config);
+        ClaudeWindow.Plan(config, Handle, _work, null, null, out var why, Build(One("strict-mcp-config", true), ClaudeStartKind.Window)).ShouldBeNull();
+        why.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public void A_window_gets_the_options_and_shows_no_added_text_or_secret()
+    {
+        var config = new ConfigStore(null, _config);
+        var chosen = Build(new() { ["append-system-prompt"] = JsonSerializer.SerializeToElement("My private words"), ["name"] = JsonSerializer.SerializeToElement("ghp_abcdefgh12345678") }, ClaudeStartKind.Window);
+
+        var window = ClaudeWindow.Plan(config, Handle, _work, "abc", @"C:\Tools\coordboard-client.exe", out _, chosen).ShouldNotBeNull();
+
+        window.Args.Take(2).ShouldBe(["--name=ghp_abcdefgh12345678", "--append-system-prompt=My private words"]);
+        window.Args.ShouldContain("--resume");
+        window.Line().ShouldNotContain("private");
+        window.Line().ShouldNotContain("ghp_abcdefgh12345678");
+        ClaudeWindow.Plan(config, Handle, _work, "abc", @"C:\Tools\coordboard-client.exe", out var why, Build(One("effort", "hihg"), ClaudeStartKind.Window)).ShouldBeNull();
+        why.ShouldNotBeNull().ShouldContain("hihg");
+    }
+
+    [Fact]
+    public void Through_a_batch_file_the_real_program_is_started_or_a_value_it_would_read_again_refused()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var cmd = Path.Combine(_root, "claude.cmd");
+        File.WriteAllText(cmd, "@echo off");
+        var bad = One("name", "a & b");
+        ClaudeStartArgs.Build(bad, null, Context(program: cmd)).Error.ShouldNotBeNull().ShouldContain("claude.cmd");
+        ClaudeStartArgs.Build(One("name", "a b"), null, Context(program: cmd)).Args.ShouldBe(["--name=a b"]);
+
+        var real = Path.Combine(_root, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(real)!);
+        File.WriteAllText(real, "");
+        var built = ClaudeStartArgs.Build(bad, null, Context(program: cmd));
+        built.Program.ShouldBe(real);
+        Spec(built).FileName.ShouldBe(real);
+        Spec(null).FileName.ShouldBe("claude");
+    }
+
+    [Theory]
+    [InlineData("say \"hi\" & \\\"bye\\")]
+    [InlineData("100% %PATH% ^ | < > $HOME `id` $(id) 'x'")]
+    [InlineData("two\nlines\r\nand --dangerously-skip-permissions")]
+    [InlineData("--dangerously-skip-permissions")]
+    public async Task A_value_reaches_the_program_unchanged(string value)
+    {
+        var args = Build(One("append-system-prompt", value)).Args;
+        var psi = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, UseShellExecute = false };
+        foreach (var a in args.Prepend("echo-args").Prepend(Path.Combine(AppContext.BaseDirectory, "fake-agent.dll"))) psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi)!;
+        var output = await p.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
+        JsonSerializer.Deserialize<string[]>(output).ShouldBe(["echo-args", "--append-system-prompt=" + value]);
+    }
+
+    private HostHarness Harness(object options, string? acp = null, string? runArgs = null, string model = "")
+    {
+        var program = Path.Combine(_root, "claude-here.exe");
+        File.WriteAllText(program, "");
+        var h = new HostHarness(cfg =>
+        {
+            cfg.AgentWorkRoots = _config.AgentWorkRoots;
+            var claude = DefaultAdapters.Resolve(_config, "claude-code");
+            cfg.Adapters["claude-code"] = new AdapterConfig
+            {
+                Command = program, FreshArgs = claude.FreshArgs, ResumeArgs = claude.ResumeArgs, ModelArgs = claude.ModelArgs,
+                ReadOnlyArgs = claude.ReadOnlyArgs, PromptVia = claude.PromptVia, Parser = claude.Parser,
+            };
+            cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = _work, Acp = acp ?? "none", ClaudeOptions = Options(options) };
+        });
+        h.Host.ClaudeOptions = new ClaudeOptions(h.Config, new ClaudeHelp((_, what, _) => Task.FromResult<string?>(what == "--version"
+            ? "2.1.348 (Claude Code)"
+            : string.Join('\n', Help().Options.Select(o => $"  --{o} <x>   What it does")))));
+        h.Host.SyncAgents([new AgentInfo(Guid.NewGuid(), Handle, Handle, "claude-code", model, ["web"], false, false, null, RunArgs: runArgs)]);
+        return h;
+    }
+
+    [Fact]
+    public async Task A_run_starts_with_the_options()
+    {
+        using var h = Harness(new { effort = "high" });
+        (await h.Host.WakeAsync(Handle, "test")).Outcome.ShouldBe(WakeOutcome.Started);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Last.Spec.Args[0].ShouldBe("--effort=high");
+        h.Runner.Last.ExitWith(0);
+    }
+
+    [Fact]
+    public async Task A_wrong_or_forbidden_option_in_the_settings_file_starts_nothing_and_is_named()
+    {
+        foreach (var (options, says) in new (object, string)[]
+                 {
+                     (new { effort = "hihg" }, "low, medium, high"),
+                     (new Dictionary<string, object> { ["dangerously-skip-permissions"] = true }, "can't be chosen"),
+                     (new { settings = "{}" }, "can't be chosen"),
+                 })
+        {
+            using var h = Harness(options);
+            var wake = await h.Host.WakeAsync(Handle, "test");
+            var run = await wake.Run!;
+            run.Error.ShouldNotBeNull().ShouldContain(says);
+            h.Runner.Started.ShouldBeEmpty();
+        }
+    }
+
+    [Fact]
+    public async Task The_console_opens_with_the_options_and_not_with_a_wrong_one()
+    {
+        foreach (var (effort, opens) in new[] { ("high", 1), ("hihg", 0) })
+        {
+            using var h = Harness(new { effort }, acp: "claude-agent-acp");
+            var acp = new ConsoleSessionTests.FakeAcp();
+            var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock);
+            h.Host.AttachConsole(manager);
+            var opened = await manager.OpenAsync(Handle, Guid.NewGuid());
+            acp.Opens.Count.ShouldBe(opens, opened.Detail);
+            if (opens == 1) acp.Opens[0].Command.SessionMeta!["claudeCode"]!["options"]!["effort"]!.GetValue<string>().ShouldBe("high");
+            await manager.CloseAsync(Handle, "test");
+        }
+    }
+
+    [Fact]
+    public async Task The_preview_is_what_a_run_starts_and_hides_secrets()
+    {
+        using var h = Harness(new Dictionary<string, object> { ["effort"] = "high", ["append-system-prompt"] = "Use token: ghp_abcdefgh12345678\nand be short" }, model: "haiku");
+        var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "run", null, null, null, TestContext.Current.CancellationToken);
+
+        (await h.Host.WakeAsync(Handle, "test")).Outcome.ShouldBe(WakeOutcome.Started);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        var started = h.Runner.Last.Spec.Args;
+        h.Runner.Last.ExitWith(0);
+
+        preview.Problems.ShouldBeEmpty();
+        preview.Args.Count.ShouldBe(started.Count);
+        preview.Args.Select(a => a.Text.Split('=')[0]).Where(a => a.StartsWith("--")).ShouldBe(started.Select(a => a.Split('=')[0]).Where(a => a.StartsWith("--")));
+        preview.Args.Where(a => a.From == "you").Count().ShouldBe(2);
+        preview.Args.Single(a => a.Text == "haiku").From.ShouldBe("board");
+        preview.Args.Single(a => a.Text == "--verbose").From.ShouldBe("client");
+        JsonSerializer.Serialize(preview).ShouldNotContain("ghp_abcdefgh12345678");
+        preview.Line.ShouldNotBeNull().ShouldContain("--effort=high");
+
+        var console = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "console", null, null, null, TestContext.Current.CancellationToken);
+        console.Console!["claudeCode"]!["options"]!["effort"]!.GetValue<string>().ShouldBe("high");
+        (await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "run", One("effort", "hihg"), null, null, TestContext.Current.CancellationToken))
+            .Problems.ShouldHaveSingleItem().Option.ShouldBe("effort");
+    }
+
+    [Fact]
+    public async Task Saving_is_all_or_nothing_and_an_unknown_option_needs_a_confirmation_again_after_an_update()
+    {
+        using var h = Harness(new { effort = "low" });
+        var options = h.Host.ClaudeOptions;
+        var ct = TestContext.Current.CancellationToken;
+
+        (await options.SaveAsync(Handle, Options(new { effort = "high", model = "a b" }), new Dictionary<string, string?>(), [], ct)).ShouldHaveSingleItem().Option.ShouldBe("model");
+        h.Config.Current.Agents[Handle].ClaudeOptions!["effort"].GetString().ShouldBe("low");
+
+        var extra = new Dictionary<string, string?> { ["new-thing"] = "1" };
+        (await options.SaveAsync(Handle, One("--Effort", "high"), extra, [], ct)).ShouldHaveSingleItem().Message.ShouldContain("Confirm");
+        (await options.SaveAsync(Handle, One("--Effort", "high"), extra, ["new-thing"], ct)).ShouldBeEmpty();
+        h.Config.Current.Agents[Handle].ClaudeOptions!["effort"].GetString().ShouldBe("high");
+        h.Config.Current.Agents[Handle].ClaudeExtraOptions!["new-thing"].Version.ShouldBe("2.1.348");
+        (await options.SaveAsync(Handle, One("effort", "max"), extra, [], ct)).ShouldBeEmpty("it is confirmed for this version");
+        extra["new-thing"] = "2";
+        (await options.SaveAsync(Handle, One("effort", "max"), extra, [], ct)).ShouldHaveSingleItem("another value is confirmed again");
+        (await options.SaveAsync(Handle, new Dictionary<string, JsonElement>(), new Dictionary<string, string?> { ["not-there"] = null }, ["not-there"], ct)).ShouldHaveSingleItem().Message.ShouldContain("doesn't have it");
+        (await options.SaveAsync(Handle, new Dictionary<string, JsonElement>(), new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
+        h.Config.Current.Agents[Handle].ClaudeOptions.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task The_old_text_is_offered_once_and_switches_nothing_on_by_itself()
+    {
+        const string Old = "--effort high --add-dir \"D:\\a b\" --allowedTools \"Read,Bash(git push *)\" --disallowed-tools WebFetch Edit --dangerously-skip-permissions --no-chrome stray --settings={} --model";
+        using var h = Harness(new { effort = "low" }, runArgs: Old);
+        var options = h.Host.ClaudeOptions;
+        var ct = TestContext.Current.CancellationToken;
+
+        var offer = options.OldArgs(Handle, Old).ShouldNotBeNull();
+        offer.Offered.Keys.ShouldBe(["effort", "add-dir", "allowedTools", "disallowedTools", "chrome"]);
+        offer.Offered["disallowedTools"].EnumerateArray().Select(e => e.GetString()).ShouldBe(["WebFetch", "Edit"]);
+        offer.Offered["allowedTools"].EnumerateArray().Select(e => e.GetString()).ShouldBe(["Read", "Bash(git push *)"]);
+        offer.Offered["chrome"].GetBoolean().ShouldBeFalse();
+        offer.NotTaken.Select(n => n.Option).ShouldBe(["--dangerously-skip-permissions", "stray", "--settings={}", "--model"]);
+        offer.NotTaken.ShouldAllBe(n => n.Message.Length > 0);
+        h.Config.Current.Agents[Handle].ClaudeOptions!.Keys.ShouldBe(["effort"]);
+
+        // It holds a rule that is too wide: taking it over is refused, and the offer stays.
+        (await options.SettleOldAsync(Handle, Old, take: true, ct)).ShouldNotBeEmpty();
+        options.OldArgs(Handle, Old).ShouldNotBeNull();
+        (await options.SettleOldAsync(Handle, Old, take: false, ct)).ShouldBeEmpty();
+        options.OldArgs(Handle, Old).ShouldBeNull();
+
+        const string Good = "--effort max --agent=reviewer";
+        (await options.SettleOldAsync(Handle, Good, take: true, ct)).ShouldBeEmpty();
+        h.Config.Current.Agents[Handle].ClaudeOptions!["effort"].GetString().ShouldBe("low", "what the person chose here stays");
+        h.Config.Current.Agents[Handle].ClaudeOptions!["agent"].GetString().ShouldBe("reviewer");
+        options.OldArgs(Handle, Good).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Only_the_signed_in_local_page_reads_and_changes_the_options()
+    {
+        var api = new FakeServerApi();
+        api.AgentList.Add(new AgentInfo(Guid.NewGuid(), Handle, Handle, "claude-code", "", ["web"], false, false, null));
+        api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "kilo-dev", "kilo-dev", "kilo", "x", ["web"], false, false, null));
+        var vault = CredentialVault.InMemory();
+        using (var key = DeviceKeys.Generate())
+        {
+            await new DeviceKeys(vault).SaveAsync(CredentialKeys.DeviceKey(new Uri("https://board.test"), "BIM"), key);
+        }
+
+        using var state = new AgentStateStore(Path.Combine(_root, AgentStateStore.FileName));
+        var cfg = new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() };
+        cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = _work };
+        var config = new ConfigStore(null, cfg);
+        await using WebApplication app = ClientApp.Build([], new ClientOverrides
+        {
+            Config = config, CredentialStore = vault, ServerApi = api, StateStore = state, Clock = new FakeTimeProvider(HostHarness.Start),
+            ProcessRunner = new FakeProcessRunner(), Admin = new LocalAdmin("admin-secret", "cli-secret"), RunWorker = false,
+            ConfigureWebHost = w => w.UseTestServer(),
+        });
+        var ct = TestContext.Current.CancellationToken;
+        await app.StartAsync(ct);
+        var host = app.Services.GetRequiredService<AgentHost>();
+        host.SyncAgents(api.AgentList);
+        host.ClaudeOptions = new ClaudeOptions(config, new ClaudeHelp((_, _, _) => Task.FromResult<string?>(null)));
+        using var client = app.GetTestClient();
+        client.BaseAddress = new Uri("http://127.0.0.1:7788");
+        HttpRequestMessage Ask(HttpMethod method, string path, object? body, string? cookie, string? bearer = null)
+        {
+            var r = new HttpRequestMessage(method, "/api/local/agents/" + path);
+            if (body is not null) r.Content = JsonContent.Create(body);
+            if (cookie is not null) r.Headers.Add("Cookie", $"{LocalAdmin.CookieName}={cookie}");
+            if (bearer is not null) r.Headers.Add("Authorization", $"Bearer {bearer}");
+            return r;
+        }
+
+        var save = new { options = new { effort = "high" } };
+        var agentKey = app.Services.GetRequiredService<LocalTokenRegistry>().Issue(new AgentBinding("BIM", Handle, Guid.NewGuid(), Guid.NewGuid()));
+        (await client.SendAsync(Ask(HttpMethod.Put, $"{Handle}/claude-options", save, null), ct)).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        (await client.SendAsync(Ask(HttpMethod.Put, $"{Handle}/claude-options", save, null, agentKey), ct)).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        (await client.SendAsync(Ask(HttpMethod.Get, $"{Handle}/claude-options", null, null, agentKey), ct)).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        (await client.SendAsync(Ask(HttpMethod.Put, $"{Handle}/claude-options", save, "cli-secret"), ct)).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        config.Current.Agents[Handle].ClaudeOptions.ShouldBeNull();
+
+        var saved = await client.SendAsync(Ask(HttpMethod.Put, $"{Handle}/claude-options", save, "admin-secret"), ct);
+        saved.StatusCode.ShouldBe(HttpStatusCode.OK, await saved.Content.ReadAsStringAsync(ct));
+        config.Current.Agents[Handle].ClaudeOptions!["effort"].GetString().ShouldBe("high");
+        var wrong = await client.SendAsync(Ask(HttpMethod.Put, $"{Handle}/claude-options", new { options = new { effort = "hihg" } }, "admin-secret"), ct);
+        wrong.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        (await wrong.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("problems")[0].GetProperty("option").GetString().ShouldBe("effort");
+
+        var read = await (await client.SendAsync(Ask(HttpMethod.Get, $"{Handle}/claude-options", null, "admin-secret"), ct)).Content.ReadFromJsonAsync<JsonElement>(ct);
+        read.GetProperty("chosen").GetProperty("effort").GetString().ShouldBe("high");
+        read.GetProperty("options").EnumerateArray().Single(o => o.GetProperty("name").GetString() == "settings").GetProperty("reason").GetString().ShouldNotBeNullOrEmpty();
+        var preview = await client.SendAsync(Ask(HttpMethod.Post, $"{Handle}/claude-options/preview", new { start = "run" }, "admin-secret"), ct);
+        (await preview.Content.ReadAsStringAsync(ct)).ShouldContain("--effort=high");
+        (await client.SendAsync(Ask(HttpMethod.Put, "kilo-dev/claude-options", save, "admin-secret"), ct)).StatusCode.ShouldBe(HttpStatusCode.Conflict);
+        (await client.SendAsync(Ask(HttpMethod.Get, "nobody/claude-options", null, "admin-secret"), ct)).StatusCode.ShouldBe(HttpStatusCode.NotFound);
+    }
+}

@@ -1,0 +1,265 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Coordboard.Client.Config;
+
+namespace Coordboard.Client.Agents.Claude;
+
+/// <summary>What the board's old free text of arguments holds: what can be taken over, and what can't, with the reason.</summary>
+public sealed record ClaudeOldArgs(string Text, IReadOnlyDictionary<string, JsonElement> Offered, IReadOnlyList<ClaudeOptionNote> NotTaken);
+
+/// <summary>One argument of a start and who set it: you, the board or the client.</summary>
+public sealed record ClaudePreviewArg(string Text, string From);
+
+/// <summary>What a start will be, with every secret hidden.</summary>
+public sealed record ClaudePreview(string Start, string? Program, IReadOnlyList<ClaudePreviewArg> Args, string? Line, JsonNode? Console,
+    IReadOnlyList<ClaudeOptionNote> Problems, IReadOnlyList<ClaudeOptionNote> Notes);
+
+/// <summary>
+/// CB-3616: each agent's own start options for Claude Code on this computer: saved in the client's settings, checked when they are
+/// saved and again at every start, shown before a start. Only the signed-in local page changes them; the board and agents can't.
+/// </summary>
+public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
+{
+    public const string App = "claude-code";
+    private const string Hidden = "•••";
+
+    private readonly ClaudeHelp _help = help ?? new ClaudeHelp();
+
+    /// <summary>The agent's options for one start; <see cref="ClaudeStartArgs.Error"/> says why it must not start.</summary>
+    public Task<ClaudeStartArgs> ForStartAsync(string handle, ClaudeStartKind start, string? boardModel, string? program, CancellationToken ct = default)
+    {
+        var local = config.Current.Agents.GetValueOrDefault(handle);
+        return local?.ClaudeOptions is not { Count: > 0 } && local?.ClaudeExtraOptions is not { Count: > 0 }
+            ? Task.FromResult(ClaudeStartArgs.None)
+            : BuildAsync(local.ClaudeOptions, local.ClaudeExtraOptions, start, boardModel, program, ct);
+    }
+
+    /// <summary>The same from what is known already, for a report: nothing is started to find out more.</summary>
+    public ClaudeStartArgs ForReport(string handle, string? boardModel, string? program)
+    {
+        var local = config.Current.Agents.GetValueOrDefault(handle);
+        return ClaudeStartArgs.Build(local?.ClaudeOptions, local?.ClaudeExtraOptions,
+            Context(ClaudeStartKind.Run, boardModel, program, _help.Known(ClaudeStartArgs.RealProgram(program))));
+    }
+
+    private async Task<ClaudeStartArgs> BuildAsync(IReadOnlyDictionary<string, JsonElement>? options, IReadOnlyDictionary<string, ClaudeExtraOption>? extras,
+        ClaudeStartKind start, string? boardModel, string? program, CancellationToken ct) =>
+        ClaudeStartArgs.Build(options, extras, Context(start, boardModel, program, await HelpAsync(program, ct).ConfigureAwait(false)));
+
+    private ClaudeStartContext Context(ClaudeStartKind start, string? boardModel, string? program, ClaudeHelpText? text) =>
+        new(config.Current, config.FilePath, start, boardModel, program, text);
+
+    /// <summary>What the installed program says about its options (null: it could not say).</summary>
+    public Task<ClaudeHelpText?> HelpAsync(string? program, CancellationToken ct = default) => _help.ReadAsync(ClaudeStartArgs.RealProgram(program), ct);
+
+    /// <summary>The program a run or a window of Claude Code starts on this computer; null when it is not installed.</summary>
+    public string? Program() =>
+        DefaultAdapters.Resolve(config.Current, App).Command is { Length: > 0 } command ? CommandResolver.TryFind(command) : null;
+
+    /// <summary>
+    /// Saves the options, all or none. A person confirms an option the client does not know (<paramref name="confirmed"/>); it then
+    /// counts for the installed version only.
+    /// </summary>
+    public async Task<IReadOnlyList<ClaudeOptionNote>> SaveAsync(string handle, IReadOnlyDictionary<string, JsonElement> options,
+        IReadOnlyDictionary<string, string?> extras, IReadOnlyCollection<string> confirmed, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(extras);
+        ArgumentNullException.ThrowIfNull(confirmed);
+        var text = await HelpAsync(Program(), ct).ConfigureAwait(false);
+        var before = config.Current.Agents.GetValueOrDefault(handle)?.ClaudeExtraOptions;
+        var problems = new List<ClaudeOptionNote>();
+        var extra = new Dictionary<string, ClaudeExtraOption>(StringComparer.Ordinal);
+        foreach (var (name, value) in extras)
+        {
+            var kept = before?.GetValueOrDefault(name) is { } old && old.Value == value && old.Version == text?.Version;
+            if (ClaudeStartArgs.ExtraProblem(name, value) is { } wrong) problems.Add(new(name, wrong));
+            else if (text?.Version is null) problems.Add(new(name, $"{name}: Claude Code's own list of options could not be read, so an option this client doesn't know can't be saved."));
+            else if (!text.Options.Contains(name)) problems.Add(new(name, $"{name}: this Claude Code ({text.Version}) doesn't have it."));
+            else if (!kept && !confirmed.Contains(name)) problems.Add(new(name, $"{name}: this client doesn't know this option. Confirm that you know what it does."));
+            else extra[name] = new ClaudeExtraOption { Value = value, Version = text.Version };
+        }
+
+        // Every kind of start is asked: an option may be fine for one and wrong for another.
+        var saved = options.Where(o => o.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            .ToDictionary(o => ClaudeOptionCatalog.Find(o.Key)?.Name ?? o.Key, o => o.Value.Clone(), StringComparer.Ordinal);
+        if (saved.Count < options.Count(o => o.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)))
+        {
+            problems.Add(new("", "One option is set twice."));
+        }
+
+        foreach (var start in new[] { ClaudeStartKind.Run, ClaudeStartKind.Window, ClaudeStartKind.Console })
+        {
+            var program = start == ClaudeStartKind.Console ? null : Program();
+            problems.AddRange(ClaudeStartArgs.Build(saved, null, Context(start, null, program, start == ClaudeStartKind.Console ? null : text)).Problems);
+        }
+
+        problems = [.. problems.Distinct()];
+        if (problems.Count > 0) return problems;
+        config.Update(c =>
+        {
+            var agent = Entry(c, handle);
+            agent.ClaudeOptions = saved.Count == 0 ? null : saved;
+            agent.ClaudeExtraOptions = extra.Count == 0 ? null : extra;
+        });
+        return [];
+    }
+
+    /// <summary>
+    /// The command of a start as it will run, from the options given (null: the saved ones). It is built by the start's own code,
+    /// so it can't show something else.
+    /// </summary>
+    public async Task<ClaudePreview> PreviewAsync(AgentHost host, string handle, string start, IReadOnlyDictionary<string, JsonElement>? options,
+        IReadOnlyDictionary<string, ClaudeExtraOption>? extras, string? clientExe, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        var cfg = config.Current;
+        var local = cfg.Agents.GetValueOrDefault(handle);
+        var agent = host.Find(handle);
+        var kind = start switch { "window" => ClaudeStartKind.Window, "console" => ClaudeStartKind.Console, _ => ClaudeStartKind.Run };
+        var program = kind == ClaudeStartKind.Console ? ConsoleProgram(local) : Program();
+        var chosen = await BuildAsync(options ?? local?.ClaudeOptions, extras ?? local?.ClaudeExtraOptions, kind, agent?.Model, program, ct).ConfigureAwait(false);
+        if (chosen.Error is not null) return new(start, null, [], null, null, chosen.Problems, chosen.Notes);
+        if (kind == ClaudeStartKind.Console)
+        {
+            var meta = chosen.Meta is null ? null : JsonNode.Parse(ReportRedactor.RedactKeepLines(chosen.Meta.ToJsonString()));
+            return new(start, null, [], null, meta, [], chosen.Notes);
+        }
+
+        IReadOnlyList<string> args;
+        if (kind == ClaudeStartKind.Window)
+        {
+            var conversation = agent is { SessionId: { } id } ? id.ToString() : null;
+            if (ClaudeWindow.Plan(config, handle, local?.WorkDir ?? Path.GetTempPath(), conversation, clientExe, out var refusal, chosen) is not { } window)
+            {
+                return new(start, null, [], null, null, [new("", refusal!)], chosen.Notes);
+            }
+
+            args = window.Args;
+        }
+        else
+        {
+            var spec = new TemplateAdapter(App, DefaultAdapters.Resolve(cfg, App)).Build(new RunContext(handle, cfg.Project ?? "", agent?.Model,
+                agent?.SessionId ?? Guid.Empty, FreshSession: start != "resume", "", local?.WorkDir, Hidden, host.McpUrl, Claude: chosen));
+            args = spec.Args;
+        }
+
+        var exe = chosen.Program ?? program ?? "claude";
+        var own = chosen.Args.ToHashSet(StringComparer.Ordinal);
+        var shown = args.Select((a, i) => new ClaudePreviewArg(ClaudeStartArgs.Show(a, withText: true),
+            own.Contains(a) ? "you" : agent?.Model is { Length: > 0 } && (a == "--model" || (i > 0 && args[i - 1] == "--model")) ? "board" : "client")).ToList();
+        return new(start, exe, shown, ReportRedactor.RedactKeepLines(Doctor.AppProcesses.JoinArgs([exe, .. shown.Select(a => a.Text)])), null, [], chosen.Notes);
+    }
+
+    /// <summary>The Claude Code the console's adapter starts, when the client chose it; null: the adapter's own.</summary>
+    internal static string? ConsoleProgram(AgentLocalConfig? local) =>
+        AcpProgram(Acp.AcpRegistry.For(App, local?.Acp, local?.AcpEnv).Command);
+
+    /// <summary>The Claude Code an ACP command names in its environment.</summary>
+    internal static string? AcpProgram(Acp.AcpAgentCommand? command) =>
+        command?.Environment?.FirstOrDefault(e => e.Key.Equals("CLAUDE_CODE_EXECUTABLE", StringComparison.OrdinalIgnoreCase)).Value;
+
+    /// <summary>The board's old free text for this agent while a person has not taken it over or thrown it away; else null.</summary>
+    public ClaudeOldArgs? OldArgs(string handle, string? text) =>
+        string.IsNullOrWhiteSpace(text) || config.Current.Agents.GetValueOrDefault(handle)?.ClaudeOldArgsSettled == Hash(text) ? null : ReadOld(text);
+
+    /// <summary>
+    /// Ends the offer of the old text: <paramref name="take"/> adds the options it offers where the person has none of their own yet.
+    /// A value that fails the checks ends nothing.
+    /// </summary>
+    public async Task<IReadOnlyList<ClaudeOptionNote>> SettleOldAsync(string handle, string? text, bool take, CancellationToken ct = default)
+    {
+        if (OldArgs(handle, text) is not { } old) return [];
+        if (take && old.Offered.Count > 0)
+        {
+            var local = config.Current.Agents.GetValueOrDefault(handle);
+            var options = new Dictionary<string, JsonElement>(local?.ClaudeOptions ?? [], StringComparer.Ordinal);
+            foreach (var (name, value) in old.Offered) options.TryAdd(name, value);
+            var extras = (local?.ClaudeExtraOptions ?? []).ToDictionary(e => e.Key, e => e.Value.Value, StringComparer.Ordinal);
+            if (await SaveAsync(handle, options, extras, [], ct).ConfigureAwait(false) is { Count: > 0 } problems) return problems;
+        }
+
+        config.Update(c => Entry(c, handle).ClaudeOldArgsSettled = Hash(text!));
+        return [];
+    }
+
+    /// <summary>The old text cut into words without a shell. Nothing is dropped: what can't be taken over is named with its reason.</summary>
+    internal static ClaudeOldArgs ReadOld(string text)
+    {
+        var offered = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var not = new List<ClaudeOptionNote>();
+        var words = AgentStartFallback.SplitArgs(text);
+        for (var i = 0; i < words.Count; i++)
+        {
+            var word = words[i];
+            if (!word.StartsWith('-') || word.Trim('-').Length == 0)
+            {
+                not.Add(new(ClaudeStartArgs.Show(word), "It belongs to no option."));
+                continue;
+            }
+
+            var at = word.IndexOf('=', StringComparison.Ordinal);
+            var name = (at > 0 ? word[..at] : word).TrimStart('-');
+            var values = at > 0 ? [word[(at + 1)..]] : new List<string>();
+            var refusal = ClaudeStartArgs.Refusal(name, out var option);
+            var flag = option is { Group: ClaudeOptionGroup.Free, Kind: ClaudeOptionKind.Flag };
+            // A list takes every word up to the next option, any other option one.
+            while (!flag && at <= 0 && i + 1 < words.Count && !words[i + 1].StartsWith('-') && (values.Count == 0 || option?.Kind == ClaudeOptionKind.List))
+            {
+                values.Add(words[++i]);
+            }
+
+            if (refusal is null && offered.ContainsKey(option!.Name)) refusal = "It is given twice.";
+            if (refusal is null && !flag && values.Count == 0) refusal = "Its value is missing.";
+            if (refusal is not null)
+            {
+                not.Add(new(ClaudeStartArgs.Show(string.Join(' ', [at > 0 ? word : "--" + name, .. at > 0 ? [] : values])), refusal));
+                continue;
+            }
+
+            offered[option!.Name] = option.Kind switch
+            {
+                ClaudeOptionKind.Flag => JsonSerializer.SerializeToElement(!name.Equals(option.Negative, StringComparison.OrdinalIgnoreCase)),
+                ClaudeOptionKind.List => JsonSerializer.SerializeToElement(values.SelectMany(v => option.Repeat ? [v] : Parts(v)).ToArray()),
+                ClaudeOptionKind.Number when decimal.TryParse(values[0], System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var n) =>
+                    JsonSerializer.SerializeToElement(n),
+                _ => JsonSerializer.SerializeToElement(values[0]),
+            };
+        }
+
+        return new(ReportRedactor.RedactKeepLines(text), offered, not);
+    }
+
+    /// <summary>"Read,Bash(git push *) Edit" as its rules: a comma or a space inside brackets belongs to the rule.</summary>
+    private static List<string> Parts(string value)
+    {
+        var parts = new List<string>();
+        var depth = 0;
+        var part = new StringBuilder();
+        foreach (var c in value + ",")
+        {
+            if (depth == 0 && c is ',' or ' ')
+            {
+                if (part.Length > 0) parts.Add(part.ToString());
+                part.Clear();
+                continue;
+            }
+
+            depth += c switch { '(' => 1, ')' => -1, _ => 0 };
+            part.Append(c);
+        }
+
+        if (part.Length > 0) parts.Add(part.ToString().TrimEnd(',')); // a bracket that never closed
+        return parts;
+    }
+
+    private static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    private static AgentLocalConfig Entry(ClientConfig c, string handle)
+    {
+        if (!c.Agents.TryGetValue(handle, out var agent)) c.Agents[handle] = agent = new AgentLocalConfig();
+        return agent;
+    }
+}
