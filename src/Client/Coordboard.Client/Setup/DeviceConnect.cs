@@ -9,11 +9,13 @@ namespace Coordboard.Client.Setup;
 /// <summary>What <c>connect</c> asks for. No project: the board links the one of the person who approves.</summary>
 public sealed record ConnectRequest(string? Server, string? Project, string? App);
 
-/// <summary>One line for the terminal; <paramref name="Error"/> goes to the error stream.</summary>
+/// <summary>One line for the terminal; an error goes to the error stream.</summary>
 public sealed record ConnectLine(string Text, bool Error = false);
 
-/// <summary>How a sign-in stands: <see cref="DeviceConnect"/>'s states, and its lines from the asked one on.</summary>
-/// <param name="Reused">The code was given before and is still valid.</param>
+/// <summary>
+/// How a sign-in stands: <see cref="DeviceConnect"/>'s states, and its lines from the asked one on. Reused: the code was given
+/// before and is still valid.
+/// </summary>
 public sealed record ConnectProgress(Guid Id, string State, bool Reused, IReadOnlyList<ConnectLine> Lines);
 
 /// <summary>
