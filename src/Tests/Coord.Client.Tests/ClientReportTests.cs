@@ -451,6 +451,106 @@ public sealed class ClientReportTests : IDisposable
         new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock).Build(h.Host.Find(Builder)!).Gate.ShouldBeNull();
     }
 
+    /// <summary>CB-3533: the lock folder of one place of the machine (place 1: gate.lock, place 2: gate.lock.2), as gate-lock.sh writes it.</summary>
+    private string Place(HostHarness h, int place, string dir, TimeSpan beatAge, string what)
+    {
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        var folder = Directory.CreateDirectory(place == 1 ? lockDir : $"{lockDir}.{place}").FullName;
+        File.WriteAllLines(Path.Combine(folder, "info"),
+            ["pid=4242", "who=amro", $"what={what}", "started=1", "started_at=2026-11-26T07:42:00Z", $"dir={dir}", $"place={place}"]);
+        var beat = Path.Combine(folder, "beat");
+        File.WriteAllText(beat, "");
+        File.SetLastWriteTimeUtc(beat, (h.Clock.GetUtcNow() - beatAge).UtcDateTime);
+        return lockDir;
+    }
+
+    [Fact]
+    public void CB3533_a_gate_in_place_2_of_the_machine_counts_like_one_in_place_1()
+    {
+        // CB-3352 gave a machine up to four places; the probe read place 1 only, so a page test run in place 2 was not seen:
+        // the agent stayed idle, and a run longer than the claim lease lost the card.
+        using var h = Harness((Builder, Folder, true), (Ba, @"D:\Repos\coordboard-worktrees\claude-ba", true));
+        Add(h, Builder, "claude-code");
+        Add(h, Ba, "claude-code");
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        var gates = new GateProbe(lockDir, h.Clock);
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, gates: gates);
+        var before = reports.StatusSignature();
+        gates.Running().ShouldBeEmpty("no place exists yet: a machine without a gate");
+
+        Place(h, 2, "D:/Repos/coordboard-worktrees/claude-builder-1", TimeSpan.FromSeconds(40), "page tests");
+
+        gates.Current().ShouldBeNull("place 1 is empty");
+        gates.Running().Select(g => g.What).ShouldBe(["page tests"]);
+        var builder = reports.Build(h.Host.Find(Builder)!);
+        builder.Gate.ShouldBe("page tests since 07:42 UTC");
+        builder.Status.ShouldBe("working");
+        builder.StatusReason.ShouldBe("running a gate: page tests since 07:42 UTC");
+        reports.Build(h.Host.Find(Ba)!).Status.ShouldBe("idle");
+        reports.StatusSignature().ShouldNotBe(before, "the board hears of it at the next pulse");
+
+        // Places 3 and 4 are read the same way.
+        Directory.Delete(lockDir + ".2", recursive: true);
+        reports.Build(h.Host.Find(Builder)!).Gate.ShouldBeNull();
+        Place(h, 4, "D:/Repos/coordboard-worktrees/claude-builder-1", TimeSpan.FromSeconds(5), "script tests");
+        reports.Build(h.Host.Find(Builder)!).Gate.ShouldBe("script tests since 07:42 UTC");
+        // A folder beyond the script's four places is not one.
+        Directory.Delete(lockDir + ".4", recursive: true);
+        Place(h, 5, "D:/Repos/coordboard-worktrees/claude-builder-1", TimeSpan.FromSeconds(5), "not a place");
+        reports.Build(h.Host.Find(Builder)!).Gate.ShouldBeNull();
+    }
+
+    [Fact]
+    public void CB3533_two_agents_running_gates_in_two_places_each_show_their_own()
+    {
+        const string Tester = "claude-tester";
+        using var h = Harness((Builder, Folder, true), (Ba, @"D:\Repos\coordboard-worktrees\claude-ba", true), (Tester, @"D:\Repos\coordboard-worktrees\claude-tester", true));
+        Add(h, Builder, "claude-code");
+        Add(h, Ba, "claude-code");
+        Add(h, Tester, "claude-code");
+        Place(h, 1, @"D:\Repos\coordboard-worktrees\claude-ba", TimeSpan.FromSeconds(20), "coord tests");
+        var gates = new GateProbe(Place(h, 2, "D:/Repos/coordboard-worktrees/claude-builder-1/clients/dashboard", TimeSpan.FromSeconds(50), "page tests"), h.Clock);
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, gates: gates);
+
+        gates.Running().Select(g => g.What).ShouldBe(["coord tests", "page tests"]);
+        var ba = reports.Build(h.Host.Find(Ba)!);
+        ba.Gate.ShouldBe("coord tests since 07:42 UTC");
+        ba.Status.ShouldBe("working");
+        var builder = reports.Build(h.Host.Find(Builder)!);
+        builder.Gate.ShouldBe("page tests since 07:42 UTC", "a folder below the agent's work folder counts, in place 2 as in place 1");
+        builder.Status.ShouldBe("working");
+        builder.StatusReason.ShouldBe("running a gate: page tests since 07:42 UTC");
+        // An agent with a gate in neither place stays as it is.
+        var tester = reports.Build(h.Host.Find(Tester)!);
+        tester.Gate.ShouldBeNull();
+        tester.Status.ShouldBe("idle");
+    }
+
+    [Fact]
+    public void CB3533_a_place_2_whose_beat_stopped_does_not_count()
+    {
+        using var h = Harness((Builder, Folder, true), (Ba, @"D:\Repos\coordboard-worktrees\claude-ba", true));
+        Add(h, Builder, "claude-code");
+        Add(h, Ba, "claude-code");
+        // The holder of place 2 died four minutes ago; place 1 runs another agent's gate.
+        Place(h, 1, @"D:\Repos\coordboard-worktrees\claude-ba", TimeSpan.FromSeconds(20), "coord tests");
+        var gates = new GateProbe(Place(h, 2, "D:/Repos/coordboard-worktrees/claude-builder-1", TimeSpan.FromMinutes(4), "page tests"), h.Clock);
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, gates: gates);
+
+        gates.Running().Select(g => g.What).ShouldBe(["coord tests"]);
+        var builder = reports.Build(h.Host.Find(Builder)!);
+        builder.Gate.ShouldBeNull();
+        builder.Status.ShouldBe("idle");
+        reports.Build(h.Host.Find(Ba)!).Gate.ShouldBe("coord tests since 07:42 UTC");
+
+        // No beat file at all (the place is being taken or released), or no dir: no gate either.
+        File.Delete(Path.Combine(_tmp, "gate.lock.2", "beat"));
+        reports.Build(h.Host.Find(Builder)!).Gate.ShouldBeNull();
+        // The beat comes back: it counts again.
+        Place(h, 2, "D:/Repos/coordboard-worktrees/claude-builder-1", TimeSpan.FromSeconds(30), "page tests");
+        reports.Build(h.Host.Find(Builder)!).Gate.ShouldBe("page tests since 07:42 UTC");
+    }
+
     [Fact]
     public void An_agent_waiting_in_the_gate_queue_reports_waiting_with_its_position_and_eta()
     {

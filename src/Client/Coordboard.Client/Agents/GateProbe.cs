@@ -11,6 +11,7 @@ namespace Coordboard.Client.Agents;
 /// counts while the beat is under <see cref="BeatFresh"/> old, so a dead holder stops counting within minutes. The client
 /// reports a gate running in an agent's work folder, and the board takes it as that agent's activity: a long gate keeps
 /// its card's claim lease (CB-513's lapsed twice during the chaos suite and the full gate).
+/// CB-3533: a machine with several places (CB-3352) has a lock folder per place; <see cref="Running"/> reads them all.
 /// CB-1764: the same lock now has a FIFO ticket queue (<see cref="Queue"/>, folders under <c>&lt;lock&gt;.q</c>) and a
 /// history of finished gates (<c>&lt;lock&gt;.history</c>); the client reports an agent queued for a gate as waiting with
 /// its position and estimated wait, so the board shows the gate queue and its ETAs.
@@ -28,6 +29,9 @@ public sealed class GateProbe
 
     /// <summary>CB-1764: the ETA assumed when no gate has finished yet (the script's GATE_LOCK_ETA_DEFAULT, in seconds).</summary>
     public const double DefaultGateSeconds = 600;
+
+    /// <summary>CB-3533: how many places a machine's queue can have (the script's MAX_PLACES).</summary>
+    public const int MaxPlaces = 4;
 
     private const int HistoryKeep = 20;
 
@@ -61,13 +65,31 @@ public sealed class GateProbe
             ? d
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".coordboard", "gate.lock");
 
-    /// <summary>The gate running now, or null (no lock, no dir in it, or a beat that stopped).</summary>
-    public Gate? Current()
+    /// <summary>The gate running in place 1 now, or null (no lock, no dir in it, or a beat that stopped).</summary>
+    public Gate? Current() => At(_lock);
+
+    /// <summary>
+    /// CB-3533: every gate running on this machine. Since CB-3352 a machine can have up to <see cref="MaxPlaces"/> places behind
+    /// its one queue: place 1 is the lock folder, places 2 to 4 are <c>&lt;lock&gt;.2</c> to <c>&lt;lock&gt;.4</c>, each with its
+    /// own <c>info</c> and <c>beat</c>. A place that does not exist, or whose beat stopped, has no gate.
+    /// </summary>
+    public IReadOnlyList<Gate> Running()
+    {
+        var gates = new List<Gate>();
+        for (var place = 1; place <= MaxPlaces; place++)
+        {
+            if (At(place == 1 ? _lock : _lock + "." + place.ToString(CultureInfo.InvariantCulture)) is { } gate) gates.Add(gate);
+        }
+
+        return gates;
+    }
+
+    private Gate? At(string place)
     {
         try
         {
-            var beat = Path.Combine(_lock, "beat");
-            var info = Path.Combine(_lock, "info");
+            var beat = Path.Combine(place, "beat");
+            var info = Path.Combine(place, "info");
             if (!File.Exists(beat) || !File.Exists(info)) return null;
             if (_clock.GetUtcNow() - new DateTimeOffset(File.GetLastWriteTimeUtc(beat), TimeSpan.Zero) > BeatFresh) return null;
             var fields = ReadFields(info);
