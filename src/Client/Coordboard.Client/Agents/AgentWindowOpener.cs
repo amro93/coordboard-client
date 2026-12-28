@@ -132,6 +132,12 @@ public sealed class AgentWindowOpener(
             return new(Refused, AgentFolders.NoFolderRefusal(handle, "claude-code"));
         }
 
+        // CB-3461: a folder linked for another agent is linked again, or refused while that agent works here.
+        if (FolderOwner.Settle(handle, "claude-code", folder, config, clientExe ?? CurrentClientExe(), config.FilePath, host.IsAtHome, log, _apps) is { } others)
+        {
+            return new(Refused, others, conversation, folder);
+        }
+
         // CB-3389: the window's own board connection; a window that could never join the board is refused before anything stops.
         if (ClaudeWindow.Plan(config, handle, folder, conversation, clientExe ?? CurrentClientExe(), out var refusal) is not { } window)
         {

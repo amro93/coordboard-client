@@ -106,6 +106,7 @@ public static class DoctorChecks
         new Check("adapter-missing", AdapterMissing),
         new Check("acp-adapter", AcpAdapterMissing),
         new Check("work-folder", WorkFolders),
+        new Check("folder-link", FolderLinks),
         new Check("kilo-board-tools", KiloBoardTools),
         new Check("app-sessions", AppSessions),
         new Check("packaged-appdata", PackagedAppData),
@@ -632,6 +633,38 @@ public static class DoctorChecks
                 $"{dir}: {reason}",
                 $"Give {handle} its own git worktree: run coordboard-client link {handle} --app <app> --folder <worktree>, or set it up on this computer's local page.",
                 FixKinds.Manual, "CB-1676");
+        }
+    }
+
+    /// <summary>
+    /// CB-3461: an agent's folder is linked to the board for another agent (it was taken over from that one): an app opened there
+    /// by hand joins the board under the other name. The client's own starts link it again, or are refused while the other works here.
+    /// </summary>
+    public static IEnumerable<DoctorFinding> FolderLinks(DoctorContext c)
+    {
+        var homed = new HashSet<string>(c.HomedAgents, StringComparer.OrdinalIgnoreCase);
+        foreach (var (handle, local) in c.Config.Agents.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!homed.Contains(handle) || local.WorkDir is not { Length: > 0 } dir || !Directory.Exists(dir))
+            {
+                continue;
+            }
+
+            var app = local.App is { Length: > 0 } configured && configured != AgentLocalConfig.AttachedSessionApp
+                ? configured
+                : c.Agents.FirstOrDefault(a => string.Equals(a.Handle, handle, StringComparison.OrdinalIgnoreCase))?.App;
+            if (Agents.FolderOwner.Other(handle, app, dir, c.Config.Project, c.ConfigPath) is not { } other)
+            {
+                continue;
+            }
+
+            yield return new($"folder-link:{handle}", "folder-link", handle, Severities.Medium,
+                $"{handle}'s work folder is linked to the board for {other}",
+                $"{dir}: an app opened there by hand joins the board as {other}, not as {handle}; " + (homed.Contains(other)
+                    ? $"{other} still works on this computer, so the client starts nothing for {handle} there"
+                    : $"{other} no longer works on this computer, so the client links the folder again before it starts {handle} there"),
+                $"Link it for {handle}: coordboard-client link {handle} --app {Agents.AgentFolders.LinkApp(app)} --folder \"{dir}\". Or give {handle} a folder of its own.",
+                FixKinds.Manual, "CB-3461");
         }
     }
 

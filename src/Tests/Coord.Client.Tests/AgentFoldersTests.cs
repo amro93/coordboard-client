@@ -362,7 +362,7 @@ public sealed class AgentFoldersTests : IDisposable
         (await Folders(config, log).EnsureAsync(Agent, "kilo-code")).Folder.ShouldBe(own);
 
         File.ReadAllText(Path.Combine(own, "kilo.json")).ShouldContain("\"coordboard\"");
-        WorkFolderCheck.BoardLink("kilo-code", own, "CB").ShouldBe(new FolderLink(true, null));
+        WorkFolderCheck.BoardLink("kilo-code", own, "CB").ShouldBe(new FolderLink(true, null, Agent));
         log.Snapshot(e => e.Agent == Agent).ShouldContain(e => e.Message.Contains("it had no board link"));
     }
 
@@ -1019,7 +1019,7 @@ public sealed class AgentFoldersTests : IDisposable
         SignInAgentApp.Record(config, Agent, app);
 
         (await folders.EnsureAsync(Agent, app)).Folder.ShouldBe(own);
-        WorkFolderCheck.BoardLink(app, own, "CB").ShouldBe(new FolderLink(true, null));
+        WorkFolderCheck.BoardLink(app, own, "CB").ShouldBe(new FolderLink(true, null, Agent));
     }
 
     [Fact]

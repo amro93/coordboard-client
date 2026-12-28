@@ -608,6 +608,11 @@ public static class LocalApi
                 return Results.Conflict(new { error = $"{handle} already has a Kilo session starting or running on this computer: close it first or use --restart" });
             }
 
+            if (manager.SettleFolder(handle, config.Current.Agents.GetValueOrDefault(handle)?.WorkDir) is { } folder)
+            {
+                return Results.Conflict(new { error = folder }); // CB-3461
+            }
+
             if (!manager.TryReserveDirectSession(handle, port))
             {
                 return Results.Conflict(new { error = $"{handle} already has a Kilo session starting on this computer: close it first" });

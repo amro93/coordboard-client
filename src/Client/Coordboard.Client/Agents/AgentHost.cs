@@ -247,6 +247,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
     public AgentState? Find(string handle) => _agents.GetValueOrDefault(handle);
 
+    /// <summary>CB-3461: the agent works on this computer: it is homed here and not retired.</summary>
+    public bool IsAtHome(string handle) => _agents.Values.Any(a => !a.Retired && string.Equals(a.Handle, handle, StringComparison.OrdinalIgnoreCase));
+
     public AgentState? FindByParticipant(Guid participantId) => _agents.Values.FirstOrDefault(a => a.ParticipantId == participantId);
 
     // ───────────────────────── agents list (§5) ─────────────────────────
@@ -2403,6 +2406,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         set
         {
             field = value;
+            field?.AtHome = IsAtHome; // CB-3461
             field?.Repaired = handle => _ = WakeAsync(handle, "its work folder is repaired"); // CB-3386
         }
     }

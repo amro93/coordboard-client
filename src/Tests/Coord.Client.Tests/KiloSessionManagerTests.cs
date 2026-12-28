@@ -139,6 +139,38 @@ public sealed class KiloSessionManagerTests
         h.Host.IsAttachedOnly("kilo-1").ShouldBeTrue();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_folder_linked_for_another_agent_is_linked_again_or_refused_while_that_agent_works_here(bool oldAtHome)
+    {
+        // CB-3461: the session would join the board as the other agent.
+        var dir = Path.Combine(Path.GetTempPath(), "cb-kilo-mgr-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        Coordboard.Client.Setup.AgentLink.Link("kilo-code", "kilo-old", dir, "/opt/coordboard-client", null);
+        var before = await File.ReadAllTextAsync(Path.Combine(dir, "kilo.json"));
+        var http = new FakeKiloHttp(req => req.RequestUri!.AbsolutePath switch
+        {
+            "/session/status" => JsonResp(new Dictionary<string, object>()),
+            "/session" => JsonResp(new[] { new { id = "ses_123", time = new { updated = 1000L } } }),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+        });
+        var (h, mgr, _, launcher, _) = Create(http, workDir: dir);
+        using var _ = h;
+        if (oldAtHome) h.AddAgent("kilo-old", app: "kilo");
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: false);
+
+        res.Outcome.ShouldBe(oldAtHome ? KiloSessionOutcomes.Refused : KiloSessionOutcomes.Started, res.Detail);
+        launcher.ServesStarted.Count.ShouldBe(oldAtHome ? 0 : 1);
+        WorkFolderCheck.BoardLink("kilo-code", dir, "BIM").Agent.ShouldBe(oldAtHome ? "kilo-old" : "kilo-1");
+        if (oldAtHome)
+        {
+            res.Detail.ShouldContain("@kilo-old");
+            (await File.ReadAllTextAsync(Path.Combine(dir, "kilo.json"))).ShouldBe(before);
+        }
+    }
+
     [Fact]
     public async Task Start_adds_the_board_server_to_kilo_json_when_it_is_missing_and_keeps_other_settings()
     {

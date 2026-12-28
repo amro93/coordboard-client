@@ -5,14 +5,15 @@ using Coordboard.Client.Setup;
 namespace Coordboard.Client.Agents;
 
 /// <summary>
-/// CB-3389: how a Claude Code window (Open window, Restart) joins the board as its agent, for every kind of folder.
-/// A folder linked by command starts <c>coordboard-client mcp &lt;handle&gt;</c> itself. The setup page's <c>.mcp.json</c> reads its
-/// address and key from variables only a run without a window gets, and a card's worktree has no board server at all: there
-/// the window is given <c>coordboard-client mcp</c> with <c>--mcp-config</c>, which Claude Code takes over the folder's server of
-/// the same name. Neither the file nor the command line holds a key.
+/// CB-3389: how a Claude Code window (Open window, Restart) joins the board as its agent, for every kind of folder: it is given
+/// <c>coordboard-client mcp &lt;handle&gt;</c> with <c>--mcp-config</c>, which Claude Code takes over the folder's server of the same
+/// name. The folder's own setting may read its address and key from variables a window hasn't got (the setup page's), name
+/// another agent, or be missing (a card's worktree). CB-3461: also when the folder is linked the right way: Claude Code asks
+/// the person to approve a folder's server, and it ignores the client's yes (<see cref="AgentLink.ClaudeEnableServer"/>) until the
+/// folder is trusted; a server given on the command line needs no approval. Neither the file nor the command line holds a key.
 /// </summary>
 /// <param name="Args">The arguments of <c>claude</c>.</param>
-/// <param name="File">The setting <see cref="Write"/> makes for the window; null when the folder's own link serves it.</param>
+/// <param name="File">The setting <see cref="Write"/> makes for the window; null when this client can't name its own program and the folder's own link serves it.</param>
 /// <param name="Content">What that file holds.</param>
 public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, string? Content)
 {
@@ -27,9 +28,9 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
         List<string> args = conversation is null ? [] : [.. AppConversationLocator.ResumeArgs("claude-code", conversation)];
         string? file = null;
         string? content = null;
-        if (!AgentLink.FolderLinksWindow(folder))
+        var cfg = config.Current;
+        if (clientExe is not null || !AgentLink.FolderLinksWindow(folder) || !FolderOwner.ClaudeJoinsAs(handle, folder, cfg.Project))
         {
-            var cfg = config.Current;
             // CB-342: an agent of a further project is named PROJECT/handle, or it would attach in the first project.
             var address = cfg.EnrolmentKey is null ? handle : new AgentAddress(cfg.Project, handle).ToString();
             if (clientExe is null)

@@ -201,8 +201,9 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         var argTemplate = canResume ? template.ResumeArgs : template.FreshArgs;
         var args = argTemplate.Select(a => Fill(a, values)).ToList();
         // CB-1254: an unsupervised run uses the folder's .mcp.json; a folder without the board server gets it inline too,
-        // or the run has no board tools and no approval_request (its permission-prompt tool) and fails at once.
-        if ((ctx.IsSupervised || !Setup.AgentLink.FolderLinksBoard(ctx.WorkDir))
+        // or the run has no board tools and no approval_request (its permission-prompt tool) and fails at once. CB-3461: so does
+        // one in a folder linked for another agent, or it would join the board as that one.
+        if ((ctx.IsSupervised || !FolderOwner.ClaudeJoinsAs(ctx.Handle, ctx.WorkDir, ctx.Project))
             && string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
         {
             args.Add("--mcp-config");

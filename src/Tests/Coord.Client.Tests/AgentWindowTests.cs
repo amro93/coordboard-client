@@ -208,7 +208,7 @@ public sealed class AgentWindowTests : IDisposable
     }
 
     [Fact]
-    public async Task A_folder_that_links_the_board_itself_gets_no_second_board_server()
+    public async Task A_window_in_a_linked_folder_gets_the_board_server_too_so_nobody_has_to_approve_it()
     {
         await File.WriteAllTextAsync(Path.Combine(_workDir, ".mcp.json"), """{"mcpServers":{"coordboard":{"type":"stdio","command":"x"}}}""");
         using var h = Harness();
@@ -217,7 +217,8 @@ public sealed class AgentWindowTests : IDisposable
 
         (await Opener(h, windows).OpenAsync(Agent)).Status.ShouldBe("done");
 
-        windows.Started.ShouldHaveSingleItem().Args.ShouldNotContain("--mcp-config");
+        // CB-3461: Claude Code asks about a folder's server, not about one from the command line; of the same name only that one starts.
+        windows.Started.ShouldHaveSingleItem().Args.ShouldContain("--mcp-config");
     }
 
     [Fact]
