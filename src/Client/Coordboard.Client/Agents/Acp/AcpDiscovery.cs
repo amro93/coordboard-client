@@ -79,7 +79,8 @@ public static class AcpRegistry
 }
 
 /// <summary>CB-1202: what one discovery found for an agent.</summary>
-public sealed record AcpCheck(bool Supported, int? Protocol, string? Agent, IReadOnlyList<string> AuthMethods, string? Reason)
+public sealed record AcpCheck(bool Supported, int? Protocol, string? Agent, IReadOnlyList<string> AuthMethods, string? Reason,
+    bool TakesImages = false, bool TakesFiles = false)
 {
     public static AcpCheck McpOnly(string reason, string? agent = null) => new(false, null, agent, [], reason);
 
@@ -141,7 +142,7 @@ public sealed class AcpDiscovery(IAcpSessionClient acp, IServerApi api, IDeviceT
         if (opened.Session is not { } session) return AcpCheck.McpOnly(Reason(command, opened.Failure!), opened.Failure?.Agent);
         await using (session.ConfigureAwait(false))
         {
-            return new AcpCheck(true, 1, session.Agent, session.AuthMethods, null);
+            return new AcpCheck(true, 1, session.Agent, session.AuthMethods, null, session.TakesImages, session.TakesFiles);
         }
     }
 
@@ -189,7 +190,8 @@ public sealed class AcpDiscovery(IAcpSessionClient acp, IServerApi api, IDeviceT
                 {
                     token ??= await deviceTokens.GetAsync(ct).ConfigureAwait(false);
                     await api.ReportAcpAsync(token, cfg.Project, handle,
-                        new AcpReport(result.Supported, result.Protocol, result.Agent, [.. result.AuthMethods], result.Reason), ct).ConfigureAwait(false);
+                        new AcpReport(result.Supported, result.Protocol, result.Agent, [.. result.AuthMethods], result.Reason,
+                            result.Supported ? result.TakesImages : null, result.Supported ? result.TakesFiles : null), ct).ConfigureAwait(false);
                     var changed = prior is null || prior.Result.ToString() != result.ToString();
                     _state[handle] = new State(key, result, now, null, 0);
                     if (changed) log.Write(LogKinds.Info, handle, $"ACP discovery: {result}");
