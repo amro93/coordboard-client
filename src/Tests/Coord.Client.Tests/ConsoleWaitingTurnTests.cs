@@ -190,4 +190,30 @@ public sealed class ConsoleWaitingTurnTests
         Ended(h)[0].GetProperty("ok").GetBoolean().ShouldBeTrue("the wait was ended for a message: no failure");
         await manager.CloseAsync(Handle, "test");
     }
+
+    [Fact]
+    public async Task A_turn_that_works_again_after_a_cancel_it_did_not_take_is_not_given_up()
+    {
+        var (h, manager, session) = await WorkingAsync();
+        using var host = h;
+        manager.WaitEndLimit = TimeSpan.FromMilliseconds(300);
+        session.IgnoreCancel = true;
+        session.Raise("tool_call", Step("y1", "Yield"));
+        (await manager.PromptAsync(Handle, null, "are you there?", "alice")).Detail.ShouldBe("queued");
+        await HostHarness.Eventually(() => session.Cancelled);
+
+        session.Raise("tool_call", Step("y1", null, "completed"));
+        session.Raise("tool_call", Step("b1", "Bash", "in_progress"));
+        await Task.Delay(TimeSpan.FromMilliseconds(900));
+
+        Ended(h).ShouldBeEmpty("work is never interrupted");
+        session.Prompts.ShouldNotContain("are you there?");
+
+        // The next wait is ended for the same message.
+        session.Raise("tool_call", Step("b1", null, "completed"));
+        session.Raise("tool_call", Step("y2", "Yield"));
+        await HostHarness.Eventually(() => session.Prompts.Contains("are you there?"));
+        Ended(h)[0].GetProperty("waitEnded").GetBoolean().ShouldBeTrue();
+        await manager.CloseAsync(Handle, "test");
+    }
 }

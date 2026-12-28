@@ -467,8 +467,9 @@ public sealed class ConsoleSessionManager(
     /// <summary>
     /// CB-3484: a message waits and the turn only waits too, for work the agent started in the background: the wait is ended,
     /// so the message runs next. The app keeps its background commands and tells the agent when they are done. A turn with
-    /// any other open step, a background agent (it would be killed) or an open permission request is never touched. The
-    /// caller holds the console's gate.
+    /// any other open step, a background agent (it would be killed) or an open permission request is never touched. One gap
+    /// is left that the client can't close: when the wait ends by itself in the milliseconds between the last look and the
+    /// app's getting the cancel, the cancel hits a turn that has just begun to work again. The caller holds the console's gate.
     /// </summary>
     private void EndWaitForMessageLocked(OpenConsole open)
     {
@@ -513,6 +514,14 @@ public sealed class ConsoleSessionManager(
         lock (open.Gate)
         {
             if (!ReferenceEquals(open.TurnCts, turn)) return;
+            if (!MessageMayEndWait(open))
+            {
+                // The app did not take the cancel and the wait ended by itself: the agent works again. The message waits as
+                // behind any work, and the next wait can be ended.
+                open.EndingWaitOf = null;
+                open.WaitEnded = false;
+                return;
+            }
         }
 
         await CancelTurnAsync(turn).ConfigureAwait(false);
