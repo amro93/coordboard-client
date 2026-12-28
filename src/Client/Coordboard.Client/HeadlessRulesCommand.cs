@@ -4,7 +4,7 @@ using Coordboard.Client.Setup;
 namespace Coordboard.Client;
 
 /// <summary>
-/// CB-2304 (review item 1): <c>coordboard-client headless-rules show | approve | revoke</c>. The device's sponsor says yes once,
+/// CB-2304 (review item 1): <c>coordboard-client headless-rules show | approve | revoke | read-folder</c>. The device's sponsor says yes once,
 /// in a terminal on this device, to the full list of command rules for headless Claude agents. Nothing is written before
 /// that yes; an agent or a script cannot give it (no terminal, or the input is not typed by a person, means a refusal).
 /// </summary>
@@ -123,10 +123,60 @@ public static class HeadlessRulesCommand
                 return 0;
             }
 
+            case "read-folder":
+                return await ReadFolderAsync(rest, store, output, error, inputRedirected, input).ConfigureAwait(false);
+
             default:
-                await error.WriteLineAsync("headless-rules actions: show, approve, revoke.").ConfigureAwait(false);
+                await error.WriteLineAsync("headless-rules actions: show, approve, revoke, read-folder.").ConfigureAwait(false);
                 return 2;
         }
+    }
+
+    /// <summary>
+    /// CB-3501: names a folder that reading commands may read without asking, for example another repository's checkout; with
+    /// <c>--remove</c> it is taken out again. Only a person at the terminal does this.
+    /// </summary>
+    private static async Task<int> ReadFolderAsync(string[] rest, ConfigStore store, TextWriter output, TextWriter error, bool inputRedirected, TextReader input)
+    {
+        var remove = rest.Contains("--remove", StringComparer.Ordinal);
+        if (rest.Skip(1).Where(a => a != "--remove").ToList() is not [{ Length: > 0 } named])
+        {
+            await error.WriteLineAsync("headless-rules read-folder <folder> [--remove]").ConfigureAwait(false);
+            return 2;
+        }
+
+        if (inputRedirected)
+        {
+            await error.WriteLineAsync("headless-rules read-folder needs a terminal on this device: type the answer yourself. No agent or script can give it.").ConfigureAwait(false);
+            return 2;
+        }
+
+        var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(named));
+        if (!remove)
+        {
+            if (!Directory.Exists(folder))
+            {
+                await error.WriteLineAsync($"there is no folder {folder}").ConfigureAwait(false);
+                return 2;
+            }
+
+            await output.WriteLineAsync($"Claude agents on this device could read everything in {folder} without asking, except files that hold secrets. "
+                + "It counts for projects whose command list has reading switched on.").ConfigureAwait(false);
+            await output.WriteAsync("Type yes to allow it: ").ConfigureAwait(false);
+            if (!string.Equals((await input.ReadLineAsync().ConfigureAwait(false))?.Trim(), "yes", StringComparison.Ordinal))
+            {
+                await output.WriteLineAsync("not allowed: nothing was changed.").ConfigureAwait(false);
+                return 1;
+            }
+        }
+
+        store.Update(c =>
+        {
+            c.WorkRulesReadFolders.RemoveAll(f => GitCheckout.SamePath(f, folder));
+            if (!remove) c.WorkRulesReadFolders.Add(folder);
+        });
+        await output.WriteLineAsync(remove ? $"{folder} is not on the list any more." : $"allowed: {folder}").ConfigureAwait(false);
+        return 0;
     }
 
     private static async Task ShowAsync(ConfigStore store, TextWriter output, string? claudeHome)
@@ -144,6 +194,12 @@ public static class HeadlessRulesCommand
         foreach (var (_, handle, _) in ClaudeAgents(store)) await output.WriteLineAsync($"  {handle}: " + string.Join(", ", HeadlessPermissions.OwnBranchPush(handle))).ConfigureAwait(false);
         await output.WriteLineAsync("Refused (a deny beats an allow):").ConfigureAwait(false);
         foreach (var rule in HeadlessPermissions.AllDenies()) await output.WriteLineAsync("  " + rule).ConfigureAwait(false);
+
+        if (store.Current.WorkRulesReadFolders.Count > 0)
+        {
+            await output.WriteLineAsync("Folders that may be read without asking, beside an agent's own work copies (where a project's list has reading switched on):").ConfigureAwait(false);
+            foreach (var folder in store.Current.WorkRulesReadFolders) await output.WriteLineAsync("  " + folder).ConfigureAwait(false);
+        }
 
         await output.WriteLineAsync("What the yes changes:").ConfigureAwait(false);
         await output.WriteLineAsync("  A general rule to change files (Edit, Write) in an agent's own settings file is replaced: only in its work folder. A copy of the old file is kept.").ConfigureAwait(false);

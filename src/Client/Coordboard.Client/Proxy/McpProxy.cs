@@ -31,7 +31,8 @@ public sealed class McpProxy(
     McpSessionStore? sessions = null,
     TimeProvider? clock = null,
     Hosting.ClientMetrics? metrics = null,
-    Agents.HandoverPreflight? handover = null)
+    Agents.HandoverPreflight? handover = null,
+    Agents.ReadingCommands? reading = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
 
@@ -631,6 +632,13 @@ public sealed class McpProxy(
             return unpushedCached;
         }
 
+        if (reading?.Answer(binding.Handle, body) is { } allowed)
+        {
+            var allowedCached = new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], allowed);
+            await WriteCachedResponseAsync(ctx, allowedCached, session.SessionId, ct);
+            return allowedCached;
+        }
+
         var server = config.Current.ServerUri;
         if (server is null)
         {
@@ -915,6 +923,15 @@ public sealed class McpProxy(
                 id = ho.Id,
                 result = new { content = new[] { new { type = "text", text = unpushed } }, isError = true },
             }), ct);
+            return null;
+        }
+
+        if (reading?.Answer(binding.Handle, body) is { } allowed)
+        {
+            // CB-3501: a command that only reads: the board is not asked.
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.Body.WriteAsync(allowed, ct);
             return null;
         }
 

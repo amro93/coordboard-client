@@ -1,0 +1,108 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Setup;
+
+namespace Coordboard.Client.Agents;
+
+/// <summary>
+/// CB-3501: Claude Code asks for many commands that only read, because a rule can't describe them safely. When the project's
+/// list has that switch and a person said yes to it, the client answers such a request itself; every other one goes to the
+/// board. Claude Code asks only after its own refusals, so a refused command never gets here. It is a protection against
+/// mistakes: an agent can read every file of its account with its Read tool anyway.
+/// </summary>
+public sealed class ReadingCommands
+{
+    private readonly ConfigStore _config;
+    private readonly IGitCommands _git;
+    private readonly ActivityLog _log;
+    private readonly Func<string, string?> _runFolder;
+    private readonly string _claudeHome;
+
+    /// <summary><paramref name="runFolder"/> names the folder an agent's run works in, when it is not its work folder.</summary>
+    public ReadingCommands(ConfigStore config, IGitCommands git, ActivityLog log, Func<string, string?>? runFolder = null, string? claudeHome = null)
+    {
+        _config = config;
+        _git = git;
+        _log = log;
+        _runFolder = runFolder ?? (_ => null);
+        _claudeHome = claudeHome ?? HeadlessPermissions.DefaultClaudeHome;
+    }
+
+    /// <summary>The answer to an <c>approval_request</c> for a Bash command that only reads; null for anything else.</summary>
+    public byte[]? Answer(string handle, byte[] body)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        if (!WorkRules.ReadingAllowed(_config.Current)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement is not { ValueKind: JsonValueKind.Object } call || !Is(call, "method", "tools/call") || !call.TryGetProperty("id", out var id)
+                || !call.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object || !Is(p, "name", "approval_request")
+                || !p.TryGetProperty("arguments", out var args) || args.ValueKind != JsonValueKind.Object || !Is(args, "tool_name", "Bash")
+                || args.EnumerateObject().Any(a => a.Name is not ("tool_name" or "input" or "tool_use_id"))
+                || !args.TryGetProperty("input", out var input) || input.ValueKind != JsonValueKind.Object
+                || input.EnumerateObject().Any(a => a.Name is not ("command" or "description" or "timeout" or "run_in_background"))
+                || !input.TryGetProperty("command", out var command) || command.ValueKind != JsonValueKind.String
+                || !Allows(handle, command.GetString()!)) return null;
+            return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id,
+                result = new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(new { behavior = "allow", updatedInput = input }) } } },
+            }));
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        static bool Is(JsonElement e, string name, string value) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() == value;
+    }
+
+    /// <summary>Whether the command needs no answer from the board. One that passes is written to the client's log.</summary>
+    public bool Allows(string handle, string command)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        var cfg = _config.Current;
+        if (!WorkRules.ReadingAllowed(cfg) || cfg.Agents.GetValueOrDefault(handle)?.WorkDir is not { Length: > 0 } work || !Directory.Exists(work)) return false;
+        try
+        {
+            var folder = _runFolder(handle) is { Length: > 0 } run && Directory.Exists(run) ? run : work;
+            var denies = ClaudeWorkCheck.Evaluate(folder, _claudeHome, [], acpMode: null).Deny;
+            if (!ReadingPrograms.OnlyReads(command, folder, new ReadingPlaces(Folders(handle, cfg, folder, work), denies))) return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            return false; // not known: the board is asked
+        }
+
+        var shown = ReportRedactor.Redact(command.ReplaceLineEndings("; ")) ?? "";
+        _log.Write(LogKinds.Run, handle, "only reads, so nobody was asked: " + (shown.Length <= 500 ? shown : shown[..499] + "…"));
+        return true;
+    }
+
+    /// <summary>
+    /// The agent's folder, the folders a person named, and the agent's own other work copies of those repositories: a worktree on
+    /// a branch <c>agent/&lt;handle&gt;-&lt;KEY&gt;-&lt;number&gt;</c>. The main checkout and other agents' copies are not among them.
+    /// </summary>
+    private List<string> Folders(string handle, ClientConfig cfg, string folder, string work)
+    {
+        var folders = new List<string> { folder, work };
+        folders.AddRange(cfg.WorkRulesReadFolders);
+        var own = new Regex($"^branch refs/heads/agent/{Regex.Escape(handle)}-{Regex.Escape(cfg.Project ?? "")}-[0-9]");
+        foreach (var repository in folders.Where(Directory.Exists).Distinct(StringComparer.Ordinal).ToList())
+        {
+            string? at = null;
+            foreach (var line in (_git.Run(repository, "worktree", "list", "--porcelain") ?? "").Split('\n').Select(l => l.TrimEnd('\r')))
+            {
+                if (line.StartsWith("worktree ", StringComparison.Ordinal)) at = line["worktree ".Length..];
+                else if (at is not null && own.IsMatch(line)) folders.Add(at);
+            }
+        }
+
+        return folders;
+    }
+}

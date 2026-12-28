@@ -1,0 +1,517 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Coordboard.Client;
+using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
+using Coordboard.Client.Proxy;
+using Coordboard.Client.Setup;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
+
+namespace Coord.Client.Tests;
+
+/// <summary>
+/// CB-3501: with the project's switch and a person's yes, a command that only reads in the agent's own work copies is
+/// answered by the client; whatever else is in it, and whatever the client doesn't know, goes to the board as before.
+/// </summary>
+public sealed class ReadingCommandsTests : IDisposable
+{
+    private const string Handle = "claude-xu-2";
+    private readonly string _base = Directory.CreateTempSubdirectory("cb3501-").FullName;
+    private readonly FakeTimeProvider _clock = new();
+    private readonly ActivityLog _log;
+    private readonly ClientConfig _cfg;
+    private readonly string _work, _own, _other, _main, _client, _clientOwn;
+
+    public ReadingCommandsTests()
+    {
+        _log = new ActivityLog(_clock);
+        _main = Dir("main");
+        _work = Dir("work");
+        _own = Dir("work-3521");
+        _other = Dir("work-of-another");
+        _client = Dir("client");
+        _clientOwn = Dir("client-3489");
+        foreach (var root in new[] { _main, _work, _own, _other, _client, _clientOwn })
+        {
+            Put(root, "src/Core/Core.cs", "class Core;");
+            Put(root, "src/Core/Domain/Entities.cs", "class E;");
+            Put(root, "docs/a.md", "a");
+            Put(root, "docs/b.md", "b");
+        }
+
+        Put(_work, ".env", "KEY=1");
+        Put(_work, ".claude/settings.json", """{"permissions":{"deny":["Read(**/creds.txt)","Read(**/dev-credentials*)"]}}""");
+        Put(_work, "secret/creds.txt", "x");
+        string[] commands = ["npm ci", ProjectCommands.Reading];
+        _cfg = new ClientConfig
+        {
+            Server = "https://board.test",
+            Project = "CB",
+            WorkRulesCommands = [.. commands],
+            WorkRulesFingerprint = WorkRules.Fingerprint(commands),
+            Agents = { [Handle] = new AgentLocalConfig { App = "claude-code", WorkDir = _work } },
+        };
+    }
+
+    public void Dispose() => Directory.Delete(_base, recursive: true);
+
+    private string Dir(string name) => Directory.CreateDirectory(Path.Combine(_base, name)).FullName.Replace('\\', '/');
+
+    private static void Put(string root, string file, string text)
+    {
+        var path = Path.Combine(root, file);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
+    }
+
+    /// <summary>git worktree list, as the project's and the client's repository would answer.</summary>
+    private sealed class Worktrees(ReadingCommandsTests t) : IGitCommands
+    {
+        public string? Run(string dir, params string[] args)
+        {
+            if (args is not ["worktree", "list", "--porcelain"]) return null;
+            return dir.Replace('\\', '/').StartsWith(t._client, StringComparison.Ordinal)
+                ? $"worktree {t._client}\nHEAD 1\nbranch refs/heads/main\n\nworktree {t._clientOwn}\nHEAD 1\nbranch refs/heads/agent/{Handle}-CB-3489\n"
+                : $"worktree {t._main}\nHEAD 1\nbranch refs/heads/main\n\nworktree {t._work}\nHEAD 1\nbranch refs/heads/agent/{Handle}-CB-1\n\n"
+                  + $"worktree {t._own}\nHEAD 1\nbranch refs/heads/agent/{Handle}-CB-3521\n\nworktree {t._other}\nHEAD 1\nbranch refs/heads/agent/{Handle}-muse-CB-7\n";
+        }
+    }
+
+    private ReadingCommands Make() => new(new ConfigStore(null, _cfg), new Worktrees(this), _log, claudeHome: Path.Combine(_base, "home"));
+
+    private bool Allowed(string command) => Make().Allows(Handle, Fill(command));
+
+    private string Fill(string command) => command.Replace("{work}", _work, StringComparison.Ordinal).Replace("{own}", _own, StringComparison.Ordinal)
+        .Replace("{other}", _other, StringComparison.Ordinal).Replace("{main}", _main, StringComparison.Ordinal)
+        .Replace("{clientOwn}", _clientOwn, StringComparison.Ordinal).Replace("{client}", _client, StringComparison.Ordinal).Replace("{base}", _base.Replace('\\', '/'), StringComparison.Ordinal);
+
+    /// <summary>The shapes of the requests the PO answered by hand, with this test's folders.</summary>
+    public static TheoryData<string> Real => new()
+    {
+        "cd src/Core; sed -n 470,640p Core.cs; echo ------; sed -n 960,1010p Core.cs; echo -----; sed -n 690,760p Domain/Entities.cs", // #672
+        "git grep -n -A6 -E \"Task<string> AgentTokenAsync|AgentOnAsync\\\\(TestBoard\" -- src/Core/Core.cs", // #648
+        "cd {own} && sed -n 750,870p src/Core/Core.cs; sed -n 372,461p docs/a.md | cut -c1-300", // #641
+        "cd {own} && grep -n \"CB1961\\|CB-1961\\|Scenario(\" src/Core/Core.cs | head -60; sed -n 1,130p src/Core/Core.cs", // #636
+        "git fetch origin main; git status -sb | head; git worktree list; git submodule status", // #674 without its last part
+        "git ls-tree -r --name-only HEAD docs", // #680
+        "cd src; grep -rln \"agent\\\\.stop\\|agent\\\\.start\" . ; grep -rn \"agent\" . | head -40; ls Core/*.cs", // #677
+    };
+
+    [Theory]
+    [MemberData(nameof(Real))]
+    public void The_real_reading_requests_ask_nobody(string command) => Allowed(command).ShouldBeTrue();
+
+    [Theory]
+    [MemberData(nameof(Real))]
+    public void The_same_with_one_writing_part_asks(string command)
+    {
+        foreach (var more in new[] { "; touch x", " && rm x", " | tee x", "\ntouch x", " > x", " >> x", "; echo $(touch x)", "; echo `touch x`", " & touch x", "; bash .github/scripts/gate-lock.sh run x -- touch x" })
+            Allowed(command + more).ShouldBeFalse(more);
+        Allowed("touch x; " + command).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Another_repository_is_read_only_when_a_person_named_its_folder()
+    {
+        const string named = "git -C {client} grep -n -i -E \"ended or revoked|FreshSession|/token\\\"\" origin/main -- src"; // #623, #632
+        const string ownCopy = "git -C {clientOwn} grep -n -E \"ForceFresh|ServerPaused = \" -- src"; // #646
+        Allowed(named).ShouldBeFalse();
+        Allowed(ownCopy).ShouldBeFalse();
+        _cfg.WorkRulesReadFolders = [_client];
+        Allowed(named).ShouldBeTrue();
+        Allowed(ownCopy).ShouldBeTrue();
+        Allowed("git -C {client} commit -m x").ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData("cat {own}/docs/a.md", true)]
+    [InlineData("cat {work}/docs/a.md", true)]
+    [InlineData("cat {main}/docs/a.md", false)] // the main checkout
+    [InlineData("cat {other}/docs/a.md", false)] // a longer handle's copy
+    [InlineData("git -C {other} status", false)]
+    [InlineData("cd {main} && git status", false)]
+    [InlineData("ls {base}", false)]
+    [InlineData("cat ../work-3521/docs/a.md", true)]
+    [InlineData("cat ../main/docs/a.md", false)]
+    [InlineData("cd src; cat ../docs/a.md", true)]
+    [InlineData("cd src; cat ../../main/docs/a.md", false)]
+    [InlineData("cat /etc/passwd", false)]
+    [InlineData("cat ~/x", false)]
+    [InlineData("cat docs/missing.md", false)] // the shell may stand elsewhere: not known, so it asks
+    public void Only_the_agents_own_work_copies(string command, bool allowed) => Allowed(command).ShouldBe(allowed);
+
+    [Theory]
+    [InlineData("cat .env")]
+    [InlineData("cat .claude/settings.json")]
+    [InlineData("cat .cl*/settings.json")]
+    [InlineData("cat secret/creds.txt")] // a Read refusal of the folder's settings
+    [InlineData("cat secret/*.txt")]
+    [InlineData("cd secret; cat creds.txt")]
+    [InlineData("grep -rn KEY .")]
+    [InlineData("grep KEY .env")]
+    [InlineData("grep -rn x secret")]
+    [InlineData("git show HEAD:secret/creds.txt")]
+    [InlineData("git show HEAD:.env")]
+    public void Secret_files_always_ask(string command) => Allowed(command).ShouldBeFalse();
+
+    [Fact]
+    public void A_search_that_reads_no_secret_file_passes_beside_one() => Allowed("grep -rn --include=*.cs class src docs").ShouldBeTrue();
+
+    [Fact]
+    public void A_submodules_pointer_is_no_secret_but_a_git_folder_is()
+    {
+        Put(_work, "src/Client/.git", "gitdir: ../../x");
+        Allowed("grep -rn class src").ShouldBeTrue();
+        Put(_work, "src/Other/.git/config", "[remote]");
+        Allowed("grep -rn class src").ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData("sed -i 1d docs/a.md")]
+    [InlineData("sed -n -i 1p docs/a.md")]
+    [InlineData("sed -ni 1p docs/a.md")]
+    [InlineData("sed 1p docs/a.md")]
+    [InlineData("sed -n '1w x' docs/a.md")]
+    [InlineData("sed -n '1e touch x' docs/a.md")]
+    [InlineData("sed -n 's/a/b/w x' docs/a.md")]
+    [InlineData("sed -n 1p -f docs/a.md")]
+    [InlineData("sed -n 1p -e '1w x' docs/a.md")]
+    [InlineData("sort -o x docs/a.md")]
+    [InlineData("sort -ro x docs/a.md")]
+    [InlineData("sort --output=x docs/a.md")]
+    [InlineData("sort --compress-program=touch docs/a.md")]
+    [InlineData("uniq docs/a.md x")]
+    [InlineData("find . -exec touch x")]
+    [InlineData("find . -delete")]
+    [InlineData("tail -f docs/a.md")]
+    [InlineData("wc --files0-from=docs/a.md")]
+    [InlineData("FOO=1 cat docs/a.md")]
+    [InlineData("cat docs/a.md &")]
+    [InlineData("cat < docs/a.md")]
+    [InlineData("cat <<X\nX")]
+    [InlineData("cat docs/{a,b}.md")]
+    [InlineData("cat $HOME/x")]
+    [InlineData("cat \"$HOME/x\"")]
+    [InlineData("echo \"`touch x`\"")]
+    [InlineData("(cat docs/a.md)")]
+    [InlineData("! cat docs/a.md")]
+    [InlineData("cat docs/a.md 2> x")]
+    [InlineData("cat 'docs/a.md")]
+    [InlineData("cat docs/a.md; ; cat docs/a.md")]
+    [InlineData("cat docs/a.md | ")]
+    [InlineData("cat docs/a.md # x\ntouch x")]
+    [InlineData("cat \\\ndocs/a.md")]
+    [InlineData("cd -")]
+    [InlineData("cd")]
+    [InlineData("")]
+    [InlineData("xargs cat")]
+    [InlineData("awk 1 docs/a.md")]
+    [InlineData("git -c core.pager=x log")]
+    [InlineData("git --exec-path=x log")]
+    [InlineData("git log --output=x")]
+    [InlineData("git diff --output x")]
+    [InlineData("git diff --outp=x")]
+    [InlineData("git diff --ext-diff")]
+    [InlineData("git show --textconv HEAD")]
+    [InlineData("git diff --no-index docs/a.md docs/b.md")]
+    [InlineData("git grep -O x")]
+    [InlineData("git grep -Otouch x")]
+    [InlineData("git grep --open-files-in-pager=touch x")]
+    [InlineData("git grep --no-index x")]
+    [InlineData("git grep --untracked x")]
+    [InlineData("git fetch")]
+    [InlineData("git fetch origin --upload-pack=x")]
+    [InlineData("git fetch origin main:main")]
+    [InlineData("git fetch https://example.com/x main")]
+    [InlineData("git fetch --prune origin")]
+    [InlineData("git ls-remote --upload-pack=x origin")]
+    [InlineData("git ls-remote https://example.com/x")]
+    [InlineData("git ls-remote")]
+    [InlineData("git branch x")]
+    [InlineData("git branch -r x")]
+    [InlineData("git branch -D x")]
+    [InlineData("git branch --list -D x")]
+    [InlineData("git worktree add ../x")]
+    [InlineData("git worktree prune")]
+    [InlineData("git submodule update")]
+    [InlineData("git submodule foreach touch x")]
+    [InlineData("git submodule")]
+    [InlineData("git checkout main")]
+    [InlineData("git")]
+    public void Every_trap_asks(string command) => Allowed(command).ShouldBeFalse();
+
+    [Theory]
+    [InlineData("cat docs/*.md | sort -rn -k2 | uniq -c | head -5")]
+    [InlineData("cat -n docs/a.md 2>/dev/null; ls -la docs 2>&1 | tail -n 3")]
+    [InlineData("pwd; wc -l docs/a.md docs/b.md")]
+    [InlineData("sed -n '1,5p;9p' docs/a.md")]
+    [InlineData("sed -n -e 1,5p -e '$p' docs/a.md")]
+    [InlineData("grep -n \"end$\" docs/a.md || echo 'no $(match) here'")]
+    [InlineData("git log --oneline -5 origin/main -- src")]
+    [InlineData("git log -n 3 --format='%h %s' HEAD~3..HEAD")]
+    [InlineData("git show --stat HEAD")]
+    [InlineData("git show origin/main:src/Core/Core.cs | sed -n 1,20p")]
+    [InlineData("git diff --cached --name-only; git diff origin/main...HEAD -U3 -- docs/a.md")]
+    [InlineData("git ls-remote origin main")]
+    [InlineData("git rev-parse --short HEAD")]
+    [InlineData("git branch --list 'agent/*'; git branch --show-current; git branch -r --contains HEAD")]
+    [InlineData("git -C {own} fetch origin main && git -C {own} log --oneline -3")]
+    [InlineData("git ls-files docs\ngit status --porcelain")]
+    [InlineData("cd docs && cat a.md\n")]
+    public void Plain_reading_passes(string command) => Allowed(command).ShouldBeTrue();
+
+    [Fact]
+    public void After_a_cd_that_may_not_have_run_every_place_counts()
+    {
+        Put(_work, "src/docs/a.md", "a");
+        Allowed("git status && cd src; cat docs/a.md").ShouldBeTrue(); // there in both places
+        Allowed("git status && cd src; cat Core/Core.cs").ShouldBeFalse(); // only in one of them
+    }
+
+    [Fact]
+    public void A_link_out_of_the_folder_asks()
+    {
+        if (OperatingSystem.IsWindows()) return; // links need a right there
+        File.CreateSymbolicLink(Path.Combine(_work, "docs", "out.md"), Path.Combine(_main, "docs", "a.md"));
+        Directory.CreateSymbolicLink(Path.Combine(_work, "far"), Path.Combine(_main, "src"));
+        Allowed("cat docs/out.md").ShouldBeFalse();
+        Allowed("cat far/../docs/a.md").ShouldBeFalse();
+        Allowed("cd far; cat Core/Core.cs").ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Without_the_switch_or_the_yes_everything_asks()
+    {
+        const string command = "cat docs/a.md";
+        Allowed(command).ShouldBeTrue();
+        _cfg.WorkRulesFingerprint = null; // taken back
+        Allowed(command).ShouldBeFalse();
+        _cfg.WorkRulesFingerprint = WorkRules.Fingerprint(["npm ci"]); // the yes was for the list without the switch
+        Allowed(command).ShouldBeFalse();
+        _cfg.WorkRulesCommands = ["npm ci"];
+        Allowed(command).ShouldBeFalse();
+        _cfg.WorkRulesCommands = [];
+        _cfg.WorkRulesFingerprint = null;
+        _cfg.HeadlessPermissionsApproved = true; // the terminal's yes is for the standard list only
+        _cfg.HeadlessPermissionsListHash = HeadlessPermissions.ListHash();
+        Allowed(command).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void An_agent_without_a_folder_here_gets_nothing() => Make().Allows("somebody-else", "git status").ShouldBeFalse();
+
+    [Fact]
+    public void What_passed_is_in_the_clients_log()
+    {
+        Allowed("cat docs/a.md").ShouldBeTrue();
+        Allowed("touch x").ShouldBeFalse();
+        _log.Snapshot().Where(e => e.Agent == Handle).ShouldHaveSingleItem().Message.ShouldContain("cat docs/a.md");
+    }
+
+    // ---- the project's file and the list a person sees
+
+    [Fact]
+    public void The_projects_file_switches_reading_on_and_the_list_says_so()
+    {
+        var commands = ProjectCommands.Parse("""{"version":1,"reading":true,"commands":["npm ci"]}""");
+        commands.ShouldBe(["npm ci", ProjectCommands.Reading]);
+        ProjectCommands.Parse("""{"version":1,"reading":"yes","commands":["npm ci"]}""").ShouldBe(["npm ci"]);
+        ProjectCommands.Refusal(ProjectCommands.Reading).ShouldNotBeNull("a command of the file can't pose as the switch");
+        WorkRules.Fingerprint(commands).ShouldNotBe(WorkRules.Fingerprint(["npm ci"]), "the switch needs a yes of its own");
+        WorkRules.Allow(commands).ShouldBe(WorkRules.Allow(["npm ci"]), "it is no rule in the agent's settings");
+        var files = WorkRules.Groups(commands).Single(g => g.Key == "files").Commands;
+        foreach (var line in ProjectCommands.ReadingLines) files.ShouldContain(line);
+        ProjectCommands.ReadingLines.ShouldAllBe(l => l.Length <= 200);
+        WorkRules.Groups(["npm ci"]).Single(g => g.Key == "files").Commands.ShouldNotContain(ProjectCommands.ReadingLines[0]);
+    }
+
+    [Theory]
+    [InlineData("bash .github/scripts/gate-lock.sh status", true)]
+    [InlineData("bash .github/scripts/gate-lock.sh report *", true)]
+    [InlineData("bash .github/scripts/gate-lock.sh wait *", true)]
+    [InlineData("bash .github/scripts/gate-lock.sh release *", true)]
+    [InlineData("bash .github/scripts/gate-lock.sh run *", false)]
+    [InlineData("bash .github/scripts/gate-lock.sh *", false)]
+    [InlineData("bash .github/scripts/gate-lock.sh compile *", false)]
+    [InlineData("bash .github/scripts/gate-lock.sh status run", false)]
+    [InlineData("bash ../gate-lock.sh status", false)]
+    [InlineData("node .github/scripts/gate-lock.sh status", false)]
+    public void Only_the_four_asking_parts_of_the_test_queue_can_be_listed(string command, bool listed) =>
+        (ProjectCommands.Refusal(command) is null).ShouldBe(listed);
+
+    [Fact]
+    public void A_listed_queue_part_never_lets_a_run_through()
+    {
+        string[] commands = ["bash .github/scripts/gate-lock.sh wait *", "bash .github/scripts/gate-lock.sh status", "bash .github/scripts/card-gate.sh *"];
+        bool Permits(string c) => HeadlessPermissions.Permits(WorkRules.Allow(commands), HeadlessPermissions.AllDenies(), "Bash", c);
+        Permits("bash .github/scripts/gate-lock.sh wait x").ShouldBeTrue();
+        Permits("bash .github/scripts/card-gate.sh --show").ShouldBeTrue();
+        Permits("bash .github/scripts/gate-lock.sh run x -- touch y").ShouldBeFalse();
+    }
+
+    // ---- the way of a request
+
+    private async Task<(string Answer, int BoardCalls)> SendAsync(string arguments)
+    {
+        var calls = 0;
+        var tokens = new LocalTokenRegistry();
+        var config = new ConfigStore(null, _cfg);
+        var proxy = new McpProxy(new HttpClient(new Board(() => calls++)), config, tokens, new FakeAgentTokens(), new LoopDetector(), _log, reading: Make());
+        var token = tokens.Issue(new AgentBinding("CB", Handle, Guid.NewGuid(), Guid.NewGuid()));
+        var ctx = new DefaultHttpContext();
+        ctx.Request.Method = "POST";
+        ctx.Request.Headers.Authorization = $"Bearer {token}";
+        ctx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(
+            $$$"""{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"approval_request","arguments":{{{arguments}}}}}"""));
+        ctx.Response.Body = new MemoryStream();
+        await proxy.HandleAsync(ctx);
+        return (Encoding.UTF8.GetString(((MemoryStream)ctx.Response.Body).ToArray()), calls);
+    }
+
+    private sealed class Board(Action called) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            called();
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"jsonrpc":"2.0","id":7,"result":{"from":"board"}}""", Encoding.UTF8, "application/json"),
+            });
+        }
+    }
+
+    [Fact]
+    public async Task The_client_answers_a_reading_request_and_the_board_never_sees_it()
+    {
+        var (answer, calls) = await SendAsync("""{"tool_name":"Bash","input":{"command":"cat docs/a.md","description":"Read"},"tool_use_id":"t1"}""");
+        calls.ShouldBe(0);
+        using var doc = JsonDocument.Parse(answer);
+        doc.RootElement.GetProperty("id").GetInt32().ShouldBe(7);
+        var said = doc.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        using var decision = JsonDocument.Parse(said);
+        decision.RootElement.GetProperty("behavior").GetString().ShouldBe("allow");
+        decision.RootElement.GetProperty("updatedInput").GetProperty("command").GetString().ShouldBe("cat docs/a.md");
+    }
+
+    [Theory]
+    [InlineData("""{"tool_name":"Bash","input":{"command":"touch x"}}""")]
+    [InlineData("""{"tool_name":"PowerShell","input":{"command":"cat docs/a.md"}}""")]
+    [InlineData("""{"tool_name":"Edit","input":{"command":"cat docs/a.md"}}""")]
+    [InlineData("""{"tool_name":"Bash","input":{"command":"cat docs/a.md","dangerouslyDisableSandbox":true}}""")]
+    [InlineData("""{"tool_name":"Bash","kind":"plan","input":{"command":"cat docs/a.md"}}""")]
+    [InlineData("""{"tool_name":"Bash","input":{"command":7}}""")]
+    [InlineData("""{"tool_name":"Bash"}""")]
+    public async Task Any_other_request_goes_to_the_board(string arguments)
+    {
+        var (answer, calls) = await SendAsync(arguments);
+        calls.ShouldBe(1);
+        answer.ShouldContain("board");
+    }
+
+    /// <summary>
+    /// Costs tokens: <c>COORD_CLI_SPIKE=1 dotnet test --filter ReadingCommandsTests</c>. The real Claude Code asks for #672's
+    /// shape because of the folder's Read refusals; the client answers it. The same with a file written goes to the board.
+    /// </summary>
+    [Fact]
+    public async Task The_real_claude_code_reads_without_the_board_and_writes_only_with_it()
+    {
+        Assert.SkipUnless(Environment.GetEnvironmentVariable("COORD_CLI_SPIKE") == "1", "spike: set COORD_CLI_SPIKE=1 to start the real CLI (it costs tokens)");
+        var exe = CommandResolver.TryFind("claude");
+        Assert.SkipWhen(exe is null, "claude is not installed on this host");
+        const string reads = "cd src/Core; sed -n 1,2p Core.cs; echo ------; sed -n 1,2p Domain/Entities.cs";
+        const string writes = "cd src/Core; sed -n 1,2p Core.cs > out.txt";
+        var reading = Make();
+        var here = new ConcurrentQueue<string>();
+        var board = new ConcurrentQueue<string>();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var app = builder.Build();
+        app.MapGet("/mcp", () => Results.StatusCode(405));
+        app.MapPost("/mcp", async (HttpContext http) =>
+        {
+            using var buffer = new MemoryStream();
+            await http.Request.Body.CopyToAsync(buffer);
+            var req = JsonNode.Parse(buffer.ToArray())!;
+            if (req["id"]?.DeepClone() is not { } id) return Results.StatusCode(202);
+            var asked = req["params"]?["arguments"]?["input"]?["command"]?.GetValue<string>();
+            if (asked is not null && reading.Answer(Handle, buffer.ToArray()) is { } answer)
+            {
+                here.Enqueue(asked);
+                return Results.Bytes(answer, "application/json");
+            }
+
+            if (asked is not null) board.Enqueue(asked);
+            JsonNode result = req["method"]!.GetValue<string>() switch
+            {
+                "initialize" => JsonNode.Parse("""{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"coordboard","version":"1"}}""")!,
+                "tools/list" => JsonNode.Parse("""{"tools":[{"name":"approval_request","description":"asks","inputSchema":{"type":"object","properties":{"tool_name":{"type":"string"},"input":{"type":"object"},"tool_use_id":{"type":"string"}}}}]}""")!,
+                "tools/call" => JsonNode.Parse("""{"content":[{"type":"text","text":"{\"behavior\":\"deny\",\"message\":\"the board said no\"}"}]}""")!,
+                _ => new JsonObject(),
+            };
+            return Results.Text(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["result"] = result }.ToJsonString(), "application/json");
+        });
+        await app.StartAsync();
+
+        var prompt = $"Run these two commands with the Bash tool, exactly as written, one call each, in this order. Run the second one also when the first fails. Do nothing else.\n1. {reads}\n2. {writes}";
+        var spec = new TemplateAdapter("claude-code", DefaultAdapters.All["claude-code"]).Build(new RunContext(Handle, "CB",
+            Environment.GetEnvironmentVariable("COORD_CLI_SPIKE_MODEL"), Guid.NewGuid(), true, prompt, _work, "spike-token", app.Urls.First() + "/mcp", IsSupervised: true));
+        var start = new ProcessStartInfo(exe!) { WorkingDirectory = _work, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var arg in spec.Args) start.ArgumentList.Add(arg);
+        foreach (var (k, v) in spec.Env) start.Environment[k] = v;
+        using var claude = Process.Start(start).ShouldNotBeNull();
+        await claude.StandardInput.WriteAsync(spec.StdIn);
+        claude.StandardInput.Close();
+        var output = claude.StandardOutput.ReadToEndAsync();
+        var errors = claude.StandardError.ReadToEndAsync();
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        try
+        {
+            await claude.WaitForExitAsync(limit.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            claude.Kill(entireProcessTree: true);
+            throw new Xunit.Sdk.XunitException($"claude did not finish within 3 minutes: {await errors}");
+        }
+
+        var said = await output;
+        here.ShouldHaveSingleItem(said + await errors).ShouldBe(reads);
+        board.ShouldHaveSingleItem().ShouldBe(writes);
+        said.ShouldContain("class E;", Case.Sensitive, "the reading command ran");
+        File.Exists(Path.Combine(_work, "src/Core/out.txt")).ShouldBeFalse();
+    }
+
+    // ---- the folders a person names
+
+    [Fact]
+    public async Task Only_a_person_at_a_terminal_names_a_folder_for_reading()
+    {
+        var store = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "CB" });
+        using var output = new StringWriter();
+        async Task<int> Run(bool redirected, string answer, params string[] rest)
+        {
+            using var input = new StringReader(answer);
+            return await HeadlessRulesCommand.ExecuteAsync(rest, store, output, output, redirected, input);
+        }
+
+        (await Run(true, "yes", "read-folder", _client)).ShouldBe(2);
+        (await Run(false, "no", "read-folder", _client)).ShouldBe(1);
+        (await Run(false, "yes", "read-folder", Path.Combine(_base, "missing"))).ShouldBe(2);
+        store.Current.WorkRulesReadFolders.ShouldBeEmpty();
+        (await Run(false, "yes", "read-folder", _client)).ShouldBe(0);
+        store.Current.WorkRulesReadFolders.ShouldHaveSingleItem();
+        (await Run(false, "", "show")).ShouldBe(0);
+        output.ToString().ShouldContain(store.Current.WorkRulesReadFolders[0]);
+        (await Run(false, "yes", "read-folder", _client, "--remove")).ShouldBe(0);
+        store.Current.WorkRulesReadFolders.ShouldBeEmpty();
+    }
+}
