@@ -229,9 +229,8 @@ done, so it is safe to run again.
 
 ```bash
 curl -fsSLO https://github.com/amro93/coordboard-client/releases/latest/download/coordboard-cloud.sh
-bash coordboard-cloud.sh up --project KEY                        # download + start, then print a sign-in link
-~/.local/bin/coordboard-cloud.sh callback '<address>'            # finish sign-in (see below)
-~/.local/bin/coordboard-cloud.sh link <handle>                   # connect the board agent <handle> (Claude Code)
+bash coordboard-cloud.sh up --project KEY                        # download + start, then show a short code
+~/.local/bin/coordboard-cloud.sh signin --wait                   # wait for the approval, then name the agent
 ~/.local/bin/coordboard-cloud.sh status                          # daemon, version, device, push connection
 ```
 
@@ -250,10 +249,21 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
   its password once as `COORDBOARD_KEYRING_PASSWORD`. `--server URL` picks another board (default
   `https://api.coordboard.com`), whose host the session's network must allow; the downloads come from `github.com` and
   `*.githubusercontent.com`.
-- **Sign-in** happens in your own browser: open the printed link and sign in. The browser lands on
-  `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give that whole address to
-  `callback` within 10 minutes. `signin` prints a new link. A project admin approves the device under Devices.
-- **`link <handle>`** connects an agent that exists on the board's Team page, in `~/projects/<key>-<handle>` (or
+- **Sign-in** is a short code: open the printed link in any browser, on any device, compare the code and approve it. The
+  board then makes this computer's agent, and the client gives it a work folder in `~/projects`; nothing has to be copied
+  back. Only approve a code you asked for yourself.
+  - At a terminal, `up` and `signin` wait until the code is approved. In an agent's shell, which shows the output only when a
+    command has ended, they end as soon as the code is there: pass the link and the code on to the person, then run
+    `signin --wait`. It waits up to 100 seconds and exits with 3 when nobody has approved yet; run it again to go on waiting.
+    When the code ran out or was refused in the meantime, it shows a new one, says so and exits with 3 at once: pass that on.
+    The client goes on by itself after the approval, also when no command runs.
+  - A code is good for 10 minutes and one use. `signin` shows the same code while it is valid, and a new one after it ran
+    out or was refused. On a computer that has its agent it gives none, because another approval would make a second agent.
+  - Another way, for a sign-in that was lost on a computer that has its agent: `signin --browser` prints a link for your own
+    browser. The browser lands on `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give
+    that whole address to `callback` within 10 minutes. This signs the computer in and makes no agent. A client up to 1.3.0
+    can't make a code for this script; `signin` then takes this way by itself and says so.
+- **`link <handle>`** connects an agent that is on the board's Team page already, in `~/projects/<key>-<handle>` (or
   `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`).
 - **`update`** takes the latest release and restarts the client. If the new one doesn't answer, the one from before is put
   back and runs on. **`stop`** stops the daemon and the client.
