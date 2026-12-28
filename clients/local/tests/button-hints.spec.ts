@@ -1,22 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
-import { mockConsole, stateWith } from "./mocks";
+import { mockConsole, stateWith, withoutHint } from "./mocks";
 
 // CB-3475 (as CB-3473 on the board): every button and list of the local page says what it does.
 
 const ROUTES = ["overview", "alerts", "dashboards", "agents", "sessions", "inboxes", "traffic", "doctor", "logs", "devices", "policies", "audit"];
 
 const tooltip = (page: Page) => page.locator('[data-slot="tooltip"]');
-
-/** The buttons and lists that say nothing, by name. */
-const withoutHint = (page: Page) =>
-  page.locator("body").evaluate((body) => {
-    const quiet = /^(Cancel|Close|Back|Save|Done|Send)$/;
-    return [...body.querySelectorAll<HTMLElement>("button, select")]
-      .filter((b) => b.getClientRects().length > 0)
-      .filter((b) => !b.hasAttribute("data-hint") || b.hasAttribute("title"))
-      .map((b) => b.getAttribute("aria-label") ?? b.textContent?.trim() ?? "?")
-      .filter((name) => !quiet.test(name));
-  });
 
 async function open(page: Page, path: string) {
   await mockConsole(page);

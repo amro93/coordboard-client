@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { mockConsole, state } from "./mocks";
+import { mockConsole, state, withoutHint } from "./mocks";
 
 // CB-3615: before a Claude Code agent starts, the client's own page asks: with permission checks, or bypass mode? It takes
 // "with checks" itself; bypass opens the board, where the person confirms it.
@@ -27,6 +27,7 @@ test("Start asks; with checks stores the answer first and then starts", async ({
   await drawer.getByRole("button", { name: "Start / resume" }).click();
   await expect(question).toContainText("Last time: with permission checks.");
   await expect(question.getByTestId("start-mode-checks")).toBeFocused();
+  expect(await withoutHint(page)).toEqual([]);
   expect(calls).toEqual([]);
   await question.getByTestId("start-mode-checks").click();
   await expect.poll(() => calls).toEqual(["with-checks", "wake"]);

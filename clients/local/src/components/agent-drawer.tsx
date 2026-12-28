@@ -171,7 +171,7 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
             </Button>
             {/* CB-3617: the client has start options for Claude Code only. */}
             {/^claude\b/i.test(agent.app ?? "") && (
-              <Button onClick={() => setStartOptions(true)} data-testid="action-start-options">{t("claude.open")}</Button>
+              <Button hint={t("hint.startOptions")} onClick={() => setStartOptions(true)} data-testid="action-start-options">{t("claude.open")}</Button>
             )}
           </div>
         </section>
