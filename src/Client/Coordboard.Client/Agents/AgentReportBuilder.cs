@@ -339,6 +339,12 @@ public sealed partial class AgentReportBuilder
         var args = DefaultAdapters.Resolve(cfg, app).FreshArgs;
         var acpMode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args, acpMode);
+        // CB-3616: a wrong start option starts nothing: the board hears which one, never its value.
+        if (_host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(DefaultAdapters.Resolve(cfg, app).Command ?? "")).Problems is { Count: > 0 } wrong)
+        {
+            return (false, $"a start option for Claude Code is wrong ({string.Join(", ", wrong.Select(p => Claude.ClaudeStartArgs.Short(p.Option)).Distinct())}), so the agent does not start: correct it in the client on that computer");
+        }
+
         if (_rules?.HeldBack(a.Handle) is { } held) return (false, held); // CB-2493
         // CB-2304 (review round 2): the same answer as the hold on claims and the doctor: the rules a headless run reads (no
         // command permissions approved, or an edit or git commit they refuse) mean the agent can't work yet, with the reason.

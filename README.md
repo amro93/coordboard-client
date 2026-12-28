@@ -170,11 +170,14 @@ a window and for the console. With one wrong value the agent does not start, and
 | `debug-file` | a file name; it is written to the client's log folder | yes | yes | yes |
 | `chrome` | `true` or `false` | yes | yes | no |
 | `ide`, `ax-screen-reader` | `true` | no | yes | no |
-| `permission-mode` | `plan`, `manual`, `dontAsk` | yes | yes | no |
+| `permission-mode` | `plan`, `manual`, `dontAsk` | yes | yes | yes |
 
 - Options the client sets itself (the conversation, the output format, the board's connection) can't be chosen, and neither
   can options that skip or widen the permission checks (`dangerously-skip-permissions`, `settings`, `setting-sources`,
   `plugin-dir`, `agents` and others). The client names the reason, also when one was written into the file by hand.
+- The console gets the `permission-mode` right after its session opens, and you can change it there. A run that uses the open console
+  takes the mode the console has then. When the console's adapter refuses the mode, the session does not open: `claude-agent-acp`
+  0.118.0 takes `plan` and `manual`, but not `dontAsk`.
 - An option the installed Claude Code doesn't have is left out. If it limits the agent (`disallowedTools`, `tools`,
   `max-budget-usd`, `strict-mcp-config`, `permission-mode`), the agent does not start instead.
 - An option this client doesn't know can be given after a person confirms it. The confirmation counts for the installed

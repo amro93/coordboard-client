@@ -152,8 +152,38 @@ public sealed class ClaudeOptionsTests : IDisposable
         options["extraArgs"]!.AsObject().ContainsKey("disable-slash-commands").ShouldBeTrue();
         options["extraArgs"]!["disable-slash-commands"].ShouldBeNull();
         built.Meta["systemPrompt"]!["append"]!.GetValue<string>().ShouldStartWith("Short.");
-        built.Meta.ToJsonString().ShouldNotContain("permission-mode"); // the adapter manages it
-        built.Notes.Select(n => n.Option).ShouldBe(["chrome", "ide", "ax-screen-reader", "permission-mode"]);
+        built.Meta.ToJsonString().ShouldNotContain("permission-mode"); // the adapter manages it: session/set_mode
+        built.Mode.ShouldBe("default");
+        built.Notes.Select(n => n.Option).ShouldBe(["chrome", "ide", "ax-screen-reader"]);
+    }
+
+    [Theory]
+    [InlineData("manual", "default")]
+    [InlineData("plan", "plan")]
+    [InlineData("dontAsk", "dontAsk")]
+    public void The_console_gets_a_chosen_permission_mode_by_its_own_name(string chosen, string mode)
+    {
+        var built = Build(One("permission-mode", chosen), ClaudeStartKind.Console);
+        built.Mode.ShouldBe(mode);
+        built.Meta.ShouldBeNull();
+        Build(One("effort", "high"), ClaudeStartKind.Console).Mode.ShouldBeNull();
+        Build(One("permission-mode", chosen)).Mode.ShouldBeNull("a run gets it as an argument");
+    }
+
+    [Theory]
+    [InlineData("no-chrome", true)]
+    [InlineData("--no-chrome", false)]
+    [InlineData("No_Chrome", true)]
+    public async Task The_switched_off_name_never_switches_chrome_on(string name, bool value)
+    {
+        var built = Build(One(name, value));
+        built.Error.ShouldNotBeNull().ShouldContain("use chrome with the value false");
+        built.Args.ShouldBeEmpty();
+        using var h = Harness(new { effort = "low" });
+        (await h.Host.ClaudeOptions.SaveAsync(Handle, One(name, value), new Dictionary<string, string?>(), [], TestContext.Current.CancellationToken))
+            .ShouldHaveSingleItem().Message.ShouldContain("use chrome with the value false");
+        h.Config.Current.Agents[Handle].ClaudeOptions!.Keys.ShouldBe(["effort"]);
+        Build(One("chrome", false)).Args.ShouldBe(["--no-chrome"]);
     }
 
     [Fact]
@@ -302,6 +332,34 @@ public sealed class ClaudeOptionsTests : IDisposable
         }
 
         Build(One("add-dir", link)).Error.ShouldNotBeNull().ShouldContain("settings folder");
+    }
+
+    [Fact]
+    public void A_link_behind_a_link_and_a_circle_are_refused_and_a_work_root_behind_a_link_is_fine()
+    {
+        var repos = Path.Combine(_root, "repos");
+        Directory.CreateDirectory(Path.Combine(_root, "outside", "deep"));
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(repos, "b"), Path.Combine(_root, "outside"));
+            Directory.CreateSymbolicLink(Path.Combine(repos, "link"), Path.Combine(repos, "b", "deep"));
+            Directory.CreateSymbolicLink(Path.Combine(repos, "short"), Path.Combine("b", "deep"));
+            Directory.CreateSymbolicLink(Path.Combine(repos, "one"), Path.Combine(repos, "two"));
+            Directory.CreateSymbolicLink(Path.Combine(repos, "two"), Path.Combine(repos, "one"));
+            Directory.CreateSymbolicLink(Path.Combine(_root, "way-in"), repos);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Assert.Skip("this account can't make links");
+        }
+
+        Build(One("add-dir", Path.Combine(repos, "link"))).Error.ShouldNotBeNull().ShouldContain("outside the folders");
+        Build(One("add-dir", Path.Combine(repos, "short"))).Error.ShouldNotBeNull().ShouldContain("outside the folders");
+        Build(One("add-dir", Path.Combine(repos, "one"))).Error.ShouldNotBeNull();
+
+        _config.AgentWorkRoots = [Path.Combine(_root, "way-in")];
+        Build(One("add-dir", Path.Combine(_root, "way-in", "app"))).Error.ShouldBeNull();
+        Build(One("add-dir", Path.Combine(_root, "way-in", "link"))).Error.ShouldNotBeNull().ShouldContain("outside the folders");
     }
 
     [Fact]
@@ -527,6 +585,13 @@ public sealed class ClaudeOptionsTests : IDisposable
             run.Error.ShouldNotBeNull().ShouldContain(says);
             h.Runner.Started.ShouldBeEmpty();
         }
+
+        // The board hears the name of the wrong option, not its value.
+        using var told = Harness(new { effort = "hihg" });
+        var report = new AgentReportBuilder(told.Host, told.Config, new GitWorkspaceProbe(), told.Clock, x => x, _root).Build(told.Host.Find(Handle)!);
+        report.CanWork.ShouldBe(false);
+        report.CannotWorkReason.ShouldNotBeNull().ShouldContain("effort");
+        report.CannotWorkReason.ShouldNotContain("hihg");
     }
 
     [Fact]
@@ -534,14 +599,33 @@ public sealed class ClaudeOptionsTests : IDisposable
     {
         foreach (var (effort, opens) in new[] { ("high", 1), ("hihg", 0) })
         {
-            using var h = Harness(new { effort }, acp: "claude-agent-acp");
+            using var h = Harness(new Dictionary<string, object> { ["effort"] = effort, ["permission-mode"] = "plan" }, acp: "claude-agent-acp");
             var acp = new ConsoleSessionTests.FakeAcp();
             var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock);
             h.Host.AttachConsole(manager);
             var opened = await manager.OpenAsync(Handle, Guid.NewGuid());
             acp.Opens.Count.ShouldBe(opens, opened.Detail);
             if (opens == 1) acp.Opens[0].Command.SessionMeta!["claudeCode"]!["options"]!["effort"]!.GetValue<string>().ShouldBe("high");
+            if (opens == 1) acp.AskedModes[0].ShouldBe("plan");
             await manager.CloseAsync(Handle, "test");
+        }
+    }
+
+    [Fact]
+    public async Task A_wake_over_acp_takes_the_chosen_mode_and_does_not_run_without_it()
+    {
+        foreach (var refused in new[] { false, true })
+        {
+            using var h = Harness(new Dictionary<string, object> { ["permission-mode"] = "dontAsk" }, acp: "claude-agent-acp");
+            h.Config.Update(c => c.Agents[Handle].AcpMode = "acceptEdits"); // the option limits the agent, so it wins
+            var acp = new ConsoleSessionTests.FakeAcp();
+            if (refused) acp.FailOpens.Enqueue(AcpFailure.Handshake);
+            h.Host.AcpClient = acp;
+            var wake = await h.Host.WakeAsync(Handle, "test");
+            await HostHarness.Eventually(() => acp.AskedModes.Count > 0);
+            acp.AskedModes[0].ShouldBe("dontAsk");
+            if (refused) (await wake.Run!).Error.ShouldNotBeNull().ShouldContain("dontAsk");
+            h.Runner.Started.ShouldBeEmpty("the command line never takes its place");
         }
     }
 
@@ -578,6 +662,8 @@ public sealed class ClaudeOptionsTests : IDisposable
         var options = h.Host.ClaudeOptions;
         var ct = TestContext.Current.CancellationToken;
 
+        (await options.SaveAsync(Handle, new Dictionary<string, JsonElement> { ["allowedTools"] = Everything()["allowedTools"], ["allowed-tools"] = Everything()["allowedTools"] },
+            new Dictionary<string, string?>(), [], ct)).ShouldHaveSingleItem().Message.ShouldContain("set twice");
         (await options.SaveAsync(Handle, Options(new { effort = "high", model = "a b" }), new Dictionary<string, string?>(), [], ct)).ShouldHaveSingleItem().Option.ShouldBe("model");
         h.Config.Current.Agents[Handle].ClaudeOptions!["effort"].GetString().ShouldBe("low");
 

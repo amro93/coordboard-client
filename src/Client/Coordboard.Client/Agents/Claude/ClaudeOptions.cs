@@ -14,7 +14,11 @@ public sealed record ClaudePreviewArg(string Text, string From);
 
 /// <summary>What a start will be, with every secret hidden.</summary>
 public sealed record ClaudePreview(string Start, string? Program, IReadOnlyList<ClaudePreviewArg> Args, string? Line, JsonNode? Console,
-    IReadOnlyList<ClaudeOptionNote> Problems, IReadOnlyList<ClaudeOptionNote> Notes);
+    IReadOnlyList<ClaudeOptionNote> Problems, IReadOnlyList<ClaudeOptionNote> Notes)
+{
+    /// <summary>The permission mode the console's session is set to right after it opens; null: its own.</summary>
+    public string? Mode { get; init; }
+}
 
 /// <summary>
 /// CB-3616: each agent's own start options for Claude Code on this computer: saved in the client's settings, checked when they are
@@ -83,11 +87,12 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         }
 
         // Every kind of start is asked: an option may be fine for one and wrong for another.
-        var saved = options.Where(o => o.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
-            .ToDictionary(o => ClaudeOptionCatalog.Find(o.Key)?.Name ?? o.Key, o => o.Value.Clone(), StringComparer.Ordinal);
-        if (saved.Count < options.Count(o => o.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)))
+        var saved = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var (written, value) in options.Where(o => o.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)))
         {
-            problems.Add(new("", "One option is set twice."));
+            // A name that is refused stays as it was written, so the checks below name it.
+            var name = ClaudeStartArgs.Refusal(written, out var option) is null ? option!.Name : written;
+            if (!saved.TryAdd(name, value.Clone())) problems.Add(new(name, $"{name}: it is set twice."));
         }
 
         foreach (var start in new[] { ClaudeStartKind.Run, ClaudeStartKind.Window, ClaudeStartKind.Console })
@@ -108,8 +113,8 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
     }
 
     /// <summary>
-    /// The command of a start as it will run, from the options given (null: the saved ones). It is built by the start's own code,
-    /// so it can't show something else.
+    /// The command of a start from the options given (null: the saved ones), built by the start's own code. What only the run itself
+    /// decides (a supervised run, a card that needs a plan first) is said in a note.
     /// </summary>
     public async Task<ClaudePreview> PreviewAsync(AgentHost host, string handle, string start, IReadOnlyDictionary<string, JsonElement>? options,
         IReadOnlyDictionary<string, ClaudeExtraOption>? extras, string? clientExe, CancellationToken ct = default)
@@ -125,10 +130,11 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         if (kind == ClaudeStartKind.Console)
         {
             var meta = chosen.Meta is null ? null : JsonNode.Parse(ReportRedactor.RedactKeepLines(chosen.Meta.ToJsonString()));
-            return new(start, null, [], null, meta, [], chosen.Notes);
+            return new(start, null, [], null, meta, [], chosen.Notes) { Mode = chosen.Mode };
         }
 
         IReadOnlyList<string> args;
+        var notes = chosen.Notes;
         if (kind == ClaudeStartKind.Window)
         {
             var conversation = agent is { SessionId: { } id } ? id.ToString() : null;
@@ -144,13 +150,14 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
             var spec = new TemplateAdapter(App, DefaultAdapters.Resolve(cfg, App)).Build(new RunContext(handle, cfg.Project ?? "", agent?.Model,
                 agent?.SessionId ?? Guid.Empty, FreshSession: start != "resume", "", local?.WorkDir, Hidden, host.McpUrl, Claude: chosen));
             args = spec.Args;
+            notes = [.. notes, new("", "The client can add to a run when it starts: the board's connection for a supervised run, and the refused editing tools for a card that needs a plan first.")];
         }
 
         var exe = chosen.Program ?? program ?? "claude";
         var own = chosen.Args.ToHashSet(StringComparer.Ordinal);
         var shown = args.Select((a, i) => new ClaudePreviewArg(ClaudeStartArgs.Show(a, withText: true),
             own.Contains(a) ? "you" : agent?.Model is { Length: > 0 } && (a == "--model" || (i > 0 && args[i - 1] == "--model")) ? "board" : "client")).ToList();
-        return new(start, exe, shown, ReportRedactor.RedactKeepLines(Doctor.AppProcesses.JoinArgs([exe, .. shown.Select(a => a.Text)])), null, [], chosen.Notes);
+        return new(start, exe, shown, ReportRedactor.RedactKeepLines(Doctor.AppProcesses.JoinArgs([exe, .. shown.Select(a => a.Text)])), null, [], notes);
     }
 
     /// <summary>The Claude Code the console's adapter starts, when the client chose it; null: the adapter's own.</summary>
@@ -204,6 +211,8 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
             var name = (at > 0 ? word[..at] : word).TrimStart('-');
             var values = at > 0 ? [word[(at + 1)..]] : new List<string>();
             var refusal = ClaudeStartArgs.Refusal(name, out var option);
+            var off = option is not null && ClaudeOptionCatalog.IsNegative(option, name); // the word itself says "off" here
+            if (off) refusal = null;
             var flag = option is { Group: ClaudeOptionGroup.Free, Kind: ClaudeOptionKind.Flag };
             // A list takes every word up to the next option, any other option one.
             while (!flag && at <= 0 && i + 1 < words.Count && !words[i + 1].StartsWith('-') && (values.Count == 0 || option?.Kind == ClaudeOptionKind.List))
@@ -221,7 +230,7 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
 
             offered[option!.Name] = option.Kind switch
             {
-                ClaudeOptionKind.Flag => JsonSerializer.SerializeToElement(!name.Equals(option.Negative, StringComparison.OrdinalIgnoreCase)),
+                ClaudeOptionKind.Flag => JsonSerializer.SerializeToElement(!off),
                 ClaudeOptionKind.List => JsonSerializer.SerializeToElement(values.SelectMany(v => option.Repeat ? [v] : Parts(v)).ToArray()),
                 ClaudeOptionKind.Number when decimal.TryParse(values[0], System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var n) =>
                     JsonSerializer.SerializeToElement(n),

@@ -2675,14 +2675,16 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         command = global::Coordboard.Client.Agents.Acp.AcpRegistry.WithClaudeExecutable(command); // CB-2286: a repaired adapter works for wakes too
+        string? chosenMode = null; // CB-3616: a chosen permission mode is required like Goose's: without it the wake fails
         if (DefaultAdapters.NormalizeApp(app ?? "") == Claude.ClaudeOptions.App)
         {
             var claude = await ClaudeStartAsync(a.Handle, Claude.ClaudeStartKind.Console, Claude.ClaudeOptions.AcpProgram(command)).ConfigureAwait(false);
             command = command with { SessionMeta = claude.Meta };
+            chosenMode = claude.Mode;
         }
 
         var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
-        var mode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
+        var mode = chosenMode ?? local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         var opened = await acp.OpenAsync(command, workDir, CancellationToken.None, [board],
             (request, ct) => AskBoardPermissionAsync(a.Handle, request, ct), mode, resumeSessionId).ConfigureAwait(false);
         if (opened.Session is not { } session)

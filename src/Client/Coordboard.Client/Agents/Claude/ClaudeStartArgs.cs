@@ -47,6 +47,9 @@ public sealed partial record ClaudeStartArgs(
 {
     public const int MaxLength = 8000;
 
+    /// <summary>The console's permission mode (ACP's name for it), set right after its session opens; null: nobody chose one.</summary>
+    public string? Mode { get; init; }
+
     public static ClaudeStartArgs None { get; } = new([], null, null, false, [], []);
 
     /// <summary>The problems in one sentence each; null when the agent may start.</summary>
@@ -109,6 +112,7 @@ public sealed partial record ClaudeStartArgs(
         var console = new JsonObject();
         var extraArgs = new JsonObject();
         string? added = null;
+        string? mode = null;
         foreach (var option in ClaudeOptionCatalog.Options.Where(chosen.ContainsKey))
         {
             var values = chosen[option];
@@ -149,6 +153,7 @@ public sealed partial record ClaudeStartArgs(
             if (ctx.Start == ClaudeStartKind.Console)
             {
                 if (option.Name == "append-system-prompt") added = values[0];
+                else if (option.Name == "permission-mode") mode = values[0] == "manual" ? "default" : values[0];
                 else AddToConsole(option, values, console, extraArgs);
             }
             else if (option.Kind == ClaudeOptionKind.Flag)
@@ -189,7 +194,7 @@ public sealed partial record ClaudeStartArgs(
         if (console.Count > 0) meta = new JsonObject { ["claudeCode"] = new JsonObject { ["options"] = console } };
         if (added is not null) (meta ??= [])["systemPrompt"] = new JsonObject { ["append"] = added };
         return new(args, meta, args.Count > 0 && !string.Equals(real, ctx.Program, StringComparison.Ordinal) ? real : null,
-            args.Contains("--strict-mcp-config"), problems, notes);
+            args.Contains("--strict-mcp-config"), problems, notes) { Mode = mode };
     }
 
     /// <summary>Why the option <paramref name="name"/> can't be chosen in the list; null with the option when it can.</summary>
@@ -203,7 +208,9 @@ public sealed partial record ClaudeStartArgs(
                 : $"{Short(name)}: this client doesn't know this option. It can be given as an unknown option on the client's page.";
         }
 
-        return option.Group == ClaudeOptionGroup.Free ? null : $"{option.Name}: it can't be chosen. {option.Reason}";
+        if (option.Group != ClaudeOptionGroup.Free) return $"{option.Name}: it can't be chosen. {option.Reason}";
+        // "no-chrome": true would read as "chrome": true.
+        return ClaudeOptionCatalog.IsNegative(option, name) ? $"{option.Negative}: use {option.Name} with the value false." : null;
     }
 
     /// <summary>What is wrong with an option the client does not know; null when it may be given (once confirmed).</summary>
@@ -368,25 +375,45 @@ public sealed partial record ClaudeStartArgs(
             return $"the folder '{Short(folder)}' can't be read.";
         }
 
-        // The place itself and the place behind its links: both must be fine.
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var settings = ctx.ConfigFile is { Length: > 0 } file ? Path.GetDirectoryName(Path.GetFullPath(file)) : null;
+        var roots = RunSettingsApplier.WorkRoots(ctx.Config).Where(Path.IsPathFullyQualified).ToList();
+
+        // The place itself and the place behind its links: both must be fine, compared with the other places in the same two ways.
         foreach (var place in new[] { full, real }.Distinct(StringComparer.Ordinal))
         {
             if (Path.GetPathRoot(place) is { } root && Path.TrimEndingDirectorySeparator(root) == Path.TrimEndingDirectorySeparator(place)) return "a whole drive can't be given.";
-            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (home.Length > 0 && Contains(place, home)) return "the home folder can't be given.";
-            if (ctx.ConfigFile is { Length: > 0 } file && Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } settings
-                && (Contains(place, settings) || Contains(settings, place)))
+            if (Both(home).Any(h => Contains(place, h))) return "the home folder can't be given.";
+            if (Both(settings).Any(s => Contains(place, s) || Contains(s, place)))
             {
                 return "the client's own settings folder can't be given.";
             }
 
-            if (!RunSettingsApplier.InsideWorkRoot(ctx.Config, place))
+            if (!roots.SelectMany(Both).Any(r => Contains(r, place)))
             {
-                return $"the folder '{Short(place)}' is outside the folders agents may work in ({(RunSettingsApplier.WorkRoots(ctx.Config) is { Count: > 0 } roots ? string.Join(", ", roots) : "none is set")}).";
+                return $"the folder '{Short(place)}' is outside the folders agents may work in ({(roots.Count > 0 ? string.Join(", ", roots) : "none is set")}).";
             }
         }
 
         return null;
+
+        static IEnumerable<string> Both(string? place)
+        {
+            if (string.IsNullOrEmpty(place)) yield break;
+            place = Path.TrimEndingDirectorySeparator(Path.GetFullPath(place));
+            yield return place;
+            string behind;
+            try
+            {
+                behind = RealFolder(place);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                yield break;
+            }
+
+            if (behind != place) yield return behind;
+        }
     }
 
     private static bool Contains(string outer, string inner)
@@ -397,18 +424,42 @@ public sealed partial record ClaudeStartArgs(
         return string.Equals(outer, inner, how) || inner.StartsWith(outer + Path.DirectorySeparatorChar, how);
     }
 
-    /// <summary>The folder with every link on the way to it followed.</summary>
+    /// <summary>The folder with every link on the way to it followed, also the links on the way to a link's own target.</summary>
     private static string RealFolder(string full)
     {
-        var root = Path.GetPathRoot(full) ?? "";
-        var place = root;
-        foreach (var part in full[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        var place = Path.GetPathRoot(full) ?? "";
+        var rest = new Stack<string>();
+        Push(full[place.Length..]);
+        var links = 0;
+        while (rest.TryPop(out var part))
         {
-            place = Path.Combine(place, part);
-            if (new DirectoryInfo(place).ResolveLinkTarget(returnFinalTarget: true) is { } target) place = target.FullName;
+            if (part == ".") continue;
+            if (part == "..")
+            {
+                place = Path.GetDirectoryName(place) ?? place;
+                continue;
+            }
+
+            var next = Path.Combine(place, part);
+            if (new DirectoryInfo(next).LinkTarget is not { } target)
+            {
+                place = next;
+                continue;
+            }
+
+            // The target is walked like any other path: from its own root, or from the folder the link lies in.
+            if (++links > 64) throw new IOException("too many links, or links in a circle");
+            var root = Path.GetPathRoot(target) ?? "";
+            if (root.Length > 0) place = Path.IsPathFullyQualified(target) ? root : Path.GetPathRoot(place) ?? root;
+            Push(target[root.Length..]);
         }
 
         return Path.TrimEndingDirectorySeparator(place);
+
+        void Push(string path)
+        {
+            foreach (var p in path.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries).Reverse()) rest.Push(p);
+        }
     }
 
     /// <summary>The client's log folder, the only place a debug log is written to.</summary>
@@ -472,7 +523,7 @@ public sealed partial record ClaudeStartArgs(
     };
 
     /// <summary>A value for a message: masked and cut.</summary>
-    private static string Short(string value)
+    internal static string Short(string value)
     {
         var s = ReportRedactor.RedactKeepLines(new string([.. value.Select(c => char.IsControl(c) ? ' ' : c)]));
         return s.Length > 100 ? s[..100] + "…" : s;

@@ -109,7 +109,7 @@ public static class ClaudeOptionCatalog
         Free("ax-screen-reader", ClaudeOptionKind.Flag, "Output a screen reader can read.", "true", ClaudeStartKind.Window),
         Free("debug-file", ClaudeOptionKind.Text, "Writes a log for finding faults into the client's log folder.", "claude-debug.log", All),
         Free("strict-mcp-config", ClaudeOptionKind.Flag, "Only the board's tools, no other MCP servers.", "true", All) with { Limits = true },
-        Free("permission-mode", ClaudeOptionKind.Choice, "How Claude asks before it does something. With plan, a run without a window can't use the board's tools.", "manual", Cli) with { Choices = ["plan", "manual", "dontAsk"], Limits = true },
+        Free("permission-mode", ClaudeOptionKind.Choice, "How Claude asks before it does something. With plan, a run without a window can't use the board's tools. The console gets it when it opens; it has no dontAsk, so with dontAsk it does not open.", "manual", All) with { Choices = ["plan", "manual", "dontAsk"], Limits = true },
 
         Client(ReadsOutput, "print", "p"), Client(ReadsOutput, "output-format"), Client(ReadsOutput, "input-format"), Client(ReadsOutput, "verbose"),
         Client(ReadsOutput, "replay-user-messages"), Client(ReadsOutput, "include-partial-messages"), Client(ReadsOutput, "include-hook-events"),
@@ -151,6 +151,9 @@ public static class ClaudeOptionCatalog
     /// <summary>The same, also for the <c>no-</c> form of a known option, which the client does not offer.</summary>
     public static ClaudeOption? FindRelated(string name) =>
         Find(name) ?? (Fold(name) is ['n', 'o', .. var rest] ? ByName.GetValueOrDefault(rest) : null);
+
+    /// <summary>Whether <paramref name="name"/> is the switched-off form of <paramref name="option"/> (<c>no-chrome</c>).</summary>
+    public static bool IsNegative(ClaudeOption option, string name) => option.Negative is { } no && Fold(no) == Fold(name);
 
     private static string Fold(string name) => new([.. name.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant)]);
 
