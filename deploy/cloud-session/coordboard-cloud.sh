@@ -31,6 +31,8 @@ CONF="$HOME/.config/coordboard"
 PASSFILE="$CONF/keyring.pass"
 JAR="$CONF/.local-page.cookies"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+# How the messages name this script: the kept copy once it is there, because a new shell may not find it otherwise.
+SELF="$0"; [ ! -x "$BIN/coordboard-cloud.sh" ] || SELF="$BIN/coordboard-cloud.sh"
 export PATH="$INSTALL_DIR:$BIN:$PATH"
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
@@ -118,6 +120,7 @@ install_client() {
 keep_script() {
   mkdir -p "$BIN"
   [ "$SCRIPT_PATH" = "$(readlink -f "$BIN/coordboard-cloud.sh" 2>/dev/null || true)" ] || install -m 755 "$SCRIPT_PATH" "$BIN/coordboard-cloud.sh"
+  SELF="$BIN/coordboard-cloud.sh"
 }
 
 keyring_password() {
@@ -223,7 +226,7 @@ start_client() {
 
 # Runs a client command in the running client's D-Bus session, so it reads the same keyring.
 in_client_session() {
-  local pid; pid="$(client_pid)"; [ -n "$pid" ] || die "the client is not running: run '$0 up'"
+  local pid; pid="$(client_pid)"; [ -n "$pid" ] || die "the client is not running: run '$SELF up'"
   export "$(tr '\0' '\n' < "/proc/$pid/environ" | grep '^DBUS_SESSION_BUS_ADDRESS=')"
   "$@"
 }
@@ -255,8 +258,8 @@ cmd_signin() {
     shift
   done
   local project server; project="$(conf_value project)"; server="$(conf_value server)"
-  [ -n "$project" ] && [ -n "$server" ] || die "no project yet: run '$0 up --project KEY' (and --server URL for another board)"
-  [ -n "$(client_pid)" ] || die "the client is not running: run '$0 up'"
+  [ -n "$project" ] && [ -n "$server" ] || die "no project yet: run '$SELF up --project KEY' (and --server URL for another board)"
+  [ -n "$(client_pid)" ] || die "the client is not running: run '$SELF up'"
   if [ "$mode" = browser ]; then browser_signin; return; fi
 
   local lines pid line rc=0 end asked="" agent="" old=""
@@ -273,46 +276,46 @@ cmd_signin() {
       *"Sign in for it on the local page."*|*"is an older build and can't make a new code"*) old=1; continue;;
     esac
     [[ "$line" =~ agents?\ ([a-z0-9][a-z0-9,\ -]*[a-z0-9])(\ created\ by|\.\ No\ new|\ \(this) ]] && agent="${BASH_REMATCH[1]}"
-    printf '%s\n' "${line/For a new code, open a new terminal window and run the same connect command there; the client keeps running./For a new code, run: $0 signin}"
+    printf '%s\n' "${line/For a new code, open a new terminal window and run the same connect command there; the client keeps running./For a new code, run: $SELF signin}"
     if [ "$line" = "Waiting for the board approval..." ]; then asked=1; [ "$mode" = wait ] || break; fi
   done
   if [ "$rc" = 0 ] || [ "$rc" -gt 128 ]; then # the code is there and nobody has approved it so far
     kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; CONNECT_PID=""; exec {lines}<&-
-    [ -n "$asked" ] || die "the client gave no code within $seconds seconds: see '$0 status', then run '$0 signin' again"
+    [ -n "$asked" ] || die "the client gave no code within $seconds seconds: see '$SELF status', then run '$SELF signin' again"
     if [ "$mode" = wait ]; then
-      say "Not approved yet. The code above stays valid for 10 minutes from when it was made. Run again to go on waiting: $0 signin --wait"
+      say "Not approved yet. The code above stays valid for 10 minutes from when it was made. Run again to go on waiting: $SELF signin --wait"
       exit 3
     fi
     cat <<MSG
 
 Give the person who owns this computer's agent the link and the code. They open the link in any browser, on any device,
 compare the code and approve it within 10 minutes. Only approve a code you asked for yourself.
-The client goes on by itself after the approval. To see how it ended, run:  $0 signin --wait
+The client goes on by itself after the approval. To see how it ended, run:  $SELF signin --wait
 MSG
     return
   fi
   rc=0; wait "$pid" || rc=$?; CONNECT_PID=""; exec {lines}<&-
   if [ -n "$old" ]; then
-    say "This client ($(version_in "$INSTALL_DIR")) can't make a short code yet; the next release can ($0 update). Until then, sign in with your browser:"
+    say "This client ($(version_in "$INSTALL_DIR")) can't make a short code yet; the next release can ($SELF update). Until then, sign in with your browser:"
     browser_signin; return
   fi
   [ "$rc" = 0 ] || exit 1
-  if [ -n "$agent" ]; then say "Ready: $agent. The client makes its work folder in ~/projects and starts it when the board has work for it. See '$0 status'."
-  else say "Signed in, but this computer has no agent yet: add one on the board's Team page, then run '$0 link <handle>'."; fi
+  if [ -n "$agent" ]; then say "Ready: $agent. The client makes its work folder in ~/projects and starts it when the board has work for it. See '$SELF status'."
+  else say "Signed in, but this computer has no agent yet: add one on the board's Team page, then run '$SELF link <handle>'."; fi
 }
 
 # The browser way: only for "signin --browser" and a client that can't make a code. It signs this computer in and makes no agent.
 browser_signin() {
   local_page
   local url; url="$(API_PATH=signin api -X POST | python3 -c 'import json,sys;print(json.load(sys.stdin).get("authorizeUrl",""))' 2>/dev/null || true)"
-  [ -n "$url" ] || die "the client refused to start sign-in: see '$0 status'"
+  [ -n "$url" ] || die "the client refused to start sign-in: see '$SELF status'"
   cat <<MSG
 
 Sign in from your own browser (within 10 minutes):
   $url
 
 Your browser then lands on http://127.0.0.1:$(port)/callback?code=... and says it can't connect: that is expected.
-Copy that whole address and run:  $0 callback '<the address>'
+Copy that whole address and run:  $SELF callback '<the address>'
 MSG
 }
 
@@ -321,12 +324,12 @@ cmd_callback() {
   case "$url" in "http://127.0.0.1:"*"/callback?"*|"http://localhost:"*"/callback?"*) ;; *) die "give the whole http://127.0.0.1:<port>/callback?code=...&state=... address";; esac
   local code; code="$(curl -s -o /dev/null -w '%{http_code}' -- "$url")"
   if [ "$code" = 302 ]; then say "Signed in: this device is enrolled. A project admin approves it under Devices (yours is approved at once if you are the admin)."
-  else die "the callback returned HTTP $code (a sign-in link is good for 10 minutes and one use: run '$0 signin --browser' for a new one)"; fi
+  else die "the callback returned HTTP $code (a sign-in link is good for 10 minutes and one use: run '$SELF signin --browser' for a new one)"; fi
 }
 
 cmd_link() {
   local handle="${1:-}"; shift || true
-  [[ "$handle" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "usage: $0 link <handle> [--folder DIR | --from REPO_DIR]"
+  [[ "$handle" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "usage: $SELF link <handle> [--folder DIR | --from REPO_DIR]"
   local folder="" from=""
   while [ $# -gt 0 ]; do case "$1" in --folder) folder="$2"; shift 2;; --from) from="$2"; shift 2;; *) die "unknown option $1";; esac; done
   if [ -z "$folder" ]; then
@@ -348,7 +351,7 @@ cmd_link() {
 
 cmd_status() {
   local p; p="$(port)"
-  if pgrep -f keep-coordboard-client.sh >/dev/null; then say "Restart daemon: running"; else say "Restart daemon: not running ($0 up)"; fi
+  if pgrep -f keep-coordboard-client.sh >/dev/null; then say "Restart daemon: running"; else say "Restart daemon: not running ($SELF up)"; fi
   [ -n "$(client_pid)" ] || { say "Client: not running"; return 0; }
   local_page
   API_PATH=state api | python3 -c 'import json,sys;d=json.load(sys.stdin);print("Client:", d.get("version"), "on port", d.get("port"));[print("  agent", a.get("handle"), "-", a.get("status","")) for a in d.get("agents",[])]' 2>/dev/null || true
@@ -412,7 +415,7 @@ cmd_up() {
     set_project "${server:-$DEFAULT_SERVER}" "$project"
     cmd_signin # a computer that has its agent already gets no code: the client says so
   else
-    say "Client running. Next: $0 up --project KEY (or $0 signin if already set)."
+    say "Client running. Next: $SELF up --project KEY (or $SELF signin if already set)."
   fi
 }
 
