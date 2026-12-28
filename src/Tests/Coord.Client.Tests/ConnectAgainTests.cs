@@ -51,6 +51,7 @@ public sealed class ConnectAgainTests : IAsyncLifetime
             Config = _config,
             CredentialStore = CredentialVault.InMemory(),
             ServerApi = _api,
+            EnrolmentServerApi = _ => _api,
             StateStore = new AgentStateStore(Path.Combine(_root, AgentStateStore.FileName)),
             Clock = _clock,
             ProcessRunner = new FakeProcessRunner(),
