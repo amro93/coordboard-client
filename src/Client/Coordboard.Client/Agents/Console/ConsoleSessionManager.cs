@@ -134,7 +134,7 @@ public sealed class ConsoleSessionManager(
     private readonly ConsoleSessionMemory _memory = memory ?? ConsoleSessionMemory.For(config);
     private readonly IKiloServeAttach _kilo = kilo ?? new NoKiloServeAttach();
 
-    private sealed record QueuedPrompt(string Text, string? By);
+    private sealed record QueuedPrompt(string Text, string? By, IReadOnlyList<LocalPromptFile> Files);
 
     /// <summary>CB-2672: the reason the page shows on a queued prompt that Stop dropped before it ran.</summary>
     private const string StopDroppedReason = "Stop was pressed before it ran";
@@ -384,8 +384,24 @@ public sealed class ConsoleSessionManager(
         await open.Uploader.CloseAsync(ct).ConfigureAwait(false);
     }
 
-    public async Task<ConsoleOutcome> PromptAsync(string handle, Guid? requestedSessionId, string text, string? by, CancellationToken ct = default)
+    /// <summary>CB-1758: why the agent's open session can't take these files; null when it can, or when none is open yet (then the new one says so).</summary>
+    public string? RefusesFiles(string handle, IReadOnlyList<PromptFile> files)
     {
+        ArgumentNullException.ThrowIfNull(files);
+        if (Find(handle) is not { } open) return null;
+        IAcpSession? session;
+        lock (open.Gate) session = open.Session;
+        if (session is null || files.All(f => PromptFiles.IsImage(f.Name) ? session.TakesImages : session.TakesFiles)) return null;
+        return $"@{handle}'s open session takes no such files with a prompt: put them in its folder and name the path";
+    }
+
+    /// <summary>CB-1758: names only, for the page.</summary>
+    private static object[]? Names(IReadOnlyList<LocalPromptFile> files) => files.Count == 0 ? null : [.. files.Select(f => new { name = f.Name, type = f.Type })];
+
+    public async Task<ConsoleOutcome> PromptAsync(string handle, Guid? requestedSessionId, string text, string? by, CancellationToken ct = default,
+        IReadOnlyList<LocalPromptFile>? files = null)
+    {
+        files ??= [];
         if (string.IsNullOrWhiteSpace(text)) return new ConsoleOutcome("refused", "the prompt is empty");
 
         OpenConsole open;
@@ -423,7 +439,7 @@ public sealed class ConsoleSessionManager(
                     : _host.IsWakeRunning(handle) && !acpBridge ? "wake" : null;
                 busy = reason is not null;
                 queueReason = reason;
-                open.Queue.Enqueue(new QueuedPrompt(text, by));
+                open.Queue.Enqueue(new QueuedPrompt(text, by, files));
                 open.LastActivityAt = _clock.GetUtcNow();
                 if (busy)
                 {
@@ -433,7 +449,7 @@ public sealed class ConsoleSessionManager(
                     {
                         open.Uploader.Enqueue("prompt.queued", new
                         {
-                            text, by, reason,
+                            text, by, reason, files = Names(files),
                             attached = new
                             {
                                 handle,
@@ -447,7 +463,7 @@ public sealed class ConsoleSessionManager(
                     }
                     else
                     {
-                        open.Uploader.Enqueue("prompt.queued", new { text, by, reason });
+                        open.Uploader.Enqueue("prompt.queued", new { text, by, reason, files = Names(files) });
                     }
                 }
                 else
@@ -550,7 +566,7 @@ public sealed class ConsoleSessionManager(
         // the reason and offers Send again (prompt.lost, as on session close).
         foreach (var q in dropped)
         {
-            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, reason = StopDroppedReason });
+            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, files = Names(q.Files), reason = StopDroppedReason });
         }
         if (turn is not null)
         {
@@ -1029,7 +1045,7 @@ public sealed class ConsoleSessionManager(
                     }
                 }
 
-                await RunTurnAsync(open, prompt.Text, prompt.By, TimeSpan.FromMinutes(_config.Current.MaxRunMinutes), isWake: false, CancellationToken.None).ConfigureAwait(false);
+                await RunTurnAsync(open, prompt.Text, prompt.By, TimeSpan.FromMinutes(_config.Current.MaxRunMinutes), isWake: false, CancellationToken.None, prompt.Files).ConfigureAwait(false);
             }
 #pragma warning disable CA1031 // a console turn failure is reported as an event, never crashes the client
             catch (Exception e)
@@ -1490,8 +1506,10 @@ public sealed class ConsoleSessionManager(
         return new ConsoleOutcome("refused", reason);
     }
 
-    private async Task<AcpDelivery> RunTurnAsync(OpenConsole open, string prompt, string? by, TimeSpan timeout, bool isWake, CancellationToken ct)
+    private async Task<AcpDelivery> RunTurnAsync(OpenConsole open, string prompt, string? by, TimeSpan timeout, bool isWake, CancellationToken ct,
+        IReadOnlyList<LocalPromptFile>? files = null)
     {
+        files ??= [];
         var session = open.Session ?? throw new InvalidOperationException("no open ACP session");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (open.Gate)
@@ -1510,11 +1528,13 @@ public sealed class ConsoleSessionManager(
         }
 
         open.Uploader.Enqueue("turn.started", new { source = isWake ? "wake" : "console", by });
-        open.Uploader.Enqueue("user_prompt", new { text = prompt, by = by ?? (isWake ? "wake" : "you") });
+        open.Uploader.Enqueue("user_prompt", new { text = prompt, by = by ?? (isWake ? "wake" : "you"), files = Names(files) });
         AcpDelivery delivery;
         try
         {
-            delivery = await session.PromptAsync(prompt, linked.Token, timeout).ConfigureAwait(false);
+            delivery = files.Count == 0
+                ? await session.PromptAsync(prompt, linked.Token, timeout).ConfigureAwait(false)
+                : await session.PromptAsync(prompt, files, linked.Token, timeout).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1751,7 +1771,7 @@ public sealed class ConsoleSessionManager(
         // CB-1943: prompts still waiting when the session closes never run: say so with a reason the page can show.
         foreach (var q in dropped)
         {
-            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, reason = $"the console session closed ({reason})" });
+            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, files = Names(q.Files), reason = $"the console session closed ({reason})" });
         }
 
         // CB-1716: a request still waiting when the session closes is denied, and the page says so.
