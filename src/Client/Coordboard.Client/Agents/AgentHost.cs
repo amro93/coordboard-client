@@ -293,6 +293,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 a.RunCommand = info.RunCommand;
                 a.RunArgs = info.RunArgs;
                 a.AutoCompact = info.AutoCompact ?? true;
+                a.StartMode = info.StartMode;
             }
 
             // CB-754: compact (one conversation, compacted when long) or fresh (one per card), as the board says.
@@ -759,8 +760,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         // handed out that no run could act on. Only work runs are held back: the claim of an agent with rules is unchanged.
         if (cfg.Agents.TryGetValue(a.Handle, out var rulesCfg)
             && !Setup.HeadlessPermissions.WorkMayStart(rulesCfg.App ?? a.App, rulesCfg.WorkDir,
-                folder => CommandRulesCheck(folder, DefaultAdapters.Resolve(cfg, rulesCfg.App ?? a.App ?? "generic").FreshArgs,
-                    rulesCfg.AcpMode ?? DefaultAdapters.DefaultAcpMode(rulesCfg.App ?? a.App))))
+                folder => CommandRulesCheck(folder, AsItStarts(a.Handle, DefaultAdapters.Resolve(cfg, rulesCfg.App ?? a.App ?? "generic").FreshArgs),
+                    IsClaude(a.Handle) ? null : rulesCfg.AcpMode ?? DefaultAdapters.DefaultAcpMode(rulesCfg.App ?? a.App))))
         {
             _log.Write(LogKinds.Wake, a.Handle, $"not started, nothing claimed: {Setup.HeadlessPermissions.NoRulesReason} (run coordboard-client headless-rules approve on this device)");
             return new WakeResult(WakeOutcome.NothingNew);
@@ -1317,7 +1318,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             // CB-1204: an agent with an ACP command takes the turn over ACP; when it can't be opened, the same wake runs the CLI.
             try
             {
-                process = await StartAcpTurnAsync(a, workDir, prompt, token, mcpUrl, cfg, run.FreshSession ? null : a.CliSessionId).ConfigureAwait(false);
+                process = await StartAcpTurnAsync(a, workDir, prompt, token, mcpUrl, cfg, run.FreshSession ? null : a.CliSessionId, chosen).ConfigureAwait(false);
                 process ??= _runner.Start(spec);
             }
             catch (Exception e)
@@ -2483,9 +2484,128 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// </summary>
     public async Task<Claude.ClaudeStartArgs> ClaudeStartAsync(string handle, Claude.ClaudeStartKind start, string? program)
     {
-        var chosen = await ClaudeOptions.ForStartAsync(handle, start, Find(handle)?.Model, program).ConfigureAwait(false);
-        foreach (var note in chosen.Notes) _log.Write(LogKinds.Info, handle, $"start option {note.Message}");
+        var chosen = await ClaudeStartArgsAsync(handle, start, program).ConfigureAwait(false);
         return chosen.Error is { } wrong ? throw new InvalidOperationException($"a start option of @{handle} is wrong. {wrong}") : chosen;
+    }
+
+    /// <summary>
+    /// CB-3615: every start of Claude Code by this client comes through here: a run, a window, the console. The board is asked how
+    /// it starts now, and the answer is said on the command line. <paramref name="peek"/>: only to show what a start would be.
+    /// <paramref name="sameStart"/>: the answer this start got already, for its other way of running. <paramref name="running"/>:
+    /// the session is open already and only its mode is asked, so its options stay those it began with (CB-3617).
+    /// </summary>
+    public async Task<Claude.ClaudeStartArgs> ClaudeStartArgsAsync(string handle, Claude.ClaudeStartKind start, string? program, bool peek = false,
+        Claude.ClaudeStartArgs? sameStart = null, bool running = false, CancellationToken ct = default)
+    {
+        var chosen = await ClaudeOptions.ForStartAsync(handle, start, Find(handle)?.Model, program, ct, starts: !peek && !running).ConfigureAwait(false);
+        if (!peek) foreach (var note in chosen.Notes) _log.Write(LogKinds.Info, handle, $"start option {note.Message}");
+        if (chosen.Error is not null) return chosen;
+        if (sameStart is not null) return chosen.WithMode(sameStart.Bypass) with { Env = sameStart.Env };
+
+        // Where bypass could not start here, ask first without saying that something starts: the board would record a start that never was.
+        var refused = chosen.WithMode(bypass: true);
+        var bypass = await BypassNowAsync(handle, start, peek || refused.Error is not null, ct).ConfigureAwait(false);
+        if (refused.Error is not null)
+        {
+            if (bypass) return refused;
+            if (!peek) await BypassNowAsync(handle, start, peek: false, ct).ConfigureAwait(false);
+        }
+
+        var decided = chosen.WithMode(bypass);
+        if (peek) return decided;
+        if (GitLockEnv(handle, out var unwritten) is { } env) return decided with { Env = env };
+        // With checks a push still asks; without them this lock is what is left.
+        return bypass ? decided with { Problems = [new("permission-mode", $"bypass mode needs the git hooks that refuse a push to main: {unwritten}")] } : decided;
+    }
+
+    /// <summary>
+    /// CB-3615: whether the agent starts in bypass mode now. Only a clear yes of the board counts: not reachable, an older board, no
+    /// answer yet or a person who no longer answers for this computer all mean with permission checks.
+    /// </summary>
+    private async Task<bool> BypassNowAsync(string handle, Claude.ClaudeStartKind start, bool peek, CancellationToken ct = default)
+    {
+        var cfg = _config.Current;
+        if (cfg.Project is not { } project || cfg.DeviceId is not { } device) return false;
+        Server.StartModeAnswer? answer = null;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(StartModeWait);
+        try
+        {
+            answer = await _api.AskStartModeAsync(BoardBearer.Device, project, device, handle, start.ToString().ToLowerInvariant(), BypassSetByHand(handle), peek, limit.Token)
+                .ConfigureAwait(false);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested && e is ServerApiException or HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+        {
+            _log.Write(LogKinds.Info, handle, $"the board did not say how to start (with permission checks then): {e.Message}");
+        }
+
+        if (Find(handle) is { } a)
+        {
+            // Not reached: the last word stays for the checks of whether it can work; the start itself is with checks.
+            if (answer is not null) lock (a.Gate) a.StartMode = answer.Mode;
+        }
+
+        var bypass = answer?.Mode == Server.StartModeAnswer.Bypass;
+        if (bypass && !peek)
+        {
+            _log.Write(LogKinds.Info, handle, answer!.By is { } by ? $"starts in bypass mode, chosen by {by} on {answer.At:yyyy-MM-dd}" : "starts in bypass mode, set by hand on this computer");
+        }
+
+        return bypass;
+    }
+
+    /// <summary>CB-3615: the same answer as a start of the console would get, also where this computer's options refuse bypass.</summary>
+    public async Task<bool> ConsoleInBypassAsync(string handle, bool peek, CancellationToken ct = default) =>
+        await ClaudeStartArgsAsync(handle, Claude.ClaudeStartKind.Console, program: null, peek, running: true, ct: ct).ConfigureAwait(false) is { Error: null, Bypass: true };
+
+    /// <summary>CB-3615: how long a start waits for the board's answer.</summary>
+    public TimeSpan StartModeWait { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>CB-3615: somebody set bypass mode for this agent in a file on this computer (client.json or Claude Code's settings).</summary>
+    public bool BypassSetByHand(string handle)
+    {
+        if (!IsClaude(handle)) return false;
+        var local = _config.Current.Agents.GetValueOrDefault(handle);
+        var own = DefaultAdapters.Resolve(_config.Current, Claude.ClaudeOptions.App);
+        return local?.AcpMode == Claude.ClaudeStartArgs.BypassMode || ClaudeWork.BypassByHand(local?.WorkDir, [.. own.FreshArgs, .. own.ResumeArgs]);
+    }
+
+    /// <summary>CB-3615: whether the agent starts in bypass mode next, as the board last said.</summary>
+    public bool StartsInBypass(string handle) => Find(handle)?.StartMode == Server.StartModeAnswer.Bypass;
+
+    /// <summary>CB-3615: the arguments of a run with the mode it will start in; another app's stay as they are.</summary>
+    public IReadOnlyList<string> AsItStarts(string handle, IReadOnlyList<string> args) =>
+        IsClaude(handle) ? Claude.ClaudeStartArgs.RunArgs(args, StartsInBypass(handle)) : args;
+
+    /// <summary>CB-3615: "with permission checks", chosen on this client's own page. True when the board took it.</summary>
+    public async Task<bool> ChooseChecksAsync(string handle, CancellationToken ct = default)
+    {
+        if (Find(handle) is not { } a || !IsClaude(handle) || _config.Current.Project is not { } project) return false;
+        await _api.ChooseChecksAsync(BoardBearer.Device, project, handle, ct).ConfigureAwait(false);
+        lock (a.Gate) a.StartMode = Server.StartModeAnswer.Checks;
+        return true;
+    }
+
+    private bool IsClaude(string handle) =>
+        DefaultAdapters.NormalizeApp((_config.Current.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } local && local != AgentLocalConfig.AttachedSessionApp
+            ? local : Find(handle)?.App) ?? "generic") == Claude.ClaudeOptions.App;
+
+    private IReadOnlyDictionary<string, string>? GitLockEnv(string handle, out string? unwritten)
+    {
+        unwritten = null;
+        var folder = _config.FilePath is { Length: > 0 } file && Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } settings
+            ? Path.Combine(settings, "git-hooks")
+            : Path.Combine(Path.GetTempPath(), $"coordboard-git-hooks-{Environment.ProcessId}");
+        try
+        {
+            return Claude.GitLock.Install(folder);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            unwritten = $"they could not be written to {folder} ({e.Message})";
+            _log.Write(LogKinds.Error, handle, $"the git hooks that refuse a push to main: {unwritten}");
+            return null;
+        }
     }
 
     /// <summary>CB-1204: the ACP client a wake run uses for an agent with an <see cref="AgentLocalConfig.Acp"/> command (null: never).</summary>
@@ -2637,7 +2757,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// board, when it can't be opened: the caller then starts the headless CLI for the same wake (the MCP path).
     /// </summary>
     private async Task<IAgentProcess?> StartAcpTurnAsync(AgentState a, string? workDir, string prompt, string token, string mcpUrl, Config.ClientConfig cfg,
-        string? resumeSessionId = null)
+        string? resumeSessionId = null, Claude.ClaudeStartArgs? sameStart = null)
     {
         if (Console is { } console && string.Equals(mcpUrl, McpUrl, StringComparison.Ordinal)
             && console.TryCreateWakeProcess(a.Handle, prompt, TimeSpan.FromMinutes(cfg.MaxRunMinutes)) is { } shared)
@@ -2677,12 +2797,17 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         command = global::Coordboard.Client.Agents.Acp.AcpRegistry.WithClaudeExecutable(command); // CB-2286: a repaired adapter works for wakes too
+        var required = true;
         string? chosenMode = null; // CB-3616: a chosen permission mode is required like Goose's: without it the wake fails
         if (DefaultAdapters.NormalizeApp(app ?? "") == Claude.ClaudeOptions.App)
         {
-            var claude = await ClaudeStartAsync(a.Handle, Claude.ClaudeStartKind.Console, Claude.ClaudeOptions.AcpProgram(command)).ConfigureAwait(false);
-            command = command with { SessionMeta = claude.Meta };
-            chosenMode = claude.Mode;
+            var claude = await ClaudeStartArgsAsync(a.Handle, Claude.ClaudeStartKind.Console, Claude.ClaudeOptions.AcpProgram(command), sameStart: sameStart).ConfigureAwait(false);
+            if (claude.Error is { } wrong) throw new InvalidOperationException($"a start option of @{a.Handle} is wrong. {wrong}");
+            command = command.For(claude);
+            // CB-3615: always said, or the adapter takes a mode of its own or the conversation's last one.
+            chosenMode = !claude.Bypass && !claude.ModeChosen && local?.AcpMode == "plan" ? "plan" : claude.Mode;
+            // The headless run in its place has the same mode, unless a person chose one of their own.
+            required = claude.ModeChosen || local?.AcpMode is not null;
         }
 
         var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
@@ -2692,7 +2817,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         if (opened.Session is not { } session)
         {
             var failure = opened.Failure!;
-            if (mode is not null)
+            if (mode is not null && required)
             {
                 // A required ACP mode (Goose's "approve": every tool call is a board approval_request) is a safety setting:
                 // the headless CLI has no approval routing, so it must not run this wake in its place.
@@ -3863,7 +3988,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.Handle, a.ParticipantId, a.Name, a.App, a.Model, a.Roles, status, detail, a.Card?.Key ?? a.SessionCard,
                 a.SessionId, a.SessionStartedAt, a.LastWakeAt, a.RunStarts.Count(t => t.UtcDateTime.Date == today),
                 a.LastContextTokens, a.BackoffUntil > now ? a.BackoffUntil : null, a.LimitUntil > now ? a.LimitUntil : null,
-                a.SameUnreadRepeats, a.LocalPaused, a.ForceFresh, a.RunId);
+                a.SameUnreadRepeats, a.LocalPaused, a.ForceFresh, a.RunId,
+                IsClaude(a.Handle) ? a.StartMode ?? Server.StartModeAnswer.Checks : null);
         }
     }
 

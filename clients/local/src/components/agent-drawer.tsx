@@ -5,15 +5,17 @@ import {
   agentAction, getActions, getAgentLog, getRuns, getSessions, getSettings,
   openApp, openWorktree, startKiloSession, type Agent,
 } from "@/api/local";
-import { Button, Empty, StatusBadge, Td, Th } from "@/components/ui";
+import { Button, DotText, Empty, StatusBadge, Td, Th } from "@/components/ui";
+import { ClaudeOptionsDialog } from "@/components/claude-options";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { StartModeDialog } from "@/components/start-mode";
 import { cn } from "@/lib/cn";
 import { duration, time } from "@/lib/format";
 import { useDialog } from "@/lib/use-dialog";
 
 /** CB-416: the selected agent's drawer: current card, context, session timeline (runs and detach reasons), last tool
  * calls, the actions that exist today (each disruptively confirmed where it changes the session) and their local log. */
-export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => void }) {
+export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agent; projectUrl?: string | null; onClose: () => void }) {
   const { t } = useTranslation();
   const drawer = useDialog<HTMLElement>(onClose);
   const queryClient = useQueryClient();
@@ -25,6 +27,9 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
   const [confirm, setConfirm] = useState<{ label: string; run: () => void } | null>(null);
   // CB-582: interrupt and send-message need the operator's words; both ask first.
   const [messageDialog, setMessageDialog] = useState<"interrupt" | "send-message" | null>(null);
+  const [startOptions, setStartOptions] = useState(false);
+  // CB-3615: the start that waits for the answer "with checks, or bypass?".
+  const [asking, setAsking] = useState<{ label: string; start: () => Promise<unknown> } | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   // CB-89: the action's outcome (a wake answers Started, Paused, AtLimit, NothingNew, ...) and a failure's reason.
   const [result, setResult] = useState<string | null>(null);
@@ -48,8 +53,9 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
     },
   });
 
-  const run = (label: string, call: () => Promise<unknown>, disruptive: boolean) => {
-    if (disruptive) setConfirm({ label, run: () => action.mutate({ label, call }) });
+  const run = (label: string, call: () => Promise<unknown>, disruptive: boolean, starts = false) => {
+    if (starts && agent.startMode) setAsking({ label, start: call });
+    else if (disruptive) setConfirm({ label, run: () => action.mutate({ label, call }) });
     else action.mutate({ label, call });
   };
 
@@ -57,8 +63,8 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
   const running = agent.status === "working" || agent.status === "waiting";
   const isKilo = agent.canManageKilo === true || ["kilo", "kilo-code", "kilo code"].includes((agent.app ?? "").toLowerCase());
   const hasSession = agent.sessionId !== null || running;
-  const buttons: { label: string; disruptive: boolean; enabled?: boolean; call: () => Promise<unknown> }[] = [
-    { label: t("drawer.start"), disruptive: false, call: () => agentAction(agent.handle, "wake") },
+  const buttons: { label: string; disruptive: boolean; enabled?: boolean; starts?: boolean; call: () => Promise<unknown> }[] = [
+    { label: t("drawer.start"), disruptive: false, starts: true, call: () => agentAction(agent.handle, "wake") },
     ...(isKilo
       ? [{
           label: hasSession ? t("drawer.restartKilo") : t("drawer.startKilo"),
@@ -69,7 +75,7 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
     paused
       ? { label: t("drawer.resume"), disruptive: false, call: () => agentAction(agent.handle, "resume") }
       : { label: t("drawer.pause"), disruptive: true, call: () => agentAction(agent.handle, "pause") },
-    { label: t("drawer.fresh"), disruptive: true, call: () => agentAction(agent.handle, "fresh") },
+    { label: t("drawer.fresh"), disruptive: true, starts: true, call: () => agentAction(agent.handle, "fresh") },
     { label: t("drawer.revoke"), disruptive: true, call: () => agentAction(agent.handle, "revoke-token") },
     { label: t("drawer.stop"), disruptive: true, enabled: running, call: () => agentAction(agent.handle, "stop") },
     { label: t("drawer.kill"), disruptive: true, enabled: running, call: () => agentAction(agent.handle, "kill") },
@@ -115,6 +121,25 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
           <dt className="text-muted-foreground">{t("drawer.currentCard")}</dt><dd className="font-mono">{agent.currentCard ?? t("common.none")}</dd>
           <dt className="text-muted-foreground">{t("drawer.context")}</dt><dd className="tabular-nums">{context}</dd>
           <dt className="text-muted-foreground">{t("drawer.session")}</dt><dd className="font-mono">{agent.sessionId ?? t("common.none")}</dd>
+          {agent.startMode && (
+            <>
+              <dt className="text-muted-foreground">{t("startMode.label")}</dt>
+              <dd data-testid="drawer-start-mode">
+                {agent.startMode === "bypass" ? (
+                  <span className="inline-flex flex-wrap items-center gap-2">
+                    <DotText tone="bad">{t("startMode.isBypass")}</DotText>
+                    <Button
+                      disabled={pending != null}
+                      onClick={() => run(t("startMode.back"), () => agentAction(agent.handle, "with-checks"), false)}
+                      data-testid="start-mode-back"
+                    >
+                      {t("startMode.back")}
+                    </Button>
+                  </span>
+                ) : t("startMode.isChecks")}
+              </dd>
+            </>
+          )}
         </dl>
 
         <section className="mb-4" aria-labelledby="drawer-actions">
@@ -125,7 +150,7 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
                 key={b.label}
                 variant={b.disruptive ? "danger" : "default"}
                 disabled={pending != null || b.enabled === false}
-                onClick={() => run(b.label, b.call, b.disruptive)}
+                onClick={() => run(b.label, b.call, b.disruptive, b.starts)}
                 data-testid={`action-${b.label.toLowerCase().replace(/\s+/g, "-")}`}
               >
                 {b.label}
@@ -141,6 +166,10 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
             <Button disabled={pending != null} onClick={() => setMessageDialog("send-message")} data-testid="action-send-message">
               {t("drawer.sendMessage")}
             </Button>
+            {/* CB-3617: the client has start options for Claude Code only. */}
+            {/^claude\b/i.test(agent.app ?? "") && (
+              <Button onClick={() => setStartOptions(true)} data-testid="action-start-options">{t("claude.open")}</Button>
+            )}
           </div>
         </section>
 
@@ -191,7 +220,21 @@ export function AgentDrawer({ agent, onClose }: { agent: Agent; onClose: () => v
         </section>
       </aside>
 
+      {startOptions && <ClaudeOptionsDialog handle={agent.handle} onClose={() => setStartOptions(false)} />}
       {confirm && <ConfirmDialog action={confirm.label} onConfirm={confirm.run} onCancel={() => setConfirm(null)} />}
+      {asking && (
+        <StartModeDialog
+          handle={agent.handle}
+          last={agent.startMode ?? "checks"}
+          boardUrl={projectUrl}
+          onClose={() => setAsking(null)}
+          onChecks={() => {
+            const { label, start } = asking;
+            setAsking(null);
+            action.mutate({ label, call: async () => { await agentAction(agent.handle, "with-checks"); return await start(); } });
+          }}
+        />
+      )}
       {messageDialog && (
         <MessageDialog
           action={messageDialog === "interrupt" ? t("drawer.interrupt") : t("drawer.sendMessage")}

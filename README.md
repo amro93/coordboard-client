@@ -177,7 +177,12 @@ limit counts only the yes. The client never guesses it from the amount, and neve
 ## Claude Code's own start options
 
 Each agent that runs Claude Code can have start options of its own on this computer, for example how hard Claude thinks
-or one more folder it may work in. They are saved in `client.json` under the agent:
+or one more folder it may work in. Choose them on the local page: **Agents**, the agent, **Start options**. The page explains each
+option, shows an example and says at its field what is wrong with a value. Below stands the finished command for a new run, a
+continued run, a window and the console, with keys hidden. A change counts from the next run; the page says when the session that
+runs now still has the old options.
+
+They are saved in `client.json` under the agent:
 
 ```json
 "claudeOptions": { "effort": "high", "add-dir": ["D:\\Repos\\docs"], "disallowedTools": ["WebFetch"] }
@@ -211,14 +216,32 @@ a window and for the console. With one wrong value the agent does not start, and
   chosen option that limits the agent (another `permission-mode`, `--dangerously-skip-permissions`, other `tools`, another
   `max-budget-usd`), the agent does not start and the sentence names the option. For the others the own argument is used.
 - The console gets the `permission-mode` right after its session opens, and you can change it there. A run that uses the open console
-  takes the mode the console has then. When the console's adapter refuses the mode, the session does not open: `claude-agent-acp`
+  starts with the last answer about permission checks (below); *plan* stays until you change it. When the console's adapter refuses the mode, the session does not open: `claude-agent-acp`
   0.118.0 takes `plan` and `manual`, but not `dontAsk`.
 - An option the installed Claude Code doesn't have is left out. If it limits the agent (`disallowedTools`, `tools`,
   `max-budget-usd`, `strict-mcp-config`, `permission-mode`), the agent does not start instead.
 - An option this client doesn't know can be given after a person confirms it. The confirmation counts for the installed
   version of Claude Code.
+- The board shows the chosen options and the commands of a new and a continued run in the agent's edit window, with secrets hidden and
+  without the text of `append-system-prompt`. It can't change them.
 - Only the signed-in local page changes the options, through `/api/local/agents/{handle}/claude-options` (`GET`, `PUT`, `POST …/preview`
   for the whole command with secrets hidden, `POST …/old-args`). The board and the agents have no way to do it.
+
+### With permission checks or in bypass mode
+
+The client asks the board before every start of Claude Code: a run, a window, the console. A person's last answer there counts,
+and the client says it on the command line: `--permission-mode=manual` or `bypassPermissions`. A mode in Claude Code's settings,
+in `acpMode` or in `adapters.claude-code` does not count, except the stricter `plan` and `dontAsk`: those stay for a run the board
+wakes over ACP. A console opens with checks or in bypass mode; choose *plan* in its mode list.
+
+- **With checks** when there is no answer, or the board can't be reached within 10 seconds.
+- **This page** asks before *Start* and *Fresh session*. It takes *with checks* itself and opens the board for bypass mode, because
+  only the board knows who you are.
+- **Bypass does not start** as root on Linux or macOS, or when the agent has a `permission-mode` of its own. The sentence says which.
+- **Git hooks.** Every such agent gets `core.hooksPath` in its environment (for a window through `--settings`), set to the folder
+  `git-hooks` beside `client.json`. The hook refuses a push to `main` or `master`, a deletion and a forced push, and then runs the
+  project's own hook. No repository and no git setting is changed. `--no-verify` gets past it.
+- **Claude Code** must know the mode `manual`; if it says it doesn't, update it.
 
 ## Claude Code cloud sessions (and other containers)
 
@@ -229,9 +252,8 @@ done, so it is safe to run again.
 
 ```bash
 curl -fsSLO https://github.com/amro93/coordboard-client/releases/latest/download/coordboard-cloud.sh
-bash coordboard-cloud.sh up --project KEY                        # download + start, then print a sign-in link
-~/.local/bin/coordboard-cloud.sh callback '<address>'            # finish sign-in (see below)
-~/.local/bin/coordboard-cloud.sh link <handle>                   # connect the board agent <handle> (Claude Code)
+bash coordboard-cloud.sh up --project KEY                        # download + start, then show a short code
+~/.local/bin/coordboard-cloud.sh signin --wait                   # wait for the approval, then name the agent
 ~/.local/bin/coordboard-cloud.sh status                          # daemon, version, device, push connection
 ```
 
@@ -250,10 +272,23 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
   its password once as `COORDBOARD_KEYRING_PASSWORD`. `--server URL` picks another board (default
   `https://api.coordboard.com`), whose host the session's network must allow; the downloads come from `github.com` and
   `*.githubusercontent.com`.
-- **Sign-in** happens in your own browser: open the printed link and sign in. The browser lands on
-  `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give that whole address to
-  `callback` within 10 minutes. `signin` prints a new link. A project admin approves the device under Devices.
-- **`link <handle>`** connects an agent that exists on the board's Team page, in `~/projects/<key>-<handle>` (or
+- **Sign-in** is a short code: open the printed link in any browser, on any device, compare the code and approve it. The
+  board then makes this computer's agent, and the client gives it a work folder in `~/projects`; nothing has to be copied
+  back. Only approve a code you asked for yourself.
+  - At a terminal, `up` and `signin` wait until the code is approved. In an agent's shell, which shows the output only when a
+    command has ended, they end as soon as the code is there: pass the link and the code on to the person, then run
+    `signin --wait`. It waits up to 100 seconds and exits with 3 when nobody has approved yet; run it again to go on waiting.
+    When the code ran out or was refused in the meantime, it shows a new one, says so and exits with 3 at once: pass that on.
+    The client goes on by itself after the approval, also when no command runs.
+  - A code is good for 10 minutes and one use. `signin` shows the same code while it is valid, and a new one after it ran
+    out or was refused. A computer that is signed in and has its agent gets none, because nothing is to do. When its sign-in
+    was lost, the code signs it in again and it keeps its agents.
+  - Another way, without a short code: `signin --browser` prints a link for your own browser. The browser lands on
+    `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give that whole address to
+    `callback` within 10 minutes. A computer that has its agents keeps them; for one without, the board makes an agent. A
+    client up to 1.3.0 only signs the computer in, and it can't make a code for this script: `signin` then takes this way by
+    itself and says so.
+- **`link <handle>`** connects an agent that is on the board's Team page already, in `~/projects/<key>-<handle>` (or
   `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`).
 - **`update`** takes the latest release and restarts the client. If the new one doesn't answer, the one from before is put
   back and runs on. **`stop`** stops the daemon and the client.

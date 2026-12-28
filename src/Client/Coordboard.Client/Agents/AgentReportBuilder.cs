@@ -126,6 +126,8 @@ public sealed partial class AgentReportBuilder
             // CB-2497: changed rules, or a refusal during a run, reach the board at the next pulse.
             var (canWork, whyNot) = CanWork(a);
             parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}:{permission}:{(canWork == false ? whyNot : canWork is null ? "-" : "w")}:{Notice(a)}");
+            // CB-3617: changed start options, and the end of the session that still had the old ones.
+            parts.Add($"{string.Join(';', _host.ClaudeOptions.ForBoard(a.Handle))}:{_host.ClaudeOptions.RunsWithOld(_host, a.Handle)}");
         }
 
         if (_rules is not null) parts.Add(_rules.Signature()); // CB-2493: a yes or a finished check shows at the next pulse
@@ -290,19 +292,21 @@ public sealed partial class AgentReportBuilder
         var models = _host.KiloSession(a.Handle) is not null ? _host.SessionPusher?.ModelChoices(a.Handle)
             : appKey == "claude-code" ? ClaudeModels : null;
 
+        var byHand = appKey == Claude.ClaudeOptions.App && _host.BypassSetByHand(a.Handle); // CB-3615
         if (mode != AgentModes.ClientRun)
         {
             // An interactive session: the app keeps its own conversation, the board can't start its next turn.
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
-                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove);
+                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, StartModeByHand: byHand,
+                StartOptions: StartOptions(appKey, a.Handle));
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
         string? fresh = null, resume = null, foundAt = null, via = null;
         if (!string.IsNullOrWhiteSpace(template.Command))
         {
-            var claude = appKey == Claude.ClaudeOptions.App ? _host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(template.Command)) : null;
+            var claude = appKey == Claude.ClaudeOptions.App ? _host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(template.Command)).WithMode(_host.StartsInBypass(a.Handle)) : null;
             fresh = Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: true, a.Model, claude);
             resume = template.ResumeArgs.Count > 0 ? Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: false, a.Model, claude) : null;
             foundAt = _find(template.Command);
@@ -326,8 +330,14 @@ public sealed partial class AgentReportBuilder
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
             null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
-            status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a));
+            status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a), byHand,
+            StartOptions(appKey, a.Handle));
     }
+
+    /// <summary>CB-3617: a Claude Code agent's own start options, for the board to show; an empty list says that it has none.</summary>
+    private StartOptionsReport? StartOptions(string appKey, string handle) => appKey == Claude.ClaudeOptions.App
+        ? new StartOptionsReport(_host.ClaudeOptions.ForBoard(handle), _host.ClaudeOptions.RunsWithOld(_host, handle))
+        : null;
 
     /// <summary>
     /// The board's run-settings version applied here; 0 while the folder that came with it is still judged (CB-3608), so the board
@@ -356,11 +366,10 @@ public sealed partial class AgentReportBuilder
         var local = cfg.Agents.GetValueOrDefault(a.Handle);
         var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App ?? "generic";
         if (DefaultAdapters.NormalizeApp(app) != "claude-code") return (null, null);
-        var args = DefaultAdapters.Resolve(cfg, app).FreshArgs;
-        var acpMode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
-        var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args, acpMode);
+        var args = _host.AsItStarts(a.Handle, DefaultAdapters.Resolve(cfg, app).FreshArgs); // CB-3615: the mode it starts in, not one set by hand
+        var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args);
         // CB-3616: a wrong start option starts nothing: the board hears which one, never its value.
-        if (_host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(DefaultAdapters.Resolve(cfg, app).Command ?? "")).Problems is { Count: > 0 } wrong)
+        if (_host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(DefaultAdapters.Resolve(cfg, app).Command ?? "")).WithMode(_host.StartsInBypass(a.Handle)).Problems is { Count: > 0 } wrong)
         {
             return (false, $"a start option for Claude Code is wrong ({string.Join(", ", wrong.Select(p => Claude.ClaudeStartArgs.Short(p.Option)).Distinct())}), so the agent does not start: correct it in the client on that computer");
         }
@@ -368,7 +377,7 @@ public sealed partial class AgentReportBuilder
         if (_rules?.HeldBack(a.Handle) is { } held) return (false, held); // CB-2493
         // CB-2304 (review round 2): the same answer as the hold on claims and the doctor: the rules a headless run reads (no
         // command permissions approved, or an edit or git commit they refuse) mean the agent can't work yet, with the reason.
-        var (allowed, why) = local?.WorkDir is { Length: > 0 } folder ? Setup.HeadlessPermissions.Assess(folder, args, _claudeHome, acpMode) : (true, null);
+        var (allowed, why) = local?.WorkDir is { Length: > 0 } folder ? Setup.HeadlessPermissions.Assess(folder, args, _claudeHome) : (true, null);
         // CB-2493: no rules because nobody said yes yet is said in those words, before any rule that is missing is named.
         if (!allowed && why == Setup.HeadlessPermissions.NoRulesReason && _rules?.WaitsForYes == true) return (false, Setup.WorkRules.WaitsReason);
         if (check.CanWork == false) return (false, Setup.RulesOverview.WithYes(cfg, check.Reason));
@@ -382,7 +391,7 @@ public sealed partial class AgentReportBuilder
     {
         var cfg = _config.Current;
         return cfg.Agents.GetValueOrDefault(a.Handle) is { IsAttachedOnly: false } local
-               && Setup.RulesOverview.Of(cfg, a.Handle, local, _claudeHome) is { } r && (r.WaitsForYes || r.Wider is not null)
+               && Setup.RulesOverview.Of(cfg, a.Handle, local, _claudeHome, _host.StartsInBypass(a.Handle)) is { } r && (r.WaitsForYes || r.Wider is not null)
             ? new(r.WaitsForYes, r.Wider) : null;
     }
 

@@ -27,6 +27,8 @@ export type DeviceState = {
   signInState?: string;
   signInNotice?: string | null;
   approvalUrl: string | null;
+  /** CB-3615: the project on the board (absent from an older client). */
+  projectUrl?: string | null;
   credentialStore: string;
   contextLimitTokens: number;
   maxRunMinutes: number;
@@ -54,6 +56,8 @@ export type Agent = {
   localPaused: boolean;
   forceFresh: boolean;
   runningRunId: string | null;
+  /** CB-3615: how a Claude Code agent starts next; null or absent for other apps. */
+  startMode?: "checks" | "bypass" | null;
 };
 
 /** CB-584: the machine's build and the CLIs, with the device and agents. The CLI shape is CB-420's CliStatus below. */
@@ -145,7 +149,7 @@ export type Settings = {
   autoInstallClaudeAcp?: boolean | null;
 };
 
-export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "stop" | "kill" | "interrupt" | "send-message";
+export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "with-checks" | "stop" | "kill" | "interrupt" | "send-message";
 
 /** Setup wizard step 3 (SOP 30): an agent app the client knows, found on PATH or not. */
 export type DetectedApp = { key: string; name: string; configFile: string; command: string | null; path: string | null; found: boolean;
@@ -179,9 +183,12 @@ export type AgentSetupResult = {
 
 export class ApiRequestError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** CB-3617: which option each reason is about, when the client says so. */
+  readonly problems: ClaudeOptionNote[];
+  constructor(status: number, message: string, problems: ClaudeOptionNote[] = []) {
     super(message);
     this.status = status;
+    this.problems = problems;
   }
 }
 
@@ -193,13 +200,15 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   });
   if (!res.ok) {
     let message = res.statusText;
+    let problems: ClaudeOptionNote[] = [];
     try {
-      const problem = (await res.json()) as { detail?: string; title?: string };
+      const problem = (await res.json()) as { detail?: string; title?: string; problems?: ClaudeOptionNote[] };
       message = problem.detail ?? problem.title ?? message;
+      problems = problem.problems ?? [];
     } catch {
       // not JSON
     }
-    throw new ApiRequestError(res.status, message);
+    throw new ApiRequestError(res.status, message, problems);
   }
   if (res.status === 204) return undefined as T;
   const text = await res.text();
@@ -506,5 +515,54 @@ export type CommandsWaiting = { card: string; at: string; approve: string; comma
 export type CardCommands = { project: string | null; computer: string; allowed: string[]; waiting: CommandsWaiting[] };
 export const getCardCommands = () => apiFetch<CardCommands>(`${BASE}/card-commands`);
 
-
-
+/** CB-3616/CB-3617: Claude Code's start options for one agent on this computer. */
+export type ClaudeValue = string | number | boolean | string[];
+export type ClaudeOptionNote = { option: string; message: string };
+export type ClaudeOptionInfo = {
+  name: string;
+  /** free: a person may choose it; client: the client sets it; permissions: it skips or widens the permission checks. */
+  group: "free" | "client" | "permissions";
+  kind: "flag" | "text" | "choice" | "number" | "list";
+  what: string;
+  example: string | null;
+  reason: string | null;
+  choices: string[] | null;
+  run: boolean;
+  window: boolean;
+  console: boolean;
+  /** The installed Claude Code doesn't have it. */
+  missing: boolean;
+  /** It can also be switched off by name (chrome). */
+  canBeOff: boolean;
+};
+export type ClaudeOptionsState = {
+  installed: { program: string | null; version: string | null; optionsRead: boolean };
+  options: ClaudeOptionInfo[];
+  chosen: Record<string, ClaudeValue>;
+  extra: Record<string, { value: string | null; version: string | null }>;
+  boardModel: string | null;
+  /** A session that goes on now began before the last change. */
+  runsWithOld: boolean;
+  oldArgs: { text: string; offered: Record<string, ClaudeValue>; notTaken: ClaudeOptionNote[] } | null;
+};
+export type ClaudeStart = "run" | "resume" | "window" | "console";
+export type ClaudePreview = {
+  start: ClaudeStart;
+  /** The whole command with secrets hidden; null for the console, or while something is wrong. */
+  line: string | null;
+  /** What the console's session gets instead of arguments. */
+  console: unknown;
+  mode: string | null;
+  problems: ClaudeOptionNote[];
+  notes: ClaudeOptionNote[];
+};
+export type ClaudeChoice = { options: Record<string, ClaudeValue>; extra: Record<string, string | null> };
+const claudeOptions = (handle: string) => `${BASE}/agents/${encodeURIComponent(handle)}/claude-options`;
+export const getClaudeOptions = (handle: string) => apiFetch<ClaudeOptionsState>(claudeOptions(handle));
+/** `confirmed`: the options this client doesn't know and the person said they know. */
+export const saveClaudeOptions = (handle: string, choice: ClaudeChoice & { confirmed: string[] }) =>
+  apiFetch<{ saved: boolean }>(claudeOptions(handle), { method: "PUT", body: JSON.stringify(choice) });
+export const previewClaudeOptions = (handle: string, start: ClaudeStart, choice: ClaudeChoice) =>
+  apiFetch<ClaudePreview>(`${claudeOptions(handle)}/preview`, { method: "POST", body: JSON.stringify({ start, ...choice }) });
+export const settleClaudeOldArgs = (handle: string, take: boolean) =>
+  apiFetch<{ saved: boolean }>(`${claudeOptions(handle)}/old-args`, { method: "POST", body: JSON.stringify({ take }) });

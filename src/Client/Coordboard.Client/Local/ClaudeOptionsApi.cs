@@ -47,10 +47,12 @@ public static class ClaudeOptionsApi
                     Window = o.Starts.HasFlag(ClaudeStartKind.Window),
                     Console = o.Starts.HasFlag(ClaudeStartKind.Console),
                     Missing = o.Group == ClaudeOptionGroup.Free && help is not null && !help.Options.Contains(o.Name),
+                    CanBeOff = o.Negative is not null,
                 }),
                 Chosen = local?.ClaudeOptions ?? [],
                 Extra = local?.ClaudeExtraOptions ?? [],
                 BoardModel = host.Find(handle)?.Model,
+                RunsWithOld = host.ClaudeOptions.RunsWithOld(host, handle),
                 OldArgs = host.ClaudeOptions.OldArgs(handle, host.Find(handle)?.RunArgs),
             }, Json);
         });

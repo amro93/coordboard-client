@@ -228,7 +228,8 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         }
         if (ctx.ReadOnly && template.ReadOnlyArgs.Count > 0)
         {
-            args.AddRange(template.ReadOnlyArgs.Select(a => Fill(a, values)));
+            // CB-3615: a client.json written before PowerShell was refused too still gets it, or a plan-first run edits through it.
+            args.AddRange(template.ReadOnlyArgs.Select(a => a == "Edit Write MultiEdit NotebookEdit Bash" ? a + " PowerShell" : Fill(a, values)));
         }
 
         // CB-588: a client.json adapter written before the allow was a default still gets it, or every board tool
@@ -251,6 +252,11 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         foreach (var (k, v) in template.Env)
         {
             env[k] = Fill(v, values);
+        }
+
+        foreach (var (k, v) in ctx.Claude?.Env ?? new Dictionary<string, string>())
+        {
+            env[k] = v; // CB-3615: after client.json's own, so nothing there takes the git lock out by accident
         }
 
         env["COORDBOARD_AGENT_TOKEN"] = ctx.LocalToken;

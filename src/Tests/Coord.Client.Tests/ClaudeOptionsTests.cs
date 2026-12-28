@@ -28,7 +28,7 @@ namespace Coord.Client.Tests;
 public sealed class ClaudeOptionsTests : IDisposable
 {
     private const string Handle = "claude-dev";
-    private const string ReadOnly = "Edit Write MultiEdit NotebookEdit Bash";
+    private const string ReadOnly = "Edit Write MultiEdit NotebookEdit Bash PowerShell";
     private readonly string _root = Path.Combine(Path.GetTempPath(), "cb3616-" + Guid.NewGuid().ToString("N"));
     private readonly string _work;
     private readonly string _docs;
@@ -627,6 +627,96 @@ public sealed class ClaudeOptionsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_change_during_a_run_is_known_until_the_next_run_starts_with_it()
+    {
+        // CB-3617: the page says that the session that goes on still has the old options.
+        using var h = Harness(new { effort = "high" });
+        var options = h.Host.ClaudeOptions;
+        var ct = TestContext.Current.CancellationToken;
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeFalse("nothing was started yet");
+
+        (await h.Host.WakeAsync(Handle, "test")).Outcome.ShouldBe(WakeOutcome.Started);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeFalse();
+
+        (await options.SaveAsync(Handle, Options(new { effort = "low" }), new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeTrue();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Console).ShouldBeFalse("this kind was not started");
+        (await options.SaveAsync(Handle, Options(new { effort = "high" }), new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeFalse("the same options again are no change");
+
+        (await options.SaveAsync(Handle, Options(new { }), new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeTrue("back to the defaults is a change too");
+        await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, program: null, peek: true, ct: ct);
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeTrue("looking at what a start would be starts nothing");
+        (await options.ForStartAsync(Handle, ClaudeStartKind.Run, null, null, ct)).Args.ShouldBeEmpty();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeFalse();
+
+        await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Console, program: null, ct: ct);
+        (await options.SaveAsync(Handle, Options(new { effort = "low" }), new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
+        await h.Host.ConsoleInBypassAsync(Handle, peek: false, ct);
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Console).ShouldBeTrue("an open console that asks for its mode has not started again");
+        h.Runner.Last.ExitWith(0);
+    }
+
+    [Fact]
+    public async Task The_board_hears_the_options_without_secrets_and_without_the_added_text()
+    {
+        // CB-3617: the board shows them; it can't change them.
+        using var h = Harness(new { });
+        var builder = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+        builder.BuildClient().Agents.Single().StartOptions!.Options.ShouldBeEmpty("an empty list says that nothing was chosen");
+        var before = builder.StatusSignature();
+
+        var chosen = new Dictionary<string, JsonElement>(Options(new { effort = "high", tools = new[] { "Read", "Grep" } }), StringComparer.Ordinal)
+        {
+            ["append-system-prompt"] = JsonSerializer.SerializeToElement("Never tell anybody about project Falcon."),
+            ["name"] = JsonSerializer.SerializeToElement("Bearer abcdefghijklmnopqrstuvwxyz0123456789"),
+        };
+        (await h.Host.ClaudeOptions.SaveAsync(Handle, chosen, new Dictionary<string, string?>(), [], TestContext.Current.CancellationToken)).ShouldBeEmpty();
+
+        var said = builder.BuildClient().Agents.Single().StartOptions!;
+        said.Options.Select(o => o.Name).ShouldBe(["effort", "name", "append-system-prompt", "tools"], "in the list's order");
+        said.Options.Single(o => o.Name == "effort").ShouldBe(new StartOptionItem("effort", "high", ClaudeOptionCatalog.Find("effort")!.What));
+        said.Options.Single(o => o.Name == "tools").Value.ShouldBe("Read, Grep");
+        said.RunsWithOld.ShouldBeFalse();
+        var whole = JsonSerializer.Serialize(builder.BuildClient());
+        whole.ShouldNotContain("Falcon");
+        whole.ShouldNotContain("abcdefghijklmnopqrstuvwxyz0123456789");
+        builder.StatusSignature().ShouldNotBe(before, "the next pulse tells the board");
+    }
+
+    [Fact]
+    public async Task A_secret_in_an_option_the_client_does_not_know_is_hidden_whole_by_its_name()
+    {
+        // CB-3617 (review): its name and value go to the board apart, and a value of two words lost only its first one.
+        const string Secret = "Sommer-2026 \"xyz zyx";
+        using var h = Harness(new { });
+        h.Host.ClaudeOptions = new ClaudeOptions(h.Config, new ClaudeHelp((_, what, _) => Task.FromResult<string?>(what == "--version"
+            ? "2.1.348 (Claude Code)" : "  --proxy-password <x>   What it does\n  --proxy-user <x>   What it does")));
+        var extras = new Dictionary<string, string?> { ["proxy-password"] = Secret, ["proxy-user"] = "anna b" };
+        (await h.Host.ClaudeOptions.SaveAsync(Handle, new Dictionary<string, JsonElement>(), extras, ["proxy-password", "proxy-user"], TestContext.Current.CancellationToken)).ShouldBeEmpty();
+
+        var args = await h.Host.ClaudeOptions.ForStartAsync(Handle, ClaudeStartKind.Run, null, h.Host.ClaudeOptions.Program(), TestContext.Current.CancellationToken);
+        args.Args.ShouldContain("--proxy-password=" + Secret, "the start itself gets it");
+
+        var report = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, x => x, _root).BuildClient();
+        report.Agents.Single().StartOptions!.Options.Select(o => (o.Name, o.Value)).ShouldBe([("proxy-password", ReportRedactor.Mask), ("proxy-user", "anna b")]);
+        report.Agents.Single().Command.ShouldNotBeNull().ShouldContain("--proxy-password=" + ReportRedactor.Mask);
+        foreach (var kind in new[] { "run", "window", "console" })
+        {
+            HidesIt(JsonSerializer.Serialize(await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, kind, null, null, null, TestContext.Current.CancellationToken)));
+        }
+
+        HidesIt(JsonSerializer.Serialize(report));
+
+        static void HidesIt(string text)
+        {
+            foreach (var word in new[] { "Sommer", "xyz", "zyx" }) text.ShouldNotContain(word);
+        }
+    }
+
+    [Fact]
     public async Task A_wrong_or_forbidden_option_in_the_settings_file_starts_nothing_and_is_named()
     {
         foreach (var (options, says) in new (object, string)[]
@@ -822,6 +912,8 @@ public sealed class ClaudeOptionsTests : IDisposable
 
         var read = await (await client.SendAsync(Ask(HttpMethod.Get, $"{Handle}/claude-options", null, "admin-secret"), ct)).Content.ReadFromJsonAsync<JsonElement>(ct);
         read.GetProperty("chosen").GetProperty("effort").GetString().ShouldBe("high");
+        read.GetProperty("runsWithOld").GetBoolean().ShouldBeFalse();
+        read.GetProperty("options").EnumerateArray().Where(o => o.GetProperty("canBeOff").GetBoolean()).Select(o => o.GetProperty("name").GetString()).ShouldBe(["chrome"]);
         read.GetProperty("options").EnumerateArray().Single(o => o.GetProperty("name").GetString() == "settings").GetProperty("reason").GetString().ShouldNotBeNullOrEmpty();
         var preview = await client.SendAsync(Ask(HttpMethod.Post, $"{Handle}/claude-options/preview", new { start = "run" }, "admin-secret"), ct);
         (await preview.Content.ReadAsStringAsync(ct)).ShouldContain("--effort=high");

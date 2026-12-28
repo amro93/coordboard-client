@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CB-3682: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
+# CB-3682, CB-3676: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
 # The script finds "its" client by process name, so the test runs in a process space of its own (unshare, as root): it can
 # never see or stop a real client of this machine. Where that isn't possible it refuses to run.
 set -euo pipefail
@@ -47,6 +47,7 @@ release() { # release <version> <answers|hangs>
   cat > "$client/coordboard-client" <<CLIENT
 #!/bin/bash
 if [ "\${1:-}" = --version ]; then echo "$1+abcdef0"; exit 0; fi
+[ "\${1:-}" != connect ] || exec bash "$work/connect.sh" "\$@"
 [ "\${1:-}" = serve ] || exit 2
 if curl -s -o /dev/null "http://127.0.0.1:$port/"; then echo "Open the local UI: http://127.0.0.1:$port/auth?t=stand-in"; exit 0; fi
 echo "start $1" >> "$work/starts"
@@ -59,6 +60,32 @@ CLIENT
   (cd "$dir" && sha256sum "coordboard-client-$1-$rid.zip" coordboard-cloud.sh > SHA256SUMS.txt)
   echo "$1" > "$www/latest"
 }
+
+# "connect" beside a running client (CB-3224): it shows the running client's code and waits; $work/board says what the board does.
+cat > "$work/connect.sh" <<'CONNECT'
+work="$(dirname "$0")"
+echo "$*" >> "$work/connects"
+echo "coordboard-client is already running on http://127.0.0.1:1."
+echo "Open the local UI: http://127.0.0.1:1/auth?t=page-secret"
+code() {
+  [ ! -e "$work/code-given" ] || echo "The code from before is still valid:"
+  touch "$work/code-given"
+  printf '%s\n' "Open this URL in any browser on any device to approve this computer:" "  https://board.test/connect/verify" "Enter this code: 1111-2222-3333" \
+    "Or open this link: https://board.test/connect/verify?user_code=1111-2222-3333" "Waiting for the board approval..."
+}
+board() { cat "$work/board"; }
+[ "$(board)" != old-client ] || { echo "The project is saved in client.json; the running client picks it up. Sign in for it on the local page."; exit 0; }
+[ "$(board)" != connected ] || { echo "This computer is already connected to project ACME with agent cloud-1. Nothing to do: another approval would make a second agent."; exit 0; }
+code
+while [ "$(board)" = asks ]; do sleep 0.2; done
+sleep 0.5
+case "$(board)" in
+  approves) echo connected > "$work/board"; echo "Connected: project ACME, agent cloud-1 created by the board and linked to this computer."; echo "Agent app: Claude Code (as you chose).";;
+  approves-again) echo connected > "$work/board"; echo "Signed in again to project ACME. This computer keeps its agents.";;
+  expires) rm "$work/code-given"; echo "Device sign-in failed: The code expired before it was approved (expired_token). For a new code, open a new terminal window and run the same connect command there; the client keeps running." >&2; exit 1;;
+  refuses) rm "$work/code-given"; echo "Device sign-in failed: The sign-in was denied in the browser (access_denied). For a new code, open a new terminal window and run the same connect command there; the client keeps running." >&2; exit 1;;
+esac
+CONNECT
 
 # The client's local page: settings, set-up state and sign-in, kept in a file as the client keeps client.json.
 cat > "$work/page.py" <<PAGE
@@ -78,7 +105,10 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_PUT(self):
         c = read(); c.update(json.loads(self.rfile.read(int(self.headers["Content-Length"])))); json.dump(c, open(conf, "w")); self.send_response(204); self.end_headers()
     def do_POST(self):
-        open("$work/signins", "a").write("signin\n"); self.answer(200, {"authorizeUrl": "https://board.test/connect/authorize?x=1"})
+        open("$work/signins", "a").write("signin\n")
+        if open("$work/board").read().strip() == "connected":
+            return self.answer(200, {"state": "connected", "lines": [{"text": "This computer is already connected to project ACME with agent cloud-1."}]})
+        self.answer(200, {"authorizeUrl": "https://board.test/connect/authorize?x=1"})
 http.server.ThreadingHTTPServer.allow_reuse_address = True
 http.server.ThreadingHTTPServer(("127.0.0.1", $port), H).serve_forever()
 PAGE
@@ -103,17 +133,23 @@ cloud() { # cloud <script> <arguments>: like a person's shell in the cloud sessi
   : > "$work/downloads"; : > "$work/starts"
   local script="$1"; shift
   env -i HOME="$home" PATH="$tools:/usr/local/bin:/usr/bin:/bin" no_proxy=127.0.0.1 COORDBOARD_CLIENT_REPO="http://127.0.0.1:$releases_port" \
-    COORDBOARD_START_SECONDS=5 bash "$script" "$@" > "$work/out" 2>&1
+    COORDBOARD_START_SECONDS=5 COORDBOARD_WAIT_SECONDS="${waits:-3}" bash "$script" "$@" > "$work/out" 2>&1 < /dev/null
+}
+# The same at a terminal, as a person sees it.
+cloud_at_terminal() {
+  local command; printf -v command '%q ' env -i HOME="$home" PATH="$tools:/usr/local/bin:/usr/bin:/bin" no_proxy=127.0.0.1 bash "$@"
+  script -qec "$command" /dev/null > "$work/out" 2>&1 < /dev/null
 }
 fresh() {
   pkill -f keep-coordboard-client.sh || true; pkill -x coordboard-clie || true; sleep 1
   rm -rf "$home"; mkdir -p "$home/.config/coordboard"; printf '{"port": %s}' "$port" > "$home/.config/coordboard/client.json"
-  echo "not enrolled" > "$work/device"; : > "$work/signins"
+  echo "not enrolled" > "$work/device"; : > "$work/signins"; : > "$work/connects"; echo asks > "$work/board"; rm -f "$work/code-given"
 }
 installed="$home/.local/share/coordboard-client"
 kept="$home/.local/bin/coordboard-cloud.sh"
 version() { "$installed/coordboard-client" --version 2>/dev/null || echo none; }
 running() { pgrep -x coordboard-clie > /dev/null; }
+no_connect_left() { ! pgrep -f "$work/connect.sh" > /dev/null; }
 
 # The server's health check must not leave the machine.
 board="http://127.0.0.1:$releases_port"
@@ -125,18 +161,109 @@ expect "an empty machine: up ends well" cloud "$here/coordboard-cloud.sh" up --s
 expect "the published client is installed" test "$(version)" = "1.2.1+abcdef0"
 expect "and runs" running
 expect "it says version, size and time" grep -qE 'Installed coordboard-client 1\.2\.1: [0-9]+ MB, checksum ok, [0-9]+ s' "$work/out"
-expect "the sign-in starts" said "https://board.test/connect/authorize?x=1"
+expect "it shows the short code" said "Enter this code: 1111-2222-3333"
+expect "and the link to the approval page" said "https://board.test/connect/verify?user_code=1111-2222-3333"
+expect "and how to go on" said "signin --wait"
+expect "it says to approve only a code one asked for" said "Only approve a code you asked for yourself"
+refute "no address of this machine to open or to copy" grep -qE 'authorize|127\.0\.0\.1|callback' "$work/out"
+refute "the local page's secret is not shown" said page-secret
+expect "the code is asked of the running client, for Claude Code" grep -qx "connect --server $board --project ACME --app claude" "$work/connects"
+expect "the browser way is not started" test ! -s "$work/signins"
+expect "no connect is left running" no_connect_left
+refute "the code is in no file" grep -rqF 1111-2222-3333 "$home"
 expect "board and project are saved" grep -q '"project": "ACME"' "$home/.config/coordboard/client.json"
 expect "no repository, no SDK, no package system" test ! -s "$calls"
 expect "only the release's files are downloaded" test "$(grep -vc -E '^/(releases/|health$)' "$work/downloads")" = 0
 expect "the script is kept for later" test -x "$kept"
 
+# --- the approval
+rc=0; cloud "$kept" signin --wait || rc=$?
+expect "not approved yet: it stops waiting by itself and says so (exit 3)" test "$rc" = 3
+expect "with the same code, not a second one" said "The code from before is still valid"
+expect "in plain words" said "Not approved yet"
+expect "nothing is left running" no_connect_left
+(sleep 1; echo approves > "$work/board") &
+waits=20
+expect "approved while it waits: it ends well" cloud "$kept" signin --wait
+waits=
+expect "it names the agent the board made" said "agent cloud-1 created by the board"
+expect "and says that nothing is left to do" said "Ready: cloud-1"
+expect "again: no new code, no second agent" cloud "$kept" signin
+expect "it says so" said "already connected to project ACME with agent cloud-1"
+refute "and shows no code" said "Enter this code"
+
+# --- a code that ends without a yes
+echo asks > "$work/board"; rm -f "$work/code-given"
+expect "a new sign-in shows its code" cloud "$kept" signin
+(sleep 1; echo expires > "$work/board") &
+waits=20; rc=0; cloud "$kept" signin --wait || rc=$?; waits=
+expect "an expired code ends with an error" test "$rc" = 1
+expect "it says so" said "The code expired before it was approved"
+expect "and names the command for a new one" said "For a new code, run: "
+refute "not a second window" said "new terminal window"
+echo asks > "$work/board"
+cloud "$kept" signin || bad "a code to refuse"
+(sleep 1; echo refuses > "$work/board") &
+waits=20; rc=0; cloud "$kept" signin --wait || rc=$?; waits=
+expect "a refused code ends with an error" test "$rc" = 1
+expect "it says that too" said "The sign-in was denied"
+
+# --- a code that ended while no command ran: the client makes another one, and that is said
+echo asks > "$work/board"
+cloud "$kept" signin || bad "a code that ends between two commands"
+rm "$work/code-given" # it ran out, or was refused
+waits=20; rc=0; before=$(date +%s); cloud "$kept" signin --wait || rc=$?; waits=
+expect "the next --wait ends (exit 3)" test "$rc" = 3
+expect "at once, without waiting on a code nobody was shown" test "$(( $(date +%s) - before ))" -lt 10
+expect "it shows the new code" said "Enter this code: 1111-2222-3333"
+expect "and says that the old one is no longer good" said "One that was shown before is no longer good"
+refute "not that the code above stays valid" said "stays valid"
+(sleep 1; echo approves > "$work/board") &
+waits=20
+expect "the --wait after it waits for the new code" cloud "$kept" signin --wait
+waits=
+expect "and names the agent" said "Ready: cloud-1"
+
+# --- a person at a terminal: one command waits to the end
+if command -v script > /dev/null; then
+  echo asks > "$work/board"; rm -f "$work/code-given"
+  (sleep 1; echo approves > "$work/board") &
+  expect "at a terminal, signin waits for the approval" cloud_at_terminal "$kept" signin
+  expect "and names the agent" said "Ready: cloud-1"
+fi
+
+# --- the browser way, only when asked for or when the client is too old for a code
+echo asks > "$work/board"; : > "$work/signins"; : > "$work/connects"
+expect "signin --browser" cloud "$kept" signin --browser
+expect "gives the browser's link" said "https://board.test/connect/authorize?x=1"
+expect "and says what to do with the address" said "callback"
+expect "and asks for no code" test ! -s "$work/connects"
+echo old-client > "$work/board"
+expect "a client that can't make a code yet: signin goes on" cloud "$kept" signin
+expect "with the browser way" said "https://board.test/connect/authorize?x=1"
+expect "and says why" said "can't make a short code yet"
+refute "an unknown option is refused" cloud "$kept" signin --quick
+
 # --- again
-echo approved > "$work/device"; : > "$work/signins"
+echo connected > "$work/board"
+echo approved > "$work/device"; : > "$work/signins"; : > "$work/connects"
 expect "again on a signed-in machine: up ends well" cloud "$kept" up --server "$board" --project ACME
 refute "nothing big is downloaded" grep -q '\.zip' "$work/downloads"
 expect "the client is not restarted" test ! -s "$work/starts"
 expect "no new sign-in" test ! -s "$work/signins"
+refute "and no code" said "Enter this code"
+expect "and it names the agent the computer has" said "Ready: cloud-1"
+expect "signin --browser on a signed-in machine ends well" cloud "$kept" signin --browser
+expect "and says that nothing is to do" said "Signed in already. This computer is already connected to project ACME with agent cloud-1."
+refute "and gives no link" said "connect/authorize"
+echo asks > "$work/board"; rm -f "$work/code-given"
+expect "a lost sign-in on a machine with its agent: signin gives a code" cloud "$kept" signin
+(sleep 1; echo approves-again > "$work/board") &
+waits=20
+expect "and signin --wait ends well after the approval" cloud "$kept" signin --wait
+waits=
+expect "and says that the agents are kept" said "Ready: signed in again"
+refute "not that there is no agent" said "no agent yet"
 refute "another project is refused" cloud "$kept" up --server "$board" --project OTHER
 expect "and the first one stays" grep -q '"project": "ACME"' "$home/.config/coordboard/client.json"
 

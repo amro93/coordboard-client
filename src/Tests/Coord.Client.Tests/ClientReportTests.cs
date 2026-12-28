@@ -94,8 +94,8 @@ public sealed class ClientReportTests : IDisposable
         r.App.ShouldBe("Claude Code");
         var sid = run.SessionId;
         r.SessionId.ShouldBe(sid);
-        r.Command.ShouldBe($"claude -p --output-format stream-json --verbose --session-id {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
-        r.ResumeRunCommand.ShouldBe($"claude -p --output-format stream-json --verbose --resume {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
+        r.Command.ShouldBe($"claude --permission-mode=manual -p --output-format stream-json --verbose --session-id {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
+        r.ResumeRunCommand.ShouldBe($"claude --permission-mode=manual -p --output-format stream-json --verbose --resume {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
         r.CliFoundVia.ShouldBe(CliFoundVia.Path);
         r.CliFoundAt.ShouldBe(@"C:\Users\amr\AppData\Roaming\npm\claude.cmd");
         r.WorkDir.ShouldBe(Folder);
@@ -369,6 +369,8 @@ public sealed class ClientReportTests : IDisposable
     [InlineData("tool cbs_Q2hlY2tUaGlzU2VjcmV0", "tool [REDACTED]")] // CB-357 review: the board's own local MCP secret
     [InlineData("tool cbp_abcdefghijklmnop", "tool [REDACTED]")] // and a personal token
     [InlineData("tool --resume 0199a3c1-1111-7000-8000-000000000001", "tool --resume 0199a3c1-1111-7000-8000-000000000001")]
+    [InlineData("tool \"--proxy-password=two words\" --verbose", "tool --proxy-password=[REDACTED] --verbose")] // CB-3617: to the closing quote
+    [InlineData("tool \"--name=two words\" --verbose", "tool \"--name=two words\" --verbose")]
     [InlineData("claude -p --output-format stream-json --verbose", "claude -p --output-format stream-json --verbose")]
     public void The_redactor_masks_secrets_and_keeps_ordinary_arguments(string input, string expected) =>
         ReportRedactor.Redact(input).ShouldBe(expected);
