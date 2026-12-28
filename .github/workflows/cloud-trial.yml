@@ -1,0 +1,44 @@
+name: Cloud set-up trial (CB-3682, never merged)
+on:
+  push:
+    branches: ["agent/claude-cloud-2-trial-CB-3682"]
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    container: node:22-bookworm
+    timeout-minutes: 10
+    env:
+      HOME: /root
+      SHELL: /bin/bash
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Only the script, no checkout
+        run: |
+          curl -fsSL -o /tmp/coordboard-cloud.sh "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/deploy/cloud-session/coordboard-cloud.sh"
+          echo "dotnet here: $(command -v dotnet || echo none); node $(node --version)"
+          mv "$(command -v git)" /tmp/git-hidden && ! command -v git && echo "git is hidden: any use of it fails"
+      - name: An empty computer
+        run: |
+          s=$(date +%s)
+          bash /tmp/coordboard-cloud.sh up --project CB3682TRY | sed -E 's/(code_challenge|state|nonce)=[^&]*/\1=.../g'
+          echo "up took $(( $(date +%s) - s )) s"
+          grep -q '"project": *"CB3682TRY"' ~/.config/coordboard/client.json && echo "project saved"
+          ~/.local/share/coordboard-client/coordboard-client --version
+          du -sh ~/.local/share/coordboard-client
+          ls ~/.dotnet 2>&1 | head -2
+      - name: Status
+        run: ~/.local/bin/coordboard-cloud.sh status
+      - name: Again
+        run: |
+          before=$(pgrep -x coordboard-clie)
+          s=$(date +%s); ~/.local/bin/coordboard-cloud.sh up; echo "again took $(( $(date +%s) - s )) s"
+          [ "$before" = "$(pgrep -x coordboard-clie)" ] && echo "the same client process runs on"
+      - name: Update
+        run: ~/.local/bin/coordboard-cloud.sh update
+      - name: The client's log
+        if: always()
+        run: tail -20 ~/.local/share/coordboard/keep-client.log | sed -E 's/auth\?t=[^ ]*/auth?t=.../'
