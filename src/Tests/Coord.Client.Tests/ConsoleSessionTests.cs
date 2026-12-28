@@ -1478,7 +1478,41 @@ public sealed class ConsoleSessionTests
         shown.ShouldNotContain("ghp_abcdefghij1234567890");
         shown.ShouldContain("[REDACTED]");
         shown.ShouldContain("plain=fine");
-        ConsoleSessionManager.PermissionPreview(new string('a', 10_000))!.Length.ShouldBe(ConsoleSessionManager.PermissionPreviewMax);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Theory]
+    [InlineData(ConsoleSessionManager.PermissionPreviewMax - 1)]
+    [InlineData(ConsoleSessionManager.PermissionPreviewMax)]
+    [InlineData(ConsoleSessionManager.PermissionPreviewMax + 1)]
+    public void CB3631_the_preview_is_whole_up_to_the_limit_and_always_says_how_long_the_command_is(int length)
+    {
+        var (text, told) = ConsoleSessionManager.PermissionPreview(new string('a', length));
+        text.ShouldBe(new string('a', Math.Min(length, ConsoleSessionManager.PermissionPreviewMax)));
+        told.ShouldBe(length);
+    }
+
+    [Fact]
+    public void CB3631_a_cut_preview_never_ends_in_half_a_character_and_its_secrets_are_masked_before_the_cut()
+    {
+        var (emoji, _) = ConsoleSessionManager.PermissionPreview(new string('a', ConsoleSessionManager.PermissionPreviewMax - 1) + "😀😀");
+        emoji.ShouldBe(new string('a', ConsoleSessionManager.PermissionPreviewMax - 1));
+
+        // The limit falls inside the secret: cut first, its beginning would no longer look like one.
+        var (text, length) = ConsoleSessionManager.PermissionPreview(new string('a', ConsoleSessionManager.PermissionPreviewMax - 8) + " ghp_abcdefghij1234567890 " + new string('b', 100));
+        text.ShouldNotBeNull().ShouldNotContain("ghp_");
+        length.ShouldNotBeNull().ShouldBeGreaterThan(text!.Length);
+    }
+
+    [Fact]
+    public async Task CB3631_a_long_command_goes_to_the_board_whole_with_its_length()
+    {
+        var (h, manager, acp, _) = await OpenWatchedAsync();
+        using var host = h;
+        var (_, asked) = await AskAsync(h, acp, "execute", "Bash", new { command = string.Concat(Enumerable.Repeat("echo ok; ", 1_000)) + "rm -rf /srv/data" });
+        var shown = asked.Data.GetProperty("input").GetString()!;
+        shown.ShouldContain("rm -rf /srv/data");
+        asked.Data.GetProperty("inputLength").GetInt32().ShouldBe(shown.Length);
         await manager.CloseAsync(Handle, "test");
     }
 
