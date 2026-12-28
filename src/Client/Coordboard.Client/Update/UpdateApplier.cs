@@ -169,7 +169,7 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
         // Written before the old build starts, and not again when it runs: it marks the outcome as reported in this file.
         var pointer = new ClientBuildPointer(a.OldDir, before?.Previous, null);
         var outcome = Record(a, pointer, ClientUpdateOutcomes.RolledBack, failure);
-        var start = ClientBuilds.StartFileIn(a.OldDir, File.Exists);
+        var start = ClientBuilds.ExeIn(a.OldDir);
         if (await StartOldAsync(a, start, ct).ConfigureAwait(false) is not { } problem)
         {
             Log("the previous build runs again");
@@ -200,7 +200,7 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
 
         // Outside Windows a shell starts it, so a file that can't run shows only as a process that ends at once.
         Log($"previous build started again (pid {pid}): {start}");
-        for (var until = clock.GetUtcNow() + OldStaysFor; clock.GetUtcNow() < until;)
+        for (var until = clock.GetUtcNow(); clock.GetUtcNow() < until;)
         {
             await _delay(PollEvery, ct).ConfigureAwait(false);
             if (!processes.IsRunning(pid)) return "it stopped right after it started";
