@@ -85,6 +85,20 @@ public sealed class AcpSessionClientTests
     }
 
     [Fact]
+    public async Task The_commands_options_go_with_session_new_and_with_nothing_else()
+    {
+        var meta = new System.Text.Json.Nodes.JsonObject { ["claudeCode"] = new System.Text.Json.Nodes.JsonObject { ["options"] = new System.Text.Json.Nodes.JsonObject { ["effort"] = "high" } } };
+        var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
+        (await client.DeliverAsync(Agent with { SessionMeta = meta }, "/work", "say \"session/new\"")).Ok.ShouldBeTrue();
+        agent.SessionMeta.ShouldNotBeNull().ShouldContain("\"effort\":\"high\"");
+        agent.SessionCwd.ShouldBe("/work");
+
+        var (plain, other) = Make(FakeAgentTransport.Mode.Normal);
+        (await plain.DeliverAsync(Agent, "/work", "hi")).Ok.ShouldBeTrue();
+        (other.SessionMeta ?? "").ShouldNotContain("claudeCode");
+    }
+
+    [Fact]
     public async Task A_prompt_cancelled_with_session_cancel_ends_with_the_cancelled_stop_reason()
     {
         var (client, agent) = Make(FakeAgentTransport.Mode.WaitsForCancel);
@@ -756,6 +770,9 @@ public sealed class AcpSessionClientTests
 
         public string? SessionCwd { get; private set; }
 
+        /// <summary>CB-3616: the _meta of the last session/new or session/load (raw JSON).</summary>
+        public string? SessionMeta { get; private set; }
+
         /// <summary>CB-1204: the mcpServers session/new was given (raw JSON).</summary>
         public string? SessionMcpServers { get; private set; }
 
@@ -810,6 +827,7 @@ public sealed class AcpSessionClientTests
                 return Task.FromResult(true);
             }
             MethodLog.Enqueue(method);
+            if (method is "session/new" or "session/load") SessionMeta = root.GetProperty("params").TryGetProperty("_meta", out var meta) ? meta.GetRawText() : null;
             switch (method)
             {
                 case "initialize":

@@ -27,6 +27,10 @@ public interface IConsoleHost
     /// </summary>
     Task<RunTakeover> TakeOverRunAsync(string handle, string reason, CancellationToken ct = default);
 
+    /// <summary>CB-3616: the agent's own start options for Claude Code; a wrong one throws <see cref="InvalidOperationException"/>.</summary>
+    Task<Claude.ClaudeStartArgs> ClaudeStartAsync(string handle, Claude.ClaudeStartKind start, string? program) =>
+        Task.FromResult(Claude.ClaudeStartArgs.None);
+
     void NotifyConsoleTurnEnded(string handle);
 
     string? AppOf(string handle);
@@ -1090,6 +1094,23 @@ public sealed class ConsoleSessionManager(
             }
         }
 
+        string? mode = null;
+        if (appKey == Claude.ClaudeOptions.App)
+        {
+            try
+            {
+                var claude = await _host.ClaudeStartAsync(handle, Claude.ClaudeStartKind.Console, Claude.ClaudeOptions.AcpProgram(command)).ConfigureAwait(false);
+                command = command! with { SessionMeta = claude.Meta };
+                mode = claude.Mode;
+            }
+            catch (InvalidOperationException e)
+            {
+                _log.Write(LogKinds.Error, handle, $"console session not opened: {e.Message}");
+                open.Uploader.Enqueue("session.open_failed", new { failure = "StartOption", message = Short(e.Message), after = (string?)null });
+                return false;
+            }
+        }
+
         var token = localTokens.Issue(new AgentBinding(cfg.Project ?? "", handle, open.SessionId, Guid.NewGuid()) { Console = true });
         var mcp = new AcpMcpServer("coordboard", _host.McpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
         string? resume;
@@ -1105,7 +1126,7 @@ public sealed class ConsoleSessionManager(
         for (var attempt = 1; attempt <= OpenAttempts; attempt++)
         {
             opened = await acp.OpenAsync(command!, folder, ct, [mcp],
-                (request, tokenCt) => DecidePermissionAsync(handle, open, request, tokenCt), mode: null, resumeSessionId: resume).ConfigureAwait(false);
+                (request, tokenCt) => DecidePermissionAsync(handle, open, request, tokenCt), mode: mode, resumeSessionId: resume).ConfigureAwait(false);
             if (opened.Ok || attempt == OpenAttempts || !IsTransient(opened.Failure?.Failure)) break;
             // A slow cold start (npx, a first run) or an agent that died during the handshake: one more try after a pause.
             _log.Write(LogKinds.Info, handle, $"console session not opened ({opened.Failure?.Failure}); trying again");

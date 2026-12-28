@@ -145,6 +145,61 @@ stream-json`; OpenCode defaults to ACP (`opencode acp`) and falls back to `openc
 Codex runs `codex exec --json -` (resumed with `exec resume <id> --json -`). Headless Codex cannot route tool
 permissions through the board (its sandbox and `-a never` only) — that is a known gap.
 
+**What a run costs, and whether you pay for it.** With each run the client sends the cost the app reports, a figure at API
+prices also under a subscription, and whether the run is paid by use: yes, no, or not known. The board's monthly spending
+limit counts only the yes. The client never guesses it from the amount, and never sends which key is used or where it is.
+
+| App | Paid by use |
+|---|---|
+| Claude Code, run without a window | yes with an API key, no with a subscription; not known with Bedrock, Vertex or another server, and while a subscription charges extra usage |
+| Claude Code over ACP, and every other app | not known: their output doesn't say it |
+
+## Claude Code's own start options
+
+Each agent that runs Claude Code can have start options of its own on this computer, for example how hard Claude thinks
+or one more folder it may work in. They are saved in `client.json` under the agent:
+
+```json
+"claudeOptions": { "effort": "high", "add-dir": ["D:\\Repos\\docs"], "disallowedTools": ["WebFetch"] }
+```
+
+The client checks them when they are saved and again at every start, and uses the same ones for a run without a window, for
+a window and for the console. With one wrong value the agent does not start, and the message says what is expected.
+
+| Option | Value | Run | Window | Console |
+|---|---|---|---|---|
+| `model` (the board's model wins) | text | yes | yes | yes |
+| `effort` | `low`, `medium`, `high`, `xhigh`, `max` | yes | yes | yes |
+| `fallback-model` | list | yes | yes | yes |
+| `name`, `agent` | text | yes | yes | yes |
+| `add-dir` | list of folders inside the folders agents may work in | yes | yes | yes |
+| `append-system-prompt` (from the next new conversation) | text | yes | yes | yes |
+| `autocompact` | `auto` or a number from 100000 | yes | yes | yes |
+| `disallowedTools`, `tools`, `betas` | list | yes | yes | yes |
+| `allowedTools` | list, only `Read`, `Grep`, `Glob`, `LS`, `TodoWrite`, `WebSearch`, `WebFetch(domain:…)`, `mcp__server__tool` | yes | yes | yes |
+| `max-budget-usd` | number | yes | no | yes |
+| `disable-slash-commands`, `exclude-dynamic-system-prompt-sections`, `strict-mcp-config` | `true` | yes | yes | yes |
+| `debug-file` | a file name; it is written to the client's log folder | yes | yes | yes |
+| `chrome` | `true` or `false` | yes | yes | no |
+| `ide`, `ax-screen-reader` | `true` | no | yes | no |
+| `permission-mode` | `plan`, `manual`, `dontAsk` | yes | yes | yes |
+
+- Options the client sets itself (the conversation, the output format, the board's connection) can't be chosen, and neither
+  can options that skip or widen the permission checks (`dangerously-skip-permissions`, `settings`, `setting-sources`,
+  `plugin-dir`, `agents` and others). The client names the reason, also when one was written into the file by hand.
+- Arguments you wrote yourself into `adapters.claude-code` in `client.json` go on counting for a run. When one of them would undo a
+  chosen option that limits the agent (another `permission-mode`, `--dangerously-skip-permissions`, other `tools`, another
+  `max-budget-usd`), the agent does not start and the sentence names the option. For the others the own argument is used.
+- The console gets the `permission-mode` right after its session opens, and you can change it there. A run that uses the open console
+  takes the mode the console has then. When the console's adapter refuses the mode, the session does not open: `claude-agent-acp`
+  0.118.0 takes `plan` and `manual`, but not `dontAsk`.
+- An option the installed Claude Code doesn't have is left out. If it limits the agent (`disallowedTools`, `tools`,
+  `max-budget-usd`, `strict-mcp-config`, `permission-mode`), the agent does not start instead.
+- An option this client doesn't know can be given after a person confirms it. The confirmation counts for the installed
+  version of Claude Code.
+- Only the signed-in local page changes the options, through `/api/local/agents/{handle}/claude-options` (`GET`, `PUT`, `POST …/preview`
+  for the whole command with secrets hidden, `POST …/old-args`). The board and the agents have no way to do it.
+
 ## Claude Code cloud sessions (and other containers)
 
 [`coordboard-cloud.sh`](deploy/cloud-session/coordboard-cloud.sh) does everything a Claude Code cloud session (or any

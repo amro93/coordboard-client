@@ -568,7 +568,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     /// <summary>CB-3608: a folder the board just gave the agent is judged now, not at its next wake: whoever set it hears at once that it is refused.</summary>
     private async Task CheckNewFolderAsync(string handle)
     {
-        _checkingFolder[handle] = true;
+        _checkingFolder.AddOrUpdate(handle, 1, (_, n) => n + 1);
         try
         {
             await EnsureWorkFolderAsync(handle).ConfigureAwait(false);
@@ -581,14 +581,15 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         }
         finally
         {
-            _checkingFolder.TryRemove(handle, out _);
+            _checkingFolder.AddOrUpdate(handle, 0, (_, n) => n - 1);
         }
     }
 
-    private readonly ConcurrentDictionary<string, bool> _checkingFolder = new(StringComparer.Ordinal);
+    /// <summary>CB-3762: how many checks run or wait per agent: with two saves shortly after each other, the end of the first is not the end of the second.</summary>
+    private readonly ConcurrentDictionary<string, int> _checkingFolder = new(StringComparer.Ordinal);
 
     /// <summary>CB-3608: the folder the board gave the agent is still being judged, so its settings don't count as applied yet.</summary>
-    internal bool CheckingFolder(string handle) => _checkingFolder.ContainsKey(handle);
+    internal bool CheckingFolder(string handle) => _checkingFolder.GetValueOrDefault(handle) > 0;
 
     public async Task<WakeResult> WakeAsync(string handle, string reason, CancellationToken ct = default)
     {
@@ -1290,8 +1291,29 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             }
 
 var readOnly = a.Card?.PlanRequired ?? false;
+            Claude.ClaudeStartArgs? chosen = null;
+            if (DefaultAdapters.NormalizeApp(app) == Claude.ClaudeOptions.App)
+            {
+                try
+                {
+                    chosen = await ClaudeStartAsync(a.Handle, Claude.ClaudeStartKind.Run, ClaudeOptions.Program()).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException e)
+                {
+                    run.Error = $"not started: {e.Message}";
+                    lock (a.Gate)
+                    {
+                        a.LastStartFailed = true;
+                        run.StartFailed = true;
+                    }
+
+                    throw;
+                }
+            }
+
             var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl,
-                IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId, TraceParent: attempt?.TraceParent, MaxRunMinutes: cfg.MaxRunMinutes));
+                IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId, TraceParent: attempt?.TraceParent, MaxRunMinutes: cfg.MaxRunMinutes,
+                Claude: chosen));
             // CB-1204: an agent with an ACP command takes the turn over ACP; when it can't be opened, the same wake runs the CLI.
             try
             {
@@ -1596,6 +1618,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             (usage.CostUsd, a.SessionCost) = SessionCost.OfRun(usage, run, a.SessionCost, a.Runs);
             usage.CostIsSessionTotal = false;
             run.CostUsd = usage.CostUsd;
+            run.PaidByUse = usage.PaidByUse;
             run.TranscriptPath = usage.TranscriptPath;
             run.LoopDetected = stopResult == RunResults.Loop;
             run.Result = stopResult ?? run.Result ?? (run.ExitCode == 0 ? RunResults.Ok : RunResults.Error);
@@ -2451,6 +2474,20 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>CB-545: posts board pushes into agents' live Kilo sessions (set by the worker).</summary>
     public KiloSessionPusher? SessionPusher { get; set; }
 
+    /// <summary>CB-3616: the agents' own start options for Claude Code.</summary>
+    public Claude.ClaudeOptions ClaudeOptions { get => field ??= new Claude.ClaudeOptions(_config); set; }
+
+    /// <summary>
+    /// CB-3616: the agent's options for a start; notes (what was left out) go to the log. A wrong option throws, so nothing starts
+    /// with half of them.
+    /// </summary>
+    public async Task<Claude.ClaudeStartArgs> ClaudeStartAsync(string handle, Claude.ClaudeStartKind start, string? program)
+    {
+        var chosen = await ClaudeOptions.ForStartAsync(handle, start, Find(handle)?.Model, program).ConfigureAwait(false);
+        foreach (var note in chosen.Notes) _log.Write(LogKinds.Info, handle, $"start option {note.Message}");
+        return chosen.Error is { } wrong ? throw new InvalidOperationException($"a start option of @{handle} is wrong. {wrong}") : chosen;
+    }
+
     /// <summary>CB-1204: the ACP client a wake run uses for an agent with an <see cref="AgentLocalConfig.Acp"/> command (null: never).</summary>
     public global::Coordboard.Client.Agents.Acp.IAcpSessionClient? AcpClient { get; set; }
 
@@ -2640,8 +2677,16 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         command = global::Coordboard.Client.Agents.Acp.AcpRegistry.WithClaudeExecutable(command); // CB-2286: a repaired adapter works for wakes too
+        string? chosenMode = null; // CB-3616: a chosen permission mode is required like Goose's: without it the wake fails
+        if (DefaultAdapters.NormalizeApp(app ?? "") == Claude.ClaudeOptions.App)
+        {
+            var claude = await ClaudeStartAsync(a.Handle, Claude.ClaudeStartKind.Console, Claude.ClaudeOptions.AcpProgram(command)).ConfigureAwait(false);
+            command = command with { SessionMeta = claude.Meta };
+            chosenMode = claude.Mode;
+        }
+
         var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
-        var mode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
+        var mode = chosenMode ?? local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         var opened = await acp.OpenAsync(command, workDir, CancellationToken.None, [board],
             (request, ct) => AskBoardPermissionAsync(a.Handle, request, ct), mode, resumeSessionId).ConfigureAwait(false);
         if (opened.Session is not { } session)
@@ -4475,7 +4520,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     private static RunReport ToReport(RunRecord r) => new(
         r.SessionId, r.StartedAt, r.EndedAt ?? r.StartedAt, r.Result ?? RunResults.Error, r.ExitCode, r.FreshSession,
         r.ContextTokens, r.TokensIn, r.TokensOut, r.MessageNumbers, r.UnreadFingerprint, r.Error, r.LoopDetected,
-        r.Card, r.Summary, r.CostUsd, r.TranscriptPath, r.HandStarted);
+        r.Card, r.Summary, r.CostUsd, r.TranscriptPath, r.HandStarted, r.PaidByUse);
 }
 
 /// <summary>

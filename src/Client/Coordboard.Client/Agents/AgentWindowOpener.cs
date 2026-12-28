@@ -138,8 +138,9 @@ public sealed class AgentWindowOpener(
             return new(Refused, others, conversation, folder);
         }
 
+        var chosen = await host.ClaudeOptions.ForStartAsync(handle, Claude.ClaudeStartKind.Window, host.Find(handle)?.Model, exe, ct).ConfigureAwait(false); // CB-3616
         // CB-3389: the window's own board connection; a window that could never join the board is refused before anything stops.
-        if (ClaudeWindow.Plan(config, handle, folder, conversation, clientExe ?? CurrentClientExe(), out var refusal) is not { } window)
+        if (ClaudeWindow.Plan(config, handle, folder, conversation, clientExe ?? CurrentClientExe(), out var refusal, chosen) is not { } window)
         {
             return new(Refused, refusal!, conversation, folder);
         }
@@ -154,7 +155,7 @@ public sealed class AgentWindowOpener(
         }
 
         var args = window.Args;
-        var line = $"claude {AppProcesses.JoinArgs(args)} (in {folder})";
+        var line = $"claude {window.Line()} (in {folder})";
 
         // Nothing has been touched so far. From here: hold the agent on this device, end a headless turn, start the window.
         var wasPaused = host.IsLocallyPaused(handle);
@@ -171,7 +172,7 @@ public sealed class AgentWindowOpener(
             int pid;
             try
             {
-                pid = processes.StartVisible(exe, args, folder, handle);
+                pid = processes.StartVisible(window.Program ?? exe, args, folder, handle);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {

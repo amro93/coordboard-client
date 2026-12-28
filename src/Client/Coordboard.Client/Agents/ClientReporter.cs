@@ -21,7 +21,9 @@ public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentRepo
     /// </summary>
     public static readonly TimeSpan GateRefresh = TimeSpan.FromMinutes(5);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private readonly Lock _gate = new();
+
+    /// <summary>CB-3762: one report at a time, so they arrive in the order they were built: the sync and the status pulse both report, and an older one arriving last would take back what the newer one said.</summary>
+    private readonly SemaphoreSlim _one = new(1, 1);
     private (string Body, DateTimeOffset At)? _sent;
 
     public async Task ReportAsync(CancellationToken ct)
@@ -32,30 +34,29 @@ public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentRepo
             return;
         }
 
-        var report = builder.BuildClient();
-        var body = JsonSerializer.Serialize(report, Json);
-        var now = clock.GetUtcNow();
-        var refresh = report.Agents.Any(a => a.Gate is not null) ? GateRefresh : Refresh;
-        lock (_gate)
+        await _one.WaitAsync(ct);
+        try
         {
+            var report = builder.BuildClient();
+            var body = JsonSerializer.Serialize(report, Json);
+            var now = clock.GetUtcNow();
+            var refresh = report.Agents.Any(a => a.Gate is not null) ? GateRefresh : Refresh;
             if (_sent is { } last && last.Body == body && now - last.At < refresh)
             {
                 return;
             }
-        }
 
-        try
-        {
             // CB-1958: AuthHandler sends the device token and renews it after a 401.
             await api.ReportClientAsync(BoardBearer.Device, cfg.Project, deviceId, report, ct);
-            lock (_gate)
-            {
-                _sent = (body, now);
-            }
+            _sent = (body, now);
         }
         catch (Exception e) when (e is ServerApiException or HttpRequestException)
         {
             log.Write(LogKinds.Error, null, $"client report failed: {e.Message}");
+        }
+        finally
+        {
+            _one.Release();
         }
     }
 }

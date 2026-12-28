@@ -386,7 +386,8 @@ public sealed class AppRestarter(
         ClaudeWindow? window = null;
         if (t.App == "claude-code")
         {
-            window = ClaudeWindow.Plan(config, handle, t.WorkDir, conversation, clientExe ?? AgentWindowOpener.CurrentClientExe(), out var refusal);
+            var chosen = await host.ClaudeOptions.ForStartAsync(handle, Agents.Claude.ClaudeStartKind.Window, host.Find(handle)?.Model, exe, ct).ConfigureAwait(false); // CB-3616
+            window = ClaudeWindow.Plan(config, handle, t.WorkDir, conversation, clientExe ?? AgentWindowOpener.CurrentClientExe(), out var refusal, chosen);
             if (window is null)
             {
                 return Refuse(refusal!, t.App, conversation);
@@ -394,7 +395,7 @@ public sealed class AppRestarter(
         }
 
         var args = window?.Args ?? AppConversationLocator.ResumeArgs(t.App, conversation);
-        var line = $"{exe} {AppProcesses.JoinArgs(args)} (in {t.WorkDir})";
+        var line = $"{exe} {window?.Line() ?? AppProcesses.JoinArgs(args)} (in {t.WorkDir})";
         var snapshot = await processes.SnapshotAsync(ct).ConfigureAwait(false);
         var apps = AppProcessesOf(snapshot, handle, exe, out var unidentified);
         ProcessInfo? old;
@@ -462,7 +463,7 @@ public sealed class AppRestarter(
         int newPid;
         try
         {
-            newPid = processes.StartVisible(exe, args, t.WorkDir, handle);
+            newPid = processes.StartVisible(window?.Program ?? exe, args, t.WorkDir, handle);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {

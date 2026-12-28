@@ -20,7 +20,9 @@ public sealed record RunContext(
     bool ReadOnly = false,
     string? CliSessionId = null,
     string? TraceParent = null,
-    int MaxRunMinutes = 0);
+    int MaxRunMinutes = 0,
+    // CB-3616: the agent's own start options (Claude Code only), already checked.
+    Claude.ClaudeStartArgs? Claude = null);
 
 /// <summary>A process to start. Secrets travel only in <see cref="Env"/>, never in files.</summary>
 public sealed record ProcessSpec(
@@ -94,6 +96,16 @@ public sealed class RunUsage
     public decimal? CostUsd { get; set; }
     /// <summary>CB-2624: <see cref="CostUsd"/> is the whole session's cost so far, not this run's (<see cref="SessionCost"/> says for which apps).</summary>
     public bool CostIsSessionTotal { get; set; }
+
+    /// <summary>CB-3760: whether this run is charged by use (<see cref="RunPayer"/>); null: the app doesn't say, or not clearly.</summary>
+    public bool? PaidByUse => RunPayer.Of(AppSaysPaidByUse, PlanExceeded);
+
+    /// <summary>What the app's start line says about it.</summary>
+    internal bool? AppSaysPaidByUse { get; set; }
+
+    /// <summary>The app said during the run that it works on extra usage beyond the subscription.</summary>
+    internal bool PlanExceeded { get; set; }
+
     public string? TranscriptPath { get; set; }
     /// <summary>CB-503: external CLI session ID captured from the output stream (e.g. Kilo's <c>sessionID</c>).</summary>
     public string? ExternalSessionId { get; set; }
@@ -203,7 +215,7 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         // CB-1254: an unsupervised run uses the folder's .mcp.json; a folder without the board server gets it inline too,
         // or the run has no board tools and no approval_request (its permission-prompt tool) and fails at once. CB-3461: so does
         // one in a folder linked for another agent, or it would join the board as that one.
-        if ((ctx.IsSupervised || !FolderOwner.ClaudeJoinsAs(ctx.Handle, ctx.WorkDir, ctx.Project))
+        if ((ctx.IsSupervised || ctx.Claude?.StrictMcp == true || !FolderOwner.ClaudeJoinsAs(ctx.Handle, ctx.WorkDir, ctx.Project))
             && string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
         {
             args.Add("--mcp-config");
@@ -261,7 +273,9 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
             stdin = ClaudeMessage(stdin!);
         }
 
-        return new ProcessSpec(template.Command, args, ctx.WorkDir, env, stdin, takesMessages);
+        // CB-3616: before the client's own arguments, one argument per option.
+        var chosen = string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase) ? ctx.Claude : null;
+        return new ProcessSpec(chosen?.Program ?? template.Command, chosen?.Before(args) ?? args, ctx.WorkDir, env, stdin, takesMessages);
     }
 
     /// <summary>CB-2351: Claude Code takes streamed input only in print mode with streamed output; a command line with its own input format is left alone.</summary>
@@ -411,7 +425,12 @@ public static partial class OutputParsers
         if (type == "system" && Str(root, "subtype") == "init")
         {
             usage.BoardToolsMissing = ClaudeBoardToolsMissing(root);
+            usage.AppSaysPaidByUse = RunPayer.OfClaudeStart(root); // CB-3760
             usage.Activity = usage.Activity with { TurnEnded = false };
+        }
+        else if (type == "rate_limit_event")
+        {
+            if (RunPayer.ClaudeBeyondPlan(root)) usage.PlanExceeded = true; // CB-3760
         }
         else if (type == "system" && Str(root, "subtype") == "background_tasks_changed"
                  && root.TryGetProperty("tasks", out var tasks) && tasks.ValueKind == JsonValueKind.Array)
