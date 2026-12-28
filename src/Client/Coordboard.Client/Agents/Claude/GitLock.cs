@@ -100,9 +100,15 @@ public static class GitLock
             // Beside it, then over it: another agent may be running the hook right now.
             var beside = $"{path}.{Guid.NewGuid():N}";
             File.WriteAllText(beside, script, new UTF8Encoding(false));
+            Runnable(beside); // before the move: git skips a hook that is not executable
             File.Move(beside, path, overwrite: true);
         }
 
+        Runnable(path);
+    }
+
+    private static void Runnable(string path)
+    {
         if (!OperatingSystem.IsWindows())
         {
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute

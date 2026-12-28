@@ -253,6 +253,22 @@ public sealed class ClaudeStartModeTests : IDisposable
     }
 
     [Fact]
+    public async Task A_console_a_person_switched_to_checks_stays_there_and_the_board_decides_not_the_file()
+    {
+        var (h, manager, acp) = Console(Bypass, "bypassPermissions");
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+
+        h.Api.StartMode = _ => Checks; // the board kept the person's switch as the answer
+        (await manager.SetModeAsync(Handle, null, "default", "alice")).Status.ShouldBe("done");
+        (await manager.PromptAsync(Handle, null, "go on", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
+
+        acp.Session!.ModeAsks.ShouldBe(["default"], "only the person's own switch");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task A_console_that_cannot_go_back_to_checks_runs_no_turn()
     {
         var (h, manager, acp) = Console(Bypass, "bypassPermissions", refuse: "no");

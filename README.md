@@ -192,7 +192,8 @@ a window and for the console. With one wrong value the agent does not start, and
 
 The client asks the board before every start of Claude Code: a run, a window, the console. A person's last answer there counts,
 and the client says it on the command line: `--permission-mode=manual` or `bypassPermissions`. A mode in Claude Code's settings,
-in `acpMode` or in `adapters.claude-code` does not count, except the stricter `plan` and `dontAsk`.
+in `acpMode` or in `adapters.claude-code` does not count, except the stricter `plan` and `dontAsk`: those stay for a run the board
+wakes over ACP. A console opens with checks or in bypass mode; choose *plan* in its mode list.
 
 - **With checks** when there is no answer, or the board can't be reached within 10 seconds.
 - **This page** asks before *Start* and *Fresh session*. It takes *with checks* itself and opens the board for bypass mode, because
