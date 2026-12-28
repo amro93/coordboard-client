@@ -408,6 +408,145 @@ public sealed class AgentFoldersTests : IDisposable
         reports.Build(h.Host.Find(Agent)!).Status.ShouldNotBe("no work folder");
     }
 
+    // ---- CB-3762: no report calls the settings applied while the refusal of their folder is not told ----
+
+    /// <summary>An agent in the good folder <c>own</c>, and a folder the client refuses that the board can give it.</summary>
+    private (HostHarness H, string Own, string Refused) TwoFolders()
+    {
+        var own = Path.Combine(_projects, "own");
+        var refused = Path.Combine(_projects, "typed-by-hand");
+        Directory.CreateDirectory(own);
+        Directory.CreateDirectory(refused);
+        File.WriteAllText(Path.Combine(refused, "notes.txt"), "mine");
+        _git.AddRepo(_repo, _builder, own);
+        var h = new HostHarness(cfg =>
+        {
+            cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" };
+            cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" };
+        });
+        h.AddAgent(Agent, app: "claude-code");
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        return (h, own, refused);
+    }
+
+    private static void GiveFolder(HostHarness h, string folder, int version) =>
+        h.Host.SyncAgents([new AgentInfo(h.Host.Find(Agent)!.ParticipantId, Agent, Agent, "claude-code", null, ["builder"], false, false, null) { WorkDir = folder, SettingsVersion = version }]);
+
+    [Fact]
+    public async Task CB3762_an_agent_that_waits_after_failed_runs_reports_its_refused_folder_too()
+    {
+        var (h, _, refused) = TwoFolders();
+        using var harness = h;
+        var a = h.Host.Find(Agent)!;
+        a.BackoffUntil = h.Clock.GetUtcNow().AddMinutes(5);
+        var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+
+        GiveFolder(h, refused, 1);
+
+        AgentReport? applied = null;
+        await HostHarness.Eventually(() => (applied = reports.Build(a)).SettingsVersion == 1);
+        applied!.Status.ShouldBe("no work folder");
+        applied.StatusReason!.ShouldContain($"{refused} is not a git repository or worktree");
+    }
+
+    [Fact]
+    public async Task CB3762_while_the_refusal_cannot_be_told_the_settings_are_not_applied_and_with_it_they_are()
+    {
+        var (h, own, refused) = TwoFolders();
+        using var harness = h;
+        var a = h.Host.Find(Agent)!;
+        a.LimitUntil = h.Clock.GetUtcNow().AddMinutes(5);
+        var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+
+        h.Host.SyncAgents([Info(refused, 1, a.LimitUntil)]);
+        await HostHarness.Eventually(() => h.Host.Folders!.Refusal(Agent) is not null && !h.Host.CheckingFolder(Agent));
+
+        var hidden = reports.Build(a);
+        hidden.Status.ShouldBe("at limit");
+        hidden.SettingsVersion.ShouldBe(0, "the board's edit window goes on waiting");
+
+        h.Host.SyncAgents([Info(refused, 1, null)]); // the limit is over
+        var told = reports.Build(a);
+        told.Status.ShouldBe("no work folder");
+        told.SettingsVersion.ShouldBe(1);
+
+        h.Host.SyncAgents([Info(own, 2, h.Clock.GetUtcNow().AddMinutes(5))]); // a good folder is applied at once, whatever the agent does
+        await HostHarness.Eventually(() => reports.Build(a).SettingsVersion == 2);
+
+        AgentInfo Info(string folder, int version, DateTimeOffset? limit) =>
+            new(a.ParticipantId, Agent, Agent, "claude-code", null, ["builder"], false, false, limit) { WorkDir = folder, SettingsVersion = version };
+    }
+
+    [Fact]
+    public async Task CB3762_settings_that_arrive_while_a_report_is_built_do_not_count_in_it()
+    {
+        var (h, own, refused) = TwoFolders();
+        using var harness = h;
+        var a = h.Host.Find(Agent)!;
+        var arrive = true;
+        var reports = new AgentReportBuilder(h.Host, h.Config, new HookedProbe(() =>
+        {
+            if (!arrive) return;
+            arrive = false;
+            GiveFolder(h, refused, 1);
+            SpinWait.SpinUntil(() => !h.Host.CheckingFolder(Agent), TimeSpan.FromSeconds(10)).ShouldBeTrue();
+        }), h.Clock, _ => null, _root);
+
+        var during = reports.Build(a);
+        during.WorkDir.ShouldBe(own);
+        during.SettingsVersion.ShouldBe(0, "this report still names the folder from before");
+
+        var after = reports.Build(a);
+        after.WorkDir.ShouldBe(refused);
+        after.SettingsVersion.ShouldBe(1);
+        after.Status.ShouldBe("no work folder");
+    }
+
+    [Fact]
+    public async Task CB3762_two_reports_at_the_same_time_arrive_in_the_order_they_were_built()
+    {
+        var (h, _, refused) = TwoFolders();
+        using var harness = h;
+        var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+        var reporter = new ClientReporter(h.Api, h.Config, reports, h.Clock, h.Log);
+        var line = new TaskCompletionSource();
+        var first = true;
+        h.Api.OnClientReport = _ =>
+        {
+            if (!first) return Task.CompletedTask;
+            first = false;
+            return line.Task; // the older report hangs on a slow line
+        };
+
+        var older = reporter.ReportAsync(default);
+        GiveFolder(h, refused, 1);
+        await HostHarness.Eventually(() => reports.Build(h.Host.Find(Agent)!).SettingsVersion == 1);
+        var newer = reporter.ReportAsync(default);
+        line.SetResult();
+        await Task.WhenAll(older, newer);
+
+        h.Api.ClientReports.Select(r => r.Report.Agents.Single(x => x.Handle == Agent).SettingsVersion).ShouldBe([0, 1]);
+        h.Api.ClientReports[^1].Report.Agents.Single(x => x.Handle == Agent).Status.ShouldBe("no work folder", "the last word on the board");
+    }
+
+    /// <summary>A probe that lets something happen in the middle of a report.</summary>
+    private sealed class HookedProbe(Action onBranch) : IWorkspaceProbe
+    {
+        public WorkspaceFacts Probe(string dir) => new(true, null, "abc1234");
+
+        public bool HasCommit(string dir, string hash) => false;
+
+        public (string Branch, string Ref, string Head)? Trunk(string dir) => null;
+
+        public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
+
+        public string? Branch(string dir)
+        {
+            onBranch();
+            return "main";
+        }
+    }
+
     // ---- CB-1576: a recorded folder is validated on every device (first sight and before every headless run) ----
 
     private const string Upstream = "https://github.com/amro93/coordboard.git";

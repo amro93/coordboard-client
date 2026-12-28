@@ -107,9 +107,9 @@ public sealed partial class AgentReportBuilder
             lock (a.Gate)
             {
                 status = Status(a, now).Status + (a.SignedOutReason is null ? "" : ":signed out");
-                status += _host.CheckingFolder(a.Handle) ? "" : $":v{a.AppliedSettingsVersion}"; // CB-3608: whoever changed the settings waits for this
             }
 
+            status += $":v{AppliedSettings(a)}"; // CB-3608: whoever changed the settings waits for this
             if (FolderRefusal(a.Handle) is { } refusal) status += ":" + refusal; // CB-3608: a refusal, or its end, is heard of at once
 
             var attached = _host.AttachedFor(a.Handle) is not null ? "a" : "-";
@@ -143,6 +143,7 @@ public sealed partial class AgentReportBuilder
 
     public AgentReport Build(AgentState a)
     {
+        var applied = AppliedSettings(a); // CB-3762: before the folder and its refusal are read below, so both belong to this version
         var cfg = _config.Current;
         var local = cfg.Agents.GetValueOrDefault(a.Handle);
         var now = _clock.GetUtcNow();
@@ -187,10 +188,20 @@ public sealed partial class AgentReportBuilder
             reason = $"its work folder {workDir} does not exist";
         }
         // CB-3608: so can one whose folder the client refuses: idle would mean it is free, and the board would offer it work.
-        else if (status is "idle" or "no session" && FolderRefusal(a.Handle) is { } refusal)
+        // CB-3762: also while it waits after failed runs: no run starts after the wait either.
+        else if (FolderRefusal(a.Handle) is { } refusal)
         {
-            status = NoWorkFolder;
-            reason = refusal;
+            if (status is "idle" or "no session" or "waiting")
+            {
+                status = NoWorkFolder;
+                reason = refusal;
+            }
+            else
+            {
+                // CB-3762: it works, is paused or at its limit, and the report has one status: the refusal can't be told yet. So
+                // the settings don't count as applied, or the board's edit window would take the new folder for a good one.
+                applied = 0;
+            }
         }
         if (gate is not null && status is "idle" or "listening")
         {
@@ -278,12 +289,6 @@ public sealed partial class AgentReportBuilder
         // model names), and the run-settings version applied here.
         var models = _host.KiloSession(a.Handle) is not null ? _host.SessionPusher?.ModelChoices(a.Handle)
             : appKey == "claude-code" ? ClaudeModels : null;
-        int applied;
-        lock (a.Gate)
-        {
-            // CB-3608: the answer about a new folder goes with the version, so the board never calls a refused one applied.
-            applied = _host.CheckingFolder(a.Handle) ? 0 : a.AppliedSettingsVersion;
-        }
 
         if (mode != AgentModes.ClientRun)
         {
@@ -321,6 +326,21 @@ public sealed partial class AgentReportBuilder
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
             null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
             status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a));
+    }
+
+    /// <summary>
+    /// The board's run-settings version applied here; 0 while the folder that came with it is still judged (CB-3608), so the board
+    /// never calls a refused one applied. CB-3762: the version is read first: when its check is over by then, its refusal is known.
+    /// </summary>
+    private int AppliedSettings(AgentState a)
+    {
+        int version;
+        lock (a.Gate)
+        {
+            version = a.AppliedSettingsVersion;
+        }
+
+        return _host.CheckingFolder(a.Handle) ? 0 : version;
     }
 
     /// <summary>CB-3608: why the client starts no run for the agent; null for one that works in a session of its own, which needs no run.</summary>

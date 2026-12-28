@@ -62,14 +62,16 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>CB-357: the client reports, by device.</summary>
     public List<(Guid DeviceId, ClientReport Report)> ClientReports { get; } = [];
 
-    public Task ReportClientAsync(string deviceToken, string project, Guid deviceId, ClientReport report, CancellationToken ct)
+    /// <summary>CB-3762: awaited by every client report before it is stored (a slow line).</summary>
+    public Func<ClientReport, Task>? OnClientReport { get; set; }
+
+    public async Task ReportClientAsync(string deviceToken, string project, Guid deviceId, ClientReport report, CancellationToken ct)
     {
+        if (OnClientReport is { } wait) await wait(report);
         lock (ClientReports)
         {
             ClientReports.Add((deviceId, report));
         }
-
-        return Task.CompletedTask;
     }
 
     /// <summary>CB-371: the doctor's health reports, in order.</summary>
