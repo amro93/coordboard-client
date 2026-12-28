@@ -456,6 +456,103 @@ public sealed class ClientUpdateTests : IDisposable
         handler.UseProxy.ShouldBeFalse();
     }
 
+    // ---- CB-3446: the old client comes back from a .NET tool too, or somebody is told what to type ----
+
+    [Fact]
+    public void CB3446_a_tools_build_is_started_by_the_command_beside_its_store()
+    {
+        var (tool, command) = Tool();
+        ClientBuilds.StartFileIn(_running, File.Exists).ShouldBe(ClientBuilds.ExeIn(_running));
+        ClientBuilds.StartFileIn(tool, File.Exists).ShouldBe(command);
+        ClientBuilds.TrampolineTarget(new ClientBuildPointer(tool, null, null), _running, disabled: false, File.Exists).ShouldBe(command);
+
+        ClientBuilds.StartFileIn(tool + "-removed", File.Exists).ShouldBeNull("the command may start another version by now");
+        File.Delete(command);
+        ClientBuilds.StartFileIn(tool, File.Exists).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CB3446_after_a_failed_update_the_old_client_of_a_tool_installation_runs_again()
+    {
+        var (tool, command) = Tool();
+        var a = ApplyArgs() with { OldDir = tool, ClientArgs = ["serve"] };
+        var reports = 0;
+        // The old client reads the outcome as it starts, tells the board and marks it: that must stay so.
+        var processes = new FakeUpdateProcesses { NewExits = true, OnStart = exe => { if (exe == command) ClientBuilds.MarkReported(_pointer); } };
+
+        var outcome = await Apply(a, processes, TextWriter.Null, () => reports++);
+
+        processes.Started.Select(s => s.Exe).ShouldBe([ClientBuilds.ExeIn(a.NewDir), command]);
+        processes.Started[1].Args.ShouldBe(["serve"]);
+        outcome.Reason.ShouldBe("the new build stopped right after it started");
+        var p = ClientBuilds.Read(_pointer).ShouldNotBeNull();
+        p.Active.ShouldBe(tool);
+        p.LastUpdate.ShouldNotBeNull().Reported.ShouldBeTrue("the board is told once");
+        reports.ShouldBe(0, "the client that runs again reports");
+    }
+
+    [Theory]
+    [InlineData(true, "its start file is missing")]
+    [InlineData(false, "it stopped right after it started")]
+    public async Task CB3446_when_the_old_client_does_not_run_again_the_log_the_reason_and_the_board_have_the_command(bool missing, string why)
+    {
+        var (tool, command) = Tool();
+        if (missing) File.Delete(command);
+        var a = ApplyArgs() with { OldDir = tool, ClientArgs = ["serve", "--port", "7799"] };
+        var log = new StringWriter();
+        string? told = null;
+        var processes = new FakeUpdateProcesses { NewExits = true, OldExits = true };
+
+        var outcome = await Apply(a, processes, log, () => told = ClientBuilds.Read(_pointer)?.LastUpdate?.Reason);
+
+        processes.Started.Count.ShouldBe(missing ? 1 : 2);
+        var typed = (missing ? "coordboard-client" : Coordboard.Client.Doctor.AppProcesses.JoinArgs([command])) + " serve --port 7799";
+        outcome.Outcome.ShouldBe(ClientUpdateOutcomes.RolledBack);
+        outcome.Reason.ShouldNotBeNull().ShouldStartWith($"the new build stopped right after it started; the previous build did not start again either: {why}. Start it by hand: ");
+        outcome.Reason.ShouldEndWith(BuildTrial.WithoutHome(typed));
+        ClientBuilds.Read(_pointer)!.LastUpdate!.Reason.ShouldBe(outcome.Reason, "the page shows this one");
+        told.ShouldBe(outcome.Reason, "no client runs, so the helper tells the board");
+        log.ToString().ShouldContain($"no client runs now; start it by hand: {typed}");
+    }
+
+    [Fact]
+    public async Task CB3446_a_board_that_can_not_be_told_leaves_the_reason_for_the_next_client()
+    {
+        var log = new StringWriter();
+        var outcome = await Apply(ApplyArgs(), new FakeUpdateProcesses { NewExits = true, OldExits = true }, log, () => throw new HttpRequestException("no network"));
+
+        outcome.Outcome.ShouldBe(ClientUpdateOutcomes.RolledBack);
+        ClientBuilds.Read(_pointer)!.LastUpdate!.Reported.ShouldBeFalse();
+        log.ToString().ShouldContain("the board was not told (no network)");
+    }
+
+    [Fact]
+    public void CB3446_the_command_names_no_home_folder()
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        Assert.SkipWhen(home.Length <= 3, "no home folder here");
+        BuildTrial.WithoutHome(Path.Combine(home, ".dotnet", "tools", "coordboard-client") + " serve")
+            .ShouldBe(Path.Combine("~", ".dotnet", "tools", "coordboard-client") + " serve");
+    }
+
+    private static Task<ClientUpdateOutcome> Apply(UpdateApplyArgs a, FakeUpdateProcesses processes, TextWriter log, Action report)
+    {
+        var clock = new FakeTimeProvider();
+        return new UpdateApplier(processes, new FakeProbe(), clock, (d, _) => { clock.Advance(d); return Task.CompletedTask; }, log,
+            _ => { report(); return Task.CompletedTask; }).ApplyAsync(a, TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>The folders <c>dotnet tool install</c> makes: the build with only its dll, and the command that starts it.</summary>
+    private (string Dir, string Command) Tool()
+    {
+        var tools = Path.Combine(_root, "tools");
+        var dir = Path.Combine(tools, ".store", "coordboard-client", "1.2.0", "coordboard-client", "1.2.0", "tools", "net11.0", "any");
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, "coordboard-client.dll"), "old build");
+        File.WriteAllText(ClientBuilds.ExeIn(tools), "command");
+        return (dir, ClientBuilds.ExeIn(tools));
+    }
+
     // ---- reported once ----
 
     [Fact]
@@ -717,6 +814,9 @@ public sealed class ClientUpdateTests : IDisposable
         private int _next = 100;
         public bool OldStops { get; init; } = true;
         public bool NewExits { get; init; }
+
+        /// <summary>CB-3446: the build started after a rollback ends at once too.</summary>
+        public bool OldExits { get; init; }
         public Action<string>? OnStart { get; init; }
         public List<int> WaitedFor { get; } = [];
         public List<(string Exe, IReadOnlyList<string> Args, string WorkDir)> Started { get; } = [];
@@ -735,7 +835,7 @@ public sealed class ClientUpdateTests : IDisposable
             return _next++;
         }
 
-        public bool IsRunning(int pid) => !NewExits;
+        public bool IsRunning(int pid) => pid == 100 ? !NewExits : !OldExits;
 
         public void Kill(int pid) => Killed.Add(pid);
     }

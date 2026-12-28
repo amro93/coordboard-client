@@ -38,9 +38,7 @@ public static class BuildTrial
         }
         catch (Exception e) when (e is Win32Exception or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            // .NET puts the whole path in front of the system's own words; those are enough.
-            var why = e is Win32Exception w ? new Win32Exception(w.NativeErrorCode).Message : e.Message;
-            return $"it could not be started ({OneLine(why, psi.WorkingDirectory)})";
+            return CouldNotStart(e, psi.WorkingDirectory);
         }
 
         using (process)
@@ -73,6 +71,10 @@ public static class BuildTrial
             }
         }
     }
+
+    /// <summary>Why a build did not start. .NET puts the whole path in front of the system's own words; those are enough.</summary>
+    internal static string CouldNotStart(Exception e, string? folder = null) =>
+        $"it could not be started ({OneLine(e is Win32Exception w ? new Win32Exception(w.NativeErrorCode).Message : e.Message, folder)})";
 
     private static async Task<Process> StartAsync(ProcessStartInfo psi, CancellationToken ct)
     {
@@ -109,12 +111,17 @@ public static class BuildTrial
     }
 
     /// <summary>One short line, without the build's folder and the home folder: the reason goes to the board, and a home folder names its owner.</summary>
-    private static string OneLine(string text, string folder)
+    private static string OneLine(string text, string? folder)
     {
-        text = text.Replace(folder, "<new build>", StringComparison.OrdinalIgnoreCase);
-        var home = Path.TrimEndingDirectorySeparator(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-        if (home.Length > 3) text = text.Replace(home, "~", StringComparison.OrdinalIgnoreCase); // not "/" or "C:\"
-        var line = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (folder is not null) text = text.Replace(folder, "<new build>", StringComparison.OrdinalIgnoreCase);
+        var line = string.Join(' ', WithoutHome(text).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         return line.Length <= MaxSaid ? line : line[..MaxSaid] + "...";
+    }
+
+    /// <summary>The text with <c>~</c> for the home folder.</summary>
+    internal static string WithoutHome(string text)
+    {
+        var home = Path.TrimEndingDirectorySeparator(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        return home.Length > 3 ? text.Replace(home, "~", StringComparison.OrdinalIgnoreCase) : text; // not "/" or "C:\"
     }
 }
