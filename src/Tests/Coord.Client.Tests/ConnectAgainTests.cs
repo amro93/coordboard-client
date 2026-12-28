@@ -131,6 +131,21 @@ public sealed class ConnectAgainTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Without_a_project_named_the_computer_that_just_got_its_agent_gets_no_code_either()
+    {
+        var any = new ConnectRequest("https://board.test", null, null);
+        _config.Update(c => c.Project = null);
+        await FirstWindowAsync(any);
+        (await ConnectAsync(any, onPoll: () => _approved = "dev-1")).ShouldBe(0, _error.ToString());
+        _config.Current.Project.ShouldBe("BIM"); // the approval named it
+
+        (await ConnectAsync(any)).ShouldBe(0);
+
+        _output.ToString().ShouldContain("This computer is already connected to project BIM with agent coord-client-1");
+        _codes.ShouldBe(1);
+    }
+
+    [Fact]
     public async Task An_agent_that_was_taken_off_this_computer_does_not_block_a_new_code()
     {
         await FirstWindowAsync(Bim);

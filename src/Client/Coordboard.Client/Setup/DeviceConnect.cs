@@ -177,6 +177,7 @@ public sealed class DeviceConnect : IDisposable
             var cfg = services.GetRequiredService<ConfigStore>();
             var project = result.Project ?? attempt.Project ?? cfg.Current.Project
                 ?? throw new InvalidOperationException("The board approval did not link a project to this computer.");
+            attempt.Project = project;
             if (cfg.EnrolmentKey is null && !string.Equals(cfg.Current.Project, project, StringComparison.OrdinalIgnoreCase))
             {
                 cfg.Update(c => c.Project = project);
@@ -236,7 +237,8 @@ public sealed class DeviceConnect : IDisposable
 
         public CancellationToken Token { get; } = stop.Token;
 
-        public string? Project { get; } = project;
+        /// <summary>The project asked for; without one, the approval names it.</summary>
+        public string? Project { get; set; } = project;
 
         public DateTimeOffset ExpiresAt { get; set; }
 

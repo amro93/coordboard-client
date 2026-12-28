@@ -149,7 +149,9 @@ switch (command)
                                                    (a project admin's device is approved at once), then choose the agent
                                                    app and the repository folder in the local page that opens.
                                                    The new agent gets the app you name with --app, else the first
-                                                   agent app found on this computer (it says which)
+                                                   agent app found on this computer (it says which).
+                                                   While a client runs, the command gives a new code for it: when the
+                                                   first one ran out, run it again in a new terminal window
             coordboard-client connect --add --server URL --project KEY [--tenant T]
                                                    serve one more project from this client (its own device, sign-in,
                                                    agents and tokens; run slots and usage pauses are shared per machine)
