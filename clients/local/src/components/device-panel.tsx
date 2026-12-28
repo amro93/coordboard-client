@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { enrollDevice, rotateKey, signIn, signOut, type DeviceState } from "@/api/local";
+import { SignInWaiting } from "@/components/sign-in-waiting";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Button, Card, Dl } from "@/components/ui";
 import { SettingsForm } from "@/components/settings-form";
@@ -15,9 +16,9 @@ export function DevicePanel({ device }: { device: DeviceState }) {
 
   const signInMutation = useMutation({
     mutationFn: signIn,
-    onSuccess: ({ authorizeUrl }) => {
-      // The client also opens the system browser; this is the fallback when it could not.
-      window.open(authorizeUrl, "_blank", "noopener");
+    onSuccess: ({ authorizeUrl, opened }) => {
+      // The client opens the browser itself; this is for a computer where it can't.
+      if (authorizeUrl && !opened) window.open(authorizeUrl, "_blank", "noopener");
     },
   });
   const signOutMutation = useMutation({ mutationFn: signOut, onSuccess: refresh });
@@ -33,7 +34,7 @@ export function DevicePanel({ device }: { device: DeviceState }) {
           {device.signedIn ? (
             <Button onClick={() => signOutMutation.mutate()}>{t("device.signOut")}</Button>
           ) : (
-            <Button variant="primary" onClick={() => signInMutation.mutate()} disabled={!device.server}>
+            <Button variant="primary" onClick={() => signInMutation.mutate(false)} disabled={!device.server}>
               {t("device.signIn")}
             </Button>
           )}
@@ -65,6 +66,9 @@ export function DevicePanel({ device }: { device: DeviceState }) {
           }}
           onCancel={() => setRotating(false)}
         />
+      )}
+      {signInMutation.data && !device.signedIn && (
+        <SignInWaiting key={signInMutation.data.id} started={signInMutation.data} onUse={(code) => signInMutation.mutate(code)} onEnd={refresh} />
       )}
       {editing ? (
         <SettingsForm onDone={() => setEditing(false)} />
