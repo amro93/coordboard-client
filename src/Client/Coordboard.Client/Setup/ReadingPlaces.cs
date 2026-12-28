@@ -213,6 +213,7 @@ public sealed class ReadingPlaces
     {
         var p = Slashes(pattern.StartsWith("~/", StringComparison.Ordinal) ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + pattern[1..] : pattern);
         if (p.StartsWith("//", StringComparison.Ordinal)) p = p[1..];
+        if (Regex.IsMatch(p, "^/[A-Za-z]:")) p = Slashes(p[1..]); // //C:/work
         if (!p.StartsWith('/') && !p.StartsWith("**", StringComparison.Ordinal)) return null;
         if (p.EndsWith("/**", StringComparison.Ordinal)) p = p[..^3];
         var regex = Regex.Escape(p).Replace(@"\*\*/", "(?:.*/)?", StringComparison.Ordinal).Replace(@"\*\*", ".*", StringComparison.Ordinal)

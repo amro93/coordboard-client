@@ -252,8 +252,9 @@ public sealed class ReadingCommandsTests : IDisposable
     public void A_folder_named_head_is_no_repository()
     {
         Put(_work, "src/head/index.ts", "x");
-        Put(_work, "src/HEAD", "x");
+        Put(_work, "src/Core/HEAD", "x");
         Allowed("cd src/head; git status").ShouldBeTrue();
+        Allowed("cd {work}/src/Core; git status").ShouldBeTrue();
     }
 
     [Theory] // GNU grep reads a file that no pattern names, unless the first pattern is an --include
@@ -288,7 +289,7 @@ public sealed class ReadingCommandsTests : IDisposable
     [InlineData("**/*")]
     public void A_refusal_of_a_folder_above_the_place_counts(string refusal)
     {
-        // {own} begins with a slash here: written as Claude Code wants it, "//folder" is a path from the root.
+        // {own} begins with a slash on Linux and with a drive on Windows: "//folder" and "//C:/folder" are paths from the root.
         var written = Fill(refusal).Replace("///", "//", StringComparison.Ordinal);
         Put(_work, ".claude/settings.json", JsonSerializer.Serialize(new { permissions = new { deny = new[] { $"Read({written})" } } }));
         Allowed("cat {own}/docs/a.md").ShouldBeFalse(written);
