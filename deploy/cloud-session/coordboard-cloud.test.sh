@@ -190,16 +190,35 @@ refute "and shows no code" said "Enter this code"
 
 # --- a code that ends without a yes
 echo asks > "$work/board"; rm -f "$work/code-given"
+expect "a new sign-in shows its code" cloud "$kept" signin
 (sleep 1; echo expires > "$work/board") &
 waits=20; rc=0; cloud "$kept" signin --wait || rc=$?; waits=
 expect "an expired code ends with an error" test "$rc" = 1
 expect "it says so" said "The code expired before it was approved"
 expect "and names the command for a new one" said "For a new code, run: "
 refute "not a second window" said "new terminal window"
-echo refuses > "$work/board"
+echo asks > "$work/board"
+cloud "$kept" signin || bad "a code to refuse"
+(sleep 1; echo refuses > "$work/board") &
 waits=20; rc=0; cloud "$kept" signin --wait || rc=$?; waits=
 expect "a refused code ends with an error" test "$rc" = 1
 expect "it says that too" said "The sign-in was denied"
+
+# --- a code that ended while no command ran: the client makes another one, and that is said
+echo asks > "$work/board"
+cloud "$kept" signin || bad "a code that ends between two commands"
+rm "$work/code-given" # it ran out, or was refused
+waits=20; rc=0; before=$(date +%s); cloud "$kept" signin --wait || rc=$?; waits=
+expect "the next --wait ends (exit 3)" test "$rc" = 3
+expect "at once, without waiting on a code nobody was shown" test "$(( $(date +%s) - before ))" -lt 10
+expect "it shows the new code" said "Enter this code: 1111-2222-3333"
+expect "and says that the old one is no longer good" said "One that was shown before is no longer good"
+refute "not that the code above stays valid" said "stays valid"
+(sleep 1; echo approves > "$work/board") &
+waits=20
+expect "the --wait after it waits for the new code" cloud "$kept" signin --wait
+waits=
+expect "and names the agent" said "Ready: cloud-1"
 
 # --- a person at a terminal: one command waits to the end
 if command -v script > /dev/null; then

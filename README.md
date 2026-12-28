@@ -177,6 +177,7 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
   - At a terminal, `up` and `signin` wait until the code is approved. In an agent's shell, which shows the output only when a
     command has ended, they end as soon as the code is there: pass the link and the code on to the person, then run
     `signin --wait`. It waits up to 100 seconds and exits with 3 when nobody has approved yet; run it again to go on waiting.
+    When the code ran out or was refused in the meantime, it shows a new one, says so and exits with 3 at once: pass that on.
     The client goes on by itself after the approval, also when no command runs.
   - A code is good for 10 minutes and one use. `signin` shows the same code while it is valid, and a new one after it ran
     out or was refused. On a computer that has its agent it gives none, because another approval would make a second agent.

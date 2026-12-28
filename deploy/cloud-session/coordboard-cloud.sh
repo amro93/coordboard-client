@@ -262,7 +262,7 @@ cmd_signin() {
   [ -n "$(client_pid)" ] || die "the client is not running: run '$SELF up'"
   if [ "$mode" = browser ]; then browser_signin; return; fi
 
-  local lines pid line rc=0 end asked="" agent="" old=""
+  local lines pid line rc=0 end asked="" agent="" old="" same=""
   end=$(( $(date +%s) + seconds ))
   exec {lines}< <(in_client_session exec timeout -k 5 "$((seconds + 10))" coordboard-client connect --server "$server" --project "$project" --app claude 2>&1 < /dev/null)
   pid=$!
@@ -277,12 +277,17 @@ cmd_signin() {
     esac
     [[ "$line" =~ agents?\ ([a-z0-9][a-z0-9,\ -]*[a-z0-9])(\ created\ by|\.\ No\ new|\ \(this) ]] && agent="${BASH_REMATCH[1]}"
     printf '%s\n' "${line/For a new code, open a new terminal window and run the same connect command there; the client keeps running./For a new code, run: $SELF signin}"
-    if [ "$line" = "Waiting for the board approval..." ]; then asked=1; [ "$mode" = wait ] || break; fi
+    [ "$line" != "The code from before is still valid:" ] || same=1
+    # A code nobody was shown yet is never waited on without a terminal: the person has to get it first.
+    if [ "$line" = "Waiting for the board approval..." ]; then asked=1; [ "$mode" = wait ] && { [ -n "$same" ] || [ -t 1 ]; } || break; fi
   done
   if [ "$rc" = 0 ] || [ "$rc" -gt 128 ]; then # the code is there and nobody has approved it so far
     kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; CONNECT_PID=""; exec {lines}<&-
     [ -n "$asked" ] || die "the client gave no code within $seconds seconds: see '$SELF status', then run '$SELF signin' again"
-    if [ "$mode" = wait ]; then
+    if [ "$mode" = wait ] && [ -z "$same" ] && [ ! -t 1 ]; then
+      say "This is a new code. One that was shown before is no longer good: it ran out or was refused. Give the person this one, then run: $SELF signin --wait"
+      exit 3
+    elif [ "$mode" = wait ]; then
       say "Not approved yet. The code above stays valid for 10 minutes from when it was made. Run again to go on waiting: $SELF signin --wait"
       exit 3
     fi
@@ -290,7 +295,8 @@ cmd_signin() {
 
 Give the person who owns this computer's agent the link and the code. They open the link in any browser, on any device,
 compare the code and approve it within 10 minutes. Only approve a code you asked for yourself.
-The client goes on by itself after the approval. To see how it ended, run:  $SELF signin --wait
+The client goes on by itself after the approval. Then run:  $SELF signin --wait
+It waits for the approval and names the agent, or shows a new code when this one ran out or was refused.
 MSG
     return
   fi
