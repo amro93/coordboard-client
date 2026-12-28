@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Coordboard.Client.Agents;
 
 namespace Coordboard.Client.Setup;
 
@@ -16,7 +17,8 @@ public static partial class ReadingPrograms
     /// <param name="Attached">Other short forms, such as <c>-5</c> or <c>-U3</c>.</param>
     private sealed record Options(string Flags, string Valued = "", string[]? Long = null, Regex? Attached = null);
 
-    private sealed record Call(List<ShellWord> Rest, HashSet<string> Used, List<(string Name, string Value)> Values);
+    /// <summary>A call taken apart. Paths: where in Rest the words after <c>--</c> begin; null without one.</summary>
+    private sealed record Call(List<ShellWord> Rest, HashSet<string> Used, List<(string Name, string Value)> Values, int? Paths = null);
 
     private static readonly Options Cat = new("nAbsETvet");
     private static readonly Options HeadTail = new("qv", "nc", Attached: Number());
@@ -44,9 +46,9 @@ public static partial class ReadingPrograms
 
     private static readonly Dictionary<string, Options> Git = new(StringComparer.Ordinal)
     {
-        ["status"] = new("sbuvz", Long: ["--short", "--branch", "--porcelain", "--porcelain=", "--untracked-files", "--untracked-files=", "--ignored", "--long", "--show-stash", "--ahead-behind"],
+        ["status"] = new("sbuz", Long: ["--short", "--branch", "--porcelain", "--porcelain=", "--untracked-files", "--untracked-files=", "--ignored", "--long", "--show-stash", "--ahead-behind"],
             Attached: Untracked()),
-        ["log"] = new("pswbiEFRz", "nSGL", Show, Diff()),
+        ["log"] = new("pswbiEFRz", "nSG", Show, Diff()),
         ["show"] = new("pswbiEFRz", "nSG", Show, Diff()),
         ["diff"] = new("pswbRz", "SG", Show, Diff()),
         ["grep"] = new("nilLcvwEFPGhHIoqpW", "ABCme",
@@ -65,6 +67,15 @@ public static partial class ReadingPrograms
         ["fetch"] = new("q", Long: ["--quiet"]),
     };
 
+    /// <summary>Options that make git print what is in the files.</summary>
+    private static readonly string[] Contents = ["p", "--patch", "--unified=", "--word-diff", "--word-diff=", "--check"];
+
+    /// <summary>Options that print something else than the files' contents, when none of <see cref="Contents"/> is there.</summary>
+    private static readonly string[] NoContents = ["s", "--no-patch", "--stat", "--stat=", "--shortstat", "--numstat", "--name-only", "--name-status", "--summary", "--raw", "--quiet"];
+
+    /// <summary>More options that only change how a commit is shown, and not which files are.</summary>
+    private static readonly string[] Looks = ["z", "--oneline", "--graph", "--decorate", "--decorate=", "--format=", "--pretty", "--pretty=", "--left-right", "--exit-code", "--submodule", "--submodule="];
+
     [GeneratedRegex(@"^-\d+$")]
     private static partial Regex Number();
 
@@ -78,10 +89,11 @@ public static partial class ReadingPrograms
     [GeneratedRegex(@"^\s*(\d+|\$)(\s*,\s*(\d+|\$|\+\d+))?\s*p\s*([;\n]\s*(\d+|\$)(\s*,\s*(\d+|\$|\+\d+))?\s*p\s*)*;?\s*$")]
     private static partial Regex PrintLines();
 
-    /// <summary>Whether the whole command only reads, starting in <paramref name="folder"/>.</summary>
-    public static bool OnlyReads(string command, string folder, ReadingPlaces places)
+    /// <summary>Whether the whole command only reads, starting in <paramref name="folder"/>. <paramref name="git"/> says which files a git command would print.</summary>
+    public static bool OnlyReads(string command, string folder, ReadingPlaces places, IGitCommands git)
     {
         ArgumentNullException.ThrowIfNull(places);
+        ArgumentNullException.ThrowIfNull(git);
         if (places.ReadsNothing || ShellLine.Read(command) is not { Count: > 0 } parts || places.Find(folder, ".") is not { } start) return false;
         IReadOnlyList<string> at = [start]; // every folder the shell may stand in
         foreach (var part in parts)
@@ -96,13 +108,13 @@ public static partial class ReadingPrograms
                 continue;
             }
 
-            if (!part.Programs.All(p => at.All(a => Reads(p, a, places)))) return false;
+            if (!part.Programs.All(p => at.All(a => Reads(p, a, places, git)))) return false;
         }
 
         return true;
     }
 
-    private static bool Reads(IReadOnlyList<ShellWord> words, string at, ReadingPlaces places)
+    private static bool Reads(IReadOnlyList<ShellWord> words, string at, ReadingPlaces places, IGitCommands git)
     {
         if (words[0].IsOpen) return false;
         IReadOnlyList<ShellWord> args = [.. words.Skip(1)];
@@ -119,7 +131,7 @@ public static partial class ReadingPrograms
             "uniq" => Take(args, Uniq) is { } uniq && uniq.Rest.Count <= 1 && NoneOpen(uniq.Rest) && Files(uniq.Rest, at, places), // a second file is written
             "sed" => Take(args, Sed) is { } sed && SedReads(sed, at, places),
             "grep" => Take(args, Grep) is { } grep && GrepReads(grep, at, places),
-            "git" => GitReads(args, at, places),
+            "git" => GitReads(args, at, places, git),
             _ => false,
         };
     }
@@ -151,7 +163,7 @@ public static partial class ReadingPrograms
         return paths.All(p => places.TreeIsPlain(Path.GetFullPath(p), only, without));
     }
 
-    private static bool GitReads(IReadOnlyList<ShellWord> args, string at, ReadingPlaces places)
+    private static bool GitReads(IReadOnlyList<ShellWord> args, string at, ReadingPlaces places, IGitCommands git)
     {
         var i = 0;
         for (; i < args.Count && args[i].Raw.StartsWith('-'); i++)
@@ -162,6 +174,7 @@ public static partial class ReadingPrograms
             i++;
         }
 
+        if (!places.InWorkCopy(at)) return false;
         if (i >= args.Count || args[i].IsOpen || !Git.TryGetValue(args[i].Raw, out var options) || Take([.. args.Skip(i + 1)], options) is not { } call) return false;
         var rest = call.Rest;
         return args[i].Raw switch
@@ -173,13 +186,70 @@ public static partial class ReadingPrograms
             // A name without one of these options makes a branch.
             "branch" => NoneOpen(rest) && (rest.Count == 0 || call.Used.Contains("--list")
                                            || (rest.Count == 1 && call.Used.Overlaps(["--contains", "--no-contains", "--merged", "--no-merged"]))),
-            "grep" => AfterPattern(call) is { } where && where.All(r => InRepository(r, at, places)),
-            // %G asks gpg, a program of its own.
+            "grep" => AfterPattern(call) is { } where && where.All(r => InRepository(r, at, places)) && PrintsNoSecret("grep", call, at, places, git),
+            // %G asks gpg, a program of its own; --submodule=diff prints files of another repository.
             _ => !call.Values.Any(v => v.Name is "--format=" or "--pretty=" && v.Value.Contains("%G", StringComparison.Ordinal))
+                 && !call.Values.Any(v => v.Name == "--submodule=" && v.Value is not ("short" or "log"))
                  && rest.All(r => InRepository(r, at, places))
-                 && call.Values.Where(v => v.Name == "L").All(v => !places.IsSecret(v.Value[(v.Value.LastIndexOf(':') + 1)..])),
+                 && PrintsNoSecret(args[i].Raw, call, at, places, git),
         };
     }
+
+    /// <summary>
+    /// Whether none of the files a git command prints is one that always asks. git says which these are: the same command, with
+    /// the names in place of the contents. So its patterns, a folder, a rename or no path at all are read as git reads them.
+    /// </summary>
+    private static bool PrintsNoSecret(string name, Call call, string at, ReadingPlaces places, IGitCommands git)
+    {
+        if (name is not ("log" or "show" or "diff" or "grep")) return true;
+        var contents = name == "grep" || call.Used.Overlaps(Contents) || call.Used.Any(u => u.StartsWith("-U", StringComparison.Ordinal))
+                       || (name != "log" && !call.Used.Overlaps(NoContents));
+        if (!contents && name != "show") return true; // show prints an object given by its number, whatever the options say
+
+        var rest = call.Rest;
+        var paths = call.Paths ?? rest.Count;
+        if (name == "grep" && AfterPattern(call) is { } where)
+        {
+            paths = Math.Max(0, paths - (rest.Count - where.Count));
+            rest = where;
+        }
+
+        if (rest.Take(paths).Any(r => NamesAnObject(r.Text, at, git))) return false;
+        if (!contents) return true;
+
+        List<string> ask;
+        if (name == "grep")
+        {
+            ask = ["grep", "-l", "-z", "--full-name", "-e", "", .. call.Used.Where(u => u is "--cached" or "--recurse-submodules")];
+        }
+        else
+        {
+            if (name == "show" && rest.Take(paths).Any(r => r.Text.Contains(':', StringComparison.Ordinal)))
+            {
+                // <revision>:<path> is printed as it is, and its name is judged already.
+                var others = rest.Take(paths).Where(r => !r.Text.Contains(':', StringComparison.Ordinal)).ToList();
+                if (others.Count == 0) return true;
+                rest = [.. others, .. rest.Skip(paths)];
+                paths = others.Count;
+            }
+
+            bool Kept(string option) => !Contents.Contains(option) && !NoContents.Contains(option) && !Looks.Contains(option) && !option.StartsWith("-U", StringComparison.Ordinal);
+            ask = [name, .. call.Used.Where(u => Kept(u) && !u.EndsWith('=')).Select(u => u.StartsWith('-') ? u : "-" + u),
+                .. call.Values.Where(v => Kept(v.Name)).Select(v => (v.Name.StartsWith('-') ? v.Name : "-" + v.Name) + v.Value), "--name-status", "-z"];
+            if (name != "diff") ask.Add("--format=");
+        }
+
+        ask.AddRange(rest.Take(paths).Select(r => r.Text));
+        if (call.Paths is not null) ask.Add("--");
+        ask.AddRange(rest.Skip(paths).Select(r => r.Text));
+        // A name of grep begins with its revision. No answer: not known, so it asks.
+        return git.Run(at, [.. ask]) is { } names && !names.Split('\0', '\n').Any(n => n.Split(':').Any(places.IsSecret));
+    }
+
+    /// <summary>Whether a revision is, or begins with, a file or folder given by its number: its name is then not known.</summary>
+    private static bool NamesAnObject(string text, string at, IGitCommands git) =>
+        text.Split(':')[0].Split("..").Select(r => r.TrimStart('.', '^')).Where(r => r.Length > 0)
+            .Any(r => git.Run(at, "cat-file", "-t", r + "^{}")?.Trim() is "blob" or "tree");
 
     /// <summary>
     /// A revision or a path given to git, which reads only what the repository holds. It must not lead out of the folder (git
@@ -187,9 +257,10 @@ public static partial class ReadingPrograms
     /// </summary>
     private static bool InRepository(ShellWord word, string at, ReadingPlaces places)
     {
-        if (word.Raw.Length == 0) return false;
+        if (word.Raw.Length == 0 || word.Raw[0] == ':') return false; // the index, or a path with git's own signs
         if (word.IsOpen && places.Expand(at, word) is null) return false;
         var text = word.Text;
+        if (Path.Exists(Path.Combine(at, text)) && (places.Find(at, text) is null || !places.InWorkCopy(Path.Combine(at, text)))) return false;
         if (Path.IsPathFullyQualified(text)) return places.Find(at, text, mustExist: false) is not null;
         if (text.Split(':').Any(places.IsSecret)) return false;
         return text.Contains(':', StringComparison.Ordinal) || places.Find(at, text, mustExist: false) is not null;
@@ -210,11 +281,11 @@ public static partial class ReadingPrograms
     private static Call? Take(IReadOnlyList<ShellWord> args, Options known)
     {
         var call = new Call([], new(StringComparer.Ordinal), []);
-        var done = false;
+        int? paths = null;
         for (var i = 0; i < args.Count; i++)
         {
             var text = args[i].Text;
-            if (done || text == "-" || !text.StartsWith('-'))
+            if (paths is not null || text == "-" || !text.StartsWith('-'))
             {
                 call.Rest.Add(args[i]);
                 continue;
@@ -222,7 +293,7 @@ public static partial class ReadingPrograms
 
             if (text == "--")
             {
-                done = true;
+                paths = call.Rest.Count;
                 continue;
             }
 
@@ -238,7 +309,12 @@ public static partial class ReadingPrograms
             }
 
             if (args[i].IsOpen) return null;
-            if (known.Attached?.IsMatch(text) == true) continue;
+            if (known.Attached?.IsMatch(text) == true)
+            {
+                call.Used.Add(text);
+                continue;
+            }
+
             for (var k = 1; k < text.Length; k++)
             {
                 var letter = text[k];
@@ -256,6 +332,6 @@ public static partial class ReadingPrograms
             }
         }
 
-        return call;
+        return call with { Paths = paths };
     }
 }

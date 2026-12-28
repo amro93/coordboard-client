@@ -47,6 +47,8 @@ public sealed class ReadingCommandsTests : IDisposable
             Put(root, "docs/b.md", "b");
         }
 
+        // Each is a work copy with the same history. The secret files are in the work folder only, and in its history.
+        foreach (var root in new[] { _main, _work, _own, _other, _client, _clientOwn }) CopyFolder(History.Value, Path.Combine(root, ".git"));
         Put(_work, ".env", "KEY=1");
         Put(_work, ".claude/settings.json", """{"permissions":{"deny":["Read(**/creds.txt)","Read(**/dev-credentials*)"]}}""");
         Put(_work, "secret/creds.txt", "x");
@@ -63,6 +65,53 @@ public sealed class ReadingCommandsTests : IDisposable
 
     public void Dispose() => Directory.Delete(_base, recursive: true);
 
+    /// <summary>
+    /// The <c>.git</c> of a repository with four commits, made once by the real git: the files, the secret ones, a change of
+    /// docs/a.md, and .env renamed on a branch <c>renamed</c>. The client asks git which files a command would print.
+    /// </summary>
+    private static readonly Lazy<string> History = new(() =>
+    {
+        var root = Directory.CreateTempSubdirectory("cb3501-history-").FullName;
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
+            Directory.Delete(root, recursive: true);
+        };
+        void Git(params string[] args) => new GitCli(TimeSpan.FromSeconds(30)).Run(root, ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", .. args]).ShouldNotBeNull(string.Join(' ', args));
+        Git("init", "-q", "-b", "main", "--template=", ".");
+        Put(root, "src/Core/Core.cs", "class Core;");
+        Put(root, "src/Core/Domain/Entities.cs", "class E;");
+        Put(root, "docs/a.md", "old");
+        Put(root, "docs/b.md", "b");
+        Git("add", ".");
+        Git("commit", "-q", "-m", "files");
+        Put(root, ".env", "KEY=1");
+        Put(root, "secret/creds.txt", "x");
+        Git("add", ".");
+        Git("commit", "-q", "-m", "secrets");
+        Put(root, "docs/a.md", "a");
+        Git("commit", "-q", "-a", "-m", "docs");
+        Git("update-ref", "refs/remotes/origin/main", "HEAD");
+        Git("checkout", "-q", "-b", "renamed");
+        Git("mv", ".env", "plain.txt");
+        Git("commit", "-q", "-m", "renamed");
+        Git("checkout", "-q", "main");
+        return Path.Combine(root, ".git");
+    });
+
+    private static void CopyFolder(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var file in Directory.EnumerateFiles(from))
+        {
+            var copy = Path.Combine(to, Path.GetFileName(file));
+            File.Copy(file, copy);
+            File.SetAttributes(copy, FileAttributes.Normal); // git's objects are read-only, and Windows then doesn't delete them
+        }
+
+        foreach (var folder in Directory.EnumerateDirectories(from)) CopyFolder(folder, Path.Combine(to, Path.GetFileName(folder)));
+    }
+
     private string Dir(string name) => Directory.CreateDirectory(Path.Combine(_base, name)).FullName.Replace('\\', '/');
 
     private static void Put(string root, string file, string text)
@@ -72,12 +121,12 @@ public sealed class ReadingCommandsTests : IDisposable
         File.WriteAllText(path, text);
     }
 
-    /// <summary>git worktree list, as the project's and the client's repository would answer.</summary>
+    /// <summary>git worktree list, as the project's and the client's repository would answer; the real git for the rest.</summary>
     private sealed class Worktrees(ReadingCommandsTests t) : IGitCommands
     {
         public string? Run(string dir, params string[] args)
         {
-            if (args is not ["worktree", "list", "--porcelain"]) return null;
+            if (args is not ["worktree", "list", "--porcelain"]) return new GitCli().Run(dir, args);
             return dir.Replace('\\', '/').StartsWith(t._client, StringComparison.Ordinal)
                 ? $"worktree {t._client}\nHEAD 1\nbranch refs/heads/main\n\nworktree {t._clientOwn}\nHEAD 1\nbranch refs/heads/agent/{Handle}-CB-3489\n"
                 : $"worktree {t._main}\nHEAD 1\nbranch refs/heads/main\n\nworktree {t._work}\nHEAD 1\nbranch refs/heads/agent/{Handle}-CB-1\n\n"
@@ -161,6 +210,107 @@ public sealed class ReadingCommandsTests : IDisposable
     [InlineData("git show HEAD:secret/creds.txt")]
     [InlineData("git show HEAD:.env")]
     public void Secret_files_always_ask(string command) => Allowed(command).ShouldBeFalse();
+
+    /// <summary>What makes git take a folder for a repository; its settings can name a program that git then starts.</summary>
+    public static TheoryData<string[]> Repositories => new()
+    {
+        new[] { "HEAD", "config", "objects/x", "refs/x" },
+        new[] { "HEAD", "config", "commondir" },
+        new[] { ".git/HEAD", ".git/config", ".git/objects/x", ".git/refs/x" },
+        new[] { ".git" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Repositories))]
+    public void Git_asks_in_a_folder_that_may_be_a_repository_of_its_own(string[] files)
+    {
+        Put(_work, "x/sub/a.md", "a");
+        string[] commands = ["cd x && git status", "cd x; git log -n 1", "cd x/sub && git status", "git -C x status", "git -C x/sub diff", "git -C x -C sub log", "git status x", "git log -- x/sub", "git diff {work}/x"];
+        foreach (var c in commands) Allowed(c).ShouldBeTrue("a plain folder: " + c);
+        foreach (var f in files) Put(_work, "x/" + f, "x");
+        foreach (var c in commands) Allowed(c).ShouldBeFalse(c);
+        Allowed("cd x; cat sub/a.md").ShouldBeTrue("no git in it");
+        Allowed("git status; git -C src log -n 1").ShouldBeTrue("beside it");
+    }
+
+    [Fact]
+    public void Git_asks_in_a_place_that_is_no_work_copy_itself()
+    {
+        Directory.Delete(Path.Combine(_work, ".git"), recursive: true);
+        Allowed("git status").ShouldBeFalse();
+        Allowed("cat docs/a.md").ShouldBeTrue();
+    }
+
+    [Theory]
+    // no path at all
+    [InlineData("git grep -n KEY")]
+    [InlineData("git grep -n KEY HEAD")]
+    [InlineData("git log -p")]
+    [InlineData("git log -U1")]
+    [InlineData("git log --stat -p")]
+    [InlineData("git log --word-diff")]
+    [InlineData("git show HEAD~1")]
+    [InlineData("git show --stat --unified=1 HEAD~1")]
+    [InlineData("git diff HEAD~2")]
+    [InlineData("git diff HEAD~2 HEAD")]
+    [InlineData("git diff HEAD~2..HEAD --check")]
+    [InlineData("cd docs; git show HEAD~1")]
+    // git's own patterns
+    [InlineData("git grep -n KEY -- '.en*'")]
+    [InlineData("git grep -n KEY -- \".e??\"")]
+    [InlineData("git grep -e KEY -- '*nv'")]
+    [InlineData("git log -p -- '.en*'")]
+    [InlineData("git diff HEAD~2 -- '*reds.txt'")]
+    [InlineData("git grep -n KEY -- ':(glob).en*'")]
+    [InlineData("git grep -n KEY -- ':!docs'")]
+    [InlineData("git show :.env")]
+    // the folder above the file
+    [InlineData("git grep -n x -- secret")]
+    [InlineData("git grep -n x HEAD:secret")]
+    [InlineData("cd secret; git grep -n x")]
+    [InlineData("git show HEAD~1 -- secret")]
+    [InlineData("git diff HEAD~2 -- secret")]
+    // a rename shows the old name's lines
+    [InlineData("git show renamed")]
+    [InlineData("git log -p -n 1 --diff-filter=R renamed")]
+    [InlineData("git log -p --follow renamed -- plain.txt")]
+    // printed by other ways
+    [InlineData("git status -v")]
+    [InlineData("git log -L1,1:docs/a.md")]
+    [InlineData("git diff --submodule=diff")]
+    public void Git_prints_no_secret_file_unasked(string command) => Allowed(command).ShouldBeFalse();
+
+    [Fact]
+    public void A_file_or_folder_given_by_its_number_asks()
+    {
+        var git = new GitCli();
+        var file = git.Run(_work, "rev-parse", "HEAD:.env").ShouldNotBeNull();
+        var folder = git.Run(_work, "rev-parse", "HEAD:secret").ShouldNotBeNull();
+        foreach (var c in new[] { $"git show {file}", $"git show --stat {file[..10]}", $"git diff {file} HEAD:docs/a.md", $"git diff {file}..{file}", $"git show {folder}:creds.txt", $"git grep x {folder}", "git show HEAD^{{tree}}" })
+            Allowed(c.Replace("{{", "{", StringComparison.Ordinal).Replace("}}", "}", StringComparison.Ordinal)).ShouldBeFalse(c);
+    }
+
+    [Theory]
+    [InlineData("git grep -n class -- src docs")]
+    [InlineData("git grep -n class HEAD -- '*.cs'")]
+    [InlineData("cd src; git grep -n class")]
+    [InlineData("git log -p -- src")]
+    [InlineData("git log -p -n 1")]
+    [InlineData("git log --stat; git log --name-only")]
+    [InlineData("git show; git show HEAD")]
+    [InlineData("git show --stat HEAD~1")]
+    [InlineData("git show HEAD:docs/a.md")]
+    [InlineData("git diff HEAD~1 HEAD; git diff HEAD~2 -- docs; git diff --stat HEAD~2")]
+    [InlineData("git show --name-status renamed")]
+    public void Git_prints_other_files_beside_a_secret_one(string command) => Allowed(command).ShouldBeTrue();
+
+    [Fact]
+    public void A_path_with_a_colon_out_of_the_folder_asks()
+    {
+        if (OperatingSystem.IsWindows()) return; // no such names there
+        Put(_base, "a:b", "x");
+        Allowed("git diff ../a:b ../a:b").ShouldBeFalse();
+    }
 
     [Fact]
     public void A_search_that_reads_no_secret_file_passes_beside_one() => Allowed("grep -rn --include=*.cs class src docs").ShouldBeTrue();

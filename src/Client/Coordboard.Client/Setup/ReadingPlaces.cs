@@ -66,6 +66,24 @@ public sealed class ReadingPlaces
         return !mustExist || Path.Exists(real) ? full : null;
     }
 
+    /// <summary>
+    /// Whether git, started at <paramref name="path"/>, works with the repository of the place that holds it. A folder on the way
+    /// up with a <c>.git</c> or a <c>HEAD</c> may be a repository of its own, whose settings can name programs git then starts.
+    /// </summary>
+    public bool InWorkCopy(string path)
+    {
+        if (Real(path) is not { } real || Within(real, r => r.Real) is not { } inside) return false;
+        var root = real[..^inside.Length];
+        if (!Path.Exists(Path.Combine(root, ".git"))) return false;
+        for (var at = Directory.Exists(real) ? real : Path.GetDirectoryName(real); at is not null && at.Length > root.Length; at = Path.GetDirectoryName(at))
+        {
+            if (!Directory.Exists(at)) continue;
+            if (Entries(at).Select(e => Path.GetFileName(e)!).Any(n => n.Equals(".git", StringComparison.OrdinalIgnoreCase) || n.Equals("HEAD", StringComparison.OrdinalIgnoreCase))) return false;
+        }
+
+        return true;
+    }
+
     /// <summary>Whether a name inside a git revision (or a path of it) is one that always asks.</summary>
     public bool IsSecret(string relative)
     {

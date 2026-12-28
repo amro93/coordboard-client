@@ -72,7 +72,7 @@ public sealed class ReadingCommands
         {
             var folder = _runFolder(handle) is { Length: > 0 } run && Directory.Exists(run) ? run : work;
             var denies = ClaudeWorkCheck.Evaluate(folder, _claudeHome, [], acpMode: null).Deny;
-            if (!ReadingPrograms.OnlyReads(command, folder, new ReadingPlaces(Folders(handle, cfg, folder, work), denies))) return false;
+            if (!ReadingPrograms.OnlyReads(command, folder, new ReadingPlaces(Folders(handle, cfg, folder, work), denies), _git)) return false;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
