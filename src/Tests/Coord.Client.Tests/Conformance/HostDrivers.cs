@@ -286,7 +286,7 @@ public sealed class HttpHostSession : IHostSession
 
 /// <summary>
 /// Kilo Code / Antigravity: the app writes JSON-RPC lines to the stdio shim and reads its lines back; the shim
-/// (<see cref="McpStdioCommand.PumpAsync(HttpClient, McpStdioCommand.Connection, TextReader, TextWriter, TextWriter, CancellationToken, Func{string?}?, int?, Func{bool}?)"/>)
+/// (<see cref="McpStdioCommand.PumpAsync(HttpClient, McpStdioCommand.Connection, TextReader, TextWriter, TextWriter, CancellationToken, Func{string?}?, int?, Func{bool}?, Func{int?}?)"/>)
 /// posts them to the daemon's endpoint.
 /// </summary>
 public sealed class StdioHostSession : IHostSession

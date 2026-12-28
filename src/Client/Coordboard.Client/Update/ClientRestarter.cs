@@ -1,4 +1,5 @@
 using System.Globalization;
+using Coordboard.Client.Setup;
 
 namespace Coordboard.Client.Update;
 
@@ -7,7 +8,10 @@ namespace Coordboard.Client.Update;
 /// <c>restart-after</c> helper (this exe) waits for the client to stop, then starts it again in its own window; the client
 /// stops the way Ctrl-C stops it, so its agents come back on their conversations.
 /// </summary>
-public sealed class ClientRestarter(IUpdateLauncher launcher, ClientUpdateContext context)
+/// <param name="launcher">Starts the helper and stops this client.</param>
+/// <param name="context">This client's process, folder and arguments.</param>
+/// <param name="config">client.json, to tell whether a <c>--port</c> of the first start is still the saved port.</param>
+public sealed class ClientRestarter(IUpdateLauncher launcher, ClientUpdateContext context, Config.ConfigStore? config = null)
 {
     public const string HelperCommand = "restart-after";
 
@@ -15,11 +19,37 @@ public sealed class ClientRestarter(IUpdateLauncher launcher, ClientUpdateContex
     public static readonly TimeSpan StopTimeout = TimeSpan.FromMinutes(10);
 
     /// <summary>Starts the helper and asks this client to stop; returns at once (the stop follows after a short delay).</summary>
-    public void Restart(string? exePath = null)
+    /// <param name="exePath">The client's exe; null: this process's.</param>
+    /// <param name="withoutPortOption">CB-3462: leave a <c>--port N</c> of the first start out, so the client starts on the
+    /// port client.json has now (the option would save its old number again).</param>
+    public void Restart(string? exePath = null, bool withoutPortOption = false)
     {
         var exe = exePath ?? Environment.ProcessPath ?? throw new InvalidOperationException("the client's own exe is not known");
-        launcher.StartHelper(exe, HelperArgs(context.Pid, context.WorkDir, context.Args), context.WorkDir);
+        // CB-3462: a --port that no longer is the saved port was overruled later (settings page, setup, an edit): any
+        // restart, the board's too, starts on the saved one instead of putting the old number back.
+        var overruled = config is not null && PortOption.TryRead([.. context.Args], out var first, out _) && first is { } option && option != config.Current.Port;
+        var args = withoutPortOption || overruled ? WithoutPortOption(context.Args) : context.Args;
+        launcher.StartHelper(exe, HelperArgs(context.Pid, context.WorkDir, args), context.WorkDir);
         launcher.StopClient();
+    }
+
+    /// <summary>The arguments without <c>--port N</c>.</summary>
+    public static IReadOnlyList<string> WithoutPortOption(IReadOnlyList<string> args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        var kept = new List<string>(args.Count);
+        for (var i = 0; i < args.Count; i++)
+        {
+            if (args[i] == "--port")
+            {
+                i++; // its value
+                continue;
+            }
+
+            kept.Add(args[i]);
+        }
+
+        return kept;
     }
 
     public static IReadOnlyList<string> HelperArgs(int pid, string workDir, IReadOnlyList<string> clientArgs)

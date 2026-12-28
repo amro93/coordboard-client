@@ -384,13 +384,15 @@ public sealed class WorkspaceGate
             || path.StartsWith(workspace + '/', cmp);
     }
 
-    private sealed class ChannelTextReader(ChannelReader<string> reader) : TextReader
-    {
-        public override async ValueTask<string?> ReadLineAsync(CancellationToken ct) =>
-            await reader.WaitToReadAsync(ct).ConfigureAwait(false) && reader.TryRead(out var line) ? line : null;
+}
 
-        public override Task<string?> ReadLineAsync() => ReadLineAsync(CancellationToken.None).AsTask();
-    }
+/// <summary>The lines a gate lets through to the pump, read like a stream.</summary>
+internal sealed class ChannelTextReader(ChannelReader<string> reader) : TextReader
+{
+    public override async ValueTask<string?> ReadLineAsync(CancellationToken ct) =>
+        await reader.WaitToReadAsync(ct).ConfigureAwait(false) && reader.TryRead(out var line) ? line : null;
+
+    public override Task<string?> ReadLineAsync() => ReadLineAsync(CancellationToken.None).AsTask();
 }
 
 /// <summary>

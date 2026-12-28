@@ -41,6 +41,11 @@ jobs:
       - name: Test
         run: dotnet test src/Tests/Coord.Client.Tests/Coord.Client.Tests.csproj -c Release
 
+      # CB-3462: every session start waits for this look (powershell and Win32_Process on Windows). The log shows how long
+      # it takes on the runner, in a line that starts with "CB-3462 process table lookup".
+      - name: Process table lookup time
+        run: dotnet test src/Tests/Coord.Client.Tests/Coord.Client.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~The_look_at_the_process_table" --logger "console;verbosity=detailed"
+
   release-scripts:
     name: Release script tests
     runs-on: ubuntu-latest

@@ -138,7 +138,7 @@ export function App() {
         return <LogsPage />;
       case "devices":
         return <DevicesPage device={device} setupRequested={setupRequested}
-          version={state.data?.version ?? null} port={state.data?.port ?? null} clis={state.data?.clis ?? []}
+          version={state.data?.version ?? null} port={state.data?.port ?? null} savedPort={state.data?.savedPort ?? null} clis={state.data?.clis ?? []}
           lastUpdate={state.data?.lastUpdate ?? null} />;
       case "inboxes":
         return <InboxesPage />;

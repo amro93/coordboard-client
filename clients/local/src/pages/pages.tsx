@@ -2,6 +2,7 @@
 // local page already had. CB-420: Logs (filters, search, export), Policies and Audit.
 
 import { useTranslation } from "react-i18next";
+import { PortPending } from "@/components/port-pending";
 import type { Agent, CliStatus, ClientUpdateOutcome, DeviceState } from "@/api/local";
 import type { LiveMetrics } from "@/api/metrics";
 import { AgentsTable } from "@/components/agents-table";
@@ -116,8 +117,8 @@ export function AuditPage() {
   );
 }
 
-export function DevicesPage({ device, setupRequested, version, port, clis, lastUpdate = null }: {
-  device: DeviceState | null; setupRequested: boolean; version: string | null; port: number | null;
+export function DevicesPage({ device, setupRequested, version, port, savedPort = null, clis, lastUpdate = null }: {
+  device: DeviceState | null; setupRequested: boolean; version: string | null; port: number | null; savedPort?: number | null;
   clis: CliStatus[]; lastUpdate?: ClientUpdateOutcome | null;
 }) {
   const { t } = useTranslation();
@@ -131,7 +132,13 @@ export function DevicesPage({ device, setupRequested, version, port, clis, lastU
         <Dl
           items={[
             [t("build.version"), <code key="v" className="font-mono text-xs">{version ?? t("common.none")}</code>],
-            [t("build.port"), <code key="p" className="font-mono text-xs">{port ?? t("common.none")}</code>],
+            [t("build.port"), (
+              <div key="p">
+                <code className="font-mono text-xs">{port ?? t("common.none")}</code>
+                {/* CB-3462: a port saved for the next start, with the restart that takes it. */}
+                {port !== null && savedPort !== null && savedPort !== port && <PortPending port={port} savedPort={savedPort} />}
+              </div>
+            )],
             [t("build.update"), <BuildUpdate key="u" version={version} lastUpdate={lastUpdate} />],
           ]}
         />

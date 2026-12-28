@@ -73,7 +73,7 @@ function SettingsFields({ initial, onDone, onSaved }: { initial: Settings; onDon
       <p className="text-xs text-muted-foreground">{t("settings.portHint")}</p>
       {portChanged && (
         <p className="text-xs text-status-waiting-text" data-testid="settings-port-restart" role="status">
-          {t("settings.portRestart")}
+          {t("settings.portRestart", { now: initial.listeningPort ?? initial.port })}
         </p>
       )}
       <p className="text-xs text-muted-foreground">{t("settings.boardWebUrlHint")}</p>

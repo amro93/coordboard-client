@@ -22,26 +22,49 @@ public sealed class LocalAttacher : IAsyncDisposable
     private readonly string _name;
     private readonly string _prefix;
     private readonly TextWriter _log;
-    private readonly Func<CancellationToken, Task<string?>> _secret;
+    private readonly Func<int?, CancellationToken, Task<string?>> _secret;
+    private readonly Func<int>? _port;
+    private readonly Func<int, CancellationToken, Task<int?>>? _otherClient;
     private readonly HttpClient _http;
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private (Guid RunId, string Url, string Token)? _current;
+    private (Guid RunId, string Url, string Token, int? Port)? _current;
+    private (int Tried, int? Other, DateTimeOffset At)? _otherSeen;
     private DateTimeOffset _lastTry = DateTimeOffset.MinValue;
-    private string? _lastReason;
+    private volatile string? _lastReason;
     private bool _restartLogged;
     private bool _final;
 
     public LocalAttacher(int port, string handle, TextWriter log)
-        : this(handle, log,
-            async ct => await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false),
-            new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"), Timeout = TimeSpan.FromSeconds(30) },
-            TimeProvider.System)
+        : this(() => port, handle, log)
     {
+    }
+
+    /// <summary>
+    /// CB-3462: the port is asked for again at every attempt, so a session started before the client moved to another port
+    /// (or before it ran at all) finds it where it listens now. <paramref name="otherClient"/>: given the port that did not
+    /// answer, the port a coordboard client does answer on, or null; the reason then names both.
+    /// </summary>
+    public LocalAttacher(Func<int> port, string handle, TextWriter log, Func<int, CancellationToken, Task<int?>>? otherClient = null,
+        Func<int, CancellationToken, Task<string?>>? secret = null, HttpClient? localApi = null, TimeProvider? clock = null)
+        : this(handle, log,
+            secret is null
+                ? async (p, ct) => await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(p!.Value), ct).ConfigureAwait(false)
+                : (p, ct) => secret(p!.Value, ct),
+            localApi ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) },
+            clock ?? TimeProvider.System)
+    {
+        _port = port;
+        _otherClient = otherClient;
     }
 
     /// <summary>For tests: the secret source, the client's local API and the clock.</summary>
     public LocalAttacher(string handle, TextWriter log, Func<CancellationToken, Task<string?>> secret, HttpClient localApi, TimeProvider clock)
+        : this(handle, log, (_, ct) => secret(ct), localApi, clock)
+    {
+    }
+
+    private LocalAttacher(string handle, TextWriter log, Func<int?, CancellationToken, Task<string?>> secret, HttpClient localApi, TimeProvider clock)
     {
         // CB-342: "PROJECT/handle" attaches to an agent of another project this client serves.
         var address = Config.AgentAddress.Parse(handle);
@@ -61,6 +84,9 @@ public sealed class LocalAttacher : IAsyncDisposable
 
     /// <summary>Why the last attach failed (null after a success).</summary>
     public string? LastReason => _lastReason;
+
+    /// <summary>CB-3462: the port the last attempt looked for the client on (null when the address was given, as in tests).</summary>
+    public int? LastPort { get; private set; }
 
     /// <summary>CB-697: the app that started this server (sent with each attach so the client can refuse a stray app).</summary>
     public McpLauncher? Launcher { get; set; }
@@ -160,16 +186,19 @@ public sealed class LocalAttacher : IAsyncDisposable
             return (false, false);
         }
 
-        var secret = await _secret(ct).ConfigureAwait(false);
+        var port = _port?.Invoke();
+        LastPort = port;
+        var secret = await _secret(port, ct).ConfigureAwait(false);
         if (secret is null)
         {
-            return Fail("the coordboard client is not running on this device", retry: true);
+            // The client stores its CLI secret under the port it listens on: none there means no client started on it.
+            return await FailElsewhereAsync("the coordboard client is not running on this device", port, ct).ConfigureAwait(false);
         }
 
         HttpResponseMessage response;
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, _prefix + "/api/local/attach")
+            using var request = new HttpRequestMessage(HttpMethod.Post, Address(port, _prefix + "/api/local/attach"))
             {
                 Content = JsonContent.Create(new AttachRequest(_handle, Environment.ProcessId, takeover, Agents.AttachVia.Mcp, $"coordboard-client mcp {_name}",
                     LauncherApp: Launcher?.App, LauncherProcess: Launcher?.Process, LauncherPid: Launcher?.Pid, WorkDir: WorkDir)),
@@ -179,7 +208,7 @@ public sealed class LocalAttacher : IAsyncDisposable
         }
         catch (HttpRequestException e)
         {
-            return Fail($"the coordboard client is not reachable ({e.Message})", retry: true);
+            return await FailElsewhereAsync($"the coordboard client is not reachable ({e.Message})", port, ct).ConfigureAwait(false);
         }
 
         using (response)
@@ -187,7 +216,7 @@ public sealed class LocalAttacher : IAsyncDisposable
             if (response.IsSuccessStatusCode)
             {
                 var info = await response.Content.ReadFromJsonAsync<JsonElement>(ct).ConfigureAwait(false);
-                _current = (info.GetProperty("runId").GetGuid(), info.GetProperty("mcpUrl").GetString()!, info.GetProperty("token").GetString()!);
+                _current = (info.GetProperty("runId").GetGuid(), info.GetProperty("mcpUrl").GetString()!, info.GetProperty("token").GetString()!, port);
                 _lastReason = null;
                 _restartLogged = false;
                 await _log.WriteLineAsync($"{_handle} attached{(takeover ? " (took over any earlier session)" : "")}; board tools through {_current.Value.Url}").ConfigureAwait(false);
@@ -236,6 +265,65 @@ public sealed class LocalAttacher : IAsyncDisposable
         }
     }
 
+    private Uri Address(int? port, string path) => port is { } p
+        ? new Uri($"http://127.0.0.1:{p.ToString(CultureInfo.InvariantCulture)}{path}")
+        : new Uri(path, UriKind.Relative);
+
+    /// <summary>
+    /// CB-3462: nothing answered on <paramref name="port"/>. When a coordboard client answers on another port (the number in
+    /// client.json was changed under a client that still runs, or names a port no client took), the reason says which.
+    /// Whose client that is can't be told from here (another client.json may run it), so the advice is conditional.
+    /// Asked at most twice a minute: the attach is tried again every few seconds.
+    /// </summary>
+    private async Task<string> ElsewhereAsync(int? port, CancellationToken ct)
+    {
+        if (port is not { } tried || _otherClient is null)
+        {
+            return "";
+        }
+
+        if (_otherSeen is not { } seen || seen.Tried != tried || _clock.GetUtcNow() - seen.At >= TimeSpan.FromSeconds(30))
+        {
+            int? other;
+            try
+            {
+                other = await _otherClient(tried, ct).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException || (e is OperationCanceledException && !ct.IsCancellationRequested))
+            {
+                other = null;
+            }
+
+            _otherSeen = seen = (tried, other, _clock.GetUtcNow());
+        }
+
+        return seen.Other is { } o
+            ? string.Create(CultureInfo.InvariantCulture, $"; a coordboard client answers on port {o}, not on {tried}: if it runs with this client.json, restart it or put port {o} back into client.json")
+            : "";
+    }
+
+    /// <summary>
+    /// CB-3462: a failure that may be tried again. The plain reason is there for a call at once; looking for a client on
+    /// another port can take seconds (each port has its own time limit), and its result is added when it is known.
+    /// </summary>
+    private async Task<(bool, bool)> FailElsewhereAsync(string plain, int? port, CancellationToken ct)
+    {
+        var before = _lastReason;
+        if (before is null || !before.StartsWith(plain, StringComparison.Ordinal))
+        {
+            _lastReason = plain; // an earlier, longer form of the same reason stays until the new look is done
+        }
+
+        var reason = plain + await ElsewhereAsync(port, ct).ConfigureAwait(false);
+        if (reason != before)
+        {
+            await _log.WriteLineAsync(reason).ConfigureAwait(false);
+        }
+
+        _lastReason = reason;
+        return (false, true);
+    }
+
     private (bool, bool) Fail(string reason, bool retry)
     {
         if (reason != _lastReason)
@@ -253,10 +341,10 @@ public sealed class LocalAttacher : IAsyncDisposable
         {
             try
             {
-                var secret = await _secret(CancellationToken.None).ConfigureAwait(false);
+                var secret = await _secret(c.Port, CancellationToken.None).ConfigureAwait(false);
                 if (secret is not null)
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Post, $"{_prefix}/api/local/attach/{c.RunId}/end")
+                    using var request = new HttpRequestMessage(HttpMethod.Post, Address(c.Port, $"{_prefix}/api/local/attach/{c.RunId}/end"))
                     {
                         Content = JsonContent.Create(new DetachRequest(ExitCode)),
                     };

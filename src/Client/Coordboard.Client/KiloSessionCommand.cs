@@ -69,7 +69,7 @@ public static class KiloSessionCommand
         var project = Option(args, "--project");
         var prefix = project is null || string.Equals(project, config.Current.Project, StringComparison.OrdinalIgnoreCase)
             ? "" : $"/projects/{Uri.EscapeDataString(project)}";
-        var clientPort = config.Current.Port;
+        var clientPort = config.LocalPort;
         var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(clientPort), ct).ConfigureAwait(false);
         using var local = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{clientPort.ToString(CultureInfo.InvariantCulture)}") };
         local.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret ?? "");

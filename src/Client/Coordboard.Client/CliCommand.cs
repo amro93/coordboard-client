@@ -81,7 +81,7 @@ public static class CliCommand
     /// <summary>CB-656: the running client installs it (it holds the board connection and asks the PO's approval).</summary>
     private static async Task<int> InstallAsync(string name, ConfigStore config, TextWriter output, TextWriter error)
     {
-        var port = config.Current.Port;
+        var port = config.LocalPort;
         var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {

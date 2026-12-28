@@ -59,6 +59,8 @@ export type Agent = {
 /** CB-584: the machine's build and the CLIs, with the device and agents. The CLI shape is CB-420's CliStatus below. */
 export type ClientState = {
   device: DeviceState; version: string | null; port: number; clis: CliStatus[]; agents: Agent[];
+  /** CB-3462: the port in client.json when the client listens on another one (it takes this one at its next start); absent from an older client. */
+  savedPort?: number | null;
   /** CB-728: the last update from the board (absent before the first one). */
   lastUpdate?: ClientUpdateOutcome | null;
   /** CB-2919: the agents whose command rules need the person (absent from an older client). */
@@ -85,6 +87,8 @@ export type ClientUpdateResult = {
 // The build is the machine's, not a project's: no project prefix.
 export const getUpdateAvailable = () => apiFetch<ClientUpdateAvailability>("/api/local/update/available");
 export const startUpdate = () => apiFetch<ClientUpdateResult>("/api/local/update", { method: "POST" });
+/** CB-3462: restarts the client on the same build, so it takes the port client.json has now. */
+export const restartClient = () => apiFetch<{ restarting: boolean }>("/api/local/restart", { method: "POST" });
 
 export type Run = {
   runId: string;
@@ -135,6 +139,8 @@ export type Settings = {
   kiloAutoStartMinutes?: number | null;
   /** The local port (1024-65535); a change applies after the client restarts. */
   port?: number | null;
+  /** CB-3462: the port the running client listens on; absent from an older client. */
+  listeningPort?: number | null;
   /** CB-2286: install the Claude ACP adapter (and a private Node.js when needed) without a click or an approval. */
   autoInstallClaudeAcp?: boolean | null;
 };

@@ -256,14 +256,15 @@ if (command is not ("serve" or "setup" or "connect" or "enroll"))
 
 // A client already running on the configured port keeps it: --port with another port would start a second client on the
 // same client.json (both driving the same agents and device), so it is refused until that client stops.
-if (Coordboard.Client.Setup.PortOption.TryRead(rest, out var wantedPort, out _) && wantedPort is { } wanted && wanted != store.Current.Port
-    && !Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port)
-    && await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.Current.Port))
+if (Coordboard.Client.Setup.PortOption.TryRead(rest, out var wantedPort, out _) && wantedPort is { } wanted && wanted != store.LocalPort
+    && !Coordboard.Client.Setup.PortOption.IsFree(store.LocalPort)
+    && await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.LocalPort))
 {
-    return Refuse(command, $"coordboard-client is already running on port {store.Current.Port}: stop it before moving it to port {wanted}.", StopRunning);
+    return Refuse(command, $"coordboard-client is already running on port {store.LocalPort}: stop it before moving it to port {wanted}.", StopRunning);
 }
 
 // The local port can be given to serve and connect (and setup): validated, refused when another program uses it, then saved.
+var portBeforeStart = store.Current.Port;
 var portOption = await Coordboard.Client.Setup.PortOption.ApplyAsync(store, rest);
 if (!portOption.Ok)
 {
@@ -362,27 +363,33 @@ if (await startupCredentials.CheckAsync() is { } storeProblem)
 // check still catches another program on the port. A second start prints the running client's page link (the page secret
 // is stable) and exits.
 using var instanceLock = Coordboard.Client.Hosting.ClientInstanceLock.TryAcquire(configPath, Coordboard.Client.Hosting.ClientInstanceLock.DefaultWait);
-if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port))
+if (instanceLock is not null)
+{
+    // CB-3462: this process holds the lock now, so an entry still there is one a crashed client left behind.
+    Coordboard.Client.Hosting.ListeningPort.Discard(configPath);
+}
+
+if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.LocalPort))
 {
     // A client that holds the lock may still be starting: give it time to answer on its port.
-    var answers = await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.Current.Port);
+    var answers = await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.LocalPort);
     for (var i = 0; !answers && instanceLock is null && i < 15; i++)
     {
         await Task.Delay(TimeSpan.FromSeconds(1));
-        answers = await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.Current.Port);
+        answers = await Coordboard.Client.Setup.PortOption.IsCoordboardClientAsync(store.LocalPort);
     }
 
     if (!answers)
     {
         return Refuse(command, instanceLock is null
-            ? $"Another coordboard-client runs with {configPath} (it holds {Coordboard.Client.Hosting.ClientInstanceLock.PathFor(configPath)}) but does not answer on port {store.Current.Port}. Stop it, then start again."
-            : $"Port {store.Current.Port} on 127.0.0.1 is used by another program. Stop it, or set \"port\" in {configPath}.",
+            ? $"Another coordboard-client runs with {configPath} (it holds {Coordboard.Client.Hosting.ClientInstanceLock.PathFor(configPath)}) but does not answer on port {store.LocalPort}. Stop it, then start again."
+            : $"Port {store.LocalPort} on 127.0.0.1 is used by another program. Stop it, or set \"port\" in {configPath}.",
             "stop the program that is named, or choose a free port: coordboard-client setup --port N");
     }
 
     var running = new LocalAdmin(await LocalAdmin.LoadOrCreatePageSecretAsync(startupCredentials));
-    Console.WriteLine($"coordboard-client is already running on http://127.0.0.1:{store.Current.Port}.");
-    Console.WriteLine($"Open the local UI: {running.SignInLink(store.Current.Port)}");
+    Console.WriteLine($"coordboard-client is already running on http://127.0.0.1:{store.LocalPort}.");
+    Console.WriteLine($"Open the local UI: {running.SignInLink(store.LocalPort)}");
     if (command is "connect" or "enroll")
     {
         Console.WriteLine("The project is saved in client.json; the running client picks it up. Sign in for it on the local page.");
@@ -409,13 +416,21 @@ var startupAdmin = await LocalAdmin.LoadOrCreateAsync(startupCredentials, store.
 var updateReadyToken = Coordboard.Client.Update.UpdateReady.Take(configPath);
 var app = ClientApp.Build([], new ClientOverrides { Config = store, Admin = startupAdmin, CredentialStore = startupCredentials, UpdateReadyToken = updateReadyToken });
 store.Watch();
+// CB-3462: a --port that moved the saved port is in the client's log, like every later change of it.
+app.Services.GetRequiredService<Coordboard.Client.Setup.PortChangeLog>().StartedWith(portBeforeStart);
 var admin = startupAdmin;
 var credentials = startupCredentials;
-var port = store.Current.Port;
+var port = store.ListeningOn ?? store.Current.Port;
 var cliKey = CredentialKeys.CliSecret(port);
 
 app.Lifetime.ApplicationStarted.Register(() =>
 {
+    // CB-3462: the other commands (mcp, run, wait, doctor ...) find this client here, whatever client.json says later.
+    if (Coordboard.Client.Hosting.ListeningPort.Write(configPath, port, Environment.ProcessId, DateTimeOffset.UtcNow) is { } notWritten)
+    {
+        Console.Error.WriteLine($"Could not write {Coordboard.Client.Hosting.ListeningPort.PathFor(configPath)} ({notWritten}): other commands look for the client on the port in client.json.");
+    }
+
     Console.WriteLine($"coordboard-client listening on http://127.0.0.1:{port} (config: {configPath})");
     Console.WriteLine($"Open the local UI: {admin.SignInLink(port)}");
     if (autoSignIn)
@@ -528,6 +543,7 @@ if (command is "setup")
     finally
     {
         await credentials.DeleteAsync(cliKey);
+        Coordboard.Client.Hosting.ListeningPort.Clear(configPath, Environment.ProcessId);
     }
 }
 
@@ -538,6 +554,7 @@ try
 finally
 {
     await credentials.DeleteAsync(cliKey);
+    Coordboard.Client.Hosting.ListeningPort.Clear(configPath, Environment.ProcessId);
 }
 
 return 0;
@@ -573,7 +590,7 @@ static async Task<int> RemoveProjectAsync(string[] rest, ConfigStore store)
         return 2;
     }
 
-    if (Coordboard.Client.Setup.PortOption.IsFree(store.Current.Port) && entry is not null)
+    if (Coordboard.Client.Setup.PortOption.IsFree(store.LocalPort) && entry is not null)
     {
         await Coordboard.Client.Hosting.Enrolments.ForgetLocallyAsync(CredentialVault.ForCurrentOs(),
             Coordboard.Client.Agents.AgentStateStore.For(store), entry, CancellationToken.None);

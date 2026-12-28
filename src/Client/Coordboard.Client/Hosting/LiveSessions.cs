@@ -49,7 +49,7 @@ public sealed class LiveSessions(AgentHost host, ConfigStore config, TimeProvide
         SessionKinds.RunWrapper when s.RestartReason is { Length: > 0 } reason => $"restarted by the client ({reason})",
         SessionKinds.RunWrapper => s.Pid is { } p ? $"run wrapper (pid {p})" : "run wrapper",
         SessionKinds.McpStdio => s.Pid is { } p ? $"stdio shim: coordboard-client mcp {s.Handle} (pid {p})" : $"stdio shim: coordboard-client mcp {s.Handle}",
-        _ => $"http://127.0.0.1:{config.Current.Port}/agents/{s.Handle}/mcp",
+        _ => $"http://127.0.0.1:{config.LocalPort}/agents/{s.Handle}/mcp",
     };
 
     /// <summary>The process and everything it started (children that started after it, so a reused pid's children don't count).</summary>

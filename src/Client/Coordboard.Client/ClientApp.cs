@@ -60,6 +60,9 @@ public sealed class ClientOverrides
 
     public Func<Agents.IAgentCli, CancellationToken, Task<IReadOnlyList<Agents.CliInstall>>>? CliInstalls { get; init; }
 
+    /// <summary>For tests: what starts the restart and update helpers and stops this client (CB-3462).</summary>
+    public Update.IUpdateLauncher? UpdateLauncher { get; init; }
+
     public bool RunWorker { get; init; } = true;
 
     /// <summary>
@@ -92,6 +95,8 @@ public static class ClientApp
         }
 
         var port = config.Current.Port;
+        // CB-3462: the port is read once, here. Whatever client.json says later, this client is reached on this one.
+        config.ListeningOn = port;
         if (o.ConfigureWebHost is not null)
         {
             o.ConfigureWebHost(builder.WebHost);
@@ -190,10 +195,19 @@ public static class ClientApp
         s.AddHostedService(sp => sp.GetRequiredService<ClientActionQueue>());
         // CB-728: the updater (console Update button, `coordboard-client update`), over the first enrolment's connection.
         s.AddSingleton<Update.IClientBuildFeed, Update.BoardClientBuildFeed>();
-        s.AddSingleton<Update.IUpdateLauncher, Update.ProcessUpdateLauncher>();
+        if (o.UpdateLauncher is not null)
+        {
+            s.AddSingleton(o.UpdateLauncher);
+        }
+        else
+        {
+            s.AddSingleton<Update.IUpdateLauncher, Update.ProcessUpdateLauncher>();
+        }
+
         s.AddSingleton(_ => Update.ClientUpdateContext.ForThisProcess(config));
         s.AddSingleton(sp => new Update.ClientUpdater(sp.GetRequiredService<Update.IClientBuildFeed>(), sp.GetRequiredService<Update.IUpdateLauncher>(),
             sp.GetRequiredService<Update.ClientUpdateContext>(), sp.GetRequiredService<ActivityLog>()));
+        s.AddSingleton<Setup.PortChangeLog>(); // CB-3462: a change of the port in client.json is logged with its source
         s.AddSingleton<Update.ClientRestarter>(); // CB-725: the board's Restart client (one per client, like the updater)
         // A stop finishes in seconds: the worker stops the agent runs, streams to the local page end at once.
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
@@ -213,6 +227,7 @@ public static class ClientApp
 
         var app = builder.Build();
         Configure(app);
+        _ = app.Services.GetRequiredService<Setup.PortChangeLog>(); // listens to client.json from the start
         // CB-2086: the build the update helper started acknowledges readiness on disk once the server is listening;
         // the helper polls that file, so it needs no loopback TCP connection (some sandboxes deny one from .NET).
         var updateReady = app.Services.GetRequiredService<Update.UpdateReadyGate>();
@@ -340,7 +355,7 @@ public static class ClientApp
         s.AddSingleton<Doctor.IDoctorFix>(sp => new Doctor.StrayAntigravityEntryFix(
             (sp.GetService<Doctor.AntigravityHomesSource>() ?? Doctor.AntigravityHomesSource.Real).Homes,
             () => config.Path,
-            () => config.Current.Port));
+            () => config.LocalPort));
         s.AddSingleton(sp => new Doctor.DoctorFixer(ct => sp.GetRequiredService<Doctor.DoctorService>().RunAsync(ct),
             sp.GetServices<Doctor.IDoctorFix>(), sp.GetRequiredService<TimeProvider>()));
         // CB-370: restart an agent's app on the same conversation (doctor restart).

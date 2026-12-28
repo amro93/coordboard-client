@@ -202,7 +202,7 @@ public static class CardCommandsCommand
     private static async Task<(T? Value, string Why)> ReadAsync<T>(ConfigStore store, HttpClient? localApi, string path, CancellationToken ct)
         where T : class
     {
-        var port = store.Current.Port;
+        var port = store.LocalPort;
         var owned = localApi is null;
         if (localApi is null)
         {

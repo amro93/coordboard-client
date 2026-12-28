@@ -24,7 +24,7 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
 
     public string DefaultFolder => services.GetRequiredService<AgentSetupService>().DefaultFolder();
 
-    public string LocalPageUrl => services.GetRequiredService<LocalAdmin>().SignInLink(boundPort ?? config.Current.Port);
+    public string LocalPageUrl => services.GetRequiredService<LocalAdmin>().SignInLink(boundPort ?? config.LocalPort);
 
     public Task<bool> IsSignedInAsync(CancellationToken ct = default) =>
         services.GetRequiredService<SignInService>().IsSignedInAsync(ct);
@@ -55,6 +55,11 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
         if (port != boundPort && !PortOption.IsFree(port))
         {
             throw new InvalidOperationException($"Port {port} on 127.0.0.1 is in use by another program: keep {config.Current.Port} or choose another.");
+        }
+
+        if (port != config.Current.Port)
+        {
+            services.GetService<PortChangeLog>()?.By(PortChangeLog.Setup); // CB-3462
         }
 
         config.Update(c => c.Port = port);
