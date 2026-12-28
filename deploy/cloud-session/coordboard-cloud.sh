@@ -184,7 +184,8 @@ if not any(h.get("command") == cmd for e in starts for h in e.get("hooks", [])):
 PY
 }
 
-client_pid() { pgrep -x coordboard-clie | head -1; }
+# Empty when none runs (pgrep then fails, which must not end the script).
+client_pid() { pgrep -x coordboard-clie | head -1 || true; }
 
 # The client runs and its local page answers.
 client_answers() {
