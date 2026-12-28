@@ -366,6 +366,7 @@ public sealed class ClaudeOptionsTests : IDisposable
     public void The_boards_model_wins()
     {
         Build(One("model", "opus")).Args.ShouldBe(["--model=opus"]);
+        Build(One("model", "opus")).Notes.ShouldBeEmpty();
         var built = Build(One("model", "opus"), model: "haiku");
         built.Args.ShouldBeEmpty();
         built.Notes.ShouldHaveSingleItem().Message.ShouldContain("haiku");
@@ -473,6 +474,59 @@ public sealed class ClaudeOptionsTests : IDisposable
         var chosen = Build(new() { ["effort"] = Everything()["effort"], ["disallowedTools"] = Everything()["disallowedTools"], ["agent"] = Everything()["agent"] });
         chosen.Before(["-p", "--effort", "low", "--disallowedTools", "Edit"]).ShouldBe(
             ["--disallowedTools=WebFetch,Bash(git push *)", "--agent=reviewer", "-p", "--effort", "low", "--disallowedTools", "Edit"]);
+    }
+
+    [Theory]
+    [InlineData("permission-mode", "plan", "--permission-mode acceptEdits", "--permission-mode")]
+    [InlineData("permission-mode", "plan", "--permission-mode=acceptEdits", "--permission-mode")]
+    [InlineData("permission-mode", "manual", "--dangerously-skip-permissions", "--dangerously-skip-permissions")]
+    [InlineData("tools", "Read", "--tools Read,Bash", "--tools")]
+    [InlineData("permission-mode", "plan", "--permission-mode plan", null)]
+    [InlineData("disallowedTools", "WebFetch", "--disallowedTools Edit", null)]
+    public async Task An_own_argument_never_undoes_a_chosen_limit_without_a_word(string name, string value, string own, string? says)
+    {
+        foreach (var resume in new[] { false, true })
+        {
+            var claude = DefaultAdapters.Resolve(new ClientConfig(), "claude-code");
+            List<string> With(IEnumerable<string> args, bool add) => add ? [.. args, .. own.Split(' ')] : [.. args];
+            _config.Adapters["claude-code"] = new AdapterConfig
+            {
+                Command = "claude", FreshArgs = With(claude.FreshArgs, !resume), ResumeArgs = With(claude.ResumeArgs, resume),
+                ModelArgs = claude.ModelArgs, ReadOnlyArgs = claude.ReadOnlyArgs, PromptVia = claude.PromptVia, Parser = claude.Parser,
+            };
+            var built = Build(One(name, value));
+            using var h = Harness(new Dictionary<string, object> { [name] = value });
+            var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "run", null, null, null, TestContext.Current.CancellationToken);
+            var wake = await h.Host.WakeAsync(Handle, "test");
+            if (says is null)
+            {
+                built.Error.ShouldBeNull();
+                preview.Problems.ShouldBeEmpty();
+                await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+                h.Runner.Last.ExitWith(0);
+                continue;
+            }
+
+            built.Error.ShouldNotBeNull().ShouldContain($"has {says} already");
+            built.Args.ShouldBeEmpty();
+            preview.Problems.ShouldHaveSingleItem().Option.ShouldBe(name);
+            (await wake.Run!).Error.ShouldNotBeNull().ShouldContain(says);
+            h.Runner.Started.ShouldBeEmpty();
+        }
+
+        // A window and the console don't use these arguments.
+        Build(One(name, value), ClaudeStartKind.Window).Error.ShouldBeNull();
+        Build(One(name, value), ClaudeStartKind.Console).Error.ShouldBeNull();
+    }
+
+    [Fact]
+    public void An_own_argument_that_undoes_no_limit_is_used_and_said()
+    {
+        var claude = DefaultAdapters.Resolve(new ClientConfig(), "claude-code");
+        _config.Adapters["claude-code"] = new AdapterConfig { Command = "claude", FreshArgs = [.. claude.FreshArgs, "--effort", "low"], ReadOnlyArgs = claude.ReadOnlyArgs };
+        var built = Build(One("effort", "high"));
+        built.Error.ShouldBeNull();
+        built.Notes.ShouldHaveSingleItem().Message.ShouldContain("has --effort already");
     }
 
     [Fact]

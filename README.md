@@ -175,6 +175,9 @@ a window and for the console. With one wrong value the agent does not start, and
 - Options the client sets itself (the conversation, the output format, the board's connection) can't be chosen, and neither
   can options that skip or widen the permission checks (`dangerously-skip-permissions`, `settings`, `setting-sources`,
   `plugin-dir`, `agents` and others). The client names the reason, also when one was written into the file by hand.
+- Arguments you wrote yourself into `adapters.claude-code` in `client.json` go on counting for a run. When one of them would undo a
+  chosen option that limits the agent (another `permission-mode`, `--dangerously-skip-permissions`, other `tools`, another
+  `max-budget-usd`), the agent does not start and the sentence names the option. For the others the own argument is used.
 - The console gets the `permission-mode` right after its session opens, and you can change it there. A run that uses the open console
   takes the mode the console has then. When the console's adapter refuses the mode, the session does not open: `claude-agent-acp`
   0.118.0 takes `plan` and `manual`, but not `dontAsk`.

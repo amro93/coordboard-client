@@ -144,6 +144,17 @@ public sealed partial record ClaudeStartArgs(
                 continue;
             }
 
+            if (ctx.Start == ClaudeStartKind.Run && OwnSetting(ctx, option, "--" + written, values) is { } own)
+            {
+                if (option.Limits)
+                {
+                    problems.Add(new(option.Name, $"{option.Name}: the setting adapters.{ClaudeOptions.App} in this computer's client.json has {own} already, which would win. This option limits the agent, so the agent does not start: take one of the two out."));
+                    continue;
+                }
+
+                notes.Add(new(option.Name, $"{option.Name}: the setting adapters.{ClaudeOptions.App} in this computer's client.json has {own} already, and that one is used."));
+            }
+
             if (batch && values.Any(v => v.AsSpan().IndexOfAny("\r\n\"%&|<>^!") >= 0))
             {
                 problems.Add(new(option.Name, $"{option.Name}: Claude Code starts through {Path.GetFileName(real)} here, which can't take a line break, a quote or one of % & | < > ^ ! in a value."));
@@ -241,16 +252,42 @@ public sealed partial record ClaudeStartArgs(
     }
 
     /// <summary>
+    /// What this computer's adapter setting says about <paramref name="option"/> itself, when that is another value; null when
+    /// both can stand. A plan-first run's own plan mode is stricter than any choice, so it is no conflict.
+    /// </summary>
+    private static string? OwnSetting(ClaudeStartContext ctx, ClaudeOption option, string written, IReadOnlyList<string> values)
+    {
+        if (AddsUp(written)) return null;
+        var own = DefaultAdapters.Resolve(ctx.Config, ClaudeOptions.App);
+        var wanted = option.Kind == ClaudeOptionKind.Flag ? null : string.Join(',', values);
+        foreach (var args in new[] { own.FreshArgs, own.ResumeArgs, own.ReadOnlyArgs, string.IsNullOrWhiteSpace(ctx.BoardModel) ? [] : own.ModelArgs })
+        {
+            for (var i = 0; i < args.Count; i++)
+            {
+                if (option.Name == "permission-mode" && Named(args[i]) == "--dangerously-skip-permissions") return "--dangerously-skip-permissions";
+                if (Named(args[i]) != written || wanted is null) continue;
+                var value = args[i].Length > written.Length ? args[i][(written.Length + 1)..] : i + 1 < args.Count ? args[i + 1] : "";
+                if (value != wanted && !(option.Name == "permission-mode" && value == "plan" && ReferenceEquals(args, own.ReadOnlyArgs))) return written;
+            }
+        }
+
+        return null;
+    }
+
+    private static string Named(string arg) => arg.IndexOf('=', StringComparison.Ordinal) is > 0 and var at ? arg[..at] : arg;
+
+    /// <summary>Of these Claude Code takes every one given, not the last.</summary>
+    private static bool AddsUp(string name) => name is "--allowedTools" or "--disallowedTools" or "--add-dir" or "--betas";
+
+    /// <summary>
     /// The chosen options before the client's own arguments. An option the client (or this computer's adapter setting) gives
-    /// itself is not given twice: of two values Claude Code takes the last. Lists of allowed and refused tools add up.
+    /// itself is not given twice: of two values Claude Code takes the last. Lists of allowed and refused tools add up. An own value that would undo a
+    /// chosen limit never gets here: <see cref="Build"/> refuses the start.
     /// </summary>
     public IReadOnlyList<string> Before(IReadOnlyList<string> own)
     {
         ArgumentNullException.ThrowIfNull(own);
-        return [.. Args.Where(a => Named(a) is var name && (name is "--allowedTools" or "--disallowedTools" or "--add-dir" or "--betas"
-            || !own.Any(o => Named(o) == name))), .. own];
-
-        static string Named(string a) => a.IndexOf('=', StringComparison.Ordinal) is > 0 and var at ? a[..at] : a;
+        return [.. Args.Where(a => Named(a) is var name && (AddsUp(name) || !own.Any(o => Named(o) == name))), .. own];
     }
 
     /// <summary>
