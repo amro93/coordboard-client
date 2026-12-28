@@ -213,6 +213,7 @@ public sealed class ConsoleWaitingTurnTests
         session.Raise("tool_call", Step("b1", null, "completed"));
         session.Raise("tool_call", Step("y2", "Yield"));
         await HostHarness.Eventually(() => session.Prompts.Contains("are you there?"));
+        await HostHarness.Eventually(() => Ended(h).Count >= 1);
         Ended(h)[0].GetProperty("waitEnded").GetBoolean().ShouldBeTrue();
         await manager.CloseAsync(Handle, "test");
     }
