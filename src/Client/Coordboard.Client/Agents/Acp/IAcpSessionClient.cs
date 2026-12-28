@@ -42,6 +42,18 @@ public interface IAcpSession : IAsyncDisposable
     /// </summary>
     Task<AcpDelivery> PromptAsync(string text, CancellationToken ct = default, TimeSpan? timeout = null);
 
+    /// <summary>CB-1758: the agent takes pictures in a prompt (its <c>promptCapabilities.image</c>).</summary>
+    bool TakesImages => false;
+
+    /// <summary>CB-1758: the agent takes other files in a prompt (its <c>promptCapabilities.embeddedContext</c>).</summary>
+    bool TakesFiles => false;
+
+    /// <summary>CB-1758: a prompt with files. A session that can't hand them over refuses the whole prompt: text without its files would mislead the agent.</summary>
+    Task<AcpDelivery> PromptAsync(string text, IReadOnlyList<AgentConsole.LocalPromptFile> files, CancellationToken ct = default, TimeSpan? timeout = null) =>
+        files is { Count: > 0 }
+            ? Task.FromResult(AcpDelivery.Failed(AcpFailure.Refused, "this session takes no files with a prompt", Agent))
+            : PromptAsync(text, ct, timeout);
+
     /// <summary>CB-1713: streamed session/update events (message chunks, tool calls, plans, config options).</summary>
     event Action<AcpSessionUpdateEvent>? UpdateReceived
     {
@@ -70,7 +82,7 @@ public interface IAcpSession : IAsyncDisposable
 
     /// <summary>
     /// Raised for each normalized turn event while a prompt runs (agent text, usage, tool call, error). Subscribe before
-    /// <see cref="PromptAsync"/>; handlers run on the transport's read thread and must not block it.
+    /// <see cref="PromptAsync(string, CancellationToken, TimeSpan?)"/>; handlers run on the transport's read thread and must not block it.
     /// </summary>
     event Action<AcpSessionEvent>? TurnEvent
     {

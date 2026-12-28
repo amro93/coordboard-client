@@ -339,6 +339,7 @@ public static class ClientApp
             sp.GetRequiredService<KiloSessionManager>(), sp.GetRequiredService<KiloSessionPusher>(), sp.GetRequiredService<Doctor.AppRestarter>(),
             sp.GetRequiredService<Doctor.DoctorFixer>(), sp.GetRequiredService<Doctor.DoctorReporter>(), sp.GetService<Update.ClientRestarter>(),
             sp.GetRequiredService<AgentWindowOpener>(), sp.GetRequiredService<Agents.CliInstallService>()));
+        s.AddSingleton<Agents.AgentConsole.PromptFiles>(); // CB-1758
         s.AddSingleton<BoardCommandRunner>();
         s.AddSingleton<PushListener>();
         s.AddSingleton<SupervisorAlertService>(); // CB-681: R1-R10 alerts, read by the console and the CLI

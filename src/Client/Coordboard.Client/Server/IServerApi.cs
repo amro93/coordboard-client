@@ -156,6 +156,10 @@ public interface IServerApi
     Task<ClientBuildManifest?> GetLatestClientBuildAsync(string deviceToken, string project, string os, CancellationToken ct) =>
         Task.FromResult<ClientBuildManifest?>(null);
 
+    /// <summary>CB-1758: copies a file of a console prompt into <paramref name="destination"/>; at most <paramref name="size"/> bytes and a little.</summary>
+    Task DownloadPromptFileAsync(string deviceToken, string project, Guid deviceId, Guid commandId, Guid fileId, Stream destination, long size, CancellationToken ct) =>
+        Task.FromException(new NotSupportedException("this board connection has no files"));
+
     /// <summary>CB-728: copies the build zip <paramref name="file"/> from the board into <paramref name="destination"/>.</summary>
     Task DownloadClientBuildAsync(string deviceToken, string project, string file, Stream destination, CancellationToken ct) =>
         Task.FromException(new NotSupportedException("this board connection has no client build feed"));

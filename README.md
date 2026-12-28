@@ -8,6 +8,9 @@ work together. It runs on the computer where your agents run and connects them t
   client at `http://127.0.0.1:7788/mcp` (the port can be changed, see below). Agent tokens stay on this computer.
 - **Agent host:** starts and wakes agents when the board has work or messages for them, and keeps one run per agent.
   ACP runs (Goose `goose acp`, OpenCode `opencode acp`) report tokens, context, cost and tool calls like headless runs.
+- **Files in a console prompt:** files and pictures a person attaches in the board's live console are saved in the agent's
+  folder under `.coordboard/attachments/` (git ignores it) and passed to the agent with the text, when its app takes them.
+  The place and camera data of a photo are removed first. The files stay there until you delete them.
 - **Local page:** agents, sessions, runs, logs, settings and appearance (light/dark/system, accent, font, density) at
   `http://127.0.0.1:7788` (this computer only).
 

@@ -43,6 +43,48 @@ public sealed class AcpSessionClientTests
     }
 
     [Fact]
+    public async Task CB1758_a_picture_and_a_text_go_as_an_image_block_and_an_embedded_resource()
+    {
+        var dir = Directory.CreateTempSubdirectory("cb1758-acp-");
+        try
+        {
+            var picture = Path.Combine(dir.FullName, "shot.png");
+            var text = Path.Combine(dir.FullName, "notes.txt");
+            await File.WriteAllBytesAsync(picture, [1, 0, 2]);
+            await File.WriteAllTextAsync(text, "hello");
+            var agent = new FakeAgentTransport(FakeAgentTransport.Mode.Normal) { PromptCapabilities = """{"image":true,"embeddedContext":true}""" };
+            var client = new AcpSessionClient(new FakeFactory(agent), Fast(), NullLogger<AcpSessionClient>.Instance);
+            await using var session = (await client.OpenAsync(Agent, "/work")).Session!;
+            (session.TakesImages, session.TakesFiles).ShouldBe((true, true));
+
+            var result = await session.PromptAsync("look", [new(picture, "shot.png", "image/png", true), new(text, "notes.txt", "text/plain", false)]);
+
+            result.Ok.ShouldBeTrue(result.Detail);
+            var blocks = agent.Prompted!.Value.EnumerateArray().ToList();
+            blocks.Select(b => b.GetProperty("type").GetString()).ShouldBe(["text", "image", "resource"]);
+            (blocks[1].GetProperty("mimeType").GetString(), blocks[1].GetProperty("data").GetString()).ShouldBe(("image/png", Convert.ToBase64String([1, 0, 2])));
+            blocks[2].GetProperty("resource").GetProperty("text").GetString().ShouldBe("hello");
+            blocks[2].GetProperty("resource").GetProperty("uri").GetString().ShouldBe(new Uri(text).AbsoluteUri);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CB1758_an_agent_that_says_it_takes_no_pictures_gets_no_prompt_at_all()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.Normal);
+        await using var session = (await client.OpenAsync(Agent, "/work")).Session!;
+        (session.TakesImages, session.TakesFiles).ShouldBe((false, false));
+
+        (await session.PromptAsync("look", [new("/work/shot.png", "shot.png", "image/png", true)])).Failure.ShouldBe(AcpFailure.Refused);
+
+        agent.Methods.ShouldNotContain("session/prompt");
+    }
+
+    [Fact]
     public async Task The_commands_options_go_with_session_new_and_with_nothing_else()
     {
         var meta = new System.Text.Json.Nodes.JsonObject { ["claudeCode"] = new System.Text.Json.Nodes.JsonObject { ["options"] = new System.Text.Json.Nodes.JsonObject { ["effort"] = "high" } } };
@@ -707,6 +749,11 @@ public sealed class AcpSessionClientTests
         private readonly TaskCompletionSource _promptSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private JsonElement? _pendingPromptId;
 
+        /// <summary>CB-1758: the promptCapabilities it answers at initialize (JSON), and the blocks of the last prompt.</summary>
+        public string? PromptCapabilities { get; init; }
+
+        public JsonElement? Prompted { get; private set; }
+
         public event EventHandler<AcpTransportMessageReceivedEventArgs>? MessageReceived;
 
         public event EventHandler<AcpTransportErrorEventArgs>? ErrorOccurred
@@ -787,7 +834,7 @@ public sealed class AcpSessionClientTests
                     ProtocolAsked = root.GetProperty("params").GetProperty("protocolVersion").GetInt32();
                     if (mode == Mode.InitError) Reply(id, error: """{"code":-32603,"message":"init refused"}""");
                     else Reply(id, "{\"protocolVersion\":" + (mode == Mode.Protocol2 ? 2 : 1) + ",\"agentCapabilities\":"
-                        + (mode == Mode.HttpMcp ? "{\"mcpCapabilities\":{\"http\":true,\"sse\":true}}" : "{}")
+                        + (mode == Mode.HttpMcp ? "{\"mcpCapabilities\":{\"http\":true,\"sse\":true}}" : PromptCapabilities is { } can ? "{\"promptCapabilities\":" + can + "}" : "{}")
                         + ",\"authMethods\":[],\"agentInfo\":{\"name\":\"fake\",\"version\":\"1.0\"}}");
                     break;
                 case "session/new":
@@ -816,6 +863,7 @@ public sealed class AcpSessionClientTests
                         + "\",\"options\":[{\"value\":\"sonnet\",\"name\":\"Sonnet\"},{\"value\":\"opus\",\"name\":\"Opus\"}]}]}");
                     break;
                 case "session/prompt":
+                    Prompted = root.GetProperty("params").GetProperty("prompt").Clone();
                     _promptSeen.TrySetResult();
                     switch (mode)
                     {

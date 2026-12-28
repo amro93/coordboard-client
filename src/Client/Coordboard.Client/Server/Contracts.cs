@@ -137,7 +137,8 @@ public sealed record ReceiptStateDto(
 public sealed record WorkspaceReport(bool Repo, string? Remote, string? Head);
 
 /// <summary>CB-1202: whether the agent speaks ACP v1, as a live handshake found (POST /agents/{handle}/acp).</summary>
-public sealed record AcpReport(bool Supported, int? Protocol, string? Agent, List<string> AuthMethods, string? Reason);
+public sealed record AcpReport(bool Supported, int? Protocol, string? Agent, List<string> AuthMethods, string? Reason,
+    bool? TakesImages = null, bool? TakesFiles = null);
 
 /// <summary>CB-1713: one numbered console session event uploaded by the device.</summary>
 public sealed record ConsoleEventUpload(long Sequence, string Kind, JsonElement Data);
