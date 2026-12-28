@@ -157,6 +157,9 @@ bash coordboard-cloud.sh up --project KEY                        # download + st
 ~/.local/bin/coordboard-cloud.sh status                          # daemon, version, device, push connection
 ```
 
+Releases up to 1.3.0 don't have the script as a file. Until the next one is out, take it from this repository instead:
+`curl -fsSLO https://raw.githubusercontent.com/amro93/coordboard-client/main/deploy/cloud-session/coordboard-cloud.sh`
+
 - **`up`** downloads the client of the [latest release](https://github.com/amro93/coordboard-client/releases/latest) for
   this machine (about 55 MB, the .NET runtime is inside), compares it with the release's `SHA256SUMS.txt`, starts it once
   to see that it runs here, and puts it into `~/.local/share/coordboard-client`. A download that doesn't match is not
