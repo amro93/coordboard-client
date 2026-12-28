@@ -23,18 +23,21 @@ public sealed class SetupCommandTests : IDisposable
     {
         // Its own config and port: never those of a client that really runs on this computer.
         File.WriteAllText(Path.Combine(_temp, "client.json"), $$"""{"port":{{_port}}}""");
-        if (OperatingSystem.IsLinux())
-        {
-            // A key store for this test only: setup needs one, and a build machine has no keyring.
-            var tool = Path.Combine(_temp, "secret-tool");
-            File.WriteAllText(tool, """
-                #!/bin/sh
-                f="$FAKE_KEYS/$(printf '%s' "$*" | sed 's/.*account //' | tr -c 'A-Za-z0-9\n' _)"
-                case "$1" in store) cat > "$f";; lookup) [ -f "$f" ] && cat "$f";; clear) rm -f "$f";; esac
+        WriteKeyStore(_temp);
+    }
 
-                """.Replace("\r\n", "\n", StringComparison.Ordinal));
-            File.SetUnixFileMode(tool, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
+    /// <summary>On Linux: a key store for one test only, in <paramref name="folder"/>. The client needs one, and a build machine has no keyring.</summary>
+    internal static void WriteKeyStore(string folder)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var tool = Path.Combine(folder, "secret-tool");
+        File.WriteAllText(tool, """
+            #!/bin/sh
+            f="$FAKE_KEYS/$(printf '%s' "$*" | sed 's/.*account //' | tr -c 'A-Za-z0-9\n' _)"
+            case "$1" in store) cat > "$f";; lookup) [ -f "$f" ] && cat "$f";; clear) rm -f "$f";; esac
+
+            """.Replace("\r\n", "\n", StringComparison.Ordinal));
+        File.SetUnixFileMode(tool, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     public void Dispose()
@@ -175,7 +178,7 @@ public sealed class SetupCommandTests : IDisposable
         return (p.ExitCode, await output, await error);
     }
 
-    private static int FreePort()
+    internal static int FreePort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();

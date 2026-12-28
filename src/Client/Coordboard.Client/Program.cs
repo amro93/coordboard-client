@@ -397,7 +397,8 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Loc
     Console.WriteLine($"Open the local UI: {running.SignInLink(store.LocalPort)}");
     if (command is "connect" or "enroll")
     {
-        Console.WriteLine("The project is saved in client.json; the running client picks it up. Sign in for it on the local page.");
+        // CB-3224: the running client makes the code; this window shows it and how it ended.
+        return await ConnectCommand.ExecuteAsync(new(Option(rest, "--server"), signInProject, signInApp), store, startupCredentials, Console.Out, Console.Error);
     }
     else if (command is "setup")
     {
@@ -440,71 +441,10 @@ app.Lifetime.ApplicationStarted.Register(() =>
     Console.WriteLine($"Open the local UI: {admin.SignInLink(port)}");
     if (autoSignIn)
     {
-        _ = Task.Run(async () =>
-        {
-            // CB-2168 / CB-2137: device authorization like a TV app: print a URL and short code, wait for approval in
-            // any browser, then enrol this device and home the agent the board just created (no manual agent creation).
-            try
-            {
-                var services = signInProject is not null && !string.Equals(signInProject, store.Current.Project, StringComparison.OrdinalIgnoreCase)
-                    ? app.Services.GetRequiredService<Coordboard.Client.Hosting.Enrolments>().ServicesOf(signInProject) ?? app.Services
-                    : app.Services;
-                var signIn = services.GetRequiredService<SignInService>();
-                var prompt = await signIn.BeginDeviceAsync(signInProject, store.Current.DeviceName, CancellationToken.None);
-                Console.WriteLine("Open this URL in any browser on any device to approve this computer:");
-                Console.WriteLine($"  {prompt.VerificationUri}");
-                Console.WriteLine($"Enter this code: {prompt.UserCode}");
-                if (!string.IsNullOrWhiteSpace(prompt.VerificationUriComplete))
-                {
-                    Console.WriteLine($"Or open this link: {prompt.VerificationUriComplete}");
-                }
-
-                Console.WriteLine("Waiting for the board approval...");
-                var result = await signIn.WaitDeviceAsync(prompt, m => Console.WriteLine($"  {m}"), CancellationToken.None);
-                var cfg = services.GetRequiredService<ConfigStore>();
-                var project = result.Project ?? signInProject ?? cfg.Current.Project
-                    ?? throw new InvalidOperationException("The board approval did not link a project to this computer.");
-                if (cfg.EnrolmentKey is null && !string.Equals(cfg.Current.Project, project, StringComparison.OrdinalIgnoreCase))
-                {
-                    cfg.Update(c => c.Project = project);
-                }
-
-                var device = services.GetRequiredService<DeviceService>();
-                var log = services.GetRequiredService<ActivityLog>();
-                if (cfg.Current.DeviceId is null || device.Status is DeviceStatuses.NotEnrolled or DeviceStatuses.SignedOut or DeviceStatuses.NotConfigured)
-                {
-                    await device.EnrollAsync(CancellationToken.None);
-                }
-
-                if (result.Agent is { Length: > 0 } agent)
-                {
-                    if (cfg.Current.DeviceId is not { } deviceId)
-                    {
-                        throw new InvalidOperationException("The board did not return a device id for this computer.");
-                    }
-
-                    var api = services.GetRequiredService<IServerApi>();
-                    var access = await signIn.GetAccessTokenAsync(CancellationToken.None);
-                    await api.CallToolAsync(access, project, "agent_save", new { handle = agent, home_device = deviceId.ToString() }, CancellationToken.None);
-                    log.Write(LogKinds.Info, agent, "linked by device sign-in; homed on this device");
-                    Console.WriteLine($"Connected: project {project}, agent {agent} created by the board and linked to this computer.");
-                    foreach (var line in await services.GetRequiredService<Coordboard.Client.Setup.SignInAgentApp>().ChooseAsync(agent, signInApp, CancellationToken.None))
-                    {
-                        Console.WriteLine(line);
-                    }
-                }
-                else
-                {
-                    Console.WriteLine($"Signed in to project {project}; no agent was linked (the approving account has no project access).");
-                }
-
-                services.GetRequiredService<ClientWorker>().Kick();
-            }
-            catch (Exception e) when (e is DeviceSignInException or InvalidOperationException or ServerApiException or HttpRequestException or IOException)
-            {
-                Console.Error.WriteLine($"Device sign-in failed: {e.Message}");
-            }
-        });
+        // CB-2168 / CB-2137: a web address and a short code, then the enrolment and the agent, all without this window's input.
+        _ = Task.Run(() => app.Services.GetRequiredService<Coordboard.Client.Setup.DeviceConnect>().RunHereAsync(
+            new(Option(rest, "--server"), signInProject, signInApp),
+            line => (line.Error ? Console.Error : Console.Out).WriteLine(line.Text)));
     }
 });
 
