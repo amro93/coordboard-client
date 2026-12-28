@@ -24,7 +24,8 @@ public sealed record AgentFolderResult(string? Folder, string? Problem, bool Cre
 /// <c>agent/&lt;handle&gt;-home</c>, made from the remote's default branch. CB-3386: with no repository on the device yet the
 /// client starts one, <c>&lt;projects root&gt;/&lt;project&gt;</c> with a first commit, and the folder is a worktree of that; without
 /// git on the device it is an empty folder;</item>
-/// <item>a folder already there is reused, never overwritten (a non-empty one is used as it is);</item>
+/// <item>a folder already there is reused, never overwritten. CB-3608: one without git that holds only the client's link files
+/// is made a worktree first, and one with other files in it is refused, before the first run;</item>
 /// <item>it is linked to the board the way <c>coordboard-client link --folder</c> does (<see cref="AgentLink.Link"/>), and
 /// <c>agents.&lt;handle&gt;.workDir</c> and <c>app</c> are recorded through the config writer;</item>
 /// <item>one client log line and one board notice to the agent say so.</item>
@@ -135,7 +136,7 @@ public sealed class AgentFolders(
                     || seen.Problem is not null || now - seen.At >= RetryAfter
                     || FolderOwner.Other(handle, ownApp, own, cfg.Project, configPath, _apps) is not null) // CB-3461: linked for another agent since
                 {
-                    seen = (own, ownApp, FolderProblem(handle, own, cfg) ?? LinkProblem(handle, ownApp, own, cfg), now);
+                    seen = (own, ownApp, FolderProblem(handle, own, cfg) ?? NoWorktreeProblem(handle, ownApp, own, cfg) ?? LinkProblem(handle, ownApp, own, cfg), now);
                     _checked[handle] = seen;
                 }
 
@@ -162,22 +163,51 @@ public sealed class AgentFolders(
             _gate.Release();
         }
 
+        await SaidAsync(handle, result, ct).ConfigureAwait(false);
+        return result;
+    }
+
+    private async Task SaidAsync(string handle, AgentFolderResult result, CancellationToken ct)
+    {
         if (result.Folder is not null)
         {
             var text = $"set up a work folder for @{handle} on {Device}: {result.Folder}";
             log?.Write(LogKinds.Info, handle, text);
             await NoticeAsync(handle, text, ct).ConfigureAwait(false);
         }
-
-        return result;
     }
 
-    /// <summary>CB-2493: a person asked for the folder now: a failure seen a moment ago is not waited out.</summary>
-    public Task<AgentFolderResult> RetryAsync(string handle, string? app, CancellationToken ct = default)
+    /// <summary>
+    /// CB-2493: a person asked for the folder now: a failure seen a moment ago is not waited out. CB-3608: when the recorded
+    /// folder stays refused, the agent gets a new one next to the others; the refused one is left as it is. What waited for
+    /// the folder starts by itself.
+    /// </summary>
+    public async Task<AgentFolderResult> RetryAsync(string handle, string? app, CancellationToken ct = default)
     {
-        _problems.TryRemove(handle, out _);
+        var waited = _problems.TryRemove(handle, out _);
         _checked.TryRemove(handle, out _);
-        return EnsureAsync(handle, app, ct);
+        var result = await EnsureAsync(handle, app, ct).ConfigureAwait(false);
+        if (result.Folder is null && config.Current.Agents.GetValueOrDefault(handle)?.WorkDir is { Length: > 0 } refused && Directory.Exists(refused))
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                result = SetUp(handle, RecordedApp(config.Current.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } own ? own : app), config.Current, configured: null, instead: true);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+
+            await SaidAsync(handle, result, ct).ConfigureAwait(false);
+        }
+
+        if (waited && result.Folder is not null)
+        {
+            Repaired?.Invoke(handle);
+        }
+
+        return result;
     }
 
     /// <summary>One finding per agent the client could not give a folder (the doctor sends them to the board).</summary>
@@ -186,6 +216,7 @@ public sealed class AgentFolders(
         var agents = config.Current.Agents;
         foreach (var handle in _problems.Keys.Where(h => agents.GetValueOrDefault(h)?.WorkDir is { Length: > 0 } w && Directory.Exists(w)
                      && FolderProblem(h, w, config.Current) is null
+                     && !(StillNoWorktree(h, w) && WorkFolderCheck.CanBecomeAWorktree(git, w)) // CB-3608: only the next try can tell
                      && WorkFolderCheck.BoardLink(AppOf(h), w, config.Current.Project, configPath).OtherProject is null
                      && !(FolderOwner.Other(h, AppOf(h), w, config.Current.Project, configPath, _apps) is { } other && AtHome(other))).ToList())
         {
@@ -209,7 +240,8 @@ public sealed class AgentFolders(
         ];
     }
 
-    private AgentFolderResult SetUp(string handle, string app, ClientConfig cfg, string? configured)
+    // CB-3608: "instead" replaces a refused folder, so a name that is in use already gets a number behind it.
+    private AgentFolderResult SetUp(string handle, string app, ClientConfig cfg, string? configured, bool instead = false)
     {
         var others = cfg.Agents
             .Where(a => !string.Equals(a.Key, handle, StringComparison.OrdinalIgnoreCase) && a.Value.WorkDir is { Length: > 0 } w && Directory.Exists(w))
@@ -221,6 +253,25 @@ public sealed class AgentFolders(
         var folder = configured is { Length: > 0 } c
             ? Path.GetFullPath(c) // client.json names a folder that is not there (yet): it is made there
             : Path.Combine(ProjectsRoot(others), $"{FolderName(name)}-{FolderName(handle)}");
+        if (instead)
+        {
+            var first = folder;
+            for (var n = 2; !CanTake(folder); n++)
+            {
+                folder = $"{first}-{n}";
+            }
+        }
+
+        // An empty name, or a good folder of the agent's own from before (its branch is checked out there, so no second worktree could be).
+        bool CanTake(string f) => IsMissingOrEmpty(f)
+            || (FolderProblem(handle, f, cfg) is null && WorkFolderCheck.BoardLink(app, f, cfg.Project, configPath).OtherProject is null
+                && FolderOwner.Other(handle, app, f, cfg.Project, configPath, _apps) is null);
+
+        // CB-3608: a folder already there is judged now as the next wake judges it, not taken for one run and refused after it.
+        if (!IsMissingOrEmpty(folder) && (WorkFolderCheck.NotARepository(git, folder) ?? NoWorktreeProblem(handle, app, folder, cfg)) is { } unfit)
+        {
+            return Problem(handle, app, unfit);
+        }
 
         var undo = new List<Action>();
         try
@@ -293,6 +344,116 @@ public sealed class AgentFolders(
         ?? WorkFolderCheck.Nested(handle, folder, cfg)
         ?? WorkFolderCheck.OtherRepository(git, folder, WorkFolderCheck.References(handle, cfg))
         ?? WorkFolderCheck.NotWritable(folder, canWrite);
+
+    /// <summary>CB-3608: why no run starts for the agent on this computer now (its folder is refused or could not be set up); null: nothing known.</summary>
+    public string? Refusal(string handle) => _problems.TryGetValue(handle, out var p) ? p.Problem : null;
+
+    private static string SetUpFailed(string folder) => $"setting up {folder} failed: ";
+
+    /// <summary>CB-3608: when the client last tried to make an agent's folder a worktree.</summary>
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _worktreeTried = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>CB-3608: the last try to make this folder a worktree failed.</summary>
+    private bool StillNoWorktree(string handle, string folder) =>
+        _problems.TryGetValue(handle, out var p) && p.Problem.StartsWith(SetUpFailed(folder), StringComparison.Ordinal);
+
+    /// <summary>
+    /// CB-3608: a recorded folder without git that holds nothing but the client's link files becomes a worktree, as one the
+    /// client sets up itself does; left alone it would pass here and be refused after the agent's own first file. The link
+    /// files are put aside for it and put back, so a person's own rules in them stay. Null when it is a worktree now, or needs
+    /// none; else why not, and the folder is as it was. A failed try is repeated after <see cref="RetryAfter"/>.
+    /// </summary>
+    private string? NoWorktreeProblem(string handle, string app, string folder, ClientConfig cfg)
+    {
+        if (!WorkFolderCheck.CanBecomeAWorktree(git, folder)
+            || WorkFolderCheck.BoardLink(app, folder, cfg.Project, configPath).OtherProject is not null // refused by LinkProblem, untouched
+            || (FolderOwner.Other(handle, app, folder, cfg.Project, configPath, _apps) is { } other && AtHome(other)))
+        {
+            return null;
+        }
+
+        // The time of the try, not of the problem: that one is renewed by every wake, so a busy agent's folder was never tried again.
+        if (StillNoWorktree(handle, folder) && _worktreeTried.TryGetValue(handle, out var tried) && _clock.GetUtcNow() - tried < RetryAfter)
+        {
+            return Refusal(handle);
+        }
+
+        _worktreeTried[handle] = _clock.GetUtcNow();
+        var own = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        var aside = $"{own}.coordboard-{Guid.NewGuid():N}";
+        var undo = new List<Action>();
+        try
+        {
+            var repo = Repository(WorkFolderCheck.References(handle, cfg).Where(Directory.Exists).Select(Path.GetFullPath).Order(StringComparer.Ordinal));
+            Directory.CreateDirectory(aside);
+            undo.Add(() =>
+            {
+                Directory.CreateDirectory(own);
+                MoveInto(aside, own);
+            });
+            foreach (var entry in Directory.EnumerateFileSystemEntries(own).ToList())
+            {
+                Directory.Move(entry, Path.Combine(aside, Path.GetFileName(entry))); // moves a file too
+            }
+
+            if (repo is null)
+            {
+                var root = Path.GetDirectoryName(own) ?? own;
+                var name = FolderName(cfg.Project is { Length: > 0 } p ? p.ToLowerInvariant() : "coordboard");
+                repo = StartRepository(handle, root, GitCheckout.SamePath(Path.Combine(root, name), own) ? name + "-repository" : name, undo)
+                       ?? throw new InvalidOperationException($"no repository could be started in {root}");
+            }
+
+            MakeFolder(handle, own, repo, undo);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            for (var i = undo.Count - 1; i >= 0; i--)
+            {
+                Try(undo[i]);
+            }
+
+            return SetUpFailed(folder) + e.Message + (Directory.Exists(aside) ? $" Its link files are in {aside}." : "");
+        }
+
+        // From here on it is a good worktree: what can't be put back stays aside, and is never deleted.
+        Try(() =>
+        {
+            // They were linked before there was a git to keep them out of: they hold this computer's paths, so never in a commit.
+            foreach (var file in _apps.All.SelectMany(a => a.LinkedFiles).Distinct(StringComparer.Ordinal).Where(f => Path.Exists(Path.Combine(aside, f))))
+            {
+                AgentLink.ExcludeFromGit(own, "/" + file);
+                AgentLink.ExcludeFromGit(own, "/" + file + "*"); // and its backups, as link does
+            }
+
+            MoveInto(aside, own);
+        });
+        log?.Write(LogKinds.Info, handle, $"made @{handle}'s work folder {folder} a git worktree on {Device} (it had no git)"
+            + (Directory.Exists(aside) ? $"; files the checkout has too, or that could not be put back, are in {aside}" : ""));
+        return null;
+    }
+
+    /// <summary>Moves what is in <paramref name="from"/> into <paramref name="to"/>; what is there already is not replaced and stays behind. An emptied folder goes.</summary>
+    private static void MoveInto(string from, string to)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(from).ToList())
+        {
+            var target = Path.Combine(to, Path.GetFileName(entry));
+            if (!Path.Exists(target))
+            {
+                Directory.Move(entry, target);
+            }
+            else if (Directory.Exists(entry) && Directory.Exists(target) && !File.GetAttributes(entry).HasFlag(FileAttributes.ReparsePoint))
+            {
+                MoveInto(entry, target);
+            }
+        }
+
+        if (!Directory.EnumerateFileSystemEntries(from).Any())
+        {
+            Directory.Delete(from);
+        }
+    }
 
     /// <summary>
     /// CB-1576 check 3: a folder linked for another project is refused and left as it is; one with no board link is linked

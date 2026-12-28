@@ -308,7 +308,11 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
             if (RunSettingsApplier.Pending(info, appliedHere))
             {
-                _runSettings.Apply(info, SessionPusher);
+                if (_runSettings.Apply(info, SessionPusher).Any(c => c.StartsWith("folder ", StringComparison.Ordinal)))
+                {
+                    _ = CheckNewFolderAsync(info.Handle);
+                }
+
                 lock (a.Gate)
                 {
                     a.AppliedSettingsVersion = info.SettingsVersion;
@@ -560,6 +564,31 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : Find(handle)?.App;
         return await folders.EnsureAsync(handle, app, ct).ConfigureAwait(false);
     }
+
+    /// <summary>CB-3608: a folder the board just gave the agent is judged now, not at its next wake: whoever set it hears at once that it is refused.</summary>
+    private async Task CheckNewFolderAsync(string handle)
+    {
+        _checkingFolder[handle] = true;
+        try
+        {
+            await EnsureWorkFolderAsync(handle).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // nobody awaits it: the next wake checks the folder again
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            _log.Write(LogKinds.Error, handle, $"checking the new work folder failed: {e.Message}");
+        }
+        finally
+        {
+            _checkingFolder.TryRemove(handle, out _);
+        }
+    }
+
+    private readonly ConcurrentDictionary<string, bool> _checkingFolder = new(StringComparer.Ordinal);
+
+    /// <summary>CB-3608: the folder the board gave the agent is still being judged, so its settings don't count as applied yet.</summary>
+    internal bool CheckingFolder(string handle) => _checkingFolder.ContainsKey(handle);
 
     public async Task<WakeResult> WakeAsync(string handle, string reason, CancellationToken ct = default)
     {
