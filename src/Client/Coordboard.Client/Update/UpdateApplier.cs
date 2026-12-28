@@ -81,10 +81,12 @@ public interface IClientProbe
 /// window) and waits for it to confirm it is up with the new version (CB-2086: a readiness acknowledgement file first,
 /// the one-time loopback readiness route as a fallback). When it does not: ends it, switches the pointer back, starts
 /// the old build the same way and records the rollback with a plain reason. Either outcome is written into the
-/// pointer's <c>lastUpdate</c>; the next client reports it to the board once.
+/// pointer's <c>lastUpdate</c>; the next client reports it to the board once. CB-3446: when the old build does not run
+/// again either, no client is left to report it: the reason then has the command to type, and <paramref name="report"/>
+/// tells the board from here.
 /// </summary>
 public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe, TimeProvider clock,
-    Func<TimeSpan, CancellationToken, Task>? delay = null, TextWriter? log = null)
+    Func<TimeSpan, CancellationToken, Task>? delay = null, TextWriter? log = null, Func<CancellationToken, Task>? report = null)
 {
     public const string HelperCommand = "update-apply";
     /// <summary>
@@ -94,6 +96,9 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
     public static readonly TimeSpan OldExitTimeout = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(90);
     public static readonly TimeSpan PollEvery = TimeSpan.FromSeconds(2);
+
+    /// <summary>CB-3446: how long the old build must keep running after a rollback to count as back.</summary>
+    public static readonly TimeSpan OldStaysFor = TimeSpan.FromSeconds(10);
     private readonly Func<TimeSpan, CancellationToken, Task> _delay = delay ?? ((d, ct) => Task.Delay(d, clock, ct));
 
     public async Task<ClientUpdateOutcome> ApplyAsync(UpdateApplyArgs a, CancellationToken ct = default)
@@ -161,19 +166,61 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
         // so no later attempt mistakes it for its own build.
         UpdateReady.Discard(a.PointerPath, Log);
         configSnapshot?.Restore(Log);
-        var reason = failure;
+        // Written before the old build starts, and not again when it runs: it marks the outcome as reported in this file.
         var pointer = new ClientBuildPointer(a.OldDir, before?.Previous, null);
-        ClientBuilds.Write(a.PointerPath, pointer with { LastUpdate = Outcome(a, ClientUpdateOutcomes.RolledBack, reason) });
+        var outcome = Record(a, pointer, ClientUpdateOutcomes.RolledBack, failure);
+        var start = ClientBuilds.StartFileIn(a.OldDir, File.Exists);
+        if (await StartOldAsync(a, start, ct).ConfigureAwait(false) is not { } problem)
+        {
+            Log("the previous build runs again");
+            return outcome;
+        }
+
+        var command = Doctor.AppProcesses.JoinArgs([start ?? "coordboard-client", .. a.ClientArgs]);
+        Log($"no client runs now; start it by hand: {command}");
+        outcome = Record(a, pointer, ClientUpdateOutcomes.RolledBack,
+            $"{failure}; the previous build did not start again either: {problem}. Start it by hand: {BuildTrial.WithoutHome(command)}");
+        await ReportAsync(ct).ConfigureAwait(false);
+        return outcome;
+    }
+
+    /// <summary>Starts the old build again; null when it runs and goes on running, otherwise why not.</summary>
+    private async Task<string?> StartOldAsync(UpdateApplyArgs a, string? start, CancellationToken ct)
+    {
+        if (start is null) return "its start file is missing";
+        int pid;
         try
         {
-            processes.StartVisible(ClientBuilds.ExeIn(a.OldDir), a.ClientArgs, a.WorkDir);
+            pid = processes.StartVisible(start, a.ClientArgs, a.WorkDir);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            reason += $"; the previous build did not start either ({e.Message}): start coordboard-client by hand";
+            return BuildTrial.CouldNotStart(e);
         }
 
-        return Record(a, pointer, ClientUpdateOutcomes.RolledBack, reason);
+        // Outside Windows a shell starts it, so a file that can't run shows only as a process that ends at once.
+        Log($"previous build started again (pid {pid}): {start}");
+        for (var until = clock.GetUtcNow() + OldStaysFor; clock.GetUtcNow() < until;)
+        {
+            await _delay(PollEvery, ct).ConfigureAwait(false);
+            if (!processes.IsRunning(pid)) return "it stopped right after it started";
+        }
+
+        return null;
+    }
+
+    private async Task ReportAsync(CancellationToken ct)
+    {
+        if (report is null) return;
+        try
+        {
+            await report(ct).ConfigureAwait(false);
+            Log("the board knows");
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            Log($"the board was not told ({e.Message}); the next client that runs tells it");
+        }
     }
 
     private async Task<string?> WaitHealthyAsync(UpdateApplyArgs a, int pid, string? readyToken, CancellationToken ct)
@@ -239,7 +286,8 @@ public sealed class UpdateApplier(IUpdateProcesses processes, IClientProbe probe
         await using (writer.ConfigureAwait(false))
         {
             var applier = new UpdateApplier(new SystemUpdateProcesses(),
-                new LocalClientProbe(problem => writer.WriteLine($"{DateTimeOffset.UtcNow:O} probe: {problem}")), TimeProvider.System, log: writer);
+                new LocalClientProbe(problem => writer.WriteLine($"{DateTimeOffset.UtcNow:O} probe: {problem}")), TimeProvider.System, log: writer,
+                report: ct => ClientUpdateReporter.ReportFromHelperAsync(a, ct));
             try
             {
                 var outcome = await applier.ApplyAsync(a).ConfigureAwait(false);

@@ -47,6 +47,25 @@ public static class ClientBuilds
 
     public static string ExeIn(string dir) => Path.Combine(dir, ExeName);
 
+    /// <summary>
+    /// What starts the build in <paramref name="dir"/>, or null when nothing does: its exe or, for a .NET tool (CB-3446), the
+    /// command dotnet made for it. A tool's folder (<c>~/.dotnet/tools/.store/coordboard-client/.../any</c>) has only the dll;
+    /// the command is beside <c>.store</c>.
+    /// </summary>
+    public static string? StartFileIn(string dir, Func<string, bool> fileExists)
+    {
+        ArgumentNullException.ThrowIfNull(fileExists);
+        var exe = ExeIn(dir);
+        if (fileExists(exe)) return exe;
+        if (!fileExists(Path.Combine(dir, "coordboard-client.dll"))) return null; // removed, or another tool version by now
+        for (var d = new DirectoryInfo(Normalize(dir)); d.Parent is { } parent; d = parent)
+        {
+            if (d.Name == ".store") return fileExists(ExeIn(parent.FullName)) ? ExeIn(parent.FullName) : null;
+        }
+
+        return null;
+    }
+
     /// <summary>The pointer file next to <paramref name="configPath"/> (client.json); null when the config has no file.</summary>
     public static string? PathFor(string? configPath) =>
         string.IsNullOrWhiteSpace(configPath) ? null : Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath)) ?? ".", FileName);
@@ -88,7 +107,7 @@ public static class ClientBuilds
 
     /// <summary>
     /// The exe the trampoline should run instead of this one, or null to run here: there is a pointer, its active build
-    /// is another folder than <paramref name="currentDir"/>, that folder's exe exists, and the trampoline is not switched
+    /// is another folder than <paramref name="currentDir"/>, that build can be started, and the trampoline is not switched
     /// off (<see cref="NoTrampolineVariable"/>). Pure, for tests.
     /// </summary>
     public static string? TrampolineTarget(ClientBuildPointer? pointer, string currentDir, bool disabled, Func<string, bool> fileExists)
@@ -96,8 +115,7 @@ public static class ClientBuilds
         ArgumentNullException.ThrowIfNull(fileExists);
         if (disabled || pointer is null || string.IsNullOrWhiteSpace(pointer.Active)) return null;
         if (SameDir(pointer.Active, currentDir)) return null;
-        var exe = ExeIn(pointer.Active);
-        return fileExists(exe) ? exe : null;
+        return StartFileIn(pointer.Active, fileExists);
     }
 
     public static bool SameDir(string a, string b) =>

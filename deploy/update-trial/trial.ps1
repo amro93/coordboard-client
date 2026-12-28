@@ -102,7 +102,8 @@ try {
     else {
         Check ($said -and $said.outcome -eq 'rolled_back' -and $said.reason) 'recorded as rolled back, with a reason'
         Check ($said -and $page.pageSays -and $page.pageSays.Contains($said.reason)) 'the page names that reason'
-        Check (@(Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath)" -like '*coordboard-cb-client-*' }).Count -eq 0) 'nothing of the failed build runs on'
+        # The update helper is a program of the new build and watches the old client for 10 seconds before it ends (CB-3446).
+        Check ([bool](WaitFor { @(Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath)" -like '*coordboard-cb-client-*' }).Count -eq 0 } 30)) 'nothing of the failed build runs on'
     }
 
     # The computer starts again, or a person starts the client that did not come back: the installed command must do.

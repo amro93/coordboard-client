@@ -62,7 +62,7 @@ public sealed class ClientUpdateReporter(IServerApi api, IDeviceTokenSource toke
         if (pointerPath is null || ClientBuilds.Read(pointerPath)?.LastUpdate is not { Reported: false } last) return true;
         if (config.Current is not { Project: { } project, DeviceId: { } device }) return false;
         var ok = last.Outcome == ClientUpdateOutcomes.Updated;
-        var result = Describe(last);
+        var result = Cut(Describe(last));
         // CB-2919: an update can bring another list. Who goes on, who waits for the yes and who can't work is said with it.
         if (ok && Setup.RulesOverview.Summary(Setup.RulesOverview.Read(config.Current)) is { } agents) result = Cut($"{result}; {agents}");
         store?.AddAction(project, ConsoleAudit.Device, last.At, Action, result, ok, "client");
@@ -71,6 +71,31 @@ public sealed class ClientUpdateReporter(IServerApi api, IDeviceTokenSource toke
             new ClientActionReport(ConsoleAudit.Device, Action, result, ok, "client", last.Reason, last.At), ct).ConfigureAwait(false);
         ClientBuilds.MarkReported(pointerPath);
         return true;
+    }
+
+    /// <summary>
+    /// CB-3446: reports from the update helper, when no client runs that could: with the settings and the sign-in of the
+    /// client it was started for. Throws when the board does not get it.
+    /// </summary>
+    public static async Task ReportFromHelperAsync(UpdateApplyArgs a, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        var at = a.ClientArgs.ToList().IndexOf("--config");
+        var file = at >= 0 && at + 1 < a.ClientArgs.Count
+            ? Path.GetFullPath(a.ClientArgs[at + 1], Path.GetFullPath(a.WorkDir))
+            : Path.Combine(Path.GetDirectoryName(Path.GetFullPath(a.PointerPath))!, "client.json");
+        using var config = new ConfigStore(file);
+        using var http = new HttpClient(new Connection.TenantHandler(
+            () => Connection.BoardAddress.From(config.Current.Server, config.Current.Project, config.Current.Tenant)) { InnerHandler = BoardHttp.Handler() })
+        {
+            Timeout = TimeSpan.FromSeconds(15),
+        };
+        var api = new HttpServerApi(http, config);
+        var tokens = new DeviceTokenSource(api, config, new Security.DeviceKeys(Security.CredentialVault.ForCurrentOs()), TimeProvider.System);
+        if (!await ReportOnceAsync(a.PointerPath, api, tokens, config, null, ct).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException("this computer is not connected to a project");
+        }
     }
 
     /// <summary>The board keeps this much of a result.</summary>
