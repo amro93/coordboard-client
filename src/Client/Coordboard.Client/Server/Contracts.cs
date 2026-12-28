@@ -155,6 +155,7 @@ public sealed record TrunkCandidate(string Card, IReadOnlyList<string> Commits);
 /// <summary>Every commit of the card is on the trunk in the agent's workspace (CB-99).</summary>
 public sealed record OnTrunkReport(string Card, string Trunk, string? Head, string? Repo, IReadOnlyList<string> Commits);
 
+/// <summary>One ended run. CB-3760: <c>PaidByUse</c> says whether the run is charged by use; left out when it is not known. Never how the app is signed in.</summary>
 public sealed record RunReport(
     Guid SessionId,
     DateTimeOffset StartedAt,
@@ -173,7 +174,8 @@ public sealed record RunReport(
     string? Summary = null,
     decimal? CostUsd = null,
     string? TranscriptPath = null,
-    bool HandStarted = false);
+    bool HandStarted = false,
+    bool? PaidByUse = null);
 
 /// <summary>
 /// CB-357: what the client reports about itself and each agent homed on it, on every sync (replaced on the board each
