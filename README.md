@@ -110,9 +110,19 @@ second project; name its agents `KEY/handle`. The wizard takes `--port`, `--serv
 `--handle` and `--yes` (non-interactive).
 
 **Local port.** The port is saved in `client.json` (`"port": 7788`), can be given with `--port N` (1024–65535) on
-`serve`, `connect` and `setup`, and can be changed on the local page (the page says to restart). The page secret and
-CLI secret are per port, so the sign-in link changes when the port does; HTTP-form MCP settings written by the web
-setup embed the old port, the stdio form written by `link` does not.
+`serve`, `connect` and `setup`, and can be changed on the local page. The client reads it once, at its start: a new
+number counts **from the next start**, and the page shows it that way under *Local port*, with a button that restarts the
+client and then moves the page to the new port. Until then the page and open sessions go on working. The running client
+leaves the port it listens on in `client-port.json` beside `client.json`, and the other commands (`mcp`, `run`, `wait`,
+`status`, `doctor` …) look for it there, so they find it whatever `client.json` says meanwhile (CB-3462); an entry of a
+client that has ended is ignored. Every change of the number is in the client's log with what changed it (settings page,
+setup, `--port`, an edit of the file). The CLI secret is per port, so the sign-in link changes when the port does;
+HTTP-form MCP settings written by the web setup embed the old port, the stdio form written by `link` does not.
+
+**An app's first call is answered at once (CB-3462).** `coordboard-client mcp` answers the app within two seconds whether
+the client is reachable or not, and connects in the background. While it can't, the app sees no board tools yet and each
+call says why, with the port that was tried and another port a coordboard client answers on; when the client is reached,
+the tools appear by themselves.
 
 **Agent apps.** The agent a sign-in creates gets the app you name with `connect --app`, else the first one found on the
 computer, in this order: Claude Code, Gemini CLI, Codex, Kilo Code, Antigravity, OpenCode, Goose. With none installed yet,

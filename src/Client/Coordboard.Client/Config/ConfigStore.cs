@@ -28,6 +28,37 @@ public sealed class ConfigStore : IDisposable
 
     public string? FilePath => _path;
 
+    private int? _listeningOn;
+
+    /// <summary>
+    /// CB-3462: set by the running client to the port it bound at its start. The number in client.json may change while it
+    /// runs; the client goes on listening where it started.
+    /// </summary>
+    public int? ListeningOn
+    {
+        get => _machine is not null ? _machine.ListeningOn : _listeningOn;
+        set
+        {
+            if (_machine is not null)
+            {
+                _machine.ListeningOn = value;
+            }
+            else
+            {
+                _listeningOn = value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// CB-3462: where the client is reached: inside the running client the port it bound; in another command the port the
+    /// running client left beside client.json (<see cref="Hosting.ListeningPort"/>); with no client running, the saved one.
+    /// </summary>
+    public int LocalPort =>
+        ListeningOn
+        ?? ((_machine?._path ?? _path) is { } file ? Hosting.ListeningPort.Read(file) : null)
+        ?? Current.Port;
+
     public bool FileExists => _path is null || File.Exists(_path);
 
     public static bool IsPackagedAppData(string? path)

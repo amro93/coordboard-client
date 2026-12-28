@@ -26,7 +26,7 @@ public static class UpdateCommand
             return 2;
         }
 
-        var port = config.Current.Port;
+        var port = config.LocalPort;
         var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {

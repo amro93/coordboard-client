@@ -10,7 +10,7 @@ using Coordboard.Client.Setup;
 namespace Coordboard.Client.Local;
 
 public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes, string? BoardWebUrl, int? KiloAutoStartMinutes = null, int? Port = null,
-    bool? AutoInstallClaudeAcp = null);
+    bool? AutoInstallClaudeAcp = null, int? ListeningPort = null);
 
 /// <summary>CB-418: one homed agent's board receipts for the console's Inboxes page.</summary>
 public sealed record InboxAgentDto(string Handle, IReadOnlyList<ReceiptStateDto> Receipts, string? Error);
@@ -248,7 +248,9 @@ public static class LocalApi
                 },
                 // CB-584: the machine's build and the agent CLIs (CB-501), for the Devices and builds page.
                 version = AgentReportBuilder.ClientVersion,
-                port = cfg.Port,
+                port = config.LocalPort,
+                // CB-3462: the port of client.json when it is another one: the client takes it at its next start.
+                savedPort = cfg.Port,
                 clis = await CliStatusesAsync(clis, paths, ct),
                 agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal),
                 // CB-2919: the agents that wait for the yes to the command list, can't work, or may change files elsewhere.
@@ -798,10 +800,10 @@ public static class LocalApi
         api.MapGet("/settings", (ConfigStore config) =>
         {
             var c = config.Current;
-            return Results.Json(new SettingsDto(c.Server, c.Tenant, c.Project, c.DeviceName, c.ContextLimitTokens, c.MaxRunMinutes, c.BoardWebUrl, c.KiloAutoStartMinutes, c.Port, c.AutoInstallClaudeAcp), Json);
+            return Results.Json(new SettingsDto(c.Server, c.Tenant, c.Project, c.DeviceName, c.ContextLimitTokens, c.MaxRunMinutes, c.BoardWebUrl, c.KiloAutoStartMinutes, c.Port, c.AutoInstallClaudeAcp, config.LocalPort), Json);
         });
 
-        api.MapPut("/settings", async (SettingsDto dto, ConfigStore config, DeviceService device, AgentHost host, CancellationToken ct) =>
+        api.MapPut("/settings", async (SettingsDto dto, ConfigStore config, DeviceService device, AgentHost host, Setup.PortChangeLog ports, CancellationToken ct) =>
         {
             if (dto.Server is { Length: > 0 } s && !Uri.TryCreate(s, UriKind.Absolute, out _))
             {
@@ -843,6 +845,11 @@ public static class LocalApi
                 await device.ForgetAsync(ct);
             }
 
+            if (dto.Port is { } changedPort && changedPort != before.Port)
+            {
+                ports.By(Setup.PortChangeLog.SettingsPage); // CB-3462: the log says what moved the port
+            }
+
             config.Update(c =>
             {
                 c.Server = target.Item1;
@@ -877,6 +884,27 @@ public static class LocalApi
             });
             return Results.NoContent();
         }).Audited("settings");
+
+        // CB-3462: the settings page's "Restart now" after a port change: the same restart as the board's Restart client.
+        // A --port of the first start is left out, or it would put the old number back into client.json.
+        api.MapPost("/restart", (IServiceProvider services) =>
+        {
+            if (services.GetService<Update.ClientRestarter>() is not { } restarter)
+            {
+                return Results.Problem(detail: "This client can't restart itself: stop it and start it again.", statusCode: 409);
+            }
+
+            try
+            {
+                restarter.Restart(withoutPortOption: true);
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
+            {
+                return Results.Problem(detail: $"The client could not start its restart: {e.Message}. Stop it and start it again.", statusCode: 409);
+            }
+
+            return Results.Json(new { restarting = true }, Json);
+        }).Audited("restart-client");
 
         api.MapPost("/signin", async (SignInService signIn, IBrowserLauncher browser, CancellationToken ct) =>
             await Try(async () =>

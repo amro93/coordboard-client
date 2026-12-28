@@ -222,7 +222,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     private static ConcurrentDictionary<Guid, AttachedRunRow> LoadAttached(AgentStateStore store, string? project) =>
         new(store.LoadAttached(project).Select(r => KeyValuePair.Create(r.RunId, r)));
 
-    public string McpUrl => $"http://127.0.0.1:{_config.Current.Port}{_config.Current.LocalPrefix}/mcp?project={Uri.EscapeDataString(_config.Current.Project ?? "")}";
+    public string McpUrl => $"http://127.0.0.1:{_config.LocalPort}{_config.Current.LocalPrefix}/mcp?project={Uri.EscapeDataString(_config.Current.Project ?? "")}";
 
     /// <summary>CB-499: direct board MCP endpoint for a supervised run (no local proxy).</summary>
     public static string BoardMcpUrl(Uri serverUri, string project) =>

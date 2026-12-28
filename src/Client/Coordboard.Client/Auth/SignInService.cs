@@ -58,7 +58,7 @@ public sealed class SignInService
     /// </summary>
     public string? SignedOutReason { get; private set; }
 
-    public string RedirectUri => $"http://127.0.0.1:{_config.Current.Port}{_config.Current.LocalPrefix}/callback";
+    public string RedirectUri => $"http://127.0.0.1:{_config.LocalPort}{_config.Current.LocalPrefix}/callback";
 
     public static (string Verifier, string Challenge) CreatePkce()
     {

@@ -16,7 +16,7 @@ public static class AcpCheckCommand
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(config);
-        var port = config.Current.Port;
+        var port = config.LocalPort;
         var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {

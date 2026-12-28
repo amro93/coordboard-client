@@ -104,7 +104,7 @@ public sealed class LocalAdmin
 
         if (!HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method)
             && ctx.Request.Headers.Origin.ToString() is { Length: > 0 } origin
-            && !IsOwnOrigin(origin, config.Current.Port))
+            && !IsOwnOrigin(origin, config.LocalPort))
         {
             reason = "cross-origin request refused";
             return false;

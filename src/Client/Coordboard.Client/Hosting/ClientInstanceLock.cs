@@ -55,5 +55,36 @@ public sealed class ClientInstanceLock : IDisposable
         }
     }
 
+    /// <summary>
+    /// CB-3462: whether a client holds the lock for this config right now, without taking it: a read-only open that shares
+    /// the file is refused exactly while the exclusive open of <see cref="TryAcquire"/> is alive.
+    /// </summary>
+    public static bool IsHeld(string configPath)
+    {
+        var path = PathFor(configPath);
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return false;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     public void Dispose() => _file.Dispose();
 }

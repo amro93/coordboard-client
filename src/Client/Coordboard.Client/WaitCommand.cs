@@ -66,7 +66,7 @@ public static class WaitCommand
         var project = pi >= 0 && pi + 1 < args.Length ? args[pi + 1] : null;
         var prefix = project is null || string.Equals(project, config.Current.Project, StringComparison.OrdinalIgnoreCase)
             ? "" : $"/projects/{Uri.EscapeDataString(project)}";
-        var port = config.Current.Port;
+        var port = config.LocalPort;
         secret ??= async c => await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         var owned = localApi is null;
         localApi ??= new HttpClient

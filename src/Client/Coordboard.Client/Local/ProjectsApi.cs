@@ -116,7 +116,7 @@ public static class ProjectsApi
         var host = services.GetRequiredService<AgentHost>();
         var device = services.GetService<DeviceService>();
         return new ProjectView(cfg.Project, cfg.Server, cfg.Tenant, first, first ? "/" : cfg.LocalPrefix + "/", device?.Status.ToString(),
-            cfg.DeviceId, cfg.Port,
+            cfg.DeviceId, services.GetRequiredService<ConfigStore>().LocalPort,
             [.. host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal)]);
     }
 }
