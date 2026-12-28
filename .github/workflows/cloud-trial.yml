@@ -1,0 +1,51 @@
+name: Cloud sign-in trial (CB-3676, never merged)
+on:
+  push:
+    branches: ["agent/claude-cloud-2-trial-CB-3676"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: clients/local/package-lock.json
+      - run: npm ci --no-audit --no-fund && npm run build
+        working-directory: clients/local
+      - run: |
+          v="$(bash deploy/release/build-version.sh)"
+          dotnet publish src/Client/Coordboard.Client/Coordboard.Client.csproj -c Release -r linux-x64 --self-contained true -p:Version=$v -p:SourceRevisionId=$GITHUB_SHA -o "$RUNNER_TEMP/publish"
+          (cd "$RUNNER_TEMP/publish" && zip -qry "$RUNNER_TEMP/client.zip" .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client
+          path: ${{ runner.temp }}/client.zip
+          retention-days: 1
+          compression-level: 0
+  trial:
+    needs: build
+    runs-on: ubuntu-latest
+    container: node:22-bookworm
+    timeout-minutes: 10
+    env:
+      HOME: /root
+      SHELL: /bin/bash
+      INSIDE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: client
+          path: /tmp/client
+      - shell: bash
+        run: bash deploy/cloud-session/trial.sh /tmp/client/client.zip
