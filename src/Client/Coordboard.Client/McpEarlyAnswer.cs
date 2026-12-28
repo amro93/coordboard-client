@@ -15,12 +15,22 @@ namespace Coordboard.Client;
 /// <item><b>It does not</b>: this server answers <c>initialize</c> itself, lists no tools yet and answers each call with the
 /// reason. It goes on trying; once attached it initializes upstream, forwards everything and tells the app that the tools
 /// changed.</item>
+/// <item><b>A client answers on the port, and the attach is still on its way</b> (it waits for the look at the process
+/// table, which takes seconds on Windows): the first message waits on, up to <c>patientWait</c>, until the agent is attached
+/// or the attach has a reason why it can't. An app reads the <c>instructions</c> of the initialize answer once, and only the board's
+/// own tell an agent how to work with the board. A client that can't be reached never gets this longer wait.</item>
 /// </list>
 /// </summary>
 public sealed class McpEarlyAnswer
 {
     /// <summary>How long the first message waits for the client before this server answers by itself.</summary>
     public static readonly TimeSpan DefaultFirstWait = TimeSpan.FromMilliseconds(1500);
+
+    /// <summary>
+    /// How much longer the first message waits when a coordboard client answers on the port and the first try has not
+    /// ended. The look at the process table gives up after 15 seconds, and the app's own limit is 30.
+    /// </summary>
+    public static readonly TimeSpan DefaultPatientWait = TimeSpan.FromSeconds(17);
 
     private static readonly TimeSpan RetryFrom = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RetryUpTo = TimeSpan.FromSeconds(30);
@@ -32,9 +42,13 @@ public sealed class McpEarlyAnswer
     private readonly Func<string> _why;
     private readonly Func<bool> _final;
     private readonly TimeSpan _firstWait;
+    private readonly Func<CancellationToken, Task<bool>>? _clientAnswers;
+    private readonly TimeSpan _patientWait;
+    private readonly Func<bool>? _reasonKnown;
     private readonly TimeProvider _clock;
     private readonly Channel<string> _forward = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
     private readonly TaskCompletionSource _attached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _firstTryFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SemaphoreSlim _lock = new(1, 1);
     private string? _initializeLine;
     private bool _answeredEmptyTools;
@@ -49,8 +63,13 @@ public sealed class McpEarlyAnswer
     /// <param name="final">The client refused this server for good: no further try.</param>
     /// <param name="firstWait">See <see cref="DefaultFirstWait"/>.</param>
     /// <param name="clock">For tests.</param>
+    /// <param name="clientAnswers">Whether a coordboard client answers on the port right now, asked once at the start and
+    /// independent of the attach. Without it the first message never waits longer than <paramref name="firstWait"/>.</param>
+    /// <param name="patientWait">See <see cref="DefaultPatientWait"/>.</param>
+    /// <param name="reasonKnown">The attach has a reason why it can't (also while a try still goes on): no longer wait.</param>
     public McpEarlyAnswer(string handle, TextWriter output, TextWriter log, Func<bool, CancellationToken, Task<bool>> attach,
-        Func<string> why, Func<bool> final, TimeSpan? firstWait = null, TimeProvider? clock = null)
+        Func<string> why, Func<bool> final, TimeSpan? firstWait = null, TimeProvider? clock = null,
+        Func<CancellationToken, Task<bool>>? clientAnswers = null, TimeSpan? patientWait = null, Func<bool>? reasonKnown = null)
     {
         _handle = handle;
         _output = output;
@@ -60,6 +79,9 @@ public sealed class McpEarlyAnswer
         _final = final;
         _firstWait = firstWait ?? DefaultFirstWait;
         _clock = clock ?? TimeProvider.System;
+        _clientAnswers = clientAnswers;
+        _patientWait = patientWait ?? DefaultPatientWait;
+        _reasonKnown = reasonKnown;
     }
 
     public enum Mode { Waiting, Local, Forwarding }
@@ -75,6 +97,7 @@ public sealed class McpEarlyAnswer
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var connect = Task.Run(() => ConnectAsync(stop.Token), CancellationToken.None);
+        var answers = _clientAnswers is null ? Task.FromResult(false) : Task.Run(() => ClientAnswersAsync(stop.Token), CancellationToken.None);
         try
         {
             while (await input.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
@@ -86,14 +109,7 @@ public sealed class McpEarlyAnswer
 
                 if (State == Mode.Waiting)
                 {
-                    // The first message gives the client a moment: when it is up, nothing differs from a plain forward.
-                    try
-                    {
-                        await _attached.Task.WaitAsync(_firstWait, _clock, ct).ConfigureAwait(false);
-                    }
-                    catch (TimeoutException)
-                    {
-                    }
+                    await WaitForTheClientAsync(answers, ct).ConfigureAwait(false);
                 }
 
                 await HandleAsync(line, ct).ConfigureAwait(false);
@@ -118,9 +134,61 @@ public sealed class McpEarlyAnswer
         }
     }
 
+    /// <summary>
+    /// The first message gives the client a moment: when it is up, nothing differs from a plain forward. It waits longer
+    /// only while a client answers on the port and the first try has not ended; then the attach is on its way, and the
+    /// app gets the board's own initialize answer.
+    /// </summary>
+    private async Task WaitForTheClientAsync(Task<bool> answers, CancellationToken ct)
+    {
+        try
+        {
+            await _attached.Task.WaitAsync(_firstWait, _clock, ct).ConfigureAwait(false);
+            return;
+        }
+        catch (TimeoutException)
+        {
+        }
+
+        if (!answers.IsCompletedSuccessfully || !await answers.ConfigureAwait(false) || ReasonKnown())
+        {
+            return; // nothing answers there (or not in time), or the reason is known: the app is answered now
+        }
+
+        await _log.WriteLineAsync($"{_handle}: a coordboard client answers and the attach is on its way; the app's first call waits for it").ConfigureAwait(false);
+        var until = _clock.GetUtcNow() + _patientWait;
+        while (!_attached.Task.IsCompleted && !ReasonKnown() && _clock.GetUtcNow() < until)
+        {
+            // In steps: a try that goes on (a refused secret is read again for seconds) has its reason before it ends.
+            using var step = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            await Task.WhenAny(_attached.Task, _firstTryFailed.Task, Task.Delay(TimeSpan.FromMilliseconds(100), _clock, step.Token)).ConfigureAwait(false);
+            await step.CancelAsync().ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+        }
+    }
+
+    private bool ReasonKnown() => _firstTryFailed.Task.IsCompleted || _error is not null || _reasonKnown?.Invoke() == true;
+
+    private async Task<bool> ClientAnswersAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await _clientAnswers!(ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
     private async Task ConnectAsync(CancellationToken ct)
     {
         var ok = await TryAsync(true, ct).ConfigureAwait(false);
+        if (!ok)
+        {
+            _firstTryFailed.TrySetResult();
+        }
+
         var delay = RetryFrom;
         while (!ok && !_final())
         {
@@ -211,7 +279,7 @@ public sealed class McpEarlyAnswer
             if (State == Mode.Waiting)
             {
                 State = Mode.Local;
-                await _log.WriteLineAsync($"{_handle}: the client did not answer within {_firstWait.TotalSeconds:0.#} s; answering the app and connecting in the background").ConfigureAwait(false);
+                await _log.WriteLineAsync($"{_handle}: not attached when the app's first call had waited; answering the app and connecting in the background").ConfigureAwait(false);
             }
 
             await AnswerAsync(line).ConfigureAwait(false);

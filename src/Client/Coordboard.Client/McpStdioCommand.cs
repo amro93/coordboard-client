@@ -46,8 +46,10 @@ public static class McpStdioCommand
     /// <param name="cliSecret">For tests: the client's CLI secret for a port, instead of the OS credential store.</param>
     /// <param name="probe">For tests: the process table.</param>
     /// <param name="firstWait">For tests: <see cref="McpEarlyAnswer.DefaultFirstWait"/>.</param>
+    /// <param name="clientAnswers">For tests: whether a coordboard client answers on a port.</param>
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default,
-        Func<int, CancellationToken, Task<string?>>? cliSecret = null, Doctor.ISystemProbe? probe = null, TimeSpan? firstWait = null)
+        Func<int, CancellationToken, Task<string?>>? cliSecret = null, Doctor.ISystemProbe? probe = null, TimeSpan? firstWait = null,
+        Func<int, CancellationToken, Task<bool>>? clientAnswers = null)
     {
         var handle = args.FirstOrDefault(a => !a.StartsWith('-') && a != Option(args, "--config") && a != Option(args, "--workspace"));
         if (handle is null)
@@ -117,8 +119,9 @@ public static class McpStdioCommand
         // the app's first messages, not before them: the process table can take seconds, and every attach waits for it.
         var launcher = Task.Run(async () =>
         {
+            var took = System.Diagnostics.Stopwatch.StartNew();
             attacher.Launcher = await LauncherAsync(probe ?? new Doctor.SystemProbe(listeners: false), Environment.ProcessId, ct).ConfigureAwait(false);
-            await log.WriteLineAsync($"{handle}: started by {(attacher.Launcher is { } l ? $"{l.Process} pid {l.Pid}{(l.App is null ? "" : $" ({l.App})")}" : "an unknown app")}").ConfigureAwait(false);
+            await log.WriteLineAsync($"{handle}: started by {(attacher.Launcher is { } l ? $"{l.Process} pid {l.Pid}{(l.App is null ? "" : $" ({l.App})")}" : "an unknown app")} (the look at the process table took {took.ElapsedMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture)} ms)").ConfigureAwait(false);
         }, CancellationToken.None);
 
         async Task<bool> AttachAsync(bool takeover, TimeSpan wait, CancellationToken token)
@@ -138,11 +141,15 @@ public static class McpStdioCommand
 
         // CB-3462: the app's first call is answered within two seconds whether the client is reachable or not; the attach
         // (which takes over an earlier session once, and waits for a client that is starting) goes on in the background.
+        // While a client answers on the port, the first call waits for the attach instead (it waits for the look at the
+        // process table): only the board's own initialize answer carries the board's instructions.
         using var writer = new FilteringWriter(output);
         var early = new McpEarlyAnswer(handle, writer, log,
             (first, token) => AttachAsync(first, first ? TimeSpan.FromSeconds(20) : TimeSpan.Zero, token),
             () => NotAttached(attacher.LastReason, attacher.LastPort ?? port, attacher.RefusedForGood),
-            () => attacher.RefusedForGood, firstWait);
+            () => attacher.RefusedForGood, firstWait,
+            clientAnswers: token => (clientAnswers ?? Setup.PortOption.IsCoordboardClientAsync)(config.LocalPort, token),
+            reasonKnown: () => attacher.LastReason is not null);
         var exit = 0;
         try
         {

@@ -210,6 +210,125 @@ public sealed class PortMoveTests : IDisposable
         why.ShouldContain("the coordboard client is not running on this device");
     }
 
+    // Review round 2: every attach waits for the look at the process table (powershell and Win32_Process on Windows). When
+    // that took longer than the first call's 1.5 s, this server answered initialize itself, and the session never saw the
+    // board's instructions, though the client ran and answered.
+    [Fact]
+    public async Task R3462_with_a_running_client_and_a_slow_process_table_the_app_still_gets_the_boards_own_initialize_answer()
+    {
+        await using var client = await StubClient.StartAsync();
+        var config = ConfigWithPort(client.Port);
+        await using var wire = new Wire();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        var server = McpStdioCommand.ExecuteAsync([Agent], config, wire.Input, wire.Output, TextWriter.Null, cts.Token,
+            cliSecret: (_, _) => Task.FromResult<string?>("s"), probe: new SlowProbe(TimeSpan.FromSeconds(2)));
+        wire.Send(Initialize);
+        var first = await wire.AnswerAsync(1, cts.Token);
+        wire.Close();
+        await server;
+
+        first.GetProperty("result").GetProperty("serverInfo").GetProperty("name").GetString().ShouldBe("stub board");
+        client.Attaches.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task With_no_client_and_a_slow_process_table_the_first_call_is_still_answered_within_two_seconds()
+    {
+        var dead = FreePort();
+        var config = ConfigWithPort(dead);
+        await using var wire = new Wire();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        var watch = Stopwatch.StartNew();
+        var server = McpStdioCommand.ExecuteAsync([Agent], config, wire.Input, wire.Output, TextWriter.Null, cts.Token,
+            cliSecret: (_, _) => Task.FromResult<string?>(null), probe: new SlowProbe(TimeSpan.FromSeconds(4)));
+        wire.Send(Initialize);
+        var first = await wire.AnswerAsync(1, cts.Token);
+        var took = watch.Elapsed;
+        wire.Close();
+        await server;
+
+        took.ShouldBeLessThan(TimeSpan.FromSeconds(2));
+        first.GetProperty("result").GetProperty("instructions").GetString()!.ShouldContain($"port {dead}");
+    }
+
+    [Theory]
+    [InlineData(false)] // the first try ends and has failed
+    [InlineData(true)] // the try goes on (a refused secret is read again), and its reason is there
+    public async Task A_client_that_answers_but_does_not_attach_the_agent_gets_no_longer_wait_than_its_reason_takes(bool tryGoesOn)
+    {
+        var reason = false;
+        var output = new LineSink();
+        using var writer = new FilteringWriter(output);
+        var early = new McpEarlyAnswer(Agent, writer, TextWriter.Null, async (_, token) =>
+            {
+                await Task.Delay(300, token);
+                reason = true;
+                if (tryGoesOn)
+                {
+                    await Task.Delay(Timeout.Infinite, token);
+                }
+
+                return false;
+            },
+            () => "This agent is not attached to the coordboard client yet (port 7784: attach refused (403)). Try again shortly.", () => false,
+            TimeSpan.FromMilliseconds(50), clientAnswers: _ => Task.FromResult(true), patientWait: TimeSpan.FromSeconds(40),
+            reasonKnown: () => reason);
+        var input = new LineFeed();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var run = early.RunAsync(input, cts.Token);
+
+        input.Send(Initialize);
+        var first = await output.AnswerAsync(1, cts.Token);
+        input.Close();
+        await run;
+
+        first.GetProperty("result").GetProperty("instructions").GetString()!.ShouldContain("attach refused (403)");
+    }
+
+    [Fact]
+    public async Task A_client_that_answers_is_waited_for_and_the_first_call_is_forwarded()
+    {
+        var output = new LineSink();
+        using var writer = new FilteringWriter(output);
+        var early = new McpEarlyAnswer(Agent, writer, TextWriter.Null, async (_, token) =>
+            {
+                await Task.Delay(600, token);
+                return true;
+            },
+            () => "not attached", () => false, TimeSpan.FromMilliseconds(50), clientAnswers: _ => Task.FromResult(true));
+        var input = new LineFeed();
+        var forwarded = early.Forwarded;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var run = early.RunAsync(input, cts.Token);
+
+        input.Send(Initialize);
+        var line = await forwarded.ReadLineAsync(cts.Token);
+        input.Close();
+        await run;
+
+        line.ShouldBe(Initialize, "forwarded as it came: the board answers it");
+        early.State.ShouldBe(McpEarlyAnswer.Mode.Forwarding);
+        output.Lines.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task The_look_at_the_process_table_of_this_machine_ends_within_its_limit_and_its_time_is_printed()
+    {
+        // Review round 2 asked for the number on Windows: the Windows job prints it (tests.yml).
+        var times = new List<long>();
+        for (var i = 0; i < 3; i++)
+        {
+            var watch = Stopwatch.StartNew();
+            await McpStdioCommand.LauncherAsync(new SystemProbe(listeners: false), Environment.ProcessId);
+            times.Add(watch.ElapsedMilliseconds);
+        }
+
+        TestContext.Current.TestOutputHelper!.WriteLine($"CB-3462 process table lookup on {System.Runtime.InteropServices.RuntimeInformation.OSDescription}: {string.Join(", ", times)} ms");
+        times.Max().ShouldBeLessThan(16_000);
+    }
+
     [Fact]
     public async Task The_reason_names_the_port_that_was_tried_and_the_other_one_a_client_answers_on()
     {
@@ -540,6 +659,15 @@ public sealed class PortMoveTests : IDisposable
     private sealed class EmptyProbe : ISystemProbe
     {
         public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) => throw new OperationCanceledException("no process table in this test");
+    }
+
+    private sealed class SlowProbe(TimeSpan takes) : ISystemProbe
+    {
+        public async Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default)
+        {
+            await Task.Delay(takes, ct);
+            throw new OperationCanceledException("no process table in this test");
+        }
     }
 
     /// <summary>The app's side of the stdio transport: lines in, lines out.</summary>
