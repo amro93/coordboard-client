@@ -47,10 +47,12 @@ public static class ClaudeOptionsApi
                     Window = o.Starts.HasFlag(ClaudeStartKind.Window),
                     Console = o.Starts.HasFlag(ClaudeStartKind.Console),
                     Missing = o.Group == ClaudeOptionGroup.Free && help is not null && !help.Options.Contains(o.Name),
+                    CanBeOff = o.Negative is not null,
                 }),
                 Chosen = local?.ClaudeOptions ?? [],
                 Extra = local?.ClaudeExtraOptions ?? [],
                 BoardModel = host.Find(handle)?.Model,
+                RunsWithOld = RunsWithOld(host, handle),
                 OldArgs = host.ClaudeOptions.OldArgs(handle, host.Find(handle)?.RunArgs),
             }, Json);
         });
@@ -78,6 +80,16 @@ public static class ClaudeOptionsApi
             NotClaude(host, config, handle)
                 ?? Answer(await host.ClaudeOptions.SettleOldAsync(handle, host.Find(handle)?.RunArgs, answer.Take, ct)))
             .Audited("claude-old-args", c => c.HttpContext.GetRouteValue("handle")?.ToString());
+    }
+
+    /// <summary>CB-3617: whether a session that goes on now began before the options were changed.</summary>
+    private static bool RunsWithOld(AgentHost host, string handle)
+    {
+        var console = host.Console?.IsOpen(handle) == true;
+        if (console && host.ClaudeOptions.ChangedSinceStart(handle, ClaudeStartKind.Console)) return true;
+        if (host.AttachedFor(handle) is not null) return host.ClaudeOptions.ChangedSinceStart(handle, ClaudeStartKind.Window);
+        // With the console open, a wake runs in its session.
+        return !console && host.IsWakeRunning(handle) && host.ClaudeOptions.ChangedSinceStart(handle, ClaudeStartKind.Run);
     }
 
     private static IResult Answer(IReadOnlyList<ClaudeOptionNote> problems) => problems.Count == 0

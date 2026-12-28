@@ -627,6 +627,32 @@ public sealed class ClaudeOptionsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_change_during_a_run_is_known_until_the_next_run_starts_with_it()
+    {
+        // CB-3617: the page says that the session that goes on still has the old options.
+        using var h = Harness(new { effort = "high" });
+        var options = h.Host.ClaudeOptions;
+        var ct = TestContext.Current.CancellationToken;
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeFalse("nothing was started yet");
+
+        (await h.Host.WakeAsync(Handle, "test")).Outcome.ShouldBe(WakeOutcome.Started);
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeFalse();
+
+        (await options.SaveAsync(Handle, Options(new { effort = "low" }), new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeTrue();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Console).ShouldBeFalse("this kind was not started");
+        (await options.SaveAsync(Handle, Options(new { effort = "high" }), new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeFalse("the same options again are no change");
+
+        (await options.SaveAsync(Handle, Options(new { }), new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeTrue("back to the defaults is a change too");
+        (await options.ForStartAsync(Handle, ClaudeStartKind.Run, null, null, ct)).Args.ShouldBeEmpty();
+        options.ChangedSinceStart(Handle, ClaudeStartKind.Run).ShouldBeFalse();
+        h.Runner.Last.ExitWith(0);
+    }
+
+    [Fact]
     public async Task A_wrong_or_forbidden_option_in_the_settings_file_starts_nothing_and_is_named()
     {
         foreach (var (options, says) in new (object, string)[]
@@ -822,6 +848,8 @@ public sealed class ClaudeOptionsTests : IDisposable
 
         var read = await (await client.SendAsync(Ask(HttpMethod.Get, $"{Handle}/claude-options", null, "admin-secret"), ct)).Content.ReadFromJsonAsync<JsonElement>(ct);
         read.GetProperty("chosen").GetProperty("effort").GetString().ShouldBe("high");
+        read.GetProperty("runsWithOld").GetBoolean().ShouldBeFalse();
+        read.GetProperty("options").EnumerateArray().Where(o => o.GetProperty("canBeOff").GetBoolean()).Select(o => o.GetProperty("name").GetString()).ShouldBe(["chrome"]);
         read.GetProperty("options").EnumerateArray().Single(o => o.GetProperty("name").GetString() == "settings").GetProperty("reason").GetString().ShouldNotBeNullOrEmpty();
         var preview = await client.SendAsync(Ask(HttpMethod.Post, $"{Handle}/claude-options/preview", new { start = "run" }, "admin-secret"), ct);
         (await preview.Content.ReadAsStringAsync(ct)).ShouldContain("--effort=high");

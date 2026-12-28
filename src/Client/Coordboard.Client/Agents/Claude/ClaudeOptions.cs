@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -31,14 +32,34 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
 
     private readonly ClaudeHelp _help = help ?? new ClaudeHelp();
 
+    // CB-3617: the options each agent's last start of a kind began with.
+    private readonly ConcurrentDictionary<(string Handle, ClaudeStartKind Start), string> _startedWith = new();
+
     /// <summary>The agent's options for one start; <see cref="ClaudeStartArgs.Error"/> says why it must not start.</summary>
-    public Task<ClaudeStartArgs> ForStartAsync(string handle, ClaudeStartKind start, string? boardModel, string? program, CancellationToken ct = default)
+    public async Task<ClaudeStartArgs> ForStartAsync(string handle, ClaudeStartKind start, string? boardModel, string? program, CancellationToken ct = default)
     {
         var local = config.Current.Agents.GetValueOrDefault(handle);
-        return local?.ClaudeOptions is not { Count: > 0 } && local?.ClaudeExtraOptions is not { Count: > 0 }
-            ? Task.FromResult(ClaudeStartArgs.None)
-            : BuildAsync(local.ClaudeOptions, local.ClaudeExtraOptions, start, boardModel, program, ct);
+        var saved = Saved(local);
+        var args = local?.ClaudeOptions is not { Count: > 0 } && local?.ClaudeExtraOptions is not { Count: > 0 }
+            ? ClaudeStartArgs.None
+            : await BuildAsync(local.ClaudeOptions, local.ClaudeExtraOptions, start, boardModel, program, ct).ConfigureAwait(false);
+        if (args.Error is null) _startedWith[(handle, start)] = saved;
+        return args;
     }
+
+    /// <summary>
+    /// CB-3617: whether the options were changed since the agent's last start of this kind. False when this client did not see that
+    /// start (it was restarted since). Whether that session still goes on is the caller's to know.
+    /// </summary>
+    public bool ChangedSinceStart(string handle, ClaudeStartKind start) =>
+        _startedWith.TryGetValue((handle, start), out var with) && with != Saved(config.Current.Agents.GetValueOrDefault(handle));
+
+    /// <summary>The saved options as one text that is the same for the same options, whatever their order.</summary>
+    private static string Saved(AgentLocalConfig? local) => JsonSerializer.Serialize(new
+    {
+        Options = new SortedDictionary<string, JsonElement>(local?.ClaudeOptions ?? [], StringComparer.Ordinal),
+        Extra = new SortedDictionary<string, ClaudeExtraOption>(local?.ClaudeExtraOptions ?? [], StringComparer.Ordinal),
+    });
 
     /// <summary>The same from what is known already, for a report: nothing is started to find out more.</summary>
     public ClaudeStartArgs ForReport(string handle, string? boardModel, string? program)
