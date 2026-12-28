@@ -3,18 +3,20 @@
 # run it, connect it and keep it running. No repository, no SDK, nothing is built here. Safe to run again.
 #
 #   coordboard-cloud.sh up [--server URL] [--project KEY]   install + start the client and its restart daemon,
-#                                                            add the startup triggers; with --project, start sign-in
-#   coordboard-cloud.sh signin                              print a new sign-in link (open it in your own browser)
-#   coordboard-cloud.sh callback '<127.0.0.1 address>'      finish sign-in with the address your browser landed on
+#                                                            add the startup triggers; with --project, sign in
+#   coordboard-cloud.sh signin [--wait]                     show a short code to approve on the board in any browser; the
+#                                                            board then makes this computer's agent. --wait waits for it
 #   coordboard-cloud.sh link <handle> [--folder DIR | --from REPO_DIR]
-#                                                            connect the board agent <handle> (Claude Code) in its folder
+#                                                            connect an agent the board has already (Claude Code) in its folder
 #   coordboard-cloud.sh status                              daemon, version, sign-in, device and push connection
 #   coordboard-cloud.sh keepalive [SECONDS]                 heartbeat for the session's background task (see README)
 #   coordboard-cloud.sh update                              take the latest published client and restart it
 #   coordboard-cloud.sh stop                                stop the restart daemon and the client
+#   coordboard-cloud.sh signin --browser                    sign in without a short code: a link for your own browser, then
+#   coordboard-cloud.sh callback '<127.0.0.1 address>'      the address it landed on (after a lost sign-in; see README)
 #
-# Nothing secret is printed except the local page link (127.0.0.1 only). The keyring password is generated once and
-# kept in ~/.config/coordboard/keyring.pass (mode 600).
+# The short code is shown on the screen and written to no file; no other secret is printed. The keyring password is generated
+# once and kept in ~/.config/coordboard/keyring.pass (mode 600).
 set -euo pipefail
 
 RELEASES="${COORDBOARD_CLIENT_REPO:-https://github.com/amro93/coordboard-client}"
@@ -184,8 +186,14 @@ if not any(h.get("command") == cmd for e in starts for h in e.get("hooks", [])):
 PY
 }
 
-# Empty when none runs (pgrep then fails, which must not end the script).
-client_pid() { pgrep -x coordboard-clie | head -1 || true; }
+# The client that serves, not a connect, wait or mcp beside it. Empty when none runs (pgrep then fails, which must not end
+# the script).
+client_pid() {
+  local pid
+  for pid in $(pgrep -x coordboard-clie || true); do
+    if { tr '\0' '\n' < "/proc/$pid/cmdline"; } 2>/dev/null | grep -qx serve; then echo "$pid"; return; fi
+  done
+}
 
 # The client runs and its local page answers.
 client_answers() {
@@ -229,8 +237,72 @@ local_page() {
 
 api() { local p; p="$(port)"; curl -s -b "$JAR" "$@" -- "http://127.0.0.1:$p/api/local/${API_PATH}"; }
 
+conf_value() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$CONF/client.json" "$1" 2>/dev/null || true; }
+
+# The short code (RFC 8628). The running client makes it and waits for the approval by itself, also after this command has
+# ended; "connect" shows it, and asked again it shows the same code while that is valid. At a terminal this waits to the end.
+# Without one the output is often read only when the command has ended (an agent's shell), so it ends once the code is
+# there, and "signin --wait" waits, a piece at a time.
 cmd_signin() {
-  [ -f "$CONF/client.json" ] && grep -q '"project": *"[^"]' "$CONF/client.json" || die "no project yet: run '$0 up --project KEY' (and --server URL for another board)"
+  local mode=show seconds=30
+  [ ! -t 1 ] || { mode=wait; seconds=660; }
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --wait) mode=wait; [ -t 1 ] || seconds="${COORDBOARD_WAIT_SECONDS:-100}";;
+      --browser) mode=browser;;
+      *) die "unknown option $1";;
+    esac
+    shift
+  done
+  local project server; project="$(conf_value project)"; server="$(conf_value server)"
+  [ -n "$project" ] && [ -n "$server" ] || die "no project yet: run '$0 up --project KEY' (and --server URL for another board)"
+  [ -n "$(client_pid)" ] || die "the client is not running: run '$0 up'"
+  if [ "$mode" = browser ]; then browser_signin; return; fi
+
+  local lines pid line rc=0 end asked="" agent="" old=""
+  end=$(( $(date +%s) + seconds ))
+  exec {lines}< <(in_client_session exec timeout -k 5 "$((seconds + 10))" coordboard-client connect --server "$server" --project "$project" --app claude 2>&1 < /dev/null)
+  pid=$!
+  # Whatever ends this command, no connect stays behind.
+  trap 'kill "${CONNECT_PID:-}" 2>/dev/null || true; rm -rf "${WORK:-}"' EXIT; CONNECT_PID="$pid"
+  while [ "$(date +%s)" -lt "$end" ]; do
+    rc=0; IFS= read -r -t 1 -u "$lines" line || rc=$?
+    if [ "$rc" -gt 128 ]; then continue; elif [ "$rc" != 0 ]; then break; fi
+    case "$line" in
+      "coordboard-client is already running"*|"Open the local UI:"*) continue;; # the page link holds a secret
+      *"Sign in for it on the local page."*|*"is an older build and can't make a new code"*) old=1; continue;;
+    esac
+    [[ "$line" =~ agents?\ ([a-z0-9][a-z0-9,\ -]*[a-z0-9])(\ created\ by|\.\ No\ new|\ \(this) ]] && agent="${BASH_REMATCH[1]}"
+    printf '%s\n' "${line/For a new code, open a new terminal window and run the same connect command there; the client keeps running./For a new code, run: $0 signin}"
+    if [ "$line" = "Waiting for the board approval..." ]; then asked=1; [ "$mode" = wait ] || break; fi
+  done
+  if [ "$rc" = 0 ] || [ "$rc" -gt 128 ]; then # the code is there and nobody has approved it so far
+    kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; CONNECT_PID=""; exec {lines}<&-
+    [ -n "$asked" ] || die "the client gave no code within $seconds seconds: see '$0 status', then run '$0 signin' again"
+    if [ "$mode" = wait ]; then
+      say "Not approved yet. The code above stays valid for 10 minutes from when it was made. Run again to go on waiting: $0 signin --wait"
+      exit 3
+    fi
+    cat <<MSG
+
+Give the person who owns this computer's agent the link and the code. They open the link in any browser, on any device,
+compare the code and approve it within 10 minutes. Only approve a code you asked for yourself.
+The client goes on by itself after the approval. To see how it ended, run:  $0 signin --wait
+MSG
+    return
+  fi
+  rc=0; wait "$pid" || rc=$?; CONNECT_PID=""; exec {lines}<&-
+  if [ -n "$old" ]; then
+    say "This client ($(version_in "$INSTALL_DIR")) can't make a short code yet; the next release can ($0 update). Until then, sign in with your browser:"
+    browser_signin; return
+  fi
+  [ "$rc" = 0 ] || exit 1
+  if [ -n "$agent" ]; then say "Ready: $agent. The client makes its work folder in ~/projects and starts it when the board has work for it. See '$0 status'."
+  else say "Signed in, but this computer has no agent yet: add one on the board's Team page, then run '$0 link <handle>'."; fi
+}
+
+# The browser way: only for "signin --browser" and a client that can't make a code. It signs this computer in and makes no agent.
+browser_signin() {
   local_page
   local url; url="$(API_PATH=signin api -X POST | python3 -c 'import json,sys;print(json.load(sys.stdin).get("authorizeUrl",""))' 2>/dev/null || true)"
   [ -n "$url" ] || die "the client refused to start sign-in: see '$0 status'"
@@ -249,7 +321,7 @@ cmd_callback() {
   case "$url" in "http://127.0.0.1:"*"/callback?"*|"http://localhost:"*"/callback?"*) ;; *) die "give the whole http://127.0.0.1:<port>/callback?code=...&state=... address";; esac
   local code; code="$(curl -s -o /dev/null -w '%{http_code}' -- "$url")"
   if [ "$code" = 302 ]; then say "Signed in: this device is enrolled. A project admin approves it under Devices (yours is approved at once if you are the admin)."
-  else die "the callback returned HTTP $code (a sign-in link is good for 10 minutes and one use: run '$0 signin' for a new one)"; fi
+  else die "the callback returned HTTP $code (a sign-in link is good for 10 minutes and one use: run '$0 signin --browser' for a new one)"; fi
 }
 
 cmd_link() {
@@ -308,7 +380,7 @@ restart_daemon() {
   "$BIN/start-coordboard-client-daemon.sh"
 }
 
-# Saves the board and the project in the running client. Not with "coordboard-client connect": that starts a sign-in too.
+# Saves the board and the project in the running client; refuses another project than the one it has.
 set_project() {
   local before after
   before="$(API_PATH=settings api)"
@@ -321,9 +393,6 @@ d.update(server=server,project=project); print(json.dumps(d))' "$1" "$2")" || ex
   local code; code="$(API_PATH=settings api -X PUT -H 'Content-Type: application/json' -o "$WORK/settings.out" -w '%{http_code}' -d "$after")"
   [ "$code" = 204 ] || die "the client refused project $2 on $1 (HTTP $code): $(head -c 400 "$WORK/settings.out")"
 }
-
-# The board's word on this computer; "approved" and "pending" need no new sign-in.
-device_status() { API_PATH=setup api | python3 -c 'import json,sys;print(json.load(sys.stdin).get("deviceStatus") or "")' 2>/dev/null || true; }
 
 cmd_up() {
   local server="" project=""
@@ -341,13 +410,9 @@ cmd_up() {
     curl -s -o /dev/null --max-time 10 "$SERVER_CHECK/health" || die "$SERVER_CHECK is not reachable: allow its host in the session's network settings, then run this again."
     local_page
     set_project "${server:-$DEFAULT_SERVER}" "$project"
-    local status; status="$(device_status)"
-    case "$status" in
-      approved|pending) say "This computer is signed in already ($status): nothing to do. Next, if its agent is not here yet: $0 link <handle>";;
-      *) cmd_signin;;
-    esac
+    cmd_signin # a computer that has its agent already gets no code: the client says so
   else
-    say "Client running. Next: $0 up --project KEY (or $0 signin if already set), then $0 link <handle>."
+    say "Client running. Next: $0 up --project KEY (or $0 signin if already set)."
   fi
 }
 
@@ -368,12 +433,12 @@ cmd_update() {
 
 case "${1:-}" in
   up) shift; cmd_up "$@";;
-  signin) cmd_signin;;
+  signin) shift; cmd_signin "$@";;
   callback) shift; cmd_callback "$@";;
   link) shift; cmd_link "$@";;
   status) cmd_status;;
   keepalive) shift; cmd_keepalive "$@";;
   update) cmd_update;;
   stop) pkill -f keep-coordboard-client.sh || true; restart_client; say "Stopped";;
-  *) sed -n '2,20p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 1;;
+  *) sed -n '2,19p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 1;;
 esac
