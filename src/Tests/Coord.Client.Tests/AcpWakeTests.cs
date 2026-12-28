@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Agents.Acp;
+using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Config;
 using Coordboard.Client.Server;
 
@@ -147,6 +148,25 @@ public sealed class AcpWakeTests
         args.GetProperty("risk").GetString().ShouldBe("medium");
         args.TryGetProperty("allow_session", out _).ShouldBeFalse("a wake turn has no console session to scope Allow for session to");
         args.GetProperty("input_preview").GetString()!.ShouldContain("\"kind\": \"edit\"");
+        args.TryGetProperty("input_length", out _).ShouldBeFalse("a board from before CB-3631 refuses an argument it doesn't know");
+    }
+
+    [Fact]
+    public async Task CB3631_a_wake_turn_tells_the_board_the_length_of_a_long_command()
+    {
+        var acp = new FakeAcp();
+        using var h = Make(acp);
+        h.Api.ToolAnswer = (tool, _) => $"{tool}: ok";
+        var wake = await h.Host.WakeAsync(Handle, "test");
+        await wake.Run!;
+
+        await acp.Permissions!(new AcpPermissionRequest("Bash", "Run it", new string('a', ConsoleSessionManager.PermissionPreviewMax + 5)), CancellationToken.None);
+
+        (string Tool, object Args) call;
+        lock (h.Api.ToolCalls) call = h.Api.ToolCalls.Single(c => c.Tool == "acp_permission_request");
+        var args = JsonSerializer.SerializeToElement(call.Args);
+        args.GetProperty("input_preview").GetString()!.Length.ShouldBe(ConsoleSessionManager.PermissionPreviewMax);
+        args.GetProperty("input_length").GetInt32().ShouldBe(ConsoleSessionManager.PermissionPreviewMax + 5);
     }
 
     [Fact]

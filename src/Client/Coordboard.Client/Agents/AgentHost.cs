@@ -2738,14 +2738,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var tool = request.ToolName ?? request.Title ?? "tool";
         var risk = ConsoleSessionManager.PermissionRisk(toolKind);
         var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
-        var answer = await _api.CallToolAsync(token, _config.Current.Project!, "acp_permission_request", new
+        var (preview, length) = ConsoleSessionManager.PermissionPreview(request.InputJson);
+        var args = new Dictionary<string, object?>
         {
-            tool_name = tool,
-            input_preview = ConsoleSessionManager.PermissionPreview(request.InputJson),
-            tool_kind = toolKind,
-            title = request.Title,
-            risk,
-        }, ct).ConfigureAwait(false);
+            ["tool_name"] = tool, ["input_preview"] = preview, ["tool_kind"] = toolKind, ["title"] = request.Title, ["risk"] = risk,
+        };
+        // CB-3631: without a length the board takes a text of this size for one that an older client cut. A shorter one goes
+        // without, so that a board from before CB-3631, which refuses an argument it doesn't know, still answers it.
+        if (length >= ConsoleSessionManager.LengthNeededFrom) args["input_length"] = length;
+        var answer = await _api.CallToolAsync(token, _config.Current.Project!, "acp_permission_request", args, ct).ConfigureAwait(false);
         var allowed = AllowedBy(answer);
         _log.Write(LogKinds.Run, handle, $"ACP permission for {tool}: {(allowed ? "allowed" : "refused")} by the board");
         return allowed;

@@ -116,8 +116,14 @@ public sealed class ConsoleSessionManager(
     /// <summary>CB-1716: a permission request nobody answers on the page in this long is denied.</summary>
     public static readonly TimeSpan PermissionTimeout = TimeSpan.FromMinutes(5);
 
-    /// <summary>CB-1716: the longest tool input shown with a permission request (after secrets are masked).</summary>
-    public const int PermissionPreviewMax = 4096;
+    /// <summary>
+    /// CB-1716: the longest tool input sent with a permission request (after secrets are masked). CB-3631: as much as the
+    /// board keeps and shows whole; of a longer one the board gets this much and the full length, and offers only Deny.
+    /// </summary>
+    public const int PermissionPreviewMax = 32_000;
+
+    /// <summary>CB-3631: where the client cut the text before; the board counts one this long as cut unless it is told the length.</summary>
+    public const int LengthNeededFrom = 4096;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private static readonly JsonSerializerOptions PreviewJson = new()
@@ -1618,6 +1624,7 @@ public sealed class ConsoleSessionManager(
             open.Pending[id] = pending;
         }
 
+        var (input, inputLength) = PermissionPreview(request.InputJson);
         open.Uploader.Enqueue("permission.requested", new
         {
             requestId = id,
@@ -1625,7 +1632,8 @@ public sealed class ConsoleSessionManager(
             kind,
             title = request.Title,
             toolCallId,
-            input = PermissionPreview(request.InputJson),
+            input,
+            inputLength,
             risk,
             allowSession = risk != "high",
             expiresAt = _clock.GetUtcNow() + PermissionTimeout,
@@ -1659,10 +1667,12 @@ public sealed class ConsoleSessionManager(
         _ => "high",
     };
 
-    /// <summary>CB-1716: the tool input shown on the page: secrets masked on this device, at most 4 KB.</summary>
-    public static string? PermissionPreview(string? inputJson)
+    /// <summary>CB-1716: the tool input shown on the page: secrets masked on this device, at most
+    /// <see cref="PermissionPreviewMax"/> characters. CB-3631: with the length of the whole masked text, so that the board
+    /// knows when it has only a part.</summary>
+    public static (string? Text, int? Length) PermissionPreview(string? inputJson)
     {
-        if (string.IsNullOrEmpty(inputJson)) return null;
+        if (string.IsNullOrEmpty(inputJson)) return (null, null);
         // Indented, one value a line: a masked value then ends at its own line, never the rest of a compact JSON.
         string text;
         try
@@ -1675,7 +1685,10 @@ public sealed class ConsoleSessionManager(
         }
 
         var masked = ReportRedactor.RedactKeepLines(text);
-        return masked.Length <= PermissionPreviewMax ? masked : masked[..(PermissionPreviewMax - 1)] + "…";
+        if (masked.Length <= PermissionPreviewMax) return (masked, masked.Length);
+        // Never half of a character that takes two places.
+        var end = char.IsHighSurrogate(masked[PermissionPreviewMax - 1]) ? PermissionPreviewMax - 1 : PermissionPreviewMax;
+        return (masked[..end], masked.Length);
     }
 
     private static (string? Kind, string? ToolCallId) ToolCallFacts(string? json)
