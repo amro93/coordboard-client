@@ -195,7 +195,7 @@ public sealed class DeviceSignInTests
         var error = await Should.ThrowAsync<DeviceSignInException>(() => signIn.WaitDeviceAsync(prompt, null, default));
 
         error.ErrorCode.ShouldBe("expired_token");
-        error.Message.ShouldBe("The code expired before it was approved (expired_token). For a new code, open a new terminal window and run the same connect command there; the client keeps running.");
+        error.Message.ShouldBe("The code expired before it was approved (expired_token).");
         waits.Aggregate(TimeSpan.Zero, (sum, w) => sum + w).ShouldBe(prompt.ExpiresAt - HostHarness.Start); // never past the expiry
     }
 

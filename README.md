@@ -126,7 +126,9 @@ instead. This is not the sign-in of Claude Code, Codex or another app to its own
 | **Sign in to coordboard** on the client's page | The board's page; **Use a code instead** is beside it | The address of the board's page; **Use a code instead** is beside it |
 | Any of them after the sign-in was lost or ended | *Sign in again on this computer?*, one press; the agents stay, no new one | Short code; the agents stay |
 
-A page or code is good for 10 minutes, and there is one at a time: a new one takes the place of the old. A computer that was
+A page or code is good for 10 minutes, and there is one at a time: a new one takes the place of the old. When it is over, each
+place says how to get a new one: the terminal the same command, `setup` to run it again, the client's page has the button. After
+**Cancel** on the board's page nothing is connected. A computer that was
 removed from the board is connected as a new one. Every entry goes through `Setup/DeviceConnect.cs`; `SignInEntriesTests`
 fails when a new one does not.
 

@@ -99,6 +99,20 @@ public sealed class ConnectAgainTests : IAsyncLifetime
         _config.Current.DeviceId.ShouldNotBeNull();
     }
 
+    /// <summary>CB-3795: every place says its own way to a new code: a terminal the command, the client's page has a button.</summary>
+    [Fact]
+    public async Task A_code_that_is_over_names_the_command_in_a_terminal_and_not_on_the_clients_page()
+    {
+        var asked = await _app.Services.GetRequiredService<DeviceConnect>().AskAsync(Bim);
+
+        (await ConnectAsync(Bim)).ShouldBe(1); // joins the open code, which nobody approves
+
+        _error.ToString().Trim().ShouldBe("Sign-in failed: The code expired before it was approved (expired_token). " + Coordboard.Client.Auth.SignInService.NewCode);
+        var onThePage = _app.Services.GetRequiredService<DeviceConnect>().Read(asked.Id, 0)!;
+        onThePage.CodeOver.ShouldBeTrue();
+        onThePage.Lines[^1].Text.ShouldBe("Sign-in failed: The code expired before it was approved (expired_token).");
+    }
+
     [Fact]
     public async Task While_the_code_is_valid_a_second_connect_shows_the_same_code_and_both_windows_see_the_approval()
     {

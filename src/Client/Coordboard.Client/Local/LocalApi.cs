@@ -183,6 +183,12 @@ public static class LocalApi
                 return Results.Redirect("/?setup=1");
             }
 
+            if (end.Cancelled)
+            {
+                log.Write(LogKinds.Info, null, "sign-in cancelled on the board's page");
+                return Results.Content(EnrolRecovery.RenderCancelled(), "text/html");
+            }
+
             log.Write(LogKinds.Error, null, $"sign-in failed: {end.Problem}");
             // CB-1568: the signed-in person's own claims and accessible projects, to tell a typo, a wrong tenant
             // and missing access apart without asking the board whether an inaccessible project exists.

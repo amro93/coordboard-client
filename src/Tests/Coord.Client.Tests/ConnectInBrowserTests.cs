@@ -139,7 +139,13 @@ public sealed class ConnectInBrowserTests : IAsyncLifetime
         var first = await Connect.AskAsync(Bim);
         using (var cancelled = await _http.GetAsync($"/callback?error=access_denied&state={Query(first)["state"]}", TestContext.Current.CancellationToken))
         {
-            (await cancelled.Content.ReadAsStringAsync(TestContext.Current.CancellationToken)).ShouldContain("cancelled on the board");
+            // CB-3795: the person did it: no guesses about what may be wrong.
+            var page = await cancelled.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+            page.ShouldContain("You cancelled it on the board's page. Nothing was connected.");
+            page.ShouldContain("press <strong>Sign in to coordboard</strong>");
+            page.ShouldNotContain("Likely causes");
+            page.ShouldNotContain("project key");
+            page.ShouldNotContain("failed");
         }
 
         Connect.Read(first.Id, 0)!.State.ShouldBe(DeviceConnect.Failed);
@@ -182,6 +188,31 @@ public sealed class ConnectInBrowserTests : IAsyncLifetime
         var last = await Connect.AskAsync(Bim with { Way = ConnectWays.Browser });
         using (var pressed = await PressAsync(last)) pressed.StatusCode.ShouldBe(HttpStatusCode.Redirect);
         Connect.Read(last.Id, 0)!.Lines[^1].Text.ShouldContain("This computer keeps its agents");
+        _config.Current.DeviceId.ShouldBe(device);
+        _api.ToolCalls.Count(c => c.Tool == "agent_save").ShouldBe(1);
+    }
+
+    /// <summary>CB-3795: for two minutes after connecting, Sign in answered "nothing to do" to somebody who had signed out.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the board's list doesn't have the new agent yet
+    public async Task Right_after_connecting_sign_out_and_sign_in_start_a_sign_in_and_make_no_second_agent(bool listed)
+    {
+        using (var pressed = await PressAsync(await Connect.AskAsync(Bim))) pressed.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        var device = _config.Current.DeviceId!.Value;
+        if (listed) _api.AgentList.Add(new AgentInfo(Guid.NewGuid(), "coord-client-1", "Agent", "fake", null, [], false, false, null));
+        _clock.Advance(TimeSpan.FromSeconds(20));
+        (await Connect.AskAsync(Bim)).State.ShouldBe(DeviceConnect.Connected, "still signed in: nothing to do");
+
+        await _app.Services.GetRequiredService<Coordboard.Client.Auth.SignInService>().SignOutAsync(TestContext.Current.CancellationToken);
+        _agent = null; // as the board answers for a computer it knows
+        var again = await Connect.AskAsync(Bim);
+
+        again.State.ShouldBe(DeviceConnect.Waiting);
+        Query(again)["computer"].ShouldBe(device.ToString());
+        Query(again)["connect"].ShouldBeNull();
+        using (var pressed = await PressAsync(again)) pressed.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        Connect.Read(again.Id, 0)!.Lines[^1].Text.ShouldContain("This computer keeps its agents");
         _config.Current.DeviceId.ShouldBe(device);
         _api.ToolCalls.Count(c => c.Tool == "agent_save").ShouldBe(1);
     }

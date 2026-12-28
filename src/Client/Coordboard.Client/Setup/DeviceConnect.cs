@@ -27,12 +27,20 @@ public sealed record ConnectLine(string Text, bool Error = false);
 /// <summary>
 /// How a sign-in stands: <see cref="DeviceConnect"/>'s states, and its lines from the asked one on. Reused: the page or code was
 /// given before and is still valid. The browser way has the page's address and whether a browser opened it; the other its code.
+/// CodeOver: it failed because the code is no good any more, so each place says its own way to a new one (CB-3795).
 /// </summary>
 public sealed record ConnectProgress(Guid Id, string State, bool Reused, IReadOnlyList<ConnectLine> Lines, string? Way = null,
-    Uri? AuthorizeUrl = null, bool Opened = false, string? UserCode = null, string? VerificationUri = null, string? Agent = null);
+    Uri? AuthorizeUrl = null, bool Opened = false, string? UserCode = null, string? VerificationUri = null, string? Agent = null, bool CodeOver = false)
+{
+    /// <summary>The line as a terminal window where <c>connect</c> ran shows it: after a code that is over, with the way to a new one.</summary>
+    internal static string InTerminal(ConnectLine line, bool codeOver) => line.Error && codeOver ? $"{line.Text} {SignInService.NewCode}" : line.Text;
+}
 
 /// <summary>What the browser that came back from the board's page is shown: nothing went wrong, or what did.</summary>
-public sealed record BrowserAnswer(string? Problem = null, bool SignedIn = false);
+/// <param name="Problem">What went wrong; null when nothing did.</param>
+/// <param name="SignedIn">The sign-in itself worked, the enrolment didn't.</param>
+/// <param name="Cancelled">The person pressed Cancel there: no fault, so nothing to look for.</param>
+public sealed record BrowserAnswer(string? Problem = null, bool SignedIn = false, bool Cancelled = false);
 
 /// <summary>
 /// Every sign-in of this client: <c>connect</c>, the setup wizard and the local page (CB-3675). On a person's own computer the
@@ -81,7 +89,7 @@ public sealed class DeviceConnect : IDisposable
     public async Task RunHereAsync(ConnectRequest request, Action<ConnectLine> echo, CancellationToken ct = default)
     {
         var (attempt, _) = await StartAsync(request, ct).ConfigureAwait(false);
-        attempt.Follow(echo);
+        attempt.Follow(line => echo(line with { Text = ConnectProgress.InTerminal(line, attempt.CodeOver) }));
     }
 
     /// <summary>
@@ -114,6 +122,8 @@ public sealed class DeviceConnect : IDisposable
                     new($"This client does not serve {project ?? "a project"} on {request.Server}. Run the same connect command again.", true)), false);
             }
 
+            var signIn = services.GetRequiredService<SignInService>();
+            string? justLinked = null;
             if (_last is { } last && last.IsFor(project, request.Server))
             {
                 if (last.IsOpen(_clock.GetUtcNow()) && (last.Approved || request.Way is null || request.Way == last.Way))
@@ -124,12 +134,22 @@ public sealed class DeviceConnect : IDisposable
 
                 if (last.Agent is { } linked && _clock.GetUtcNow() - last.EndedAt < AgentListDelay)
                 {
-                    return (Ended(project, request.Server, Connected, AlreadyConnected(services, project, [linked]), linked), false);
+                    // CB-3795: only while the person is signed in; after Sign out they want to sign in again.
+                    if (await IsSignedInAsync(signIn, ct).ConfigureAwait(false))
+                    {
+                        return (Ended(project, request.Server, Connected, AlreadyConnected(services, project, [linked]), linked), false);
+                    }
+
+                    justLinked = linked;
                 }
             }
 
-            var signIn = services.GetRequiredService<SignInService>();
             var agents = await AgentsHereAsync(services, ct).ConfigureAwait(false);
+            if (agents.Count == 0 && justLinked is not null && !IsGone(services.GetRequiredService<DeviceService>().Status))
+            {
+                agents = [justLinked]; // not in the lists yet: without it this would be a new computer, with a second agent
+            }
+
             Guid? computer = agents.Count > 0 ? services.GetRequiredService<ConfigStore>().Current.DeviceId : null;
             if (computer is not null && await IsSignedInAsync(signIn, ct).ConfigureAwait(false))
             {
@@ -296,9 +316,10 @@ public sealed class DeviceConnect : IDisposable
         if (error.Length > 0)
         {
             signIn.Forget(state);
-            var why = error == "access_denied" ? "It was cancelled on the board's page, and nothing was connected." : $"{error}: {errorDescription}";
+            var cancelled = error == "access_denied"; // for this client the board sends it only for its Cancel button
+            var why = cancelled ? "It was cancelled on the board's page, and nothing was connected." : $"{error}: {errorDescription}";
             attempt.Fail(why, _clock.GetUtcNow());
-            return new BrowserAnswer(why);
+            return new BrowserAnswer(why, Cancelled: cancelled);
         }
 
         var signedIn = false;
@@ -352,6 +373,7 @@ public sealed class DeviceConnect : IDisposable
         }
         catch (Exception e)
         {
+            attempt.CodeOver = e is DeviceSignInException;
             attempt.Fail(e.Message, _clock.GetUtcNow());
         }
     }
@@ -471,6 +493,9 @@ public sealed class DeviceConnect : IDisposable
 
         public string? Agent { get; set; }
 
+        /// <summary>Set before <see cref="Fail"/>: the code expired or was refused.</summary>
+        public bool CodeOver { get; set; }
+
         public DateTimeOffset EndedAt { get; private set; }
 
         public bool IsFor(string? otherProject, string? otherServer) =>
@@ -507,7 +532,7 @@ public sealed class DeviceConnect : IDisposable
         public ConnectProgress Snapshot(int from, bool reused)
         {
             lock (_gate) return new ConnectProgress(Id, _state, reused, [.. _lines.Skip(Math.Max(0, from))], Way, Url, Opened,
-                Code?.UserCode, Code?.VerificationUriComplete ?? Code?.VerificationUri, Agent);
+                Code?.UserCode, Code?.VerificationUriComplete ?? Code?.VerificationUri, Agent, CodeOver);
         }
 
         // Only cancelled: its waiting task still reads the token.
