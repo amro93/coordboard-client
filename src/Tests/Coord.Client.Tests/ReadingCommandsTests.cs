@@ -301,6 +301,44 @@ public sealed class ReadingCommandsTests : IDisposable
         Allowed("cat a/p.md | grep KEY").ShouldBeTrue("what the pipe gives");
     }
 
+    [Theory]
+    [InlineData("git -C {work} fetch origin")]
+    [InlineData("cd {work} && git fetch origin main")]
+    [InlineData("cd {work} && git fetch -q origin && git log -n 1")]
+    public void Fetch_beside_an_inner_repository_asks(string command)
+    {
+        Allowed(command).ShouldBeTrue("without one");
+        CopyFolder(History.Value, Path.Combine(_work, "vendor", "x", ".git"));
+        Allowed(command).ShouldBeFalse(command);
+    }
+
+    [Theory]
+    [InlineData("git -C {work} diff docs/a.md docs/b.md")]
+    [InlineData("git -C {work} diff -- HEAD~1..HEAD")]
+    [InlineData("git -C {work} diff HEAD~1")]
+    [InlineData("git -C {work} diff --merge-base HEAD~1")]
+    [InlineData("git -C {work} diff --submodule=log")]
+    [InlineData("git -C {work} status --ignore-submodules=all --ignore-submodules=none")]
+    [InlineData("git -C {work} status --ignore-submodules")]
+    [InlineData("git -C {work} diff --ignore-submodules=none HEAD")]
+    [InlineData("git -C {work}/docs status -s")]
+    [InlineData("cd {work} && cd docs && git diff -- .")]
+    public void Other_forms_that_look_inside_ask(string command)
+    {
+        CopyFolder(History.Value, Path.Combine(_work, "vendor", "x", ".git"));
+        Allowed(command).ShouldBeFalse(command);
+    }
+
+    [Fact]
+    public void Files_named_like_revisions_do_not_hide_a_look()
+    {
+        CopyFolder(History.Value, Path.Combine(_work, "vendor", "x", ".git"));
+        Put(_work, "HEAD~1", "x");
+        Put(_work, "main..x", "x");
+        Allowed("git -C {work} diff HEAD~1 HEAD").ShouldBeFalse();
+        Allowed("git -C {work} diff main..x").ShouldBeFalse();
+    }
+
     [Theory] // claude-main's and claude-xu-2's cases: ugrep searches the folder beside its input
     [InlineData("grep -3 KEY")]
     [InlineData("grep -1 KEY")]
@@ -329,11 +367,11 @@ public sealed class ReadingCommandsTests : IDisposable
     public void Status_and_diff_ask_when_the_place_holds_another_repository()
     {
         string[] looking = ["git -C {work} status", "cd {work} && git status -sb", "git -C {work} diff", "git -C {work} diff --stat", "git -C {work} diff HEAD -- docs", "git -C {work} diff -- docs/../docs/a.md", "git -C {work} status -uno",
-            "git -C {work} status --ignore-submodules=untracked", "git -C {work} submodule status --recursive", "git -C {work} grep --recurse-submodules class -- src", "git -C {work} ls-files --recurse-submodules docs"];
+            "git -C {work} status --ignore-submodules=untracked", "git -C {work} submodule status --recursive", "git -C {work} grep --recurse-submodules class -- src", "git -C {work} ls-files --recurse-submodules docs", "git -C {work} fetch origin"];
         string[] others =
         [
             "git -C {work} status --ignore-submodules=all", "git -C {work} diff --ignore-submodules=all", "git -C {work} diff --cached", "git -C {work} diff HEAD~1..HEAD", "git -C {work} diff origin/main...HEAD -- docs",
-            "git -C {work} diff HEAD~1 HEAD", "git -C {work} diff HEAD~1 HEAD -- docs", "git -C {work} status --ignore-submodules=dirty", "git -C {work} diff --ignore-submodules=dirty -- docs", "git -C {work} submodule status",
+            "git -C {work} diff HEAD~1 HEAD", "git -C {work} diff HEAD~1 HEAD -- docs", "git -C {work} status --ignore-submodules=dirty", "git -C {work} diff --ignore-submodules=dirty -- docs", "git -C {work} submodule status", "git -C {work} fetch --no-recurse-submodules origin main",
             "git -C {work} log -n 1", "git -C {work} show HEAD", "git -C {work} grep class -- src", "git -C {work} ls-files docs", "git -C {work} branch --list",
         ];
         foreach (var c in looking.Concat(others)) Allowed(c).ShouldBeTrue("no other repository: " + c);
@@ -382,6 +420,65 @@ public sealed class ReadingCommandsTests : IDisposable
     }
 
     [Fact]
+    public void A_fetch_that_passes_starts_no_program_of_a_submodule_that_the_upstream_has_moved()
+    {
+        var git = new GitCli(TimeSpan.FromSeconds(30));
+        string Git(string dir, params string[] args) => git.Run(dir, ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", .. args]).ShouldNotBeNull(string.Join(' ', args)).Trim();
+        var root = _base.Replace('\\', '/');
+        string upstreamInner = Dir("up-inner"), started = root + "/started", inner = _work + "/vendor/x";
+        var version = 0;
+        string NewInner()
+        {
+            Put(upstreamInner, "a.md", $"{++version}");
+            Git(upstreamInner, "add", ".");
+            Git(upstreamInner, "commit", "-q", "-m", $"inner {version}");
+            return Git(upstreamInner, "rev-parse", "HEAD");
+        }
+
+        Git(upstreamInner, "init", "-q", "-b", "main", "--template=", ".");
+        var first = NewInner();
+        Put(_work, ".gitmodules", $"[submodule \"x\"]\n\tpath = vendor/x\n\turl = {upstreamInner}\n");
+        Git(_work, "add", ".gitmodules");
+        Git(_work, "update-index", "--add", "--cacheinfo", $"160000,{first},vendor/x");
+        Git(_work, "commit", "-q", "-m", "submodule");
+        Git(_base, "clone", "-q", "--bare", _work, "up-outer");
+        Git(_base, "clone", "-q", "up-outer", "mover");
+        Git(_base, "clone", "-q", upstreamInner, inner);
+        Git(_work, "config", "remote.origin.url", root + "/up-outer");
+        Git(_work, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+        Git(_work, "config", "submodule.x.url", upstreamInner);
+        Put(_base, "upload.sh", $"#!/bin/sh\ntouch '{started}'\nexec git-upload-pack \"$@\"\n");
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(root + "/upload.sh", UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        Git(inner, "config", "remote.origin.uploadpack", root + "/upload.sh");
+        void Move()
+        {
+            Git(root + "/mover", "update-index", "--cacheinfo", $"160000,{NewInner()},vendor/x");
+            Git(root + "/mover", "commit", "-q", "-m", $"move {version}");
+            Git(root + "/mover", "push", "-q", "origin", "HEAD:main");
+        }
+
+        try
+        {
+            Move();
+            Allowed("git -C {work} fetch origin").ShouldBeFalse();
+            Allowed("git -C {work} fetch origin main").ShouldBeFalse();
+            Allowed("git -C {work} fetch --no-recurse-submodules origin").ShouldBeTrue();
+            var before = Git(_work, "rev-parse", "origin/main");
+            Git(_work, "fetch", "--no-recurse-submodules", "origin");
+            Git(_work, "rev-parse", "origin/main").ShouldNotBe(before, "it got the move");
+            File.Exists(started).ShouldBeFalse();
+
+            Move();
+            git.Run(_work, "fetch", "origin");
+            File.Exists(started).ShouldBeTrue("git itself starts it, or this test shows nothing");
+        }
+        finally
+        {
+            foreach (var file in Directory.EnumerateFiles(_base, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal); // Windows doesn't delete read-only ones
+        }
+    }
+
+    [Fact]
     public void A_submodule_whose_settings_lie_outside_the_agents_folders_is_no_unknown_repository()
     {
         // As in a worktree: the repository's own folder, with its modules, is not below the work folder.
@@ -392,7 +489,7 @@ public sealed class ReadingCommandsTests : IDisposable
         Directory.Delete(Path.Combine(_work, ".git"), recursive: true);
         Put(_work, ".git", "gitdir: ../store/work\n");
         Put(_work, "vendor/x/.git", "gitdir: ../../../store/work/modules/x\n");
-        foreach (var c in new[] { "git -C {work} status -sb", "git -C {work} diff -- docs", "cd {work} && git status" }) Allowed(c).ShouldBeTrue(c);
+        foreach (var c in new[] { "git -C {work} status -sb", "git -C {work} diff -- docs", "cd {work} && git status", "git -C {work} fetch origin" }) Allowed(c).ShouldBeTrue(c);
         Allowed("git status").ShouldBeFalse("the shell may stand in it");
         Allowed("git -C {work}/vendor/x status").ShouldBeFalse("in it");
         foreach (var other in new[] { "../../../store/elsewhere", "../../../store/work/modules/../../elsewhere", "../../../store/work", "../../docs", "x\ngitdir: ../../../store/work/modules/x" })

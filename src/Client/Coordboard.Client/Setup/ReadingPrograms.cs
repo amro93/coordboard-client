@@ -75,7 +75,7 @@ public static partial class ReadingPrograms
             "--merged", "--no-merged", "--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at="]),
         ["worktree"] = new("vz", Long: ["--porcelain", "--verbose"]),
         ["submodule"] = new("", Long: ["--cached", "--recursive"]),
-        ["fetch"] = new("q", Long: ["--quiet"]),
+        ["fetch"] = new("q", Long: ["--quiet", "--no-recurse-submodules"]),
     };
 
     /// <summary>Options that make git print what is in the files.</summary>
@@ -241,11 +241,13 @@ public static partial class ReadingPrograms
     /// <summary>
     /// Whether git asks the state of the repositories inside, and so starts what their <c>core.fsmonitor</c> names (seen with git
     /// 2.43 and 2.53): status, a diff with the files on the disk, and what goes through submodules. A diff of the index or of
-    /// commits doesn't, nor do status and diff with --ignore-submodules=all or =dirty.
+    /// commits doesn't, nor do status and diff with --ignore-submodules=all or =dirty. fetch goes on to a submodule when the
+    /// commits it got have moved it, and then runs that one's <c>remote.origin.uploadpack</c>.
     /// </summary>
     private static bool LooksInside(string name, Call call, string at, IGitCommands git)
     {
         if (call.Used.Overlaps(["--recurse-submodules", "--recursive"])) return true;
+        if (name == "fetch") return !call.Used.Contains("--no-recurse-submodules");
         if (name is not ("status" or "diff")) return false;
         var ignored = call.Values.Where(v => v.Name == "--ignore-submodules=").Select(v => v.Value).ToList();
         if (ignored.Count > 0 && ignored.All(v => v is "all" or "dirty")) return false;
