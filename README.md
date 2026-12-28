@@ -281,11 +281,13 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
     When the code ran out or was refused in the meantime, it shows a new one, says so and exits with 3 at once: pass that on.
     The client goes on by itself after the approval, also when no command runs.
   - A code is good for 10 minutes and one use. `signin` shows the same code while it is valid, and a new one after it ran
-    out or was refused. On a computer that has its agent it gives none, because another approval would make a second agent.
-  - Another way, for a sign-in that was lost on a computer that has its agent: `signin --browser` prints a link for your own
-    browser. The browser lands on `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give
-    that whole address to `callback` within 10 minutes. This signs the computer in and makes no agent. A client up to 1.3.0
-    can't make a code for this script; `signin` then takes this way by itself and says so.
+    out or was refused. A computer that is signed in and has its agent gets none, because nothing is to do. When its sign-in
+    was lost, the code signs it in again and it keeps its agents.
+  - Another way, without a short code: `signin --browser` prints a link for your own browser. The browser lands on
+    `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give that whole address to
+    `callback` within 10 minutes. A computer that has its agents keeps them; for one without, the board makes an agent. A
+    client up to 1.3.0 only signs the computer in, and it can't make a code for this script: `signin` then takes this way by
+    itself and says so.
 - **`link <handle>`** connects an agent that is on the board's Team page already, in `~/projects/<key>-<handle>` (or
   `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`).
 - **`update`** takes the latest release and restarts the client. If the new one doesn't answer, the one from before is put
