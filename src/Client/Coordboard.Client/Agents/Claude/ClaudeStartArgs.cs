@@ -266,7 +266,11 @@ public sealed partial record ClaudeStartArgs(
             {
                 if (option.Name == "permission-mode" && Named(args[i]) == "--dangerously-skip-permissions") return "--dangerously-skip-permissions";
                 if (Named(args[i]) != written || wanted is null) continue;
-                var value = args[i].Length > written.Length ? args[i][(written.Length + 1)..] : i + 1 < args.Count ? args[i + 1] : "";
+                // A list goes on until the next option: "--tools Read Bash" gives both, however it is written.
+                var after = args.Skip(i + 1).TakeWhile(a => !a.StartsWith('-')).Take(option.Kind == ClaudeOptionKind.List ? int.MaxValue : 1);
+                var value = args[i].Length > written.Length
+                    ? string.Join(',', after.Where(_ => option.Kind == ClaudeOptionKind.List).Prepend(args[i][(written.Length + 1)..]))
+                    : string.Join(',', after);
                 if (value != wanted && !(option.Name == "permission-mode" && value == "plan" && ReferenceEquals(args, own.ReadOnlyArgs))) return written;
             }
         }
