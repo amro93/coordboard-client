@@ -107,7 +107,10 @@ public sealed partial class AgentReportBuilder
             lock (a.Gate)
             {
                 status = Status(a, now).Status + (a.SignedOutReason is null ? "" : ":signed out");
+                status += _host.CheckingFolder(a.Handle) ? "" : $":v{a.AppliedSettingsVersion}"; // CB-3608: whoever changed the settings waits for this
             }
+
+            if (FolderRefusal(a.Handle) is { } refusal) status += ":" + refusal; // CB-3608: a refusal, or its end, is heard of at once
 
             var attached = _host.AttachedFor(a.Handle) is not null ? "a" : "-";
             // CB-1739: the port probe runs here too (at most every 5 s), so a Kilo session that stopped, or came back, is
@@ -182,6 +185,12 @@ public sealed partial class AgentReportBuilder
         {
             status = NoWorkFolder;
             reason = $"its work folder {workDir} does not exist";
+        }
+        // CB-3608: so can one whose folder the client refuses: idle would mean it is free, and the board would offer it work.
+        else if (status is "idle" or "no session" && FolderRefusal(a.Handle) is { } refusal)
+        {
+            status = NoWorkFolder;
+            reason = refusal;
         }
         if (gate is not null && status is "idle" or "listening")
         {
@@ -272,7 +281,8 @@ public sealed partial class AgentReportBuilder
         int applied;
         lock (a.Gate)
         {
-            applied = a.AppliedSettingsVersion;
+            // CB-3608: the answer about a new folder goes with the version, so the board never calls a refused one applied.
+            applied = _host.CheckingFolder(a.Handle) ? 0 : a.AppliedSettingsVersion;
         }
 
         if (mode != AgentModes.ClientRun)
@@ -312,6 +322,11 @@ public sealed partial class AgentReportBuilder
             null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
             status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a));
     }
+
+    /// <summary>CB-3608: why the client starts no run for the agent; null for one that works in a session of its own, which needs no run.</summary>
+    private string? FolderRefusal(string handle) =>
+        _host.AttachedFor(handle) is not null || _host.IsAttachedOnly(handle) || _host.KiloSession(handle) is not null
+            ? null : _host.Folders?.Refusal(handle);
 
     /// <summary>CB-2497: may the agent change files? Only for a Claude Code agent the client starts itself; else not known.</summary>
     private (bool? CanWork, string? Reason) CanWork(AgentState a)
