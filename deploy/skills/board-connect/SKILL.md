@@ -78,6 +78,8 @@ Board tools need no `stream` argument: the connection says who you are.
      `coordboard-client wait <handle> --project <KEY>` as a background command (Bash `run_in_background`) before ending
      each turn, and again before any long build or test run. It exits with the `[board]` line when the board has work
      for you, and the exit wakes you.
+   - **Claude Code, while a build or test runs in the background:** end your turn. The command goes on, the app wakes you
+     when it is done, and messages reach you meanwhile. Don't keep the turn open only to wait (CB-3484).
    - **Kilo Code started with `coordboard-client kilo-session <handle>`:** just end your turn; the client types a prompt
      into your session when there is new work. Other apps without background commands: loop `board_wait` instead; when
      the user writes "continue", start again at 1.

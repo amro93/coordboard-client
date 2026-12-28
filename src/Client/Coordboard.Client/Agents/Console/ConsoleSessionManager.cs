@@ -100,6 +100,15 @@ public sealed class ConsoleSessionManager(
 
     public static readonly TimeSpan IdleClose = TimeSpan.FromMinutes(30);
 
+    /// <summary>
+    /// CB-3484: a turn must have only waited for this long before a message ends the wait: an agent that starts to wait and
+    /// starts work in the same breath sends the two steps one after the other.
+    /// </summary>
+    internal TimeSpan WaitSettle { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>CB-3484: how long the agent gets to end its wait itself before the client gives the turn up.</summary>
+    internal TimeSpan WaitEndLimit { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <summary>CB-1716: a permission request nobody answers on the page in this long is denied.</summary>
     public static readonly TimeSpan PermissionTimeout = TimeSpan.FromMinutes(5);
 
@@ -159,6 +168,15 @@ public sealed class ConsoleSessionManager(
         public bool Pumping { get; set; }
         public bool Closed { get; set; }
         public CancellationTokenSource? TurnCts { get; set; }
+
+        /// <summary>CB-3484: the open steps of the running turn: they say whether it works or only waits.</summary>
+        public ConsoleTurnSteps Steps { get; } = new();
+
+        /// <summary>CB-3484: the running turn whose wait is being ended for a message, so it is ended once.</summary>
+        public CancellationTokenSource? EndingWaitOf { get; set; }
+
+        /// <summary>CB-3484: the running turn was told to end because a message came while it only waited.</summary>
+        public bool WaitEnded { get; set; }
         public DateTimeOffset LastActivityAt { get; set; }
 
         /// <summary>
@@ -405,6 +423,7 @@ public sealed class ConsoleSessionManager(
                 open.LastActivityAt = _clock.GetUtcNow();
                 if (busy)
                 {
+                    EndWaitForMessageLocked(open); // CB-3484
                     open.QueueReason ??= reason;
                     if (reason == "attached" && attached is not null)
                     {
@@ -443,6 +462,69 @@ public sealed class ConsoleSessionManager(
         }
 
         return new ConsoleOutcome("done", "started");
+    }
+
+    /// <summary>
+    /// CB-3484: a message waits and the turn only waits too, for work the agent started in the background: the wait is ended,
+    /// so the message runs next. The app keeps its background commands and tells the agent when they are done. A turn with
+    /// any other open step, a background agent (it would be killed) or an open permission request is never touched. One gap
+    /// is left that the client can't close: when the wait ends by itself in the milliseconds between the last look and the
+    /// app's getting the cancel, the cancel hits a turn that has just begun to work again. The caller holds the console's gate.
+    /// </summary>
+    private void EndWaitForMessageLocked(OpenConsole open)
+    {
+        if (!MessageMayEndWait(open) || ReferenceEquals(open.EndingWaitOf, open.TurnCts)) return;
+        open.EndingWaitOf = open.TurnCts;
+        _ = EndWaitAsync(open, open.TurnCts!);
+    }
+
+    private static bool MessageMayEndWait(OpenConsole open) =>
+        !open.Closed && open.TurnRunning && open.TurnCts is not null && open.Queue.Count > 0 && open.Pending.Count == 0 && open.Steps.WaitMayEnd;
+
+    private async Task EndWaitAsync(OpenConsole open, CancellationTokenSource turn)
+    {
+        await Task.Delay(WaitSettle).ConfigureAwait(false);
+        IAcpSession? session;
+        lock (open.Gate)
+        {
+            if (!ReferenceEquals(open.TurnCts, turn)) return;
+            session = open.Session;
+            if (session is null || !MessageMayEndWait(open))
+            {
+                open.EndingWaitOf = null; // the next step or message may ask again
+                return;
+            }
+
+            open.WaitEnded = true;
+        }
+
+        _log.Write(LogKinds.Info, open.Handle, "console turn only waits: ended for a queued message");
+        try
+        {
+            await session.CancelAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // nobody awaits this task; the turn is given up below
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            _log.Write(LogKinds.Info, open.Handle, $"console wait not ended by the agent: {e.Message}");
+        }
+
+        await Task.Delay(WaitEndLimit).ConfigureAwait(false);
+        lock (open.Gate)
+        {
+            if (!ReferenceEquals(open.TurnCts, turn)) return;
+            if (!MessageMayEndWait(open))
+            {
+                // The app did not take the cancel and the wait ended by itself: the agent works again. The message waits as
+                // behind any work, and the next wait can be ended.
+                open.EndingWaitOf = null;
+                open.WaitEnded = false;
+                return;
+            }
+        }
+
+        await CancelTurnAsync(turn).ConfigureAwait(false);
     }
 
     public async Task<ConsoleOutcome> CancelAsync(string handle, CancellationToken ct = default)
@@ -646,6 +728,8 @@ public sealed class ConsoleSessionManager(
             open.LastActivityAt = _clock.GetUtcNow();
         }
 
+        // CB-3484: only here, where the app's process outlives the turn; a run of its own would take its commands with it.
+        if (ConsoleTurnSteps.CanWait(AppFor(handle))) prompt = $"{prompt.TrimEnd()}\n{ConsoleTurnSteps.EndTurnAdvice}";
         return new ConsoleAgentProcess(this, handle, open, prompt, timeout);
     }
 
@@ -1032,6 +1116,7 @@ public sealed class ConsoleSessionManager(
 
         open.Session = session;
         open.LocalToken = token;
+        var app = AppFor(handle);
         open.OnUpdate = ev =>
         {
             // CB-1937: the agent's own mode changed (current_mode_update): report the modes state with who asked, if anyone did.
@@ -1041,6 +1126,16 @@ public sealed class ConsoleSessionManager(
                 return;
             }
             open.Uploader.Enqueue(ev.Kind, ev.Data);
+            if (ev.Kind == "tool_call")
+            {
+                // CB-3484: a message may be waiting already when the agent begins to wait.
+                lock (open.Gate)
+                {
+                    open.Steps.Take(app, ev.Data);
+                    EndWaitForMessageLocked(open);
+                }
+            }
+
             // CB-1717: the agent changed its model config option: the page follows what the agent reports.
             if (ev.Kind == "config_options") ReportModels(open, session);
         };
@@ -1049,6 +1144,7 @@ public sealed class ConsoleSessionManager(
         {
             open.LastAcpSessionId = session.SessionId;
             open.LostReason = null;
+            open.Steps.Forget(); // CB-3484: a new process has no background agents
         }
 
         open.Uploader.Enqueue("session.started", new { agent = session.Agent, acp = command!.Executable, mcpPassed = session.McpPassed, resumed = session.Resumed });
@@ -1382,6 +1478,9 @@ public sealed class ConsoleSessionManager(
             open.TurnCts = linked;
             open.TurnIsWake = isWake;
             open.TurnCancelReason = null;
+            open.Steps.TurnOver();
+            open.EndingWaitOf = null;
+            open.WaitEnded = false;
             // CB-2525: before the board hears of the turn, so a client that dies in it knows at its next start.
             if (!open.Forgotten)
             {
@@ -1408,7 +1507,16 @@ public sealed class ConsoleSessionManager(
         }
 
         string? takeoverReason;
-        lock (open.Gate) takeoverReason = open.TurnCancelReason;
+        bool waitEnded;
+        lock (open.Gate)
+        {
+            takeoverReason = open.TurnCancelReason;
+            waitEnded = open.WaitEnded && takeoverReason is null
+                && (delivery.Failure == AcpFailure.Cancelled || (delivery.Ok && delivery.StopReason == "cancelled"));
+        }
+
+        // CB-3484: a wait ended for a message is no failed or stopped run, also when the client had to give the turn up.
+        if (waitEnded) delivery = AcpDelivery.Delivered("cancelled", session.Agent);
         if (delivery.Failure == AcpFailure.Cancelled && takeoverReason is not null)
             delivery = AcpDelivery.Failed(AcpFailure.Cancelled, takeoverReason);
 
@@ -1421,6 +1529,7 @@ public sealed class ConsoleSessionManager(
         {
             ok = delivery.Ok,
             stopReason = delivery.StopReason,
+            waitEnded = waitEnded ? true : (bool?)null,
             error = delivery.Ok ? null : delivery.Failure?.ToString(),
             detail = delivery.Ok ? null : Short(delivery.Detail),
         });
@@ -1429,6 +1538,10 @@ public sealed class ConsoleSessionManager(
         {
             open.TurnIsWake = false;
             open.TurnCancelReason = null;
+            open.EndingWaitOf = null;
+            // A cancelled turn took the app's background agents with it; otherwise they live on.
+            if (delivery.Failure == AcpFailure.Cancelled || delivery.StopReason == "cancelled") open.Steps.Forget();
+            else open.Steps.TurnOver();
             // CB-1717: the turn's token source is disposed when this method returns: never leave it for Stop or Close to cancel.
             if (ReferenceEquals(open.TurnCts, linked)) open.TurnCts = null;
         }
