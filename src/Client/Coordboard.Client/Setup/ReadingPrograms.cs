@@ -95,15 +95,17 @@ public static partial class ReadingPrograms
         ArgumentNullException.ThrowIfNull(places);
         ArgumentNullException.ThrowIfNull(git);
         if (places.ReadsNothing || ShellLine.Read(command) is not { Count: > 0 } parts || places.Find(folder, ".") is not { } start) return false;
-        IReadOnlyList<string> at = [start]; // every folder the shell may stand in
+        // Every folder the shell may stand in. Known: named by its full path in this command. The first one is not: the call
+        // before may have ended in another folder.
+        IReadOnlyList<(string Path, bool Known)> at = [(start, false)];
         foreach (var part in parts)
         {
             if (part.Programs is [[{ Raw: "cd" }, ..] cd])
             {
                 if (cd.Count != 2 || cd[1].IsOpen || cd[1].Raw.StartsWith('-')) return false;
-                var next = at.Select(a => places.Find(a, cd[1].Text)).ToList();
-                if (next.Any(n => n is null || !Directory.Exists(n))) return false;
-                at = [.. (part.Always ? next : at.Concat(next)).OfType<string>().Distinct(StringComparer.Ordinal)];
+                var next = at.Select(a => (Path: places.Find(a.Path, cd[1].Text) ?? "", Known: a.Known || IsWhole(cd[1]))).ToList();
+                if (next.Any(n => !Directory.Exists(n.Path))) return false;
+                at = [.. (part.Always ? next : at.Concat(next)).Distinct()];
                 if (at.Count > 8) return false;
                 continue;
             }
@@ -114,8 +116,12 @@ public static partial class ReadingPrograms
         return true;
     }
 
-    private static bool Reads(IReadOnlyList<ShellWord> words, string at, ReadingPlaces places, IGitCommands git)
+    /// <summary>A path from the root (<c>/c/work</c> too), the same wherever the shell stands.</summary>
+    private static bool IsWhole(ShellWord word) => word.Raw.StartsWith('/') || Path.IsPathFullyQualified(word.Text);
+
+    private static bool Reads(IReadOnlyList<ShellWord> words, (string Path, bool Known) from, ReadingPlaces places, IGitCommands git)
     {
+        var at = from.Path;
         if (words[0].IsOpen) return false;
         IReadOnlyList<ShellWord> args = [.. words.Skip(1)];
         return words[0].Raw switch
@@ -131,7 +137,7 @@ public static partial class ReadingPrograms
             "uniq" => Take(args, Uniq) is { } uniq && uniq.Rest.Count <= 1 && NoneOpen(uniq.Rest) && Files(uniq.Rest, at, places), // a second file is written
             "sed" => Take(args, Sed) is { } sed && SedReads(sed, at, places),
             "grep" => Take(args, Grep) is { } grep && GrepReads(grep, at, places),
-            "git" => GitReads(args, at, places, git),
+            "git" => GitReads(args, from, places, git),
             _ => false,
         };
     }
@@ -157,24 +163,28 @@ public static partial class ReadingPrograms
         if (!call.Used.Overlaps(["r", "--recursive"])) return true;
         var only = call.Values.Where(v => v.Name == "--include=")
             .Select(v => new Regex("^" + Regex.Escape(v.Value).Replace(@"\*", ".*", StringComparison.Ordinal).Replace(@"\?", ".", StringComparison.Ordinal) + "$", RegexOptions.Singleline)).ToList();
+        // A file that no pattern names is read too, unless the first pattern is an --include.
+        if (call.Values.FirstOrDefault(v => v.Name is "--include=" or "--exclude=").Name == "--exclude=") only.Clear();
         if (call.Values.Any(v => v.Name == "--include=" && v.Value.AsSpan().IndexOfAny('[', '\\') >= 0)) only.Clear(); // not read here: every file counts
         var without = call.Values.Where(v => v.Name == "--exclude-dir=").Select(v => v.Value).ToList();
         var paths = files.Count == 0 ? [at] : files.SelectMany(f => f.IsOpen ? places.Expand(at, f) ?? [] : [f.Text]).Select(f => Path.Combine(at, f)).ToList();
         return paths.All(p => places.TreeIsPlain(Path.GetFullPath(p), only, without));
     }
 
-    private static bool GitReads(IReadOnlyList<ShellWord> args, string at, ReadingPlaces places, IGitCommands git)
+    private static bool GitReads(IReadOnlyList<ShellWord> args, (string Path, bool Known) from, ReadingPlaces places, IGitCommands git)
     {
+        var (at, known) = from;
         var i = 0;
         for (; i < args.Count && args[i].Raw.StartsWith('-'); i++)
         {
             if (args[i].Raw == "--no-pager") continue;
             if (args[i].Raw != "-C" || i + 1 >= args.Count || args[i + 1].IsOpen || places.Find(at, args[i + 1].Text) is not { } folder || !Directory.Exists(folder)) return false;
+            known = known || IsWhole(args[i + 1]);
             at = folder;
             i++;
         }
 
-        if (!places.InWorkCopy(at)) return false;
+        if (!places.InWorkCopy(at) || (!known && places.HoldsAnotherRepository(at))) return false;
         if (i >= args.Count || args[i].IsOpen || !Git.TryGetValue(args[i].Raw, out var options) || Take([.. args.Skip(i + 1)], options) is not { } call) return false;
         var rest = call.Rest;
         return args[i].Raw switch
@@ -184,7 +194,8 @@ public static partial class ReadingPrograms
             "worktree" => rest is [{ Raw: "list" }],
             "submodule" => rest.Count > 0 && rest[0].Raw == "status" && rest.Skip(1).All(r => InRepository(r, at, places)),
             // A name without one of these options makes a branch.
-            "branch" => NoneOpen(rest) && (rest.Count == 0 || call.Used.Contains("--list")
+            // Its signature fields start gpg, a program of its own.
+            "branch" => NoneOpen(rest) && !call.Values.Any(v => v.Value.Contains("signature", StringComparison.OrdinalIgnoreCase)) && (rest.Count == 0 || call.Used.Contains("--list")
                                            || (rest.Count == 1 && call.Used.Overlaps(["--contains", "--no-contains", "--merged", "--no-merged"]))),
             "grep" => AfterPattern(call) is { } where && where.All(r => InRepository(r, at, places)) && PrintsNoSecret("grep", call, at, places, git),
             // %G asks gpg, a program of its own; --submodule=diff prints files of another repository.

@@ -24,6 +24,7 @@ public sealed class ReadingPlaces
 
     private readonly List<(string Path, string Real)> _roots = [];
     private readonly List<string[]> _refused;
+    private readonly List<Regex> _refusedPaths;
 
     /// <param name="folders">The folders; one that is missing is left out.</param>
     /// <param name="denies">Every refusal of the agent's settings; those for Read count.</param>
@@ -38,6 +39,7 @@ public sealed class ReadingPlaces
         }
 
         _refused = [.. denies.Where(d => d.StartsWith("Read(", StringComparison.Ordinal) && d.EndsWith(')')).Select(d => Tail(d[5..^1])).Where(p => p.Length > 0)];
+        _refusedPaths = [.. denies.Where(d => d.StartsWith("Read(", StringComparison.Ordinal) && d.EndsWith(')')).Select(d => WholePath(d[5..^1])).OfType<Regex>()];
         ReadsNothing = denies.Any(d => d is "Read" or "Read(*)" or "Read(**)" or "Read(/**)" or "Read(./**)");
     }
 
@@ -61,14 +63,14 @@ public sealed class ReadingPlaces
         }
 
         var full = Full(asWritten);
-        if (Within(full, r => r.Path) is not { } inside || IsSecret(inside)) return null; // before the disk is touched
-        if (Real(asWritten) is not { } real || Within(real, r => r.Real) is not { } insideReal || IsSecret(insideReal)) return null;
+        if (!MayBeRead(full, r => r.Path)) return null; // before the disk is touched
+        if (Real(asWritten) is not { } real || !MayBeRead(real, r => r.Real)) return null;
         return !mustExist || Path.Exists(real) ? full : null;
     }
 
     /// <summary>
     /// Whether git, started at <paramref name="path"/>, works with the repository of the place that holds it. A folder on the way
-    /// up with a <c>.git</c> or a <c>HEAD</c> may be a repository of its own, whose settings can name programs git then starts.
+    /// up that git takes for a repository may be one of its own, whose settings can name programs git then starts.
     /// </summary>
     public bool InWorkCopy(string path)
     {
@@ -77,11 +79,44 @@ public sealed class ReadingPlaces
         if (!Path.Exists(Path.Combine(root, ".git"))) return false;
         for (var at = Directory.Exists(real) ? real : Path.GetDirectoryName(real); at is not null && at.Length > root.Length; at = Path.GetDirectoryName(at))
         {
-            if (!Directory.Exists(at)) continue;
-            if (Entries(at).Select(e => Path.GetFileName(e)!).Any(n => n.Equals(".git", StringComparison.OrdinalIgnoreCase) || n.Equals("HEAD", StringComparison.OrdinalIgnoreCase))) return false;
+            if (Directory.Exists(at) && MayBeRepository(Entries(at).Select(e => Path.GetFileName(e)!))) return false;
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Whether some folder of the place that holds <paramref name="path"/> may be a repository of its own. A Bash call begins where
+    /// the one before it ended, which the client doesn't see: git without a full path may then run in any folder of the place.
+    /// </summary>
+    public bool HoldsAnotherRepository(string path)
+    {
+        if (Real(path) is not { } real || Within(real, r => r.Real) is not { } inside) return true;
+        var root = real[..^inside.Length];
+        var folders = new Stack<string>([root]);
+        var seen = 0;
+        while (folders.TryPop(out var folder))
+        {
+            var names = new List<string>();
+            foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", AllEntries))
+            {
+                if (++seen > MaxEntries) return true;
+                if (folder == root && entry.Name == ".git") continue; // its own
+                names.Add(entry.Name);
+                if (entry is DirectoryInfo && entry.LinkTarget is null) folders.Push(entry.FullName);
+            }
+
+            if (folder != root && MayBeRepository(names)) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>What git takes for a repository: a <c>.git</c>, or a <c>HEAD</c> beside its objects or a pointer to them.</summary>
+    private static bool MayBeRepository(IEnumerable<string> names)
+    {
+        var all = names.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return all.Contains(".git") || (all.Contains("HEAD") && (all.Contains("objects") || all.Contains("refs") || all.Contains("commondir")));
     }
 
     /// <summary>Whether a name inside a git revision (or a path of it) is one that always asks.</summary>
@@ -129,7 +164,8 @@ public sealed class ReadingPlaces
     public bool TreeIsPlain(string path, IReadOnlyList<Regex> only, IReadOnlyList<string> withoutFolders)
     {
         if (!Directory.Exists(path)) return true;
-        var folders = new Stack<string>([path]);
+        if (Real(path) is not { } start) return false; // a link named in the command is followed: the names behind it count too
+        var folders = new Stack<string>([start]);
         var seen = 0;
         while (folders.TryPop(out var folder))
         {
@@ -143,7 +179,7 @@ public sealed class ReadingPlaces
                     if (!withoutFolders.Contains(entry.Name, StringComparer.Ordinal)) folders.Push(entry.FullName);
                 }
                 else if ((only.Count == 0 || only.Any(o => o.IsMatch(entry.Name)))
-                         && (Within(entry.FullName, r => r.Path) is not { } inside || IsSecret(inside)))
+                         && !(MayBeRead(entry.FullName, r => r.Real) && MayBeRead(path + entry.FullName[start.Length..], r => r.Path)))
                 {
                     return false;
                 }
@@ -153,7 +189,13 @@ public sealed class ReadingPlaces
         return true;
     }
 
-    private static IEnumerable<string> Entries(string dir) => Directory.EnumerateFileSystemEntries(dir, "*", new EnumerationOptions { AttributesToSkip = 0 });
+    private static readonly EnumerationOptions AllEntries = new() { AttributesToSkip = 0, IgnoreInaccessible = false };
+
+    private static IEnumerable<string> Entries(string dir) => Directory.EnumerateFileSystemEntries(dir, "*", AllEntries);
+
+    /// <summary>A full path that lies in a place, and that no secret name and no refusal names.</summary>
+    private bool MayBeRead(string full, Func<(string Path, string Real), string> side) =>
+        Within(full, side) is { } inside && !IsSecret(inside) && !(_refusedPaths.Count > 0 && Slashes(full) is var path && _refusedPaths.Any(r => r.IsMatch(path)));
 
     private static bool IsSecretName(string name) =>
         SecretNames.Contains(name) || SecretEnds.Any(e => name.EndsWith(e, StringComparison.OrdinalIgnoreCase)) || SecretStarts.Any(s => name.StartsWith(s, StringComparison.OrdinalIgnoreCase));
@@ -162,6 +204,28 @@ public sealed class ReadingPlaces
     private string? Within(string path, Func<(string Path, string Real), string> side) =>
         _roots.Select(side).Where(r => string.Equals(path, r, Same) || path.StartsWith(r + Path.DirectorySeparatorChar, Same))
             .OrderByDescending(r => r.Length).Select(r => path[r.Length..]).FirstOrDefault();
+
+    /// <summary>
+    /// A refusal that names whole paths (<c>//folder/**</c>, <c>~/folder/**</c>, <c>**/folder/**</c>): it may name a folder above
+    /// the place. Null for one that counts from the agent's folder. <c>/folder</c> does too, but some mean the whole path by it.
+    /// </summary>
+    private static Regex? WholePath(string pattern)
+    {
+        var p = Slashes(pattern.StartsWith("~/", StringComparison.Ordinal) ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + pattern[1..] : pattern);
+        if (p.StartsWith("//", StringComparison.Ordinal)) p = p[1..];
+        if (!p.StartsWith('/') && !p.StartsWith("**", StringComparison.Ordinal)) return null;
+        if (p.EndsWith("/**", StringComparison.Ordinal)) p = p[..^3];
+        var regex = Regex.Escape(p).Replace(@"\*\*/", "(?:.*/)?", StringComparison.Ordinal).Replace(@"\*\*", ".*", StringComparison.Ordinal)
+            .Replace(@"\*", "[^/]*", StringComparison.Ordinal).Replace(@"\?", "[^/]", StringComparison.Ordinal);
+        return new Regex($"^{regex}(/.*)?$", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+    }
+
+    /// <summary>A path with <c>/</c> only, and a drive as Git Bash writes it: <c>/c/work</c>.</summary>
+    private static string Slashes(string path)
+    {
+        var p = path.Replace('\\', '/');
+        return p.Length >= 2 && p[1] == ':' && char.IsAsciiLetter(p[0]) ? "/" + p[0] + p[2..] : p;
+    }
 
     /// <summary>
     /// The names of a refusal after its last <c>**</c>. Where the shell stands is not known for sure, so a refusal counts from its

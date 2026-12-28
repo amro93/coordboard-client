@@ -30,6 +30,7 @@ public static partial class ProjectCommands
         "Read git: status, log, show, diff, grep, ls-files, ls-tree, ls-remote origin, rev-parse, branch --list, worktree list, submodule status",
         "Fetch from git: git fetch origin, git fetch origin main",
         "Reading only in the agent's own work copies and in folders named on this computer; files that hold secrets always ask",
+        "The client can't see in which folder an earlier command ended: it judges a path without its full start from the work folder",
     ];
 
     /// <summary>CB-3501: the parts of the project's queue script that ask, or hold a place; its run starts any command.</summary>

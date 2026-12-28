@@ -230,8 +230,95 @@ public sealed class ReadingCommandsTests : IDisposable
         foreach (var f in files) Put(_work, "x/" + f, "x");
         foreach (var c in commands) Allowed(c).ShouldBeFalse(c);
         Allowed("cd x; cat sub/a.md").ShouldBeTrue("no git in it");
-        Allowed("git status; git -C src log -n 1").ShouldBeTrue("beside it");
+        Allowed("cd {work} && git status; git -C src log -n 1").ShouldBeTrue("beside it, from a folder with its full path");
+        Allowed("git -C {work}/src log -n 1").ShouldBeTrue("beside it, by its full path");
     }
+
+    [Fact]
+    public void Git_without_a_full_path_asks_when_the_shell_may_stand_in_another_repository()
+    {
+        string[] open = ["git status", "git show HEAD", "cd src; git log -n 1", "git -C src log -n 1", "cd src && cd {work}/docs; git status && cd ../src; git status"];
+        foreach (var c in open) Allowed(c).ShouldBeTrue("no other repository: " + c);
+        CopyFolder(History.Value, Path.Combine(_work, "sub", "deep", ".git"));
+        Allowed("cd sub/deep").ShouldBeTrue("the call before");
+        foreach (var c in open[..4]) Allowed(c).ShouldBeFalse(c);
+        Allowed("git status && cd {work}; git status").ShouldBeFalse("the first git, and the cd may not have run");
+        foreach (var c in new[] { "cd {work} && git show HEAD", "cd {work}; cd src && git log -n 1", "git -C {work} status", "git -C {work} -C src log -n 1", "git -C {own} status" }) Allowed(c).ShouldBeTrue(c);
+        Allowed("cd {work}/sub/deep && git show HEAD").ShouldBeFalse("in it");
+        Allowed("cat docs/a.md").ShouldBeTrue("no git");
+    }
+
+    [Fact]
+    public void A_folder_named_head_is_no_repository()
+    {
+        Put(_work, "src/head/index.ts", "x");
+        Put(_work, "src/HEAD", "x");
+        Allowed("cd src/head; git status").ShouldBeTrue();
+    }
+
+    [Theory] // GNU grep reads a file that no pattern names, unless the first pattern is an --include
+    [InlineData("grep -rn KEY --exclude='*.min.js' --include='*.cs' .", false)]
+    [InlineData("grep -rn --exclude=zzz --include=*.cs KEY", false)]
+    [InlineData("grep -rn --exclude=zzz KEY .", false)]
+    [InlineData("grep -rn --include=*.cs --exclude=zzz class .", true)]
+    [InlineData("grep -rn --exclude-dir=bin --include=*.cs class .", true)]
+    [InlineData("grep -rn --exclude=zzz --include=*.cs class src", true)]
+    public void An_exclude_before_the_include_reads_every_file(string command, bool allowed) => Allowed(command).ShouldBe(allowed);
+
+    [Fact]
+    public void A_search_through_a_link_is_judged_by_the_folder_it_leads_to()
+    {
+        if (OperatingSystem.IsWindows()) return; // links need a right there
+        Put(_work, ".claude/settings.json", """{"permissions":{"deny":["Read(secret/token.txt)","Read(alias/b.md)"]}}""");
+        Put(_work, "secret/token.txt", "x");
+        Directory.CreateSymbolicLink(Path.Combine(_work, "pub"), Path.Combine(_work, "secret"));
+        Directory.CreateSymbolicLink(Path.Combine(_work, "alias"), Path.Combine(_work, "docs"));
+        Directory.CreateSymbolicLink(Path.Combine(_work, "code"), Path.Combine(_work, "src"));
+        foreach (var c in new[] { "cat pub/token.txt", "grep -r x secret", "grep -r x pub", "grep -r b alias" }) Allowed(c).ShouldBeFalse(c);
+        Allowed("grep -r class code").ShouldBeTrue();
+    }
+
+    [Theory]
+    [InlineData("//{own}/**")]
+    [InlineData("/{own}/**")]
+    [InlineData("//{base}/**")]
+    [InlineData("**/work-3521/**")]
+    [InlineData("//{base}/*-3521/**")]
+    [InlineData("//{own}/docs/*.md")]
+    [InlineData("**/*")]
+    public void A_refusal_of_a_folder_above_the_place_counts(string refusal)
+    {
+        // {own} begins with a slash here: written as Claude Code wants it, "//folder" is a path from the root.
+        var written = Fill(refusal).Replace("///", "//", StringComparison.Ordinal);
+        Put(_work, ".claude/settings.json", JsonSerializer.Serialize(new { permissions = new { deny = new[] { $"Read({written})" } } }));
+        Allowed("cat {own}/docs/a.md").ShouldBeFalse(written);
+        Allowed("grep -r a {own}/docs").ShouldBeFalse(written);
+        if (!refusal.Contains("{base}/**", StringComparison.Ordinal) && refusal != "**/*") Allowed("cat {work}/src/Core/Core.cs").ShouldBeTrue("another folder: " + written);
+    }
+
+    [Theory]
+    [InlineData("git branch --format='%(signature)'")]
+    [InlineData("git branch --format='%(signature:grade)' --list")]
+    [InlineData("git branch --sort=signature")]
+    [InlineData("git log --format=%G? -n 1")]
+    public void Git_starts_no_program_for_signatures(string command) => Allowed(command).ShouldBeFalse();
+
+    [Theory] // claude-bell's cases of review round 2 that held
+    [InlineData("cat ENV~1")]
+    [InlineData("cat .env.")]
+    [InlineData("cat .ENV")]
+    [InlineData("cat src/../.env")]
+    [InlineData("tail -n +1 .e*")]
+    [InlineData("sort --files0-from=docs/a.md")]
+    [InlineData("grep -f docs/a.md x")]
+    [InlineData("cat docs/a.md 1>out")]
+    [InlineData("cat docs/a.md 2>&1>out")]
+    [InlineData("git show stash@{0}")]
+    [InlineData("git log -p -n 5")]
+    [InlineData("git diff HEAD~2 HEAD")]
+    [InlineData("git diff origin/main~2..origin/main")]
+    [InlineData("git show --stat -U3 HEAD~1")]
+    public void More_ways_to_a_secret_file_ask(string command) => Allowed(command).ShouldBeFalse();
 
     [Fact]
     public void Git_asks_in_a_place_that_is_no_work_copy_itself()
