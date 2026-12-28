@@ -348,7 +348,7 @@ public sealed class WorkRulesServiceTests : IDisposable
     public async Task A_new_agent_gets_no_work_until_its_first_check_has_ended()
     {
         IsNew();
-        _service.HeldBack(Agent).ShouldBe("waits for the yes to its command list");
+        _service.HeldBack(Agent).ShouldBe(WorkRules.WaitsForProjectReason);
         File.WriteAllText(Path.Combine(_folder, "work.txt"), "mine"); // the check is refused, so nothing is known yet
         await AllowAndCheck();
         _app.Started.ShouldBeEmpty();

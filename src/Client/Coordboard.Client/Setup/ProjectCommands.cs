@@ -6,7 +6,7 @@ namespace Coordboard.Client.Setup;
 
 /// <summary>
 /// CB-2493: the commands a project asks for its agents, from <c>.coordboard/agent-commands.json</c>
-/// (<c>{"version":1,"commands":["npm ci"]}</c>). Read from <c>origin/main</c> only, so a branch or an unsaved file cannot add
+/// (<c>{"version":1,"reading":true,"commands":["npm ci"]}</c>). Read from <c>origin/main</c> only, so a branch or an unsaved file cannot add
 /// one. A command is a plain line: no shell signs, no git, no bare star, nothing a refusal names. It may end with
 /// <c> *</c> to take arguments. The file alone allows nothing: the list needs the yes, and a changed list needs a new one.
 /// </summary>
@@ -16,6 +16,27 @@ public static partial class ProjectCommands
     public const string Source = "origin/main";
     public const int MaxCommands = 40;
     public const int MaxLength = 200;
+
+    /// <summary>
+    /// CB-3501: stands in the list for <c>"reading":true</c>: commands that only read need no answer (<see cref="Agents.ReadingCommands"/>).
+    /// It is part of what a person says yes to, but no rule in an agent's settings; no command of the file can be written like it.
+    /// </summary>
+    public const string Reading = "(reading)";
+
+    /// <summary>What the switch allows, as the list shows it.</summary>
+    public static readonly string[] ReadingLines =
+    [
+        "Read files, alone or in a chain: cat, head, tail, sed -n with line numbers, grep, ls, wc, cut, sort, uniq, echo, cd, pwd",
+        "Read git: status, log, show, diff, grep, ls-files, ls-tree, ls-remote origin, rev-parse, branch --list, worktree list, submodule status",
+        "Fetch from git: git fetch origin, git fetch origin main",
+        "Reading only in the agent's own work copies and in folders named on this computer; files that hold secrets always ask",
+        "The client can't see in which folder an earlier command ended. A path without its full start may then be another file of that name",
+        "Not covered there: a link, a file refused by its full path, and a secret file that only git's history still holds",
+    ];
+
+    /// <summary>CB-3501: the parts of the project's queue script that ask, or hold a place; its run starts any command.</summary>
+    [GeneratedRegex(@"^bash [A-Za-z0-9._/-]*gate-lock\.sh (status|report|wait|release)( \*)?$")]
+    private static partial Regex QueuePart();
 
     /// <summary>Programs that run a script: allowed only with a script of the repository named right after them.</summary>
     private static readonly HashSet<string> ScriptRunners = new(StringComparer.OrdinalIgnoreCase) { "bash", "sh", "node", "python", "python3" };
@@ -79,6 +100,8 @@ public static partial class ProjectCommands
                 if (Refusal(command) is { } why) skipped?.Invoke($"{FileName}: an entry is left out: {why}");
                 else if (!found.Contains(command, StringComparer.Ordinal)) found.Add(command);
             }
+
+            if (doc.RootElement.TryGetProperty("reading", out var reading) && reading.ValueKind == JsonValueKind.True) found.Add(Reading);
         }
         catch (JsonException)
         {
@@ -141,13 +164,13 @@ public static partial class ProjectCommands
         if (ScriptRunners.Contains(Path.GetFileNameWithoutExtension(program)) && !IsRepositoryScript(words[1])) return $"{program} may only run a script of the repository";
         if (RunsAnything.TryGetValue(Path.GetFileNameWithoutExtension(program), out var any) && words.Skip(1).Any(w => any.Contains(w, StringComparer.OrdinalIgnoreCase)))
             return $"{program} would run any program this way";
-        if (command.Contains("gate-lock", StringComparison.OrdinalIgnoreCase)) return "the test queue has its own rules";
+        if (command.Contains("gate-lock", StringComparison.OrdinalIgnoreCase) && !QueuePart().IsMatch(command)) return "the test queue has its own rules";
         var bare = star < 0 ? command : command[..^2];
         return HeadlessPermissions.AllDenies().Any(d => HeadlessPermissions.Covers(d, "Bash", bare)) ? "a refusal names it" : null;
     }
 
     /// <summary>The rules for the commands, in both shells.</summary>
-    public static IEnumerable<string> Rules(IEnumerable<string> commands) => commands.SelectMany(c => new[] { $"Bash({c})", $"PowerShell({c})" });
+    public static IEnumerable<string> Rules(IEnumerable<string> commands) => commands.Where(c => c != Reading).SelectMany(c => new[] { $"Bash({c})", $"PowerShell({c})" });
 
     /// <summary>The first command that runs a script of the repository, as its path; null when there is none.</summary>
     public static (string Command, string Path)? Script(IEnumerable<string> commands)

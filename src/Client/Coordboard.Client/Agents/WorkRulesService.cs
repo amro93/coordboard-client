@@ -185,8 +185,8 @@ public sealed class WorkRulesService : IDisposable
 
         if (!FirstCheckDue(handle)) return null;
         if (_checking.ContainsKey(handle)) return "being checked now";
-        // The yes in a terminal is for the standard list: it is no way out for a project that has commands of its own.
-        if (!WorkRules.IsApproved(_config.Current, Commands())) return Commands().Count == 0 ? WorkRules.WaitsReason : "waits for the yes to its command list";
+        // The terminal's plain approve is for the standard list: a project with commands of its own has approve-project (CB-3501).
+        if (!WorkRules.IsApproved(_config.Current, Commands())) return Commands().Count == 0 ? WorkRules.WaitsReason : WorkRules.WaitsForProjectReason;
         return _firstTries.TryGetValue(handle, out var last) && last.Why is { } why ? Clean($"waits for its first check: {why}") : "waits for its first check";
     }
 

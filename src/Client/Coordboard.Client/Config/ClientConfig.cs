@@ -147,6 +147,13 @@ public sealed class ClientConfig
     public List<string> WorkRulesWritten { get; set; } = [];
 
     /// <summary>
+    /// CB-3501: folders on this computer, beside an agent's own work copies, that its reading commands may read without asking
+    /// (<c>coordboard-client headless-rules read-folder</c>, typed in a terminal). The agent's own work copies of a repository
+    /// named here count too. For every project of this client.
+    /// </summary>
+    public List<string> WorkRulesReadFolders { get; set; } = [];
+
+    /// <summary>
     /// CB-3067: the commands of this project's cards, and of its merge step, that the owner of this computer allowed to run
     /// here (<c>coordboard-client card-commands approve</c>, typed in a terminal on this computer). Each entry is the exact
     /// text of one command; a command that is not in the list is never started. It is each project's own.

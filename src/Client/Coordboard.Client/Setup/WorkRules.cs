@@ -24,7 +24,8 @@ public static class WorkRules
     {
         ArgumentNullException.ThrowIfNull(projectCommands);
         var text = string.Join("\n", Allow(projectCommands).Concat(HeadlessPermissions.OwnBranchPush("<agent>")))
-                   + "\n--\n" + string.Join("\n", HeadlessPermissions.AllDenies());
+                   + "\n--\n" + string.Join("\n", HeadlessPermissions.AllDenies())
+                   + (projectCommands.Contains(ProjectCommands.Reading, StringComparer.Ordinal) ? "\n--\n" + string.Join("\n", ProjectCommands.ReadingLines) : ""); // CB-3501
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
     }
 
@@ -33,6 +34,9 @@ public static class WorkRules
 
     /// <summary>CB-2919: why an agent without a yes gets no work, with the command to type.</summary>
     public const string WaitsReason = "waits for the yes to its command list: run " + ApproveCommand + " in a terminal on its computer";
+
+    /// <summary>CB-3501: the same for a project with commands of its own.</summary>
+    public const string WaitsForProjectReason = "waits for the yes to its command list: run `coordboard-client headless-rules approve-project` in a terminal on its computer";
 
     /// <summary>What the rules cannot do, said before every yes (the PO's answers to plan-CB-2919).</summary>
     public static readonly string[] Limits =
@@ -91,6 +95,10 @@ public static class WorkRules
         return TerminalFingerprint(config) == Fingerprint([]) ? McpConfigWriter.ClaudeAllowedTools : null;
     }
 
+    /// <summary>CB-3501: whether the board's yes that stands here is for a list with the switch for reading.</summary>
+    public static bool ReadingAllowed(ClientConfig config) =>
+        BoardYesStands(config) && config.WorkRulesCommands.Contains(ProjectCommands.Reading, StringComparer.Ordinal);
+
     /// <summary>The list in the groups the board shows, in plain commands. The user's folder is shown as <c>~</c>.</summary>
     public static IReadOnlyList<WorkRuleGroup> Groups(IReadOnlyList<string> projectCommands)
     {
@@ -99,7 +107,8 @@ public static class WorkRules
         allow["push"] = HeadlessPermissions.OwnBranchPush("<agent>");
         return
         [
-            .. new[] { "files", "board", "git", "build", "packages", "queue", "push" }.Where(allow.ContainsKey).Select(k => new WorkRuleGroup(k, false, Plain(allow[k]))),
+            .. new[] { "files", "board", "git", "build", "packages", "queue", "push" }.Where(allow.ContainsKey).Select(k => new WorkRuleGroup(k, false,
+                k == "files" && projectCommands.Contains(ProjectCommands.Reading, StringComparer.Ordinal) ? [.. Plain(allow[k]), .. ProjectCommands.ReadingLines] : Plain(allow[k]))),
             .. new[] { "push_other", "queue_run", "git_programs", "own_rules" }.Where(deny.ContainsKey).Select(k => new WorkRuleGroup(k, true, Plain(deny[k]))),
         ];
     }

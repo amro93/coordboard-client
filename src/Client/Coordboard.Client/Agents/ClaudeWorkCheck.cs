@@ -66,6 +66,13 @@ public sealed partial class ClaudeWorkCheck
         lock (a) a.RunFolder = string.IsNullOrWhiteSpace(folder) ? null : folder;
     }
 
+    /// <summary>CB-3501: the folder of the agent's last run (a card's own worktree, or its work folder); null when none started.</summary>
+    public string? RunFolder(string handle)
+    {
+        if (!_agents.TryGetValue(handle, out var a)) return null;
+        lock (a) return a.RunFolder;
+    }
+
     /// <summary>
     /// A tool call of the agent's run was refused, or went through. Returns true when a refusal takes the agent off work: a
     /// file inside the run folder, <c>git add</c> or <c>git commit</c>. Any other refusal changes nothing.

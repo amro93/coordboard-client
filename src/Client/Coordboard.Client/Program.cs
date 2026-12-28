@@ -187,7 +187,12 @@ switch (command)
             coordboard-client headless-rules approve
                                                    the sponsor's yes, typed in a terminal on this device: writes the rules for
                                                    the Claude agents here and for those added later (refused without a terminal)
+            coordboard-client headless-rules approve-project [--project KEY]
+                                                   the same yes for one project's whole list, with the commands and the reading
+                                                   its .coordboard/agent-commands.json asks for
             coordboard-client headless-rules revoke  stop further writes and list the rule files that remain
+            coordboard-client headless-rules read-folder <folder> [--remove]
+                                                   let Claude agents read a folder beside their own work copies without asking
             coordboard-client card-commands show [--project KEY]
                                                    the commands from the board that may run on this computer, and the cards
                                                    that wait for your yes
