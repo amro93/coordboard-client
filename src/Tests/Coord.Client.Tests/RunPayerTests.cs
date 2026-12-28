@@ -124,8 +124,11 @@ public sealed class RunPayerTests
         using var h = new HostHarness();
         h.AddAgent();
 
-        var run = await h.RunOnceAsync(0, TimeSpan.FromMinutes(2), Agent, Start(source),
+        // The recorded start line has no board tools, and the client stops such a run at once (CB-1261): the cost could be lost.
+        var start = Start(source).Replace("\"mcp_servers\": []", "\"mcp_servers\": [{\"name\":\"coordboard\",\"status\":\"connected\"}]", StringComparison.Ordinal);
+        var run = await h.RunOnceAsync(0, TimeSpan.FromMinutes(2), Agent, start,
             """{"type":"result","subtype":"success","session_id":"s1","total_cost_usd":0.5,"result":"Done"}""");
+        run.Result.ShouldBe(RunResults.Ok);
         await HostHarness.Eventually(() => h.Api.Runs.Count == 1);
 
         run.PaidByUse.ShouldBe(paid);
