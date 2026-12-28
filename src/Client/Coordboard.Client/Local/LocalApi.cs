@@ -918,6 +918,12 @@ public static class LocalApi
                 return Results.Json(new { authorizeUrl = url }, Json);
             })).Audited("sign-in");
 
+        // CB-3224: connect from another terminal window (coordboard-client connect while this client runs).
+        api.MapPost("/connect", async (Setup.ConnectRequest request, Setup.DeviceConnect connect, CancellationToken ct) =>
+            Results.Json(await connect.AskAsync(request, ct), Json)).Audited("sign-in");
+        api.MapGet("/connect/{id:guid}", (Guid id, int? from, Setup.DeviceConnect connect) =>
+            connect.Read(id, from ?? 0) is { } progress ? Results.Json(progress, Json) : Results.NotFound());
+
         api.MapPost("/signout", async (SignInService signIn, CancellationToken ct) =>
         {
             await signIn.SignOutAsync(ct);
