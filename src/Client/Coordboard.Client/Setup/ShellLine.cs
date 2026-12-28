@@ -15,8 +15,11 @@ public sealed record ShellWord(string Raw)
     public bool IsOpen => Raw.Contains(Star, StringComparison.Ordinal) || Raw.Contains(One, StringComparison.Ordinal);
 }
 
-/// <summary>Programs joined by pipes. <paramref name="Always"/>: it runs whatever the part before it did.</summary>
-public sealed record ShellPart(bool Always, IReadOnlyList<IReadOnlyList<ShellWord>> Programs);
+/// <summary>
+/// Programs joined by pipes. <paramref name="Always"/>: it runs whatever the part before it did. <paramref name="After"/>: it runs
+/// only when that part went well (<c>&amp;&amp;</c>).
+/// </summary>
+public sealed record ShellPart(bool Always, bool After, IReadOnlyList<IReadOnlyList<ShellWord>> Programs);
 
 /// <summary>
 /// CB-3501: takes a bash command apart into its parts and words, for the plain forms only: words, quotes, pipes, <c>;</c>,
@@ -35,6 +38,7 @@ public static class ShellLine
         var programs = new List<IReadOnlyList<ShellWord>>();
         var words = new List<ShellWord>();
         var always = true;
+        var after = false;
         var open = false; // after a pipe, && or ||: a program must follow
         var i = 0;
 
@@ -46,12 +50,13 @@ public static class ShellLine
             return true;
         }
 
-        bool EndPart(bool nextAlways)
+        bool EndPart(bool nextAlways, bool nextAfter = false)
         {
             if (!EndProgram()) return false;
-            parts.Add(new ShellPart(always, [.. programs]));
+            parts.Add(new ShellPart(always, after, [.. programs]));
             programs.Clear();
             always = nextAlways;
+            after = nextAfter;
             return true;
         }
 
@@ -75,7 +80,7 @@ public static class ShellLine
                     continue;
                 case '&' when next == '&':
                 case '|' when next == '|':
-                    if (!EndPart(nextAlways: false)) return null;
+                    if (!EndPart(nextAlways: false, nextAfter: c == '&')) return null;
                     open = true;
                     i += 2;
                     continue;

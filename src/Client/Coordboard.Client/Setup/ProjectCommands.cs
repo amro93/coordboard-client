@@ -30,7 +30,8 @@ public static partial class ProjectCommands
         "Read git: status, log, show, diff, grep, ls-files, ls-tree, ls-remote origin, rev-parse, branch --list, worktree list, submodule status",
         "Fetch from git: git fetch origin, git fetch origin main",
         "Reading only in the agent's own work copies and in folders named on this computer; files that hold secrets always ask",
-        "The client can't see in which folder an earlier command ended: it judges a path without its full start from the work folder",
+        "The client can't see in which folder an earlier command ended. A path without its full start may then be another file of that name",
+        "Not covered there: a link, a file refused by its full path, and a secret file that only git's history still holds",
     ];
 
     /// <summary>CB-3501: the parts of the project's queue script that ask, or hold a place; its run starts any command.</summary>

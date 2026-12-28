@@ -98,19 +98,24 @@ public static partial class ReadingPrograms
         // Every folder the shell may stand in. Known: named by its full path in this command. The first one is not: the call
         // before may have ended in another folder.
         IReadOnlyList<(string Path, bool Known)> at = [(start, false)];
+        // The folders gone into from that first one: all that are possible, and those when every part joined by && went well.
+        IReadOnlyList<string> all = [""], sure = all;
         foreach (var part in parts)
         {
+            if (!part.After) sure = all;
             if (part.Programs is [[{ Raw: "cd" }, ..] cd])
             {
                 if (cd.Count != 2 || cd[1].IsOpen || cd[1].Raw.StartsWith('-')) return false;
                 var next = at.Select(a => (Path: places.Find(a.Path, cd[1].Text) ?? "", Known: a.Known || IsWhole(cd[1]))).ToList();
                 if (next.Any(n => !Directory.Exists(n.Path))) return false;
                 at = [.. (part.Always ? next : at.Concat(next)).Distinct()];
-                if (at.Count > 8) return false;
+                sure = IsWhole(cd[1]) ? [] : [.. sure.Select(s => s + "/" + cd[1].Raw)];
+                all = part.Always && IsWhole(cd[1]) ? [] : [.. all.Concat(sure).Distinct()];
+                if (at.Count > 8 || all.Count > 16) return false;
                 continue;
             }
 
-            if (!part.Programs.All(p => at.All(a => Reads(p, a, places, git)))) return false;
+            if (!part.Programs.All(p => at.All(a => Reads(p, new From(a.Path, a.Known, start, sure), places, git)))) return false;
         }
 
         return true;
@@ -119,25 +124,31 @@ public static partial class ReadingPrograms
     /// <summary>A path from the root (<c>/c/work</c> too), the same wherever the shell stands.</summary>
     private static bool IsWhole(ShellWord word) => word.Raw.StartsWith('/') || Path.IsPathFullyQualified(word.Text);
 
-    private static bool Reads(IReadOnlyList<ShellWord> words, (string Path, bool Known) from, ReadingPlaces places, IGitCommands git)
+    /// <summary>
+    /// Where a program starts: the folder it is judged from. Not known: the shell may have stood in another folder than
+    /// <paramref name="Start"/> before, and went from there into one of <paramref name="Before"/>.
+    /// </summary>
+    private sealed record From(string Path, bool Known, string Start, IReadOnlyList<string> Before);
+
+    private static bool Reads(IReadOnlyList<ShellWord> words, From origin, ReadingPlaces places, IGitCommands git)
     {
-        var at = from.Path;
+        var at = origin.Path;
         if (words[0].IsOpen) return false;
         IReadOnlyList<ShellWord> args = [.. words.Skip(1)];
         return words[0].Raw switch
         {
             "echo" => args.All(a => !a.IsOpen),
             "pwd" => args.Count == 0,
-            "cat" => Take(args, Cat) is { } cat && Files(cat.Rest, at, places),
-            "head" or "tail" => Take(args, HeadTail) is { } ends && Files(ends.Rest, at, places),
+            "cat" => Take(args, Cat) is { } cat && Prints(cat.Rest, origin, places),
+            "head" or "tail" => Take(args, HeadTail) is { } ends && Prints(ends.Rest, origin, places),
             "wc" => Take(args, Wc) is { } wc && Files(wc.Rest, at, places),
-            "cut" => Take(args, Cut) is { } cut && Files(cut.Rest, at, places),
+            "cut" => Take(args, Cut) is { } cut && Prints(cut.Rest, origin, places),
             "ls" => Take(args, Ls) is { } ls && Files(ls.Rest, at, places),
             "sort" => Take(args, Sort) is { } sort && NoneOpen(sort.Rest) && Files(sort.Rest, at, places),
             "uniq" => Take(args, Uniq) is { } uniq && uniq.Rest.Count <= 1 && NoneOpen(uniq.Rest) && Files(uniq.Rest, at, places), // a second file is written
             "sed" => Take(args, Sed) is { } sed && SedReads(sed, at, places),
-            "grep" => Take(args, Grep) is { } grep && GrepReads(grep, at, places),
-            "git" => GitReads(args, from, places, git),
+            "grep" => Take(args, Grep) is { } grep && GrepReads(grep, origin, places),
+            "git" => GitReads(args, origin, places, git),
             _ => false,
         };
     }
@@ -157,34 +168,42 @@ public static partial class ReadingPrograms
         return scripts.All(s => PrintLines().IsMatch(s)) && Files(files, at, places);
     }
 
-    private static bool GrepReads(Call call, string at, ReadingPlaces places)
+    /// <summary>Claude Code's Bash has ugrep in place of grep: that one reads the files of a folder without -r too.</summary>
+    private static bool GrepReads(Call call, From origin, ReadingPlaces places)
     {
+        var at = origin.Path;
         if (AfterPattern(call) is not { } files || !Files(files, at, places)) return false;
-        if (!call.Used.Overlaps(["r", "--recursive"])) return true;
+        if (files.Count == 0)
+        {
+            if (!call.Used.Overlaps(["r", "--recursive"])) return true; // what the pipe gives
+            files = [new ShellWord(".")];
+        }
+
         var only = call.Values.Where(v => v.Name == "--include=")
             .Select(v => new Regex("^" + Regex.Escape(v.Value).Replace(@"\*", ".*", StringComparison.Ordinal).Replace(@"\?", ".", StringComparison.Ordinal) + "$", RegexOptions.Singleline)).ToList();
         // A file that no pattern names is read too, unless the first pattern is an --include.
         if (call.Values.FirstOrDefault(v => v.Name is "--include=" or "--exclude=").Name == "--exclude=") only.Clear();
-        if (call.Values.Any(v => v.Name == "--include=" && v.Value.AsSpan().IndexOfAny('[', '\\') >= 0)) only.Clear(); // not read here: every file counts
+        if (call.Values.Any(v => v.Name == "--include=" && v.Value.AsSpan().IndexOfAny('[', '\\', '/') >= 0)) only.Clear(); // not read here (ugrep holds a slash against the path): every file counts
         var without = call.Values.Where(v => v.Name == "--exclude-dir=").Select(v => v.Value).ToList();
-        var paths = files.Count == 0 ? [at] : files.SelectMany(f => f.IsOpen ? places.Expand(at, f) ?? [] : [f.Text]).Select(f => Path.Combine(at, f)).ToList();
-        return paths.All(p => places.TreeIsPlain(Path.GetFullPath(p), only, without));
+        var paths = files.SelectMany(f => f.IsOpen ? places.Expand(at, f) ?? [] : [f.Text]).Select(f => Path.Combine(at, f));
+        return paths.All(p => places.TreeIsPlain(Path.GetFullPath(p), only, without))
+               && !(origin.Known ? [] : files.Where(f => !IsWhole(f) && f.Raw != "-")).Any(f => places.MayMeetSecret(origin.Start, origin.Before, f, tree: true, only, without));
     }
 
-    private static bool GitReads(IReadOnlyList<ShellWord> args, (string Path, bool Known) from, ReadingPlaces places, IGitCommands git)
+    private static bool GitReads(IReadOnlyList<ShellWord> args, From origin, ReadingPlaces places, IGitCommands git)
     {
-        var (at, known) = from;
+        var at = origin.Path;
         var i = 0;
         for (; i < args.Count && args[i].Raw.StartsWith('-'); i++)
         {
             if (args[i].Raw == "--no-pager") continue;
             if (args[i].Raw != "-C" || i + 1 >= args.Count || args[i + 1].IsOpen || places.Find(at, args[i + 1].Text) is not { } folder || !Directory.Exists(folder)) return false;
-            known = known || IsWhole(args[i + 1]);
+            origin = IsWhole(args[i + 1]) ? origin with { Known = true } : origin with { Before = [.. origin.Before.Select(b => b + "/" + args[i + 1].Raw)] };
             at = folder;
             i++;
         }
 
-        if (!places.InWorkCopy(at) || (!known && places.HoldsAnotherRepository(at))) return false;
+        if (!places.InWorkCopy(at) || (!origin.Known && places.HoldsAnotherRepository())) return false;
         if (i >= args.Count || args[i].IsOpen || !Git.TryGetValue(args[i].Raw, out var options) || Take([.. args.Skip(i + 1)], options) is not { } call) return false;
         var rest = call.Rest;
         return args[i].Raw switch
@@ -197,12 +216,12 @@ public static partial class ReadingPrograms
             // Its signature fields start gpg, a program of its own.
             "branch" => NoneOpen(rest) && !call.Values.Any(v => v.Value.Contains("signature", StringComparison.OrdinalIgnoreCase)) && (rest.Count == 0 || call.Used.Contains("--list")
                                            || (rest.Count == 1 && call.Used.Overlaps(["--contains", "--no-contains", "--merged", "--no-merged"]))),
-            "grep" => AfterPattern(call) is { } where && where.All(r => InRepository(r, at, places)) && PrintsNoSecret("grep", call, at, places, git),
+            "grep" => AfterPattern(call) is { } where && where.All(r => InRepository(r, at, places)) && PrintsNoSecret("grep", call, origin with { Path = at }, places, git),
             // %G asks gpg, a program of its own; --submodule=diff prints files of another repository.
             _ => !call.Values.Any(v => v.Name is "--format=" or "--pretty=" && v.Value.Contains("%G", StringComparison.Ordinal))
                  && !call.Values.Any(v => v.Name == "--submodule=" && v.Value is not ("short" or "log"))
                  && rest.All(r => InRepository(r, at, places))
-                 && PrintsNoSecret(args[i].Raw, call, at, places, git),
+                 && PrintsNoSecret(args[i].Raw, call, origin with { Path = at }, places, git),
         };
     }
 
@@ -210,8 +229,9 @@ public static partial class ReadingPrograms
     /// Whether none of the files a git command prints is one that always asks. git says which these are: the same command, with
     /// the names in place of the contents. So its patterns, a folder, a rename or no path at all are read as git reads them.
     /// </summary>
-    private static bool PrintsNoSecret(string name, Call call, string at, ReadingPlaces places, IGitCommands git)
+    private static bool PrintsNoSecret(string name, Call call, From origin, ReadingPlaces places, IGitCommands git)
     {
+        var at = origin.Path;
         if (name is not ("log" or "show" or "diff" or "grep")) return true;
         var contents = name == "grep" || call.Used.Overlaps(Contents) || call.Used.Any(u => u.StartsWith("-U", StringComparison.Ordinal))
                        || (name != "log" && !call.Used.Overlaps(NoContents));
@@ -227,6 +247,14 @@ public static partial class ReadingPrograms
 
         if (rest.Take(paths).Any(r => NamesAnObject(r.Text, at, git))) return false;
         if (!contents) return true;
+        if (!origin.Known)
+        {
+            // git answers below for this folder only. A path means another one when the shell stands elsewhere.
+            if (call.Used.Contains("--follow")) return false;
+            List<ShellWord> below = [.. (call.Paths is null ? rest : rest.Skip(paths)).Where(r => !IsWhole(r))];
+            if (name == "grep" && (call.Paths is null || rest.Count == paths) && origin.Before is not [""]) below.Add(new ShellWord("."));
+            if (below.Any(b => places.MayMeetSecret(origin.Start, origin.Before, b, tree: true, git: true))) return false;
+        }
 
         List<string> ask;
         if (name == "grep")
@@ -287,6 +315,10 @@ public static partial class ReadingPrograms
     /// <summary>Every file may be read. An open word must stand for at least one.</summary>
     private static bool Files(IEnumerable<ShellWord> words, string at, ReadingPlaces places) =>
         words.All(w => w.IsOpen ? places.Expand(at, w) is { Count: > 0 } : w.Raw == "-" || places.Find(at, w.Text) is not null);
+
+    /// <summary>The same for a program that prints what is in the files: an open word may stand for others in another folder.</summary>
+    private static bool Prints(IReadOnlyList<ShellWord> words, From origin, ReadingPlaces places) =>
+        Files(words, origin.Path, places) && (origin.Known || !words.Any(w => w.IsOpen && !IsWhole(w) && places.MayMeetSecret(origin.Start, origin.Before, w, tree: false)));
 
     /// <summary>The options and the other words of a call; null when an option is not one of <paramref name="known"/>.</summary>
     private static Call? Take(IReadOnlyList<ShellWord> args, Options known)

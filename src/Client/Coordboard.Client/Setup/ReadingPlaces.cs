@@ -10,6 +10,7 @@ public sealed class ReadingPlaces
 {
     private const int MaxEntries = 200_000;
     private const int MaxMatches = 2_000;
+    private const int MaxEntriesOfAll = 500_000;
 
     private static readonly StringComparison Same = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
@@ -25,6 +26,10 @@ public sealed class ReadingPlaces
     private readonly List<(string Path, string Real)> _roots = [];
     private readonly List<string[]> _refused;
     private readonly List<Regex> _refusedPaths;
+    private readonly Lazy<(List<Asking> Files, List<Asking> FolderLinks)?> _asking;
+
+    /// <summary>A file that always asks, or a link to a folder. Path: below its place, with <c>/</c> between the names.</summary>
+    private sealed record Asking(string Root, string Path, bool IsLink);
 
     /// <param name="folders">The folders; one that is missing is left out.</param>
     /// <param name="denies">Every refusal of the agent's settings; those for Read count.</param>
@@ -40,13 +45,17 @@ public sealed class ReadingPlaces
 
         _refused = [.. denies.Where(d => d.StartsWith("Read(", StringComparison.Ordinal) && d.EndsWith(')')).Select(d => Tail(d[5..^1])).Where(p => p.Length > 0)];
         _refusedPaths = [.. denies.Where(d => d.StartsWith("Read(", StringComparison.Ordinal) && d.EndsWith(')')).Select(d => WholePath(d[5..^1])).OfType<Regex>()];
+        _asking = new(FindAsking);
         ReadsNothing = denies.Any(d => d is "Read" or "Read(*)" or "Read(**)" or "Read(/**)" or "Read(./**)");
     }
 
     /// <summary>The settings refuse every read.</summary>
     public bool ReadsNothing { get; }
 
-    /// <summary>The path a word names when the shell stands in <paramref name="from"/>; null when it may not be read without asking.</summary>
+    /// <summary>
+    /// The path a word names when the shell stands in <paramref name="from"/>; null when it may not be read without asking. A
+    /// <c>..</c> behind a link is one folder by its name and another one on the disk: which one counts depends on the program.
+    /// </summary>
     public string? Find(string from, string word, bool mustExist = true)
     {
         ArgumentNullException.ThrowIfNull(from);
@@ -64,7 +73,7 @@ public sealed class ReadingPlaces
 
         var full = Full(asWritten);
         if (!MayBeRead(full, r => r.Path)) return null; // before the disk is touched
-        if (Real(asWritten) is not { } real || !MayBeRead(real, r => r.Real)) return null;
+        if (Real(asWritten) is not { } real || Real(full) != real || !MayBeRead(real, r => r.Real)) return null;
         return !mustExist || Path.Exists(real) ? full : null;
     }
 
@@ -86,13 +95,13 @@ public sealed class ReadingPlaces
     }
 
     /// <summary>
-    /// Whether some folder of the place that holds <paramref name="path"/> may be a repository of its own. A Bash call begins where
-    /// the one before it ended, which the client doesn't see: git without a full path may then run in any folder of the place.
+    /// Whether some folder of the places may be a repository of its own. A Bash call begins where the one before it ended, which
+    /// the client doesn't see: git without a full path may then run in any folder of any place.
     /// </summary>
-    public bool HoldsAnotherRepository(string path)
+    public bool HoldsAnotherRepository() => _roots.Any(r => HoldsAnotherRepository(r.Real));
+
+    private static bool HoldsAnotherRepository(string root)
     {
-        if (Real(path) is not { } real || Within(real, r => r.Real) is not { } inside) return true;
-        var root = real[..^inside.Length];
         var folders = new Stack<string>([root]);
         var seen = 0;
         while (folders.TryPop(out var folder))
@@ -188,6 +197,108 @@ public sealed class ReadingPlaces
 
         return true;
     }
+
+    /// <summary>
+    /// Whether a word without a full path could lead to a file that always asks when the shell stands in another folder of the
+    /// places than <paramref name="start"/>. <paramref name="before"/>: the folders this command went into from there, each a
+    /// possible one. <paramref name="tree"/>: a folder is read with the files in it. <paramref name="git"/>: a path of git, whose
+    /// signs are its own and which goes through no link.
+    /// </summary>
+    public bool MayMeetSecret(string start, IEnumerable<string> before, ShellWord word, bool tree, IReadOnlyList<Regex>? only = null, IReadOnlyList<string>? withoutFolders = null, bool git = false)
+    {
+        ArgumentNullException.ThrowIfNull(before);
+        ArgumentNullException.ThrowIfNull(word);
+        if (_asking.Value is not { } asking) return true;
+        const string anyFolder = @"^(?:(?!\.git/)[^/]*/)*";
+        var below = !tree ? "" : withoutFolders is { Count: > 0 } ? $"(?<below>(?:/(?!(?-i:{string.Join('|', withoutFolders.Select(Regex.Escape))})/)[^/]*)*)" : "(?<below>(?:/[^/]*)*)";
+        foreach (var way in before)
+        {
+            var names = new List<string>();
+            foreach (var name in (way + "/" + word.Raw).Split('/', Path.DirectorySeparatorChar))
+            {
+                if (name == "..") names.Clear(); // the folder above any folder is any folder
+                else if (name is not ("" or ".")) names.Add(NamePattern(name, git));
+            }
+
+            if (git && word.Raw.AsSpan().IndexOfAny('[', '\\') >= 0) names.Clear(); // not read here: every file counts
+            if (names.Count == 0)
+            {
+                if (tree && asking.Files.Any(f => !f.IsLink && Counts(f.Path))) return true;
+                continue;
+            }
+
+            var whole = Matcher(string.Join('/', names) + below);
+            if (asking.Files.Any(f => whole.Match(f.Path) is { Success: true } m && (m.Groups["below"].Length == 0 || (!f.IsLink && Counts(f.Path))))) return true;
+            if (git) continue;
+            var from = Real(start);
+            for (var k = tree ? names.Count : names.Count - 1; k > 0; k--)
+            {
+                var through = Matcher(string.Join('/', names.Take(k)));
+                if (asking.FolderLinks.Any(l => through.IsMatch(l.Path) && !string.Equals(Above(l, k), from, Same))) return true;
+            }
+        }
+
+        return false;
+
+        bool Counts(string path) => only is not { Count: > 0 } || only.Any(o => o.IsMatch(path[(path.LastIndexOf('/') + 1)..]));
+
+        static Regex Matcher(string pattern) => new(anyFolder + pattern + "$", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant);
+
+        // The folder in which the first of the last k names of a path stands.
+        static string Above(Asking link, int k) => Path.TrimEndingDirectorySeparator(Path.Combine([link.Root, .. link.Path.Split('/').SkipLast(k)]));
+    }
+
+    /// <summary>One name of a path as a pattern. The shell's signs stay in one name and leave a dot at its start out; git's don't.</summary>
+    private static string NamePattern(string name, bool git) =>
+        (!git && name[0] is ShellWord.Star or ShellWord.One ? @"(?!\.)" : "") + string.Concat(name.Select(c => c switch
+        {
+            ShellWord.Star => git ? ".*" : "[^/]*",
+            ShellWord.One => git ? "." : "[^/]",
+            '*' when git => ".*",
+            '?' when git => ".",
+            _ => Regex.Escape(c.ToString()),
+        }));
+
+    /// <summary>Every file of the places that always asks, and every link to a folder; null when there is too much to look at.</summary>
+    private (List<Asking> Files, List<Asking> FolderLinks)? FindAsking()
+    {
+        var files = new List<Asking>();
+        var links = new List<Asking>();
+        var seen = 0;
+        foreach (var root in _roots)
+        {
+            var folders = new Stack<string>([root.Real]);
+            while (folders.TryPop(out var folder))
+            {
+                foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", Readable))
+                {
+                    if (++seen > MaxEntriesOfAll) return null;
+                    var full = entry.FullName;
+                    var below = Path.GetRelativePath(root.Real, full).Replace(Path.DirectorySeparatorChar, '/');
+                    if (entry.LinkTarget is not null)
+                    {
+                        if (Directory.Exists(full)) links.Add(new(root.Real, below, true));
+                        else if (Real(full) is not { } target || !MayBeRead(target, r => r.Real) || !Plain()) files.Add(new(root.Real, below, true));
+                    }
+                    else if (entry is DirectoryInfo)
+                    {
+                        folders.Push(full);
+                    }
+                    else if (entry.Name != ".git" && !Plain())
+                    {
+                        files.Add(new(root.Real, below, false));
+                    }
+
+                    bool Plain() => MayBeRead(full, r => r.Real) && MayBeRead(Path.Combine(root.Path, Path.GetRelativePath(root.Real, full)), r => r.Path);
+                }
+            }
+        }
+
+        return (files, links);
+    }
+
+    /// <summary>What the agent's account can't open, its commands can't read either.</summary>
+    private static readonly EnumerationOptions Readable = new() { AttributesToSkip = 0, IgnoreInaccessible = true };
 
     private static readonly EnumerationOptions AllEntries = new() { AttributesToSkip = 0, IgnoreInaccessible = false };
 

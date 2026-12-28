@@ -151,7 +151,7 @@ public sealed class ReadingCommandsTests : IDisposable
         "cd {own} && grep -n \"CB1961\\|CB-1961\\|Scenario(\" src/Core/Core.cs | head -60; sed -n 1,130p src/Core/Core.cs", // #636
         "git fetch origin main; git status -sb | head; git worktree list; git submodule status", // #674 without its last part
         "git ls-tree -r --name-only HEAD docs", // #680
-        "cd src; grep -rln \"agent\\\\.stop\\|agent\\\\.start\" . ; grep -rn \"agent\" . | head -40; ls Core/*.cs", // #677
+        "cd {work}/src; grep -rln \"agent\\\\.stop\\|agent\\\\.start\" . ; grep -rn \"agent\" . | head -40; ls Core/*.cs", // #677, with its folder's full path: see A_folder_or_an_open_word_...
     };
 
     [Theory]
@@ -279,6 +279,138 @@ public sealed class ReadingCommandsTests : IDisposable
         Allowed("grep -r class code").ShouldBeTrue();
     }
 
+    /// <summary>The files of claude-xu-2's probe in review round 2.</summary>
+    private void PutProbe()
+    {
+        foreach (var f in new[] { "src/.env", "a/p.md", "b/.env", "b/c/x.md", "config/k.md", "sub/config/.env", "sub/config/k.pem", "sub/config/k.txt" }) Put(_work, f, "KEY=top");
+    }
+
+    [Theory] // ugrep, which Claude Code's Bash runs as grep, reads the files in a folder without -r; GNU grep doesn't
+    [InlineData("grep -n KEY .")]
+    [InlineData("grep KEY src")]
+    [InlineData("grep KEY {work}/src")]
+    [InlineData("grep KEY sr*")]
+    [InlineData("cd src; grep KEY .")]
+    [InlineData("cd {work}/src && grep KEY .")]
+    [InlineData("grep KEY a/p.md {work}/src")]
+    public void A_folder_is_searched_without_r_too(string command)
+    {
+        PutProbe();
+        Allowed(command).ShouldBeFalse();
+        Allowed("grep KEY {work}/a").ShouldBeTrue();
+        Allowed("cat a/p.md | grep KEY").ShouldBeTrue("what the pipe gives");
+    }
+
+    [Theory] // ugrep holds a pattern with a slash against the path
+    [InlineData("./*")]
+    [InlineData("src/*")]
+    [InlineData("*/.env")]
+    [InlineData("/x.cs")]
+    public void An_include_with_a_slash_counts_every_file(string pattern)
+    {
+        PutProbe();
+        Allowed($"cd {{work}} && grep -rn KEY --include='{pattern}' .").ShouldBeFalse();
+        Allowed($"grep -rn KEY --include='{pattern}' {{work}}/a").ShouldBeTrue("no secret file there");
+    }
+
+    [Fact]
+    public void A_link_followed_by_the_folder_above_asks()
+    {
+        if (OperatingSystem.IsWindows()) return; // links need a right there
+        PutProbe();
+        Put(_work, "a/kept.md", "x");
+        Put(_work, "b/kept.md", "x");
+        Directory.CreateSymbolicLink(Path.Combine(_work, "a", "link"), Path.Combine("..", "b", "c"));
+        foreach (var c in new[] { "grep -rn KEY a/link/..", "grep KEY {work}/a/link/..", "cd {work}/a/link; grep -rn KEY ..", "cat {work}/a/link/../k*", "cat a/link/../kept.md", "git -C {work}/a/link/.. status" })
+            Allowed(c).ShouldBeFalse(c);
+        Allowed("grep KEY {work}/a/link").ShouldBeTrue("the folder behind the link is plain");
+        Allowed("grep KEY {work}/a/../a/p.md").ShouldBeTrue("no link in it");
+    }
+
+    [Fact]
+    public void A_folder_or_an_open_word_asks_when_it_may_lead_to_a_secret_file_from_another_folder()
+    {
+        string[] open =
+        [
+            "grep -rn KEY config", "grep KEY config", "cat config/k*", "cat config/?.*", "head -n 1 con*/k.*", "cut -c1-9 config/k*", "grep KEY config/k*", "grep -rn KEY ./config/", "grep -rn KEY src/../config",
+            "cd config && grep -rn KEY .", "cd config && cat k*", "cd src; cat ../config/k*", "cd src; grep -rn KEY ../config",
+        ];
+        Put(_work, "config/k.md", "x");
+        foreach (var c in open) Allowed(c).ShouldBeTrue("no secret file in any folder of that name: " + c);
+        PutProbe();
+        Allowed("cd sub").ShouldBeTrue("the call before");
+        foreach (var c in open) Allowed(c).ShouldBeFalse(c);
+        foreach (var c in new[]
+                 {
+                     "grep -rn KEY {work}/config", "cat {work}/config/k*", "cd {work} && grep -rn KEY config", "cd {work}/config; cat k*", "cat config/k.md", "grep -rn KEY docs", "grep -rn x --include=*.md config",
+                     "cat docs/*.md", "ls config",
+                 })
+            Allowed(c).ShouldBeTrue(c);
+    }
+
+    [Fact] // docs is a folder git knows: without an answer from git a command asks anyway
+    public void A_folder_given_to_git_asks_when_it_may_lead_to_a_secret_file_from_another_folder()
+    {
+        string[] open =
+        [
+            "git grep -n a -- docs", "git grep a docs", "git grep a -- 'doc*'", "cd docs && git grep a", "git -C docs grep a", "git diff HEAD -- docs", "git diff docs", "git log -p -- docs", "git show HEAD -- docs",
+        ];
+        foreach (var c in open) Allowed(c).ShouldBeTrue("no secret file in any folder of that name: " + c);
+        Put(_work, "sub/docs/.env", "KEY=top");
+        foreach (var c in open) Allowed(c).ShouldBeFalse(c);
+        foreach (var c in new[] { "git -C {work} grep a -- docs", "cd {work} && git log -p -- docs", "git log --stat -- docs", "git grep class -- src", "git show HEAD" }) Allowed(c).ShouldBeTrue(c);
+    }
+
+    [Fact]
+    public void After_a_cd_that_may_have_failed_the_folder_before_it_counts()
+    {
+        // From a folder without src, the cd fails and the search reads that folder: secret/creds.txt when the shell stood in secret.
+        foreach (var c in new[] { "cd src; grep -rn agent .", "cd src || grep -rn agent .", "cd src && pwd; grep -rn agent .", "cd src; git grep -n class" }) Allowed(c).ShouldBeFalse(c);
+        foreach (var c in new[] { "cd src && grep -rn agent .", "cd src && pwd && grep -rn agent .", "cd {work}; cd src; grep -rn agent .", "cd src; grep -rn agent Core" }) Allowed(c).ShouldBeTrue(c);
+        Directory.Delete(Path.Combine(_work, "secret"), recursive: true);
+        Directory.Delete(Path.Combine(_work, ".claude"), recursive: true);
+        foreach (var place in new[] { _work, _own }) Directory.Delete(Path.Combine(place, ".git"), recursive: true); // a repository's folder asks too
+        File.Delete(Path.Combine(_work, ".env"));
+        Allowed("cd src; grep -rn agent .").ShouldBeTrue("no secret file at all");
+    }
+
+    [Fact]
+    public void Folders_left_out_of_a_search_are_left_out_from_another_folder_too()
+    {
+        Put(_work, "sub/docs/bin/.env", "x");
+        Allowed("grep -rn a docs").ShouldBeFalse();
+        Allowed("grep -rn --exclude-dir=bin a docs").ShouldBeTrue();
+        Allowed("grep -rn --exclude-dir=BIN a docs").ShouldBeFalse();
+        Put(_work, "sub/docs/x/key.pem", "x");
+        Allowed("grep -rn --exclude-dir=bin a docs").ShouldBeFalse();
+    }
+
+    [Fact]
+    public void The_shell_may_stand_in_a_folder_a_person_named()
+    {
+        _cfg.WorkRulesReadFolders = [_client];
+        Allowed("grep -rn a docs").ShouldBeTrue();
+        Allowed("git status").ShouldBeTrue();
+        Put(_client, "vendor/docs/.env", "x");
+        Allowed("grep -rn a docs").ShouldBeFalse();
+        Allowed("grep -rn a {work}/docs").ShouldBeTrue();
+        CopyFolder(History.Value, Path.Combine(_client, "vendor", "x", ".git"));
+        Allowed("git status").ShouldBeFalse();
+        Allowed("git -C {work} status").ShouldBeTrue();
+    }
+
+    [Fact]
+    public void A_link_in_another_folder_asks_when_the_word_may_go_through_it()
+    {
+        if (OperatingSystem.IsWindows()) return; // links need a right there
+        Directory.CreateSymbolicLink(Path.Combine(_work, "code"), Path.Combine(_work, "docs"));
+        Allowed("grep -r a code").ShouldBeTrue();
+        Put(_work, "sub/x.md", "x");
+        Directory.CreateSymbolicLink(Path.Combine(_work, "sub", "docs"), Path.Combine(_work, "secret"));
+        foreach (var c in new[] { "grep -r a docs", "cat docs/*.md" }) Allowed(c).ShouldBeFalse(c);
+        Allowed("grep -r a {work}/docs").ShouldBeTrue();
+    }
+
     [Theory]
     [InlineData("//{own}/**")]
     [InlineData("/{own}/**")]
@@ -381,8 +513,9 @@ public sealed class ReadingCommandsTests : IDisposable
     [Theory]
     [InlineData("git grep -n class -- src docs")]
     [InlineData("git grep -n class HEAD -- '*.cs'")]
-    [InlineData("cd src; git grep -n class")]
+    [InlineData("cd src && git grep -n class")]
     [InlineData("git log -p -- src")]
+    [InlineData("cd {work}; cd src; git grep -n class")]
     [InlineData("git log -p -n 1")]
     [InlineData("git log --stat; git log --name-only")]
     [InlineData("git show; git show HEAD")]
