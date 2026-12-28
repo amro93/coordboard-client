@@ -67,10 +67,14 @@ public sealed class SignInService
         return (verifier, challenge);
     }
 
-    /// <summary>Builds the authorize URL (to open in the system browser) and remembers state + verifier.</summary>
-    public async Task<Uri> BeginAsync(CancellationToken ct)
+    /// <summary>
+    /// Builds the authorize URL (to open in the browser of this computer) and remembers state + verifier. CB-3675: the board
+    /// shows a page there and answers only after the person pressed its button; the press gives this computer its agent, or,
+    /// with <paramref name="computer"/> (one that has its agents), only signs it in again.
+    /// </summary>
+    public async Task<BrowserSignInPrompt> BeginBrowserAsync(string? project, string? deviceName, Guid? computer, CancellationToken ct)
     {
-        if (!string.IsNullOrWhiteSpace(_config.Current.Project) && Setup.ProjectKey.Problem(_config.Current.Project) is { } keyProblem)
+        if (!string.IsNullOrWhiteSpace(project) && Setup.ProjectKey.Problem(project) is { } keyProblem)
         {
             throw new InvalidOperationException(keyProblem);
         }
@@ -101,13 +105,21 @@ public sealed class SignInService
         {
             query["tenant"] = _config.Current.Tenant.Trim();
         }
+
+        if (!string.IsNullOrWhiteSpace(project)) query["project"] = project.Trim();
+        if (!string.IsNullOrWhiteSpace(deviceName)) query["device_name"] = deviceName.Trim();
+        if (computer is { } known) query["computer"] = known.ToString();
+        else query["connect"] = "agent";
         var qs = string.Join('&', query.Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
         var sep = discovery.AuthorizationEndpoint.Query.Length > 0 ? "&" : "?";
-        return new Uri(discovery.AuthorizationEndpoint + sep + qs);
+        return new BrowserSignInPrompt(new Uri(discovery.AuthorizationEndpoint + sep + qs), state, now + PendingLifetime);
     }
 
+    /// <summary>An attempt that another one replaced: an answer that still comes for it is refused.</summary>
+    public void Forget(string state) => _pending.TryRemove(state, out _);
+
     /// <summary>Handles the loopback callback: checks state, swaps the code for tokens, stores the refresh token.</summary>
-    public async Task CompleteAsync(string code, string state, CancellationToken ct)
+    public async Task<DeviceSignInResult> CompleteAsync(string code, string state, CancellationToken ct)
     {
         if (!_pending.TryRemove(state, out var pending) || _clock.GetUtcNow() - pending.Created > PendingLifetime)
         {
@@ -125,12 +137,17 @@ public sealed class SignInService
         }, ct);
         await StoreAsync(tokens, ct);
         SignedOutReason = null;
+        var (project, agent) = ReadDeviceLinkClaims(tokens.AccessToken);
+        return new DeviceSignInResult(project, agent);
     }
 
     // ---- CB-2168 / CB-2137: RFC 8628 device authorization for a headless/remote machine -------------------------
 
-    /// <summary>Starts a device authorization: the board answers a URL and a short code the person approves in any browser.</summary>
-    public async Task<DeviceSignInPrompt> BeginDeviceAsync(string? project, string? deviceName, CancellationToken ct)
+    /// <summary>
+    /// Starts a device authorization: the board answers a URL and a short code the person approves in any browser.
+    /// CB-3675: with <paramref name="computer"/> the approval signs that computer in again and makes no agent.
+    /// </summary>
+    public async Task<DeviceSignInPrompt> BeginDeviceAsync(string? project, string? deviceName, CancellationToken ct, Guid? computer = null)
     {
         if (!string.IsNullOrWhiteSpace(project) && Setup.ProjectKey.Problem(project) is { } keyProblem)
             throw new InvalidOperationException(keyProblem);
@@ -145,13 +162,17 @@ public sealed class SignInService
         if (!string.IsNullOrWhiteSpace(project)) form["project"] = project.Trim();
         if (!string.IsNullOrWhiteSpace(_config.Current.Tenant)) form["tenant"] = _config.Current.Tenant.Trim();
         if (!string.IsNullOrWhiteSpace(deviceName)) form["device_name"] = deviceName.Trim();
+        if (computer is { } known) form["computer"] = known.ToString();
         var answer = await _api.RequestDeviceAuthorizationAsync(deviceEndpoint, form, ct);
         var now = _clock.GetUtcNow();
         return new DeviceSignInPrompt(answer.DeviceCode, answer.UserCode, answer.VerificationUri, answer.VerificationUriComplete,
             now.AddSeconds(Math.Max(1, answer.ExpiresIn)), Math.Max(0, answer.Interval));
     }
 
-    /// <summary>CB-3224: what to do for a new code. The board's setup wizard says the same (steps.json, step "client").</summary>
+    /// <summary>
+    /// CB-3224: what to do for a new code in a terminal window where <c>connect</c> ran. The board's setup wizard says the same
+    /// (steps.json, step "client"). CB-3795: not part of the reason itself, as the client's page and the setup wizard have their own way.
+    /// </summary>
     public const string NewCode = "For a new code, open a new terminal window and run the same connect command there; the client keeps running.";
 
     /// <summary>CB-2374: the longest pause between two tries while the board can't be reached.</summary>
@@ -213,9 +234,9 @@ public sealed class SignInService
             {
                 var message = e.ErrorCode switch
                 {
-                    "access_denied" => $"The sign-in was denied in the browser (access_denied). {NewCode}",
-                    "expired_token" => $"The code expired before it was approved (expired_token). {NewCode}",
-                    _ => $"The code is no longer valid ({e.ErrorCode}). {NewCode}",
+                    "access_denied" => "The sign-in was denied in the browser (access_denied).",
+                    "expired_token" => "The code expired before it was approved (expired_token).",
+                    _ => $"The code is no longer valid ({e.ErrorCode}).",
                 };
                 throw new DeviceSignInException(e.ErrorCode, message);
             }
@@ -226,7 +247,7 @@ public sealed class SignInService
             return new DeviceSignInResult(project, agent);
         }
 
-        throw new DeviceSignInException("expired_token", $"The code expired before it was approved (expired_token). {NewCode}");
+        throw new DeviceSignInException("expired_token", "The code expired before it was approved (expired_token).");
     }
 
     /// <summary>CB-2374: no answer from the board itself: no connection, a timeout, or a 5xx (from it or a proxy in front).</summary>
@@ -332,6 +353,9 @@ public sealed class SignInService
 }
 
 public sealed class NotSignedInException() : Exception("Not signed in. Use Sign in in the local client UI.");
+
+/// <summary>CB-3675: the board's page for this computer's own browser, and the attempt it answers.</summary>
+public sealed record BrowserSignInPrompt(Uri Url, string State, DateTimeOffset ExpiresAt);
 
 /// <summary>CB-2168: the device code and URL the person approves in any browser (RFC 8628).</summary>
 public sealed record DeviceSignInPrompt(string DeviceCode, string UserCode, string VerificationUri, string? VerificationUriComplete,

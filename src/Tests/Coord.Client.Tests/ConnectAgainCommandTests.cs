@@ -103,6 +103,7 @@ public sealed class ConnectAgainCommandTests : IDisposable
         }
 
         psi.Environment["COORDBOARD_CLIENT_CONFIG"] = Path.Combine(_temp, "client.json");
+        psi.Environment["COORDBOARD_NO_BROWSER"] = "1";
         psi.Environment["FAKE_KEYS"] = _temp;
         psi.Environment["PATH"] = _temp + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
         return new Window(Process.Start(psi)!);

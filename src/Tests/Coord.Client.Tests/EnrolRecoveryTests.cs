@@ -82,7 +82,7 @@ public sealed class EnrolRecoveryTests
         var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "EXP-ENS", Tenant = "root" });
         var signIn = new SignInService(api, config, CredentialVault.InMemory(), new FakeTimeProvider(HostHarness.Start));
 
-        var error = await Should.ThrowAsync<InvalidOperationException>(() => signIn.BeginAsync(default));
+        var error = await Should.ThrowAsync<InvalidOperationException>(() => signIn.BeginBrowserAsync(config.Current.Project, null, null, default));
 
         error.Message.ShouldContain("2-10 letters or digits");
     }
@@ -94,7 +94,7 @@ public sealed class EnrolRecoveryTests
         var config = new ConfigStore(null, new ClientConfig { Server = "https://board.test", Project = "BIM", Tenant = "acme" });
         var signIn = new SignInService(api, config, CredentialVault.InMemory(), new FakeTimeProvider(HostHarness.Start));
 
-        var url = await signIn.BeginAsync(default);
+        var url = (await signIn.BeginBrowserAsync(config.Current.Project, null, null, default)).Url;
 
         System.Web.HttpUtility.ParseQueryString(url.Query)["tenant"].ShouldBe("acme");
     }
@@ -224,14 +224,14 @@ public sealed class EnrolRecoveryTests
             CliFind = _ => null,
             CliInstalls = (_, _) => Task.FromResult<IReadOnlyList<Coordboard.Client.Agents.CliInstall>>([]),
             Admin = new LocalAdmin("admin-secret", "cli-secret"),
+            Browser = new FakeBrowser(),
             RunWorker = false,
             ConfigureWebHost = w => w.UseTestServer(),
         });
         await app.StartAsync();
         using var client = app.GetTestClient();
         client.BaseAddress = new Uri("http://127.0.0.1:7788");
-        var signIn = app.Services.GetRequiredService<SignInService>();
-        var url = await signIn.BeginAsync(default);
+        var url = await OpenPageAsync(app);
         var state = System.Web.HttpUtility.ParseQueryString(url.Query)["state"]!;
 
         using var res = await client.GetAsync($"/callback?code=the-code&state={Uri.EscapeDataString(state)}");
@@ -270,14 +270,14 @@ public sealed class EnrolRecoveryTests
             CliFind = _ => null,
             CliInstalls = (_, _) => Task.FromResult<IReadOnlyList<Coordboard.Client.Agents.CliInstall>>([]),
             Admin = new LocalAdmin("admin-secret", "cli-secret"),
+            Browser = new FakeBrowser(),
             RunWorker = false,
             ConfigureWebHost = w => w.UseTestServer(),
         });
         await app.StartAsync();
         using var client = app.GetTestClient();
         client.BaseAddress = new Uri("http://127.0.0.1:7788");
-        var signIn = app.Services.GetRequiredService<SignInService>();
-        var url = await signIn.BeginAsync(default);
+        var url = await OpenPageAsync(app);
         var state = System.Web.HttpUtility.ParseQueryString(url.Query)["state"]!;
 
         using var res = await client.GetAsync($"/callback?code=the-code&state={Uri.EscapeDataString(state)}");
@@ -309,14 +309,14 @@ public sealed class EnrolRecoveryTests
             CliFind = _ => null,
             CliInstalls = (_, _) => Task.FromResult<IReadOnlyList<Coordboard.Client.Agents.CliInstall>>([]),
             Admin = new LocalAdmin("admin-secret", "cli-secret"),
+            Browser = new FakeBrowser(),
             RunWorker = false,
             ConfigureWebHost = w => w.UseTestServer(),
         });
         await app.StartAsync();
         using var client = app.GetTestClient();
         client.BaseAddress = new Uri("http://127.0.0.1:7788");
-        var signIn = app.Services.GetRequiredService<SignInService>();
-        var url = await signIn.BeginAsync(default);
+        var url = await OpenPageAsync(app);
         var state = System.Web.HttpUtility.ParseQueryString(url.Query)["state"]!;
 
         using var res = await client.GetAsync($"/callback?code=the-code&state={Uri.EscapeDataString(state)}");
@@ -324,5 +324,14 @@ public sealed class EnrolRecoveryTests
         res.StatusCode.ShouldBe(HttpStatusCode.Redirect);
         config.Current.DeviceId.ShouldNotBeNull();
         api.AccessibleProjectsCalls.ShouldBe(0);
+    }
+
+    /// <summary>The local page's Sign in: the address of the board's page.</summary>
+    private static async Task<Uri> OpenPageAsync(Microsoft.AspNetCore.Builder.WebApplication app)
+    {
+        var c = app.Services.GetRequiredService<ConfigStore>().Current;
+        var asked = await app.Services.GetRequiredService<Coordboard.Client.Setup.DeviceConnect>()
+            .AskAsync(new Coordboard.Client.Setup.ConnectRequest(c.Server, c.Project, null));
+        return asked.AuthorizeUrl!;
     }
 }

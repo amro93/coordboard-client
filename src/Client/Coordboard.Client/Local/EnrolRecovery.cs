@@ -28,6 +28,7 @@ public static class EnrolRecovery
 {
     public const string EnrolTitle = "Device enrolment failed";
     public const string SignInTitle = "Sign-in failed";
+    public const string CancelledTitle = "Sign-in cancelled";
 
     private const int MaxListedProjects = 20;
 
@@ -246,6 +247,14 @@ public static class EnrolRecovery
         html.Append("<p><a href=\"/\">Back to the client</a></p></body>");
         return html.ToString();
     }
+
+    /// <summary>CB-3795: after Cancel on the board's page. The person did it, so there is no cause to look for: only how to start again.</summary>
+    public static string RenderCancelled() =>
+        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>" + CancelledTitle + "</title>" +
+        "<body style=\"font-family:system-ui;margin:3rem 1.5rem;max-width:40rem;line-height:1.5\"><h1>" + CancelledTitle + "</h1>" +
+        "<p>You cancelled it on the board's page. Nothing was connected.</p>" +
+        "<p>To start again, press <strong>Sign in to coordboard</strong> on this client's page, or run the same command again in the terminal.</p>" +
+        "<p><a href=\"/\">Open this client's page</a></p></body></html>";
 
     /// <summary>
     /// CB-1568: the same guidance as one plain-text line block, for the local API's Problem detail (the console's

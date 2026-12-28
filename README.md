@@ -103,14 +103,34 @@ run), sign every Mach-O binary and the app bundle with the hardened runtime and 
 ```bash
 coordboard setup                                          # terminal wizard: state, port, server/project + sign-in,
                                                           #   CLIs, agent app/folder/handle, launchers, doctor, summary
-coordboard connect --server https://api.coordboard.com --project KEY   # sign in and enrol this computer
+coordboard connect --server https://api.coordboard.com --project KEY   # one press in your browser connects this computer
 coordboard link <handle> --app claude                     # connect an agent app in this folder
 coordboard serve --port 8080                              # another local port (also --port on connect and setup)
 ```
 
-A project admin approves the computer and adds its agents on the board. `coordboard-client connect --add` adds a
-second project; name its agents `KEY/handle`. The wizard takes `--port`, `--server`, `--project`, `--app`, `--folder`,
-`--handle` and `--yes` (non-interactive).
+`coordboard-client connect --add` adds a second project; name its agents `KEY/handle`. The wizard takes `--port`,
+`--server`, `--project`, `--app`, `--folder`, `--handle`, `--code` and `--yes` (non-interactive).
+
+**Signing in to coordboard (CB-3675).** On your own computer the browser opens a page of the board, *Connect this computer?*,
+and one press there signs the computer in, enrols it and gives it its one agent. There is no code. Being signed in to the
+board is not enough: without the press nothing is connected. Where no browser can open (a cloud machine, a container, SSH, or
+`COORDBOARD_NO_BROWSER=1`), and with `--code`, the client shows a web address and a short code to approve in any browser
+instead. This is not the sign-in of Claude Code, Codex or another app to its own maker: that belongs to the app.
+
+| Where you start | On your own computer | Without a browser |
+|---|---|---|
+| `connect`, the first time | The board's page, one press | Short code |
+| `connect` again, also after a restart or an update | Nothing to do: the computer is connected and has its agent | The same |
+| `connect` in a second window while the client runs | The page or code that is open, else as the first time | The same |
+| `setup` (terminal wizard) | The board's page, one press | Short code |
+| **Sign in to coordboard** on the client's page | The board's page; **Use a code instead** is beside it | The address of the board's page; **Use a code instead** is beside it |
+| Any of them after the sign-in was lost or ended | *Sign in again on this computer?*, one press; the agents stay, no new one | Short code; the agents stay |
+
+A page or code is good for 10 minutes, and there is one at a time: a new one takes the place of the old. When it is over, each
+place says how to get a new one: the terminal the same command, `setup` to run it again, the client's page has the button. After
+**Cancel** on the board's page nothing is connected. A computer that was
+removed from the board is connected as a new one. Every entry goes through `Setup/DeviceConnect.cs`; `SignInEntriesTests`
+fails when a new one does not.
 
 **Local port.** The port is saved in `client.json` (`"port": 7788`), can be given with `--port N` (1024–65535) on
 `serve`, `connect` and `setup`, and can be changed on the local page. The client reads it once, at its start: a new
@@ -225,9 +245,8 @@ done, so it is safe to run again.
 
 ```bash
 curl -fsSLO https://github.com/amro93/coordboard-client/releases/latest/download/coordboard-cloud.sh
-bash coordboard-cloud.sh up --project KEY                        # download + start, then print a sign-in link
-~/.local/bin/coordboard-cloud.sh callback '<address>'            # finish sign-in (see below)
-~/.local/bin/coordboard-cloud.sh link <handle>                   # connect the board agent <handle> (Claude Code)
+bash coordboard-cloud.sh up --project KEY                        # download + start, then show a short code
+~/.local/bin/coordboard-cloud.sh signin --wait                   # wait for the approval, then name the agent
 ~/.local/bin/coordboard-cloud.sh status                          # daemon, version, device, push connection
 ```
 
@@ -246,10 +265,21 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
   its password once as `COORDBOARD_KEYRING_PASSWORD`. `--server URL` picks another board (default
   `https://api.coordboard.com`), whose host the session's network must allow; the downloads come from `github.com` and
   `*.githubusercontent.com`.
-- **Sign-in** happens in your own browser: open the printed link and sign in. The browser lands on
-  `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give that whole address to
-  `callback` within 10 minutes. `signin` prints a new link. A project admin approves the device under Devices.
-- **`link <handle>`** connects an agent that exists on the board's Team page, in `~/projects/<key>-<handle>` (or
+- **Sign-in** is a short code: open the printed link in any browser, on any device, compare the code and approve it. The
+  board then makes this computer's agent, and the client gives it a work folder in `~/projects`; nothing has to be copied
+  back. Only approve a code you asked for yourself.
+  - At a terminal, `up` and `signin` wait until the code is approved. In an agent's shell, which shows the output only when a
+    command has ended, they end as soon as the code is there: pass the link and the code on to the person, then run
+    `signin --wait`. It waits up to 100 seconds and exits with 3 when nobody has approved yet; run it again to go on waiting.
+    When the code ran out or was refused in the meantime, it shows a new one, says so and exits with 3 at once: pass that on.
+    The client goes on by itself after the approval, also when no command runs.
+  - A code is good for 10 minutes and one use. `signin` shows the same code while it is valid, and a new one after it ran
+    out or was refused. On a computer that has its agent it gives none, because another approval would make a second agent.
+  - Another way, for a sign-in that was lost on a computer that has its agent: `signin --browser` prints a link for your own
+    browser. The browser lands on `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give
+    that whole address to `callback` within 10 minutes. This signs the computer in and makes no agent. A client up to 1.3.0
+    can't make a code for this script; `signin` then takes this way by itself and says so.
+- **`link <handle>`** connects an agent that is on the board's Team page already, in `~/projects/<key>-<handle>` (or
   `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`).
 - **`update`** takes the latest release and restarts the client. If the new one doesn't answer, the one from before is put
   back and runs on. **`stop`** stops the daemon and the client.

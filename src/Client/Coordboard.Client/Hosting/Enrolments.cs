@@ -120,6 +120,7 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         Share<ICredentialVault>(s);
         Share<LocalAdmin>(s);
         Share<IBrowserLauncher>(s);
+        Share<Setup.DeviceConnect>(s); // CB-3675: one open sign-in per computer, whichever project's page asks
         Share<IProcessRunner>(s);
         // CB-1966: this project's own connection (its token and tenant on every request), not the machine's HttpClient,
         // which belongs to the first project and carries its token.
