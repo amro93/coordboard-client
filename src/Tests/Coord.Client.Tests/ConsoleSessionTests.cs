@@ -2203,6 +2203,9 @@ public sealed class ConsoleSessionTests
         /// <summary>The session each open asked to resume (null: a new one).</summary>
         public List<string?> Resumes { get; } = [];
 
+        /// <summary>CB-3616: the mode each open asked for (null: the agent's own).</summary>
+        public List<string?> AskedModes { get; } = [];
+
         public Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default,
             IReadOnlyList<AcpMcpServer>? mcpServers = null, Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null,
             string? mode = null, string? resumeSessionId = null)
@@ -2212,6 +2215,7 @@ public sealed class ConsoleSessionTests
             {
                 Opens.Add((agent, folder, mcpServers ?? []));
                 Resumes.Add(resumeSessionId);
+                AskedModes.Add(mode);
                 n = Opens.Count;
             }
 
