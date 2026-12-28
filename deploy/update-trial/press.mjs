@@ -16,10 +16,10 @@ try {
   const state = () => page.evaluate(async () => (await fetch("/api/local/state")).json());
   await page.getByTestId("build-update-button").waitFor({ timeout: 60_000 });
   result.before = await state();
+  result.pressedAt = new Date().toISOString();
   await page.getByTestId("build-update-button").click();
   // Clients after 1.2.0 ask in a dialog of their own page.
   await page.getByTestId("confirm-yes").click({ timeout: 3_000 }).catch(() => {});
-  result.pressedAt = new Date().toISOString();
 
   // The client ends an update that hangs after 90 seconds; before that it waits for the old client to stop.
   const last = page.getByTestId("build-update-last");
@@ -27,13 +27,15 @@ try {
     await last.waitFor({ timeout: 240_000 });
   } catch {
     result.neededReload = true;
-    await page.reload();
-    await last.waitFor({ timeout: 30_000 });
+    await page.reload().catch(() => {}); // no client runs: the trial says so
+    await last.waitFor({ timeout: 10_000 }).catch(() => {});
   }
-  result.endedAt = new Date().toISOString();
-  result.pageSays = (await last.innerText()).trim();
+  if (await last.isVisible()) {
+    result.endedAt = new Date().toISOString();
+    result.pageSays = (await last.innerText()).trim();
+  }
   // The client connects to the board again on its own.
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; result.endedAt && i < 60; i++) {
     result.after = await state().catch(() => null);
     if (result.after?.device?.status === "approved" && result.after.agents.length > 0) break;
     await page.waitForTimeout(1_000);

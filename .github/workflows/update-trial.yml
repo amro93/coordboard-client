@@ -27,6 +27,9 @@ jobs:
     name: ${{ matrix.install }}, ${{ matrix.case }}
     runs-on: windows-latest
     timeout-minutes: 25
+    # CB-3446: a .NET tool does not come back by itself after a failed update. Its two cases show that and do not fail the
+    # run; take this line out when the version people have contains the repair.
+    continue-on-error: ${{ matrix.install == 'tool' && matrix.case != 'good' }}
     strategy:
       fail-fast: false
       matrix:

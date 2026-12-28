@@ -18,7 +18,9 @@ function Check([bool]$Ok, [string]$What) { if ($Ok) { Say "ok    $What" } else {
 function Need([bool]$Ok, [string]$What) { Check $Ok $What; if (-not $Ok) { throw "stopped: $What" } }
 function OwnerOf([int]$Port) {
     $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($c) { Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue }
+    $p = if ($c) { Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue }
+    # Read now: a process that has ended does not tell its path any more.
+    if ($p -and $p.Path) { [pscustomobject]@{ Id = $p.Id; Path = $p.Path } }
 }
 function WaitFor([scriptblock]$What, [int]$Seconds) {
     $until = (Get-Date).AddSeconds($Seconds)
@@ -67,13 +69,16 @@ try {
     Need ([bool](WaitFor { (Text $out) -match 'Open the local UI: (\S+)' } 30)) 'it printed the link to its page'
     $null = (Text $out) -match 'Open the local UI: (\S+)'; $env:TRIAL_LINK = $Matches[1]
 
+    function Reports([string]$Of) { @(Select-String -Path $log -SimpleMatch "`"clientVersion`":`"$($Of.Replace('+', '\u002B'))`"").Count }
+    $null = WaitFor { (Reports $old) -gt 0 } 60
+    $oldReports = Reports $old
     $answer = Join-Path $tmp 'press.json'
     node (Join-Path $PSScriptRoot 'press.mjs') $answer
     $page = Get-Content $answer -Raw | ConvertFrom-Json
     if ($page.pressedAt) { Say "Update pressed at $($page.pressedAt.ToUniversalTime().ToString('HH:mm:ss'))" }
     if ($page.endedAt) { Say "the page said how it ended after $([int]($page.endedAt - $page.pressedAt).TotalSeconds) s: $($page.pageSays)" }
     Check ([bool]$page.endedAt) 'the page says how the update ended'
-    if ($page.neededReload) { Say 'note  the open page did not show it by itself: it was loaded again' }
+    if ($page.endedAt -and $page.neededReload) { Say 'note  the open page did not show it by itself: it was loaded again' }
 
     $after = WaitFor { $p = OwnerOf $port; if ($p -and $p.Id -ne $before.Id) { $p } } 60
     Check ([bool]$after) 'a client runs again without help'
@@ -89,8 +94,8 @@ try {
         Check ($a -and $a.device.deviceId -eq $page.before.device.deviceId -and (Enrolments) -eq 1) 'with the sign-in from before: it enrolled once, before the update'
         Check ($a -and @($a.agents.handle) -contains 'trial-agent') 'its agent is there'
         Check ((Get-Content $config -Raw | ConvertFrom-Json).agents.'trial-agent'.workDir -eq $work) 'with its folder'
-        $shown = $wanted.Replace('+', '\u002B')
-        Check ([bool](WaitFor { Select-String -Path $log -SimpleMatch "`"clientVersion`":`"$shown`"" -Quiet } 60)) 'the board hears the version that runs'
+        $known = if ($Case -eq 'good') { 0 } else { $oldReports }
+        Check ([bool](WaitFor { (Reports $wanted) -gt $known } 90)) 'it reports its version to the board again'
     }
     $said = if (Test-Path $pointer) { (Get-Content $pointer -Raw | ConvertFrom-Json).lastUpdate }
     if ($Case -eq 'good') { Check ($said -and $said.outcome -eq 'updated') 'recorded as updated' }
@@ -100,14 +105,12 @@ try {
         Check (@(Get-CimInstance Win32_Process | Where-Object { "$($_.ExecutablePath)" -like '*coordboard-cb-client-*' }).Count -eq 0) 'nothing of the failed build runs on'
     }
 
-    if ($after) {
-        # The computer starts again: the installed command must start the right build.
-        Stop-Process -Id $after.Id -Force
-        $null = WaitFor { -not (OwnerOf $port) } 30
-        Start-Process $OldExe -ArgumentList 'serve' -WindowStyle Hidden
-        $again = WaitFor { OwnerOf $port } 90
-        Check ($again -and $again.Path -eq $after.Path) 'after a restart the installed command starts the same build'
-    }
+    # The computer starts again, or a person starts the client that did not come back: the installed command must do.
+    if ($after) { Stop-Process -Id $after.Id -Force; $null = WaitFor { -not (OwnerOf $port) } 30 }
+    Start-Process $OldExe -ArgumentList 'serve' -WindowStyle Hidden
+    $again = WaitFor { OwnerOf $port } 90
+    $right = if ($after) { $after.Path } else { $before.Path }
+    Check ($again -and $again.Path -eq $right) "started by hand, the installed command runs $right"
 } catch {
     $failed = $true; Say "FAIL  $($_.Exception.Message)"
 } finally {
