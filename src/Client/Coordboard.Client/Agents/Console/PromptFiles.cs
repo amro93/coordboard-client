@@ -15,14 +15,28 @@ public sealed record LocalPromptFile(string Path, string Name, string Type, bool
 /// <c>.coordboard/attachments/&lt;prompt&gt;/</c>, which git ignores. The board has checked them; the names are made safe again
 /// here all the same, nothing that is there is overwritten, and a picture loses its place and camera first.
 /// </summary>
-public sealed class PromptFiles(IServerApi api, ConfigStore config)
+public sealed class PromptFiles(IServerApi api, ConfigStore config, TimeProvider? clock = null)
 {
+    /// <summary>A download ends when no byte came for this long: the agent's other commands wait behind it.</summary>
+    internal static readonly TimeSpan Silence = TimeSpan.FromSeconds(45);
+
+    /// <summary>All files of one prompt together: 50 MB on a slow line take about eight minutes.</summary>
+    internal static readonly TimeSpan AtMost = TimeSpan.FromMinutes(10);
+
+    /// <summary>How often a slow download says that it goes on; the board calls a prompt lost after two minutes without a word.</summary>
+    internal static readonly TimeSpan TellEvery = TimeSpan.FromSeconds(30);
+
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+
     public const string Folder = ".coordboard/attachments";
     private const string BadCharacters = "<>:\"/\\|?*";
 
-    /// <summary>The files on this computer, or why not (then nothing of them is left here).</summary>
+    /// <summary>
+    /// The files on this computer, or why not (then nothing of them is left here). <paramref name="progress"/> hears of a slow
+    /// download; <paramref name="stop"/> is the person's Stop, which ends it at once.
+    /// </summary>
     public async Task<(IReadOnlyList<LocalPromptFile> Files, string? Refusal)> FetchAsync(string token, string project, Guid device, Guid command, string handle,
-        IReadOnlyList<PromptFile> files, CancellationToken ct = default)
+        IReadOnlyList<PromptFile> files, CancellationToken ct = default, Func<string, Task>? progress = null, CancellationToken stop = default)
     {
         ArgumentNullException.ThrowIfNull(files);
         if (files.Count == 0) return ([], null);
@@ -32,15 +46,33 @@ public sealed class PromptFiles(IServerApi api, ConfigStore config)
         if (IsLink(Path.Combine(work, ".coordboard")) || IsLink(Path.Combine(work, ".coordboard", "attachments")))
             return ([], $"{Folder} in @{handle}'s folder leads somewhere else: remove that link");
         if (Directory.Exists(target)) return ([], "the files of this prompt are here already");
+        using var silence = new CancellationTokenSource(Silence, _clock);
+        using var atMost = new CancellationTokenSource(AtMost, _clock);
+        using var end = CancellationTokenSource.CreateLinkedTokenSource(ct, stop, silence.Token, atMost.Token);
+        var saved = new List<LocalPromptFile>();
+        var told = _clock.GetUtcNow();
+
+        async ValueTask ArrivedAsync()
+        {
+            if (progress is not null && _clock.GetUtcNow() - told >= TellEvery)
+            {
+                silence.CancelAfter(Timeout.InfiniteTimeSpan); // the board's answer is not the file store's silence
+                told = _clock.GetUtcNow();
+                await TellAsync(progress, $"fetching the attached files ({saved.Count} of {files.Count} here)").ConfigureAwait(false);
+            }
+
+            silence.CancelAfter(Silence);
+        }
+
         try
         {
             Directory.CreateDirectory(target);
             AgentLink.ExcludeFromGit(work, Folder + "/");
-            var saved = new List<LocalPromptFile>();
             foreach (var file in files)
             {
-                using var bytes = new MemoryStream();
-                await api.DownloadPromptFileAsync(token, project, device, command, file.Id, bytes, file.Size, ct).ConfigureAwait(false);
+                using var bytes = new ArrivingStream(ArrivedAsync);
+                silence.CancelAfter(Silence);
+                await api.DownloadPromptFileAsync(token, project, device, command, file.Id, bytes, file.Size, end.Token).ConfigureAwait(false);
                 var image = IsImage(file.Name);
                 var data = image ? PhotoMetadata.Clean(bytes.ToArray()) : bytes.ToArray();
                 var path = FreePath(target, SafeName(file.Name));
@@ -59,7 +91,36 @@ public sealed class PromptFiles(IServerApi api, ConfigStore config)
         {
             Remove(target);
             ct.ThrowIfCancellationRequested();
-            return ([], $"the files did not arrive on this computer: {e.Message}");
+            if (stop.IsCancellationRequested) return ([], Stopped);
+            var why = e is not OperationCanceledException ? e.Message
+                : atMost.IsCancellationRequested ? $"they took longer than {AtMost.TotalMinutes:0} minutes"
+                : $"nothing came for {Silence.TotalSeconds:0} seconds";
+            return ([], $"the files did not arrive on this computer: {why}");
+        }
+    }
+
+    /// <summary>The refusal of a prompt that a Stop ended before its files were here.</summary>
+    internal const string Stopped = "it was stopped before its files were here";
+
+    private static async Task TellAsync(Func<string, Task> progress, string what)
+    {
+        try
+        {
+            await progress(what).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or ServerApiException or HttpRequestException or OperationCanceledException)
+        {
+            // The files still come. When the board doesn't hear of it, the prompt's own result tells it.
+        }
+    }
+
+    /// <summary>Says when bytes arrive, whoever writes them.</summary>
+    private sealed class ArrivingStream(Func<ValueTask> arrived) : MemoryStream
+    {
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await base.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            await arrived().ConfigureAwait(false);
         }
     }
 

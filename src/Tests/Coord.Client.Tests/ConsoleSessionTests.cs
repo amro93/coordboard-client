@@ -1087,6 +1087,44 @@ public sealed class ConsoleSessionTests
         public void RestartClient() { }
     }
 
+    [Fact]
+    public async Task CB1758_a_stop_does_not_wait_for_files_on_their_way()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        acp.Session!.TakesFiles = true;
+        var file = Guid.NewGuid();
+        h.Api.PromptFiles[file] = "hello"u8.ToArray();
+        var fetching = new TaskCompletionSource();
+        h.Api.PromptFileComes = async (_, ct) =>
+        {
+            fetching.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var runner = new BoardCommandRunner(h.Api, h.Config, new NoopBoardActions(), h.Log, console: manager, promptFiles: new PromptFiles(h.Api, h.Config));
+        Task<BoardCommandOutcome?> RunAsync(string command, bool withFile = false) => runner.RunAsync(BoardCommand.From(new PushEvent("control", JsonSerializer.SerializeToElement(new
+        {
+            kind = "command", id = Guid.NewGuid(), deviceId = h.Config.Current.DeviceId, command, agent = Handle, consoleSessionId = sessionId, text = "read this", requestedBy = "alice",
+            files = withFile ? new[] { new { id = file, name = "notes.txt", type = "text/plain", size = 5 } } : null,
+        })))!, CancellationToken.None);
+
+        var first = RunAsync("console.prompt", withFile: true);
+        await fetching.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        var second = RunAsync("console.prompt", withFile: true); // waits behind the first; the Stop is for it too
+        var stop = RunAsync("console.cancel");
+
+        (await stop.WaitAsync(TimeSpan.FromSeconds(20))).ShouldNotBeNull();
+        (await first)!.Detail.ShouldContain("stopped before its files were here");
+        (await second)!.Detail.ShouldContain("stopped before its files were here");
+        acp.Session.Prompts.ShouldBeEmpty();
+
+        h.Api.PromptFileComes = null;
+        (await RunAsync("console.prompt", withFile: true))!.Status.ShouldBe("done", "a prompt after the Stop brings its files again");
+        await manager.CloseAsync(Handle, "test");
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

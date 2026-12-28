@@ -129,7 +129,16 @@ public sealed class BoardCommandRunner(
         public SemaphoreSlim Turn { get; } = new(1, 1);
 
         public int Users { get; set; }
+
+        /// <summary>CB-1758: how many Stops wait in this lane; no files are fetched for a prompt before them.</summary>
+        public int Stops { get; set; }
+
+        /// <summary>CB-1758: ends the fetching of the files of the prompt that has the turn; null while none is fetched.</summary>
+        public CancellationTokenSource? Fetch { get; set; }
     }
+
+    /// <summary>CB-1758: what a person sends to end the agent's work: it doesn't wait for files that are on their way.</summary>
+    private static bool EndsFetch(string kind) => kind is "console.cancel" or "console.dequeue" or "console.close" or "agent.stop" or "agent.restart";
 
     internal (int Seen, int Lanes) Kept
     {
@@ -194,12 +203,15 @@ public sealed class BoardCommandRunner(
         ArgumentNullException.ThrowIfNull(c);
         if (config.Current is not { Project: { } project, DeviceId: { } device }) return null;
         var lane = Enter(c.Agent ?? "");
+        var stops = EndsFetch(c.Kind);
+        if (stops) StopFetch(lane);
         try
         {
             await lane.Turn.WaitAsync(ct).ConfigureAwait(false);
         }
         catch
         {
+            if (stops) StopDone(lane);
             Leave(c.Agent ?? "", lane);
             throw;
         }
@@ -217,7 +229,7 @@ public sealed class BoardCommandRunner(
             }
 
             started = true;
-            var outcome = await ExecuteAsync(c, token, project, device, ct).ConfigureAwait(false);
+            var outcome = await ExecuteAsync(c, lane, token, project, device, ct).ConfigureAwait(false);
             log.Write(outcome.Status == "done" ? LogKinds.Info : LogKinds.Error, c.Agent, $"board command {c.Kind}: {outcome.Status}: {outcome.Detail}");
             state?.AddAction(project, c.Agent ?? "device", _clock.GetUtcNow(), "board:" + c.Kind, outcome.Detail, outcome.Status == "done", "board");
             started = false; // the final step is being reported: a failure from here on is the report's, not the action's
@@ -246,12 +258,53 @@ public sealed class BoardCommandRunner(
         }
         finally
         {
+            if (stops) StopDone(lane);
             lane.Turn.Release();
             Leave(c.Agent ?? "", lane);
         }
     }
 
-    private async Task<BoardCommandOutcome> ExecuteAsync(BoardCommand c, string token, string project, Guid device, CancellationToken ct)
+    private void StopFetch(Lane lane)
+    {
+        lock (_gate)
+        {
+            lane.Stops++;
+            _ = lane.Fetch?.CancelAsync(); // its callbacks run elsewhere, not under this lock
+        }
+    }
+
+    private void StopDone(Lane lane)
+    {
+        lock (_gate)
+        {
+            lane.Stops--;
+        }
+    }
+
+    /// <summary>CB-1758: fetches the files of a prompt; a Stop that came or comes meanwhile ends it.</summary>
+    private async Task<(IReadOnlyList<LocalPromptFile> Files, string? Refusal)> FetchAsync(Lane lane, Func<CancellationToken, Task<(IReadOnlyList<LocalPromptFile>, string?)>> fetch)
+    {
+        using var stop = new CancellationTokenSource();
+        lock (_gate)
+        {
+            if (lane.Stops > 0) return ([], PromptFiles.Stopped);
+            lane.Fetch = stop;
+        }
+
+        try
+        {
+            return await fetch(stop.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                lane.Fetch = null;
+            }
+        }
+    }
+
+    private async Task<BoardCommandOutcome> ExecuteAsync(BoardCommand c, Lane lane, string token, string project, Guid device, CancellationToken ct)
     {
         var h = c.Agent;
         if ((c.Kind.StartsWith("agent.", StringComparison.Ordinal) || c.Kind.StartsWith("console.", StringComparison.Ordinal))
@@ -281,7 +334,8 @@ public sealed class BoardCommandRunner(
                         if (console.RefusesFiles(h!, wanted) is { } no) return new("refused", no);
                         if (promptFiles is null) return new("refused", "this client can't take files with a prompt");
                         await Working("fetching the attached files").ConfigureAwait(false);
-                        (attached, var refusal) = await promptFiles.FetchAsync(token, project, device, c.Id, h!, wanted, ct).ConfigureAwait(false);
+                        (attached, var refusal) = await FetchAsync(lane, stop => promptFiles.FetchAsync(token, project, device, c.Id, h!, wanted, ct, Working, stop))
+                            .ConfigureAwait(false);
                         if (refusal is not null) return new("refused", refusal);
                     }
 

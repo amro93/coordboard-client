@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Config;
+using Microsoft.Extensions.Time.Testing;
 
 namespace Coord.Client.Tests;
 
@@ -13,13 +14,14 @@ public sealed class PromptFilesTests : IDisposable
 
     private readonly string _work = Directory.CreateTempSubdirectory("cb1758-").FullName;
     private readonly HostHarness _h;
+    private readonly FakeTimeProvider _clock = new();
     private readonly PromptFiles _files;
     private readonly Guid _command = Guid.NewGuid();
 
     public PromptFilesTests()
     {
         _h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = _work });
-        _files = new PromptFiles(_h.Api, _h.Config);
+        _files = new PromptFiles(_h.Api, _h.Config, _clock);
     }
 
     public void Dispose()
@@ -63,6 +65,57 @@ public sealed class PromptFilesTests : IDisposable
         files.ShouldBeEmpty();
         refusal.ShouldNotBeNull().ShouldContain("did not arrive");
         Directory.Exists(Target).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task A_download_that_stands_still_ends_with_the_reason_and_leaves_nothing()
+    {
+        var started = new TaskCompletionSource();
+        _h.Api.PromptFileComes = async (to, ct) =>
+        {
+            await to.WriteAsync("first bytes"u8.ToArray(), ct);
+            started.SetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+
+        var fetch = FetchAsync(Board("big.txt", "x"u8.ToArray()));
+        await started.Task;
+        _clock.Advance(PromptFiles.Silence);
+
+        (await fetch.WaitAsync(TimeSpan.FromSeconds(20))).Refusal.ShouldBe("the files did not arrive on this computer: nothing came for 45 seconds");
+        Directory.Exists(Target).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task A_slow_download_goes_on_and_says_so_until_it_takes_too_long()
+    {
+        var told = new List<string>();
+        var parts = 6;
+        _h.Api.PromptFileComes = async (to, ct) =>
+        {
+            for (var i = 0; i < parts; i++)
+            {
+                _clock.Advance(TimeSpan.FromSeconds(40));
+                ct.ThrowIfCancellationRequested();
+                await to.WriteAsync("x"u8.ToArray(), ct);
+            }
+        };
+        Task<(IReadOnlyList<LocalPromptFile> Files, string? Refusal)> SlowAsync(Guid command) => _files.FetchAsync("device-token", "BIM", Guid.NewGuid(), command, Handle,
+            [Board("slow.txt", "x"u8.ToArray())], CancellationToken.None, what =>
+            {
+                told.Add(what);
+                throw new HttpRequestException("a board that doesn't answer is no reason to end it");
+            });
+
+        var (files, refusal) = await SlowAsync(_command);
+
+        refusal.ShouldBeNull("four minutes, but never 45 seconds without a byte");
+        (await File.ReadAllTextAsync(files.ShouldHaveSingleItem().Path)).ShouldBe("xxxxxx");
+        told.Count.ShouldBe(6);
+        told[0].ShouldBe("fetching the attached files (0 of 1 here)");
+
+        parts = 100;
+        (await SlowAsync(Guid.NewGuid())).Refusal.ShouldBe("the files did not arrive on this computer: they took longer than 10 minutes");
     }
 
     [Fact]
