@@ -57,7 +57,7 @@ public static class ClientBuilds
         ArgumentNullException.ThrowIfNull(fileExists);
         var exe = ExeIn(dir);
         if (fileExists(exe)) return exe;
-        if (dir.Length >= 0) return null;
+        if (!fileExists(Path.Combine(dir, "coordboard-client.dll"))) return null; // removed, or another tool version by now
         for (var d = new DirectoryInfo(Normalize(dir)); d.Parent is { } parent; d = parent)
         {
             if (d.Name == ".store") return fileExists(ExeIn(parent.FullName)) ? ExeIn(parent.FullName) : null;
