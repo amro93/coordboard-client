@@ -144,31 +144,41 @@ permissions through the board (its sandbox and `-a never` only) — that is a kn
 
 ## Claude Code cloud sessions (and other containers)
 
-[`deploy/cloud-session/coordboard-cloud.sh`](deploy/cloud-session/coordboard-cloud.sh) does everything a Claude Code
-cloud session (or any Linux container without systemd) needs: install, build, run, connect and keep the client running.
-Every step checks what is already done, so it is safe to run again.
+[`coordboard-cloud.sh`](deploy/cloud-session/coordboard-cloud.sh) does everything a Claude Code cloud session (or any
+Linux container without systemd) needs: it downloads the published client, checks it, starts it, connects it and keeps
+it running. It needs no copy of this repository and no .NET SDK, and it builds nothing. Every step checks what is already
+done, so it is safe to run again.
 
 ```bash
-deploy/cloud-session/coordboard-cloud.sh up --project KEY        # install + build + start, then print a sign-in link
-deploy/cloud-session/coordboard-cloud.sh callback '<address>'    # finish sign-in (see below)
-deploy/cloud-session/coordboard-cloud.sh link <handle>           # connect the board agent <handle> (Claude Code)
-deploy/cloud-session/coordboard-cloud.sh status                  # daemon, version, device, push connection
+curl -fsSLO https://github.com/amro93/coordboard-client/releases/latest/download/coordboard-cloud.sh
+bash coordboard-cloud.sh up --project KEY                        # download + start, then print a sign-in link
+~/.local/bin/coordboard-cloud.sh callback '<address>'            # finish sign-in (see below)
+~/.local/bin/coordboard-cloud.sh link <handle>                   # connect the board agent <handle> (Claude Code)
+~/.local/bin/coordboard-cloud.sh status                          # daemon, version, device, push connection
 ```
 
-- **`up`** installs what is missing (`libsecret-tools`, `gnome-keyring`, `dbus`, the .NET 11 SDK in `~/.dotnet`, the
-  `@agentclientprotocol/claude-agent-acp` adapter, which needs Node.js 22+), pulls this repository (when it is a clean `main`), builds the local page and
-  the client and installs it as a dotnet tool. It then starts the client in its own keyring session under a **restart
-  daemon** (`~/.local/bin/keep-coordboard-client.sh`, restarts it 10 s after any exit) and adds **startup triggers**
-  (`~/.bashrc`, `~/.profile` and a Claude Code `SessionStart` hook) that start the daemon whenever the container comes
-  back. The keyring password is generated once into `~/.config/coordboard/keyring.pass` (mode 600); for a keyring made
-  before, pass its password once as `COORDBOARD_KEYRING_PASSWORD`. `--server URL` picks another board
-  (default `https://api.coordboard.com`), whose host the session's network must allow.
+Releases up to 1.3.0 don't have the script as a file. Until the next one is out, take it from this repository instead:
+`curl -fsSLO https://raw.githubusercontent.com/amro93/coordboard-client/main/deploy/cloud-session/coordboard-cloud.sh`
+
+- **`up`** downloads the client of the [latest release](https://github.com/amro93/coordboard-client/releases/latest) for
+  this machine (about 55 MB, the .NET runtime is inside), compares it with the release's `SHA256SUMS.txt`, starts it once
+  to see that it runs here, and puts it into `~/.local/share/coordboard-client`. A download that doesn't match is not
+  used, and what was installed stays. It also installs what is missing (`libsecret-tools`, `gnome-keyring`, `dbus`, and
+  from npm the `@agentclientprotocol/claude-agent-acp` adapter, which needs Node.js 22+) and keeps a copy of itself in
+  `~/.local/bin`. It then starts the client in its own keyring session under a **restart daemon**
+  (`~/.local/bin/keep-coordboard-client.sh`, restarts it 10 s after any exit) and adds **startup triggers** (`~/.bashrc`,
+  `~/.profile` and a Claude Code `SessionStart` hook) that start the daemon whenever the container comes back. The
+  keyring password is generated once into `~/.config/coordboard/keyring.pass` (mode 600); for a keyring made before, pass
+  its password once as `COORDBOARD_KEYRING_PASSWORD`. `--server URL` picks another board (default
+  `https://api.coordboard.com`), whose host the session's network must allow; the downloads come from `github.com` and
+  `*.githubusercontent.com`.
 - **Sign-in** happens in your own browser: open the printed link and sign in. The browser lands on
   `http://127.0.0.1:7788/callback?code=...` and says it can't connect (that is expected); give that whole address to
   `callback` within 10 minutes. `signin` prints a new link. A project admin approves the device under Devices.
 - **`link <handle>`** connects an agent that exists on the board's Team page, in `~/projects/<key>-<handle>` (or
   `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`).
-- **`update`** pulls, rebuilds and restarts; **`stop`** stops the daemon and the client.
+- **`update`** takes the latest release and restarts the client. If the new one doesn't answer, the one from before is put
+  back and runs on. **`stop`** stops the daemon and the client.
 
 **Staying online.** A cloud session's container stops when the session is idle, and the client with it; the startup
 triggers bring it back when the session resumes. `coordboard-cloud.sh keepalive` writes a heartbeat (with the machine's

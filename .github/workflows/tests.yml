@@ -54,6 +54,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash deploy/release/apple-signing-state.test.sh
       - run: bash deploy/release/build-version.test.sh
+      - run: bash deploy/cloud-session/coordboard-cloud.test.sh
 
   console:
     name: Local page tests

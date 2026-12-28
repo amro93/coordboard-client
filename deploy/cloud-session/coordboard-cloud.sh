@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# coordboard-client in a Claude Code cloud session (or any Linux container without systemd): install, build, run,
-# connect and keep it running. Safe to run again: every step checks what is already done.
+# coordboard-client in a Claude Code cloud session (or any Linux container without systemd): download the published client,
+# run it, connect it and keep it running. No repository, no SDK, nothing is built here. Safe to run again.
 #
-#   coordboard-cloud.sh up [--server URL] [--project KEY]   install + build + start the client and its restart daemon,
+#   coordboard-cloud.sh up [--server URL] [--project KEY]   install + start the client and its restart daemon,
 #                                                            add the startup triggers; with --project, start sign-in
 #   coordboard-cloud.sh signin                              print a new sign-in link (open it in your own browser)
 #   coordboard-cloud.sh callback '<127.0.0.1 address>'      finish sign-in with the address your browser landed on
@@ -10,14 +10,18 @@
 #                                                            connect the board agent <handle> (Claude Code) in its folder
 #   coordboard-cloud.sh status                              daemon, version, sign-in, device and push connection
 #   coordboard-cloud.sh keepalive [SECONDS]                 heartbeat for the session's background task (see README)
-#   coordboard-cloud.sh update                              pull, rebuild and restart the client
+#   coordboard-cloud.sh update                              take the latest published client and restart it
 #   coordboard-cloud.sh stop                                stop the restart daemon and the client
 #
 # Nothing secret is printed except the local page link (127.0.0.1 only). The keyring password is generated once and
 # kept in ~/.config/coordboard/keyring.pass (mode 600).
 set -euo pipefail
 
-CLIENT_REPO_URL="${COORDBOARD_CLIENT_REPO:-https://github.com/amro93/coordboard-client.git}"
+RELEASES="${COORDBOARD_CLIENT_REPO:-https://github.com/amro93/coordboard-client}"
+RELEASES="${RELEASES%.git}"
+# The folder and marker of https://coordboard.com/install.sh: either one updates the other's install.
+INSTALL_DIR="${COORDBOARD_INSTALL_DIR:-$HOME/.local/share/coordboard-client}"
+MARKER=".coordboard-client-install"
 DEFAULT_SERVER="https://api.coordboard.com"
 BIN="$HOME/.local/bin"
 DATA="$HOME/.local/share/coordboard"
@@ -25,35 +29,25 @@ CONF="$HOME/.config/coordboard"
 PASSFILE="$CONF/keyring.pass"
 JAR="$CONF/.local-page.cookies"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-export PATH="$HOME/.dotnet:$HOME/.dotnet/tools:$PATH" DOTNET_ROOT="$HOME/.dotnet" DOTNET_CLI_TELEMETRY_OPTOUT=1
+export PATH="$INSTALL_DIR:$BIN:$PATH"
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
 port() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("port",7788))' "$CONF/client.json" 2>/dev/null || echo 7788; }
 
-# The client's checkout: the one this script is in, else ~/coordboard-client (cloned on first use).
-repo_dir() {
-  local here; here="$(git -C "$(dirname "$SCRIPT_PATH")" rev-parse --show-toplevel 2>/dev/null || true)"
-  if [ -n "$here" ] && [ -d "$here/src/Client/Coordboard.Client" ]; then echo "$here"; else echo "$HOME/coordboard-client"; fi
-}
-
 install_deps() {
   local need=()
   command -v secret-tool >/dev/null || need+=(libsecret-tools)
   command -v gnome-keyring-daemon >/dev/null || need+=(gnome-keyring)
   command -v dbus-run-session >/dev/null || need+=(dbus)
-  command -v git >/dev/null || need+=(git)
   command -v curl >/dev/null || need+=(curl)
+  command -v python3 >/dev/null || need+=(python3)
   if [ ${#need[@]} -gt 0 ]; then
     say "Installing ${need[*]}"
     as_root apt-get update -qq && as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}" >/dev/null
   fi
-  if ! dotnet --list-sdks 2>/dev/null | grep -q '^11\.'; then
-    say "Installing the .NET 11 SDK in ~/.dotnet (hosts dot.net, builds.dotnet.microsoft.com)"
-    curl -sSfL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 11.0 --install-dir "$HOME/.dotnet" >/dev/null
-  fi
-  command -v node >/dev/null && command -v npm >/dev/null || die "Node.js 22+ and npm are needed to install the Claude Code ACP adapter and build the local page (Claude Code cloud sessions have them)."
+  command -v node >/dev/null && command -v npm >/dev/null || die "Node.js 22+ and npm are needed to install the Claude Code ACP adapter (Claude Code cloud sessions have them)."
   local node_major
   node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
   if ! command -v claude-agent-acp >/dev/null && [ "${node_major:-0}" -lt 22 ]; then
@@ -66,29 +60,62 @@ install_deps() {
   command -v claude >/dev/null || say "Claude Code (claude) is not on PATH: the client can't wake a Claude Code agent until it is."
 }
 
-fetch_source() {
-  local dir; dir="$(repo_dir)"
-  if [ ! -d "$dir/.git" ] && [ ! -f "$dir/.git" ]; then
-    say "Cloning the client into $dir"
-    git clone -q "$CLIENT_REPO_URL" "$dir"
-  elif [ -z "$(git -C "$dir" status --porcelain)" ] && [ "$(git -C "$dir" rev-parse --abbrev-ref HEAD)" = main ]; then
-    say "Pulling the client (main)"
-    git -C "$dir" pull -q --ff-only || say "Pull failed: building what is checked out."
-  else
-    say "Building the client as checked out in $dir (not on a clean main: not pulled)"
-  fi
+# The version in a folder ("1.2.1" of "1.2.1+f547586"); nothing when no client starts from there.
+version_in() { "$1/coordboard-client" --version 2>/dev/null | head -1 | cut -d+ -f1 || true; }
+
+# Finds the latest release and reads its checksums into $WORK. Sets TAG and VERSION.
+latest_release() {
+  local url
+  url="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "$RELEASES/releases/latest")" || die "could not reach $RELEASES/releases/latest: allow its host in the session's network settings, then run this again. Nothing was changed."
+  case "$url" in */releases/tag/v*) TAG="${url##*/}"; VERSION="${TAG#v}";; *) die "no published client found at $RELEASES/releases (got '$url'). Nothing was changed.";; esac
+  WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+  curl -fsSL -o "$WORK/SHA256SUMS.txt" "$RELEASES/releases/download/$TAG/SHA256SUMS.txt" || die "could not download the checksums of $TAG. Nothing was changed."
 }
 
-build_client() {
-  local dir sha; dir="$(repo_dir)"; sha="$(git -C "$dir" rev-parse --short=7 HEAD)"
-  say "Building the local page and the client ($sha)"
-  (cd "$dir/clients/local" && npm ci --silent --no-audit --no-fund >/dev/null && npm run -s build >/dev/null 2>&1)
-  rm -rf "$dir/artifacts"
-  # Git config injected by some sandboxes breaks the build's git calls: build without it.
-  env -u GIT_CONFIG_COUNT dotnet pack "$dir/src/Client/Coordboard.Client" -c Release -o "$dir/artifacts" -p:SourceRevisionId="$sha" -nologo -v q >/dev/null
-  dotnet tool uninstall -g coordboard-client >/dev/null 2>&1 || true
-  dotnet tool install -g coordboard-client --add-source "$dir/artifacts" >/dev/null
-  say "Installed $(coordboard-client --version 2>/dev/null | head -1)"
+checksum_of() { awk -v f="$1" '{ n = $2; sub(/^\*/, "", n); if (n == f) { print tolower($1); exit } }' "$WORK/SHA256SUMS.txt"; }
+
+# Downloads one file of the release into $WORK and stops unless its checksum is the published one.
+fetch_checked() {
+  local file="$1" wanted got; wanted="$(checksum_of "$file")"
+  [[ "$wanted" =~ ^[0-9a-f]{64}$ ]] || die "release $TAG has no checksum for $file. Nothing was changed."
+  curl -fsSL -o "$WORK/$file" "$RELEASES/releases/download/$TAG/$file" || die "could not download $file of $TAG. Nothing was changed."
+  got="$(sha256sum "$WORK/$file" | cut -d' ' -f1)"
+  [ "$got" = "$wanted" ] || die "$file is damaged or was changed on the way (checksum $got, expected $wanted): it was not used. Nothing was changed; run this again."
+}
+
+# Puts the latest published client into $INSTALL_DIR; the one from before stays in $INSTALL_DIR.previous until the new one runs.
+# Sets INSTALLED=1 when it changed something.
+install_client() {
+  local arch rid file now started; INSTALLED=0; started="$(date +%s)"
+  case "$(uname -m)" in x86_64|amd64) arch=x64;; arm64|aarch64) arch=arm64;; *) die "no published client for the CPU $(uname -m): there are builds for x64 and arm64";; esac
+  rid="linux-$arch"; file="coordboard-client-$VERSION-$rid.zip"
+  if [ -e "$INSTALL_DIR" ] && [ ! -f "$INSTALL_DIR/$MARKER" ] && [ ! -f "$INSTALL_DIR/coordboard-client" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
+    die "$INSTALL_DIR holds something else than a coordboard-client: move it, or set COORDBOARD_INSTALL_DIR to another folder"
+  fi
+  now="$(version_in "$INSTALL_DIR")"
+  if [ "$now" = "$VERSION" ]; then say "coordboard-client $VERSION is installed already"; return; fi
+  # The board may have updated this client to a build after the release: never go back behind it.
+  if [ -n "$now" ] && [ "$(printf '%s\n%s\n' "$now" "$VERSION" | sort -V | tail -1)" = "$now" ]; then say "coordboard-client $now is installed; the published release is $VERSION: kept"; return; fi
+  say "Downloading coordboard-client $VERSION ($rid)"
+  fetch_checked "$file"
+  local new="$INSTALL_DIR.new"
+  rm -rf "$new"; mkdir -p "$new"
+  python3 -m zipfile -e "$WORK/$file" "$new" || die "could not unpack $file (disk full?). Nothing was changed."
+  chmod +x "$new/coordboard-client" "$new/coordboard" "$new/cb" 2>/dev/null || true # python's unzip drops the file modes
+  if [ "$(version_in "$new")" != "$VERSION" ]; then rm -rf "$new"; die "the downloaded client $VERSION does not start on this machine. Nothing was changed."; fi
+  : > "$new/$MARKER"
+  if [ -n "$now" ]; then rm -rf "$INSTALL_DIR.previous"; mv "$INSTALL_DIR" "$INSTALL_DIR.previous"; else rm -rf "$INSTALL_DIR"; fi
+  mv "$new" "$INSTALL_DIR"
+  mkdir -p "$BIN"; ln -sfn "$INSTALL_DIR/coordboard-client" "$BIN/coordboard-client"
+  INSTALLED=1
+  say "Installed coordboard-client $VERSION${now:+ (before: $now)}: $(( $(stat -c %s "$WORK/$file") / 1000000 )) MB, checksum ok, $(( $(date +%s) - started )) s"
+  [ ! -e "$HOME/.dotnet/tools/coordboard-client" ] || say "The client built here earlier (~/.dotnet/tools) is no longer used. To remove it: dotnet tool uninstall -g coordboard-client"
+}
+
+# This script beside the client, so that the later commands need no download: ~/.local/bin/coordboard-cloud.sh.
+keep_script() {
+  mkdir -p "$BIN"
+  [ "$SCRIPT_PATH" = "$(readlink -f "$BIN/coordboard-cloud.sh" 2>/dev/null || true)" ] || install -m 755 "$SCRIPT_PATH" "$BIN/coordboard-cloud.sh"
 }
 
 keyring_password() {
@@ -107,10 +134,13 @@ keyring_password() {
 install_daemon() {
   mkdir -p "$BIN" "$DATA"
   local acp_path; acp_path="$(dirname "$(command -v claude-agent-acp 2>/dev/null || command -v node)")"
-  cat > "$BIN/keep-coordboard-client.sh" <<DAEMON
+  local keep; keep="$(mktemp)"
+  cat > "$keep" <<DAEMON
 #!/usr/bin/env bash
 # Keeps coordboard-client serve running in its own keyring session: restarts it 10 s after any exit (written by coordboard-cloud.sh).
-export PATH="\$HOME/.dotnet:\$HOME/.dotnet/tools:$acp_path:\$PATH" DOTNET_ROOT="\$HOME/.dotnet" COORDBOARD_NO_BROWSER=1
+export PATH="$INSTALL_DIR:\$HOME/.local/bin:$acp_path:\$PATH" COORDBOARD_NO_BROWSER=1
+# A .NET SDK of this machine's own stays there for the agents; the client doesn't need it.
+[ -d "\$HOME/.dotnet" ] && export PATH="\$PATH:\$HOME/.dotnet:\$HOME/.dotnet/tools" DOTNET_ROOT="\$HOME/.dotnet"
 [ -z "\${CLAUDE_CODE_EXECUTABLE:-}" ] && command -v claude >/dev/null && export CLAUDE_CODE_EXECUTABLE="\$(command -v claude)"
 cd "\$HOME"
 while true; do
@@ -120,6 +150,9 @@ while true; do
   sleep 10
 done
 DAEMON
+  DAEMON_CHANGED=0
+  if ! cmp -s "$keep" "$BIN/keep-coordboard-client.sh"; then DAEMON_CHANGED=1; cat "$keep" > "$BIN/keep-coordboard-client.sh.new"; mv "$BIN/keep-coordboard-client.sh.new" "$BIN/keep-coordboard-client.sh"; fi
+  rm -f "$keep"
   cat > "$BIN/start-coordboard-client-daemon.sh" <<'START'
 #!/usr/bin/env bash
 # Starts the coordboard-client restart daemon unless it already runs. Safe to call any number of times.
@@ -151,15 +184,33 @@ if not any(h.get("command") == cmd for e in starts for h in e.get("hooks", [])):
 PY
 }
 
-client_pid() { pgrep -x coordboard-clie | head -1; }
+# Empty when none runs (pgrep then fails, which must not end the script).
+client_pid() { pgrep -x coordboard-clie | head -1 || true; }
 
-wait_for_client() {
-  local p; p="$(port)"
-  for _ in $(seq 1 60); do
-    curl -s -o /dev/null "http://127.0.0.1:$p/" && return 0
+# The client runs and its local page answers.
+client_answers() {
+  local p tries="${1:-60}"; p="$(port)"
+  for _ in $(seq 1 "$tries"); do
+    [ -n "$(client_pid)" ] && curl -s -o /dev/null --noproxy '*' "http://127.0.0.1:$p/" && return 0
     sleep 1
   done
-  die "the client did not answer on 127.0.0.1:$p: see $DATA/keep-client.log"
+  return 1
+}
+
+# Starts what was installed. A new client that does not answer is taken out again and the one from before runs on.
+start_client() {
+  if [ "$INSTALLED" = 0 ] && [ "$DAEMON_CHANGED" = 0 ] && pgrep -f keep-coordboard-client.sh >/dev/null && client_answers 3; then
+    say "The client runs already: it was not restarted"; return
+  fi
+  say "Starting the client"
+  restart_daemon
+  if client_answers "${COORDBOARD_START_SECONDS:-60}"; then rm -rf "$INSTALL_DIR.previous"; return; fi
+  if [ "$INSTALLED" = 1 ] && [ -d "$INSTALL_DIR.previous" ]; then
+    rm -rf "$INSTALL_DIR"; mv "$INSTALL_DIR.previous" "$INSTALL_DIR"
+    restart_daemon
+    if client_answers "${COORDBOARD_START_SECONDS:-60}"; then die "coordboard-client $VERSION did not answer after its start, so $(version_in "$INSTALL_DIR") was put back and runs: see $DATA/keep-client.log"; fi
+  fi
+  die "the client did not answer on 127.0.0.1:$(port): see $DATA/keep-client.log"
 }
 
 # Runs a client command in the running client's D-Bus session, so it reads the same keyring.
@@ -212,6 +263,7 @@ cmd_link() {
   fi
   if [ ! -d "$folder" ]; then
     if [ -n "$from" ]; then
+      command -v git >/dev/null || die "--from needs git"
       say "Adding a worktree of $from for $handle in $folder (branch agent/$handle)"
       git -C "$from" worktree add -q -B "agent/$handle" "$folder"
     else
@@ -256,27 +308,62 @@ restart_daemon() {
   "$BIN/start-coordboard-client-daemon.sh"
 }
 
+# Saves the board and the project in the running client. Not with "coordboard-client connect": that starts a sign-in too.
+set_project() {
+  local before after
+  before="$(API_PATH=settings api)"
+  after="$(printf '%s' "$before" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); server,project=sys.argv[1].rstrip("/"),sys.argv[2].strip().upper()
+if d.get("project") and (d["project"],(d.get("server") or "").rstrip("/").lower())!=(project,server.lower()):
+    sys.exit("error: this client already serves project %s on %s. To add another one, use its local page." % (d["project"],d.get("server")))
+d.update(server=server,project=project); print(json.dumps(d))' "$1" "$2")" || exit 1
+  local code; code="$(API_PATH=settings api -X PUT -H 'Content-Type: application/json' -o "$WORK/settings.out" -w '%{http_code}' -d "$after")"
+  [ "$code" = 204 ] || die "the client refused project $2 on $1 (HTTP $code): $(head -c 400 "$WORK/settings.out")"
+}
+
+# The board's word on this computer; "approved" and "pending" need no new sign-in.
+device_status() { API_PATH=setup api | python3 -c 'import json,sys;print(json.load(sys.stdin).get("deviceStatus") or "")' 2>/dev/null || true; }
+
 cmd_up() {
   local server="" project=""
   while [ $# -gt 0 ]; do case "$1" in --server) server="$2"; shift 2;; --project) project="$2"; shift 2;; *) die "unknown option $1";; esac; done
   install_deps
-  fetch_source
-  build_client
   keyring_password
+  latest_release
+  install_client
+  keep_script
   install_daemon
   install_triggers
-  restart_daemon
-  say "Starting the client"
-  sleep 2; wait_for_client
+  start_client
   if [ -n "$project" ]; then
     SERVER_CHECK="${server:-$DEFAULT_SERVER}"
     curl -s -o /dev/null --max-time 10 "$SERVER_CHECK/health" || die "$SERVER_CHECK is not reachable: allow its host in the session's network settings, then run this again."
-    in_client_session coordboard-client connect --server "${server:-$DEFAULT_SERVER}" --project "$project" >/dev/null
-    sleep 2
-    cmd_signin
+    local_page
+    set_project "${server:-$DEFAULT_SERVER}" "$project"
+    local status; status="$(device_status)"
+    case "$status" in
+      approved|pending) say "This computer is signed in already ($status): nothing to do. Next, if its agent is not here yet: $0 link <handle>";;
+      *) cmd_signin;;
+    esac
   else
     say "Client running. Next: $0 up --project KEY (or $0 signin if already set), then $0 link <handle>."
   fi
+}
+
+# Takes the release's own copy of this script first, when it has one, and goes on with that.
+cmd_update() {
+  latest_release
+  if [ -n "$(checksum_of coordboard-cloud.sh)" ]; then
+    fetch_checked coordboard-cloud.sh
+    mkdir -p "$BIN"
+    install -m 755 "$WORK/coordboard-cloud.sh" "$BIN/coordboard-cloud.sh.new"
+    mv "$BIN/coordboard-cloud.sh.new" "$BIN/coordboard-cloud.sh"
+    rm -rf "$WORK"
+    exec "$BIN/coordboard-cloud.sh" up
+  fi
+  rm -rf "$WORK"
+  cmd_up
 }
 
 case "${1:-}" in
@@ -286,7 +373,7 @@ case "${1:-}" in
   link) shift; cmd_link "$@";;
   status) cmd_status;;
   keepalive) shift; cmd_keepalive "$@";;
-  update) fetch_source; build_client; install_daemon; restart_daemon; sleep 2; wait_for_client; say "Restarted";;
+  update) cmd_update;;
   stop) pkill -f keep-coordboard-client.sh || true; restart_client; say "Stopped";;
   *) sed -n '2,20p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 1;;
 esac
