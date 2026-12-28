@@ -98,9 +98,31 @@ public sealed class ReadingPlaces
     /// Whether some folder of the places may be a repository of its own. A Bash call begins where the one before it ended, which
     /// the client doesn't see: git without a full path may then run in any folder of any place.
     /// </summary>
-    public bool HoldsAnotherRepository() => _roots.Any(r => HoldsAnotherRepository(r.Real));
+    public bool HoldsAnotherRepository() => _roots.Any(r => HasInnerRepository(r.Real, modulesToo: true));
 
-    private static bool HoldsAnotherRepository(string root)
+    /// <summary>
+    /// Whether the place that holds <paramref name="path"/> has a repository inside whose settings the agent may have written. A
+    /// submodule checked out by git is none: its settings lie with the outer repository's own, outside every place.
+    /// </summary>
+    public bool HoldsAnUnknownRepository(string path) =>
+        Real(path) is not { } real || Within(real, r => r.Real) is not { } inside || HasInnerRepository(real[..^inside.Length], modulesToo: false);
+
+    /// <summary>Whether the <c>.git</c> of a folder is a pointer into the modules of the outer repository, outside every place.</summary>
+    private bool IsModuleOf(string root, string folder) =>
+        PointsTo(folder) is { } inner && (PointsTo(root) ?? Real(Path.Combine(root, ".git"))) is { } outer
+        && inner.StartsWith(Path.Combine(outer, "modules") + Path.DirectorySeparatorChar, Same) && Within(inner, r => r.Real) is null && Within(inner, r => r.Path) is null;
+
+    /// <summary>The folder that a <c>.git</c> file names (<c>gitdir: ...</c>); null when it is no such file.</summary>
+    private static string? PointsTo(string folder)
+    {
+        const string start = "gitdir: ";
+        var file = new FileInfo(Path.Combine(folder, ".git"));
+        if (!file.Exists || file.LinkTarget is not null || file.Length > 4096) return null;
+        var text = File.ReadAllText(file.FullName).TrimEnd('\r', '\n');
+        return text.StartsWith(start, StringComparison.Ordinal) && !text.Contains('\n', StringComparison.Ordinal) ? Real(Path.Combine(folder, text[start.Length..])) : null;
+    }
+
+    private bool HasInnerRepository(string root, bool modulesToo)
     {
         var folders = new Stack<string>([root]);
         var seen = 0;
@@ -115,7 +137,7 @@ public sealed class ReadingPlaces
                 if (entry is DirectoryInfo && entry.LinkTarget is null) folders.Push(entry.FullName);
             }
 
-            if (folder != root && MayBeRepository(names)) return true;
+            if (folder != root && MayBeRepository(names) && (modulesToo || !IsModuleOf(root, folder))) return true;
         }
 
         return false;

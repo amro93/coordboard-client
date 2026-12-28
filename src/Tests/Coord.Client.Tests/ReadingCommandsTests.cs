@@ -230,7 +230,7 @@ public sealed class ReadingCommandsTests : IDisposable
         foreach (var f in files) Put(_work, "x/" + f, "x");
         foreach (var c in commands) Allowed(c).ShouldBeFalse(c);
         Allowed("cd x; cat sub/a.md").ShouldBeTrue("no git in it");
-        Allowed("cd {work} && git status; git -C src log -n 1").ShouldBeTrue("beside it, from a folder with its full path");
+        Allowed("cd {work} && git log -n 1; git -C src log -n 1").ShouldBeTrue("beside it, from a folder with its full path");
         Allowed("git -C {work}/src log -n 1").ShouldBeTrue("beside it, by its full path");
     }
 
@@ -243,7 +243,7 @@ public sealed class ReadingCommandsTests : IDisposable
         Allowed("cd sub/deep").ShouldBeTrue("the call before");
         foreach (var c in open[..4]) Allowed(c).ShouldBeFalse(c);
         Allowed("git status && cd {work}; git status").ShouldBeFalse("the first git, and the cd may not have run");
-        foreach (var c in new[] { "cd {work} && git show HEAD", "cd {work}; cd src && git log -n 1", "git -C {work} status", "git -C {work} -C src log -n 1", "git -C {own} status" }) Allowed(c).ShouldBeTrue(c);
+        foreach (var c in new[] { "cd {work} && git show HEAD", "cd {work}; cd src && git log -n 1", "git -C {work} status --ignore-submodules=all", "git -C {work} -C src log -n 1", "git -C {own} status" }) Allowed(c).ShouldBeTrue(c);
         Allowed("cd {work}/sub/deep && git show HEAD").ShouldBeFalse("in it");
         Allowed("cat docs/a.md").ShouldBeTrue("no git");
     }
@@ -299,6 +299,112 @@ public sealed class ReadingCommandsTests : IDisposable
         Allowed(command).ShouldBeFalse();
         Allowed("grep KEY {work}/a").ShouldBeTrue();
         Allowed("cat a/p.md | grep KEY").ShouldBeTrue("what the pipe gives");
+    }
+
+    [Theory] // claude-main's and claude-xu-2's cases: ugrep searches the folder beside its input
+    [InlineData("grep -3 KEY")]
+    [InlineData("grep -1 KEY")]
+    [InlineData("grep -10 KEY")]
+    [InlineData("echo KEY | grep -3 KEY")]
+    [InlineData("cat docs/a.md | grep -n -2 KEY")]
+    [InlineData("echo KEY | grep -3 KEY -")]
+    [InlineData("grep --include='./*' KEY")]
+    [InlineData("echo KEY | grep --include='src/*' KEY")]
+    [InlineData("echo KEY | grep -r KEY")]
+    [InlineData("echo KEY | grep -rn KEY -")]
+    [InlineData("cd {work} && cat docs/a.md | grep -3 KEY")]
+    public void A_grep_without_a_file_that_searches_the_folder_is_judged_by_it(string command) => Allowed(command).ShouldBeFalse();
+
+    [Theory]
+    [InlineData("cat docs/a.md | grep KEY")]
+    [InlineData("cat docs/a.md | grep -n -i -C3 -m1 KEY")]
+    [InlineData("cat docs/a.md | grep -n -A2 -B 2 --color=never -e KEY -")]
+    [InlineData("cat docs/a.md | grep -vc --context=3 KEY")]
+    [InlineData("grep -3 a docs/a.md")]
+    [InlineData("cd {work}/src && cat Core/Core.cs | grep -3 class")]
+    public void A_grep_that_reads_its_input_or_a_plain_folder_passes(string command) => Allowed(command).ShouldBeTrue();
+
+    /// <summary>claude-main's finding: status and diff in the outer folder start the program an inner repository's settings name.</summary>
+    [Fact]
+    public void Status_and_diff_ask_when_the_place_holds_another_repository()
+    {
+        string[] looking = ["git -C {work} status", "cd {work} && git status -sb", "git -C {work} diff", "git -C {work} diff --stat", "git -C {work} diff HEAD -- docs", "git -C {work} diff -- docs/../docs/a.md", "git -C {work} status -uno",
+            "git -C {work} status --ignore-submodules=untracked", "git -C {work} submodule status --recursive", "git -C {work} grep --recurse-submodules class -- src", "git -C {work} ls-files --recurse-submodules docs"];
+        string[] others =
+        [
+            "git -C {work} status --ignore-submodules=all", "git -C {work} diff --ignore-submodules=all", "git -C {work} diff --cached", "git -C {work} diff HEAD~1..HEAD", "git -C {work} diff origin/main...HEAD -- docs",
+            "git -C {work} diff HEAD~1 HEAD", "git -C {work} diff HEAD~1 HEAD -- docs", "git -C {work} status --ignore-submodules=dirty", "git -C {work} diff --ignore-submodules=dirty -- docs", "git -C {work} submodule status",
+            "git -C {work} log -n 1", "git -C {work} show HEAD", "git -C {work} grep class -- src", "git -C {work} ls-files docs", "git -C {work} branch --list",
+        ];
+        foreach (var c in looking.Concat(others)) Allowed(c).ShouldBeTrue("no other repository: " + c);
+        CopyFolder(History.Value, Path.Combine(_work, "vendor", "x", ".git"));
+        foreach (var c in looking) Allowed(c).ShouldBeFalse(c);
+        foreach (var c in others) Allowed(c).ShouldBeTrue(c);
+        Allowed("git -C {own} status").ShouldBeTrue("another place without one");
+    }
+
+    [Fact]
+    public void The_client_and_the_commands_it_lets_through_start_no_program_of_an_inner_repository()
+    {
+        var git = new GitCli(TimeSpan.FromSeconds(30));
+        void Git(string dir, params string[] args) => git.Run(dir, ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", .. args]).ShouldNotBeNull(string.Join(' ', args));
+        var inner = Path.Combine(_work, "vendor", "x");
+        var started = Path.Combine(_base, "started");
+        Put(_work, "vendor/x/a.md", "a");
+        Git(inner, "init", "-q", "--template=", ".");
+        Git(inner, "add", ".");
+        Git(inner, "commit", "-q", "-m", "inner");
+        Git(_work, "add", "vendor/x");
+        foreach (var file in Directory.EnumerateFiles(inner, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal); // Windows doesn't delete read-only ones
+        Put(_base, "hook.sh", $"#!/bin/sh\ntouch '{started.Replace('\\', '/')}'\necho /\n");
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(Path.Combine(_base, "hook.sh"), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        Git(inner, "config", "core.fsmonitor", _base.Replace('\\', '/') + "/hook.sh");
+        git.Run(_work, "status");
+        File.Exists(started).ShouldBeTrue("git itself starts it, or this test shows nothing");
+        File.Delete(started);
+
+        foreach (var c in new[] { "git -C {work} status", "git -C {work} diff", "git -C {work} diff HEAD -- docs", "git diff -- docs", "cd {work} && git diff --name-status" })
+        {
+            Allowed(c).ShouldBeFalse(c);
+            File.Exists(started).ShouldBeFalse("the client's own look: " + c);
+        }
+
+        foreach (var c in new[]
+                 {
+                     "status --ignore-submodules=all", "status --ignore-submodules=dirty", "diff --ignore-submodules=all", "diff --ignore-submodules=dirty -- docs", "diff --cached --stat", "diff HEAD~1 HEAD", "diff HEAD~1..HEAD",
+                     "log -p -n 1", "show HEAD", "grep class -- src", "ls-files docs",
+                 })
+        {
+            Allowed("git -C {work} " + c).ShouldBeTrue(c);
+            git.Run(_work, c.Split(' ')).ShouldNotBeNull(c);
+            File.Exists(started).ShouldBeFalse(c);
+        }
+    }
+
+    [Fact]
+    public void A_submodule_whose_settings_lie_outside_the_agents_folders_is_no_unknown_repository()
+    {
+        // As in a worktree: the repository's own folder, with its modules, is not below the work folder.
+        var outer = Path.Combine(_base, "store", "work");
+        CopyFolder(Path.Combine(_work, ".git"), outer);
+        CopyFolder(History.Value, Path.Combine(outer, "modules", "x"));
+        CopyFolder(History.Value, Path.Combine(_base, "store", "elsewhere"));
+        Directory.Delete(Path.Combine(_work, ".git"), recursive: true);
+        Put(_work, ".git", "gitdir: ../store/work\n");
+        Put(_work, "vendor/x/.git", "gitdir: ../../../store/work/modules/x\n");
+        foreach (var c in new[] { "git -C {work} status -sb", "git -C {work} diff -- docs", "cd {work} && git status" }) Allowed(c).ShouldBeTrue(c);
+        Allowed("git status").ShouldBeFalse("the shell may stand in it");
+        Allowed("git -C {work}/vendor/x status").ShouldBeFalse("in it");
+        foreach (var other in new[] { "../../../store/elsewhere", "../../../store/work/modules/../../elsewhere", "../../../store/work", "../../docs", "x\ngitdir: ../../../store/work/modules/x" })
+        {
+            Put(_work, "vendor/x/.git", "gitdir: " + other + "\n");
+            Allowed("git -C {work} status -sb").ShouldBeFalse(other);
+        }
+
+        Put(_work, "vendor/x/.git", "gitdir: ../../../store/work/modules/x\n");
+        Allowed("git -C {work} status -sb").ShouldBeTrue("put back");
+        _cfg.WorkRulesReadFolders = [Path.Combine(_base, "store")];
+        Allowed("git -C {work} status -sb").ShouldBeFalse("its settings lie in a folder of the agent now");
     }
 
     [Theory] // ugrep holds a pattern with a slash against the path
@@ -396,6 +502,7 @@ public sealed class ReadingCommandsTests : IDisposable
         Allowed("grep -rn a {work}/docs").ShouldBeTrue();
         CopyFolder(History.Value, Path.Combine(_client, "vendor", "x", ".git"));
         Allowed("git status").ShouldBeFalse();
+        Allowed("git status --ignore-submodules=all").ShouldBeFalse("the shell may stand in it");
         Allowed("git -C {work} status").ShouldBeTrue();
     }
 

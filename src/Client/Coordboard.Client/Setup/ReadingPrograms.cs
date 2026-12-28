@@ -34,6 +34,17 @@ public static partial class ReadingPrograms
             "--files-without-match", "--count", "--invert-match", "--word-regexp", "--only-matching", "--no-filename", "--with-filename", "--extended-regexp",
             "--fixed-strings", "--perl-regexp", "--context=", "--after-context=", "--before-context=", "--max-count=", "--regexp="], Number());
 
+    /// <summary>
+    /// The options with which grep reads only its input when no file is named. ugrep searches the folder too, also with a pipe,
+    /// for a number (<c>-3</c> is a depth there) and for an <c>--include</c> with a slash.
+    /// </summary>
+    private static readonly HashSet<string> GrepInput = new(StringComparer.Ordinal)
+    {
+        "n", "i", "l", "L", "c", "v", "w", "x", "o", "h", "H", "E", "F", "P", "G", "s", "q", "a", "I", "--color=", "--line-number", "--ignore-case",
+        "--files-with-matches", "--files-without-match", "--count", "--invert-match", "--word-regexp", "--only-matching", "--no-filename", "--with-filename",
+        "--extended-regexp", "--fixed-strings", "--perl-regexp", "--context=", "--after-context=", "--before-context=", "--max-count=", "--regexp=",
+    };
+
     private static readonly string[] Show =
     [
         "--oneline", "--stat", "--stat=", "--shortstat", "--numstat", "--name-only", "--name-status", "--summary", "--patch", "--no-patch", "--graph", "--decorate", "--decorate=",
@@ -46,11 +57,11 @@ public static partial class ReadingPrograms
 
     private static readonly Dictionary<string, Options> Git = new(StringComparer.Ordinal)
     {
-        ["status"] = new("sbuz", Long: ["--short", "--branch", "--porcelain", "--porcelain=", "--untracked-files", "--untracked-files=", "--ignored", "--long", "--show-stash", "--ahead-behind"],
+        ["status"] = new("sbuz", Long: ["--short", "--branch", "--porcelain", "--porcelain=", "--untracked-files", "--untracked-files=", "--ignored", "--long", "--show-stash", "--ahead-behind", "--ignore-submodules="],
             Attached: Untracked()),
         ["log"] = new("pswbiEFRz", "nSG", Show, Diff()),
         ["show"] = new("pswbiEFRz", "nSG", Show, Diff()),
-        ["diff"] = new("pswbRz", "SG", Show, Diff()),
+        ["diff"] = new("pswbRz", "SG", [.. Show, "--ignore-submodules="], Diff()),
         ["grep"] = new("nilLcvwEFPGhHIoqpW", "ABCme",
             ["--cached", "--count", "--name-only", "--files-with-matches", "--line-number", "--ignore-case", "--word-regexp", "--extended-regexp", "--fixed-strings", "--perl-regexp",
                 "--show-function", "--function-context", "--heading", "--break", "--no-color", "--color=never", "--context=", "--after-context=", "--before-context=", "--max-count=", "--max-depth=",
@@ -173,10 +184,10 @@ public static partial class ReadingPrograms
     {
         var at = origin.Path;
         if (AfterPattern(call) is not { } files || !Files(files, at, places)) return false;
-        if (files.Count == 0)
+        if (files.Count == 0 || files.Any(f => f.Raw == "-"))
         {
-            if (!call.Used.Overlaps(["r", "--recursive"])) return true; // what the pipe gives
-            files = [new ShellWord(".")];
+            if (!call.Used.IsSubsetOf(GrepInput)) files = [.. files, new ShellWord(".")];
+            else if (files.Count == 0) return true;
         }
 
         var only = call.Values.Where(v => v.Name == "--include=")
@@ -206,6 +217,8 @@ public static partial class ReadingPrograms
         if (!places.InWorkCopy(at) || (!origin.Known && places.HoldsAnotherRepository())) return false;
         if (i >= args.Count || args[i].IsOpen || !Git.TryGetValue(args[i].Raw, out var options) || Take([.. args.Skip(i + 1)], options) is not { } call) return false;
         var rest = call.Rest;
+        // Before anything is asked of git here: these look into the repositories below, whose settings can name a program too.
+        if (LooksInside(args[i].Raw, call, at, git) && places.HoldsAnUnknownRepository(at)) return false;
         return args[i].Raw switch
         {
             "fetch" => rest.Select(r => r.Raw).ToList() is ["origin"] or ["origin", "main"], // only what the list names
@@ -223,6 +236,26 @@ public static partial class ReadingPrograms
                  && rest.All(r => InRepository(r, at, places))
                  && PrintsNoSecret(args[i].Raw, call, origin with { Path = at }, places, git),
         };
+    }
+
+    /// <summary>
+    /// Whether git asks the state of the repositories inside, and so starts what their <c>core.fsmonitor</c> names (seen with git
+    /// 2.43 and 2.53): status, a diff with the files on the disk, and what goes through submodules. A diff of the index or of
+    /// commits doesn't, nor do status and diff with --ignore-submodules=all or =dirty.
+    /// </summary>
+    private static bool LooksInside(string name, Call call, string at, IGitCommands git)
+    {
+        if (call.Used.Overlaps(["--recurse-submodules", "--recursive"])) return true;
+        if (name is not ("status" or "diff")) return false;
+        var ignored = call.Values.Where(v => v.Name == "--ignore-submodules=").Select(v => v.Value).ToList();
+        if (ignored.Count > 0 && ignored.All(v => v is "all" or "dirty")) return false;
+        if (name == "status") return true;
+        if (call.Used.Overlaps(["--cached", "--staged"])) return false;
+        // Not a name that is a file here: git may take it for one.
+        var commits = call.Rest.Take(call.Paths ?? call.Rest.Count).Select(r => r.Text).Where(r => !Path.Exists(Path.Combine(at, r))).ToList();
+        return !commits.Any(IsRange) && commits.Count(c => git.Run(at, "rev-parse", "--verify", "--quiet", c + "^{commit}") is not null) < 2;
+
+        static bool IsRange(string text) => text.Contains("..", StringComparison.Ordinal) && !text.StartsWith("..", StringComparison.Ordinal) && !text.Contains("/..", StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -275,7 +308,9 @@ public static partial class ReadingPrograms
             bool Kept(string option) => !Contents.Contains(option) && !NoContents.Contains(option) && !Looks.Contains(option) && !option.StartsWith("-U", StringComparison.Ordinal);
             ask = [name, .. call.Used.Where(u => Kept(u) && !u.EndsWith('=')).Select(u => u.StartsWith('-') ? u : "-" + u),
                 .. call.Values.Where(v => Kept(v.Name)).Select(v => (v.Name.StartsWith('-') ? v.Name : "-" + v.Name) + v.Value), "--name-status", "-z"];
-            if (name != "diff") ask.Add("--format=");
+            // This one runs before anybody was asked, so it must not look into a repository inside. Of a submodule a diff prints
+            // the number of its commit only.
+            ask.Add(name == "diff" ? "--ignore-submodules=all" : "--format=");
         }
 
         ask.AddRange(rest.Take(paths).Select(r => r.Text));
