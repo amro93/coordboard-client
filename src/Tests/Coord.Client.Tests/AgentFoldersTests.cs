@@ -529,6 +529,56 @@ public sealed class AgentFoldersTests : IDisposable
         h.Api.ClientReports[^1].Report.Agents.Single(x => x.Handle == Agent).Status.ShouldBe("no work folder", "the last word on the board");
     }
 
+    [Fact]
+    public async Task CB3762_a_second_folder_is_not_applied_when_the_check_of_the_first_one_ends()
+    {
+        var (h, _, refused) = TwoFolders();
+        using var harness = h;
+        var good = Path.Combine(_projects, "good");
+        Directory.CreateDirectory(good);
+        _git.AddRepo(_repo, _builder, good);
+        var a = h.Host.Find(Agent)!;
+        var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+        using var otherStarted = new ManualResetEventSlim();
+        using var otherMayGo = new ManualResetEventSlim();
+        using var firstStarted = new ManualResetEventSlim();
+        using var firstMayGo = new ManualResetEventSlim();
+        using var secondStarted = new ManualResetEventSlim();
+        using var secondMayGo = new ManualResetEventSlim();
+        _git.OnRun = dir =>
+        {
+            if (dir == _builder) Hold(otherStarted, otherMayGo);
+            else if (dir == good) Hold(firstStarted, firstMayGo);
+            else if (dir == refused) Hold(secondStarted, secondMayGo);
+        };
+
+        // Folders are checked one at a time. Another agent's check runs, so the first save's check waits and the sync goes on.
+        var other = Task.Run(() => h.Host.EnsureWorkFolderAsync("claude-builder"));
+        Reached(otherStarted);
+        GiveFolder(h, good, 1);
+        otherMayGo.Set();
+        await other;
+        Reached(firstStarted);
+        GiveFolder(h, refused, 2);
+        firstMayGo.Set();
+        Reached(secondStarted);
+
+        h.Host.CheckingFolder(Agent).ShouldBeTrue("the first check is over, the second is not");
+        reports.Build(a).SettingsVersion.ShouldBe(0);
+
+        secondMayGo.Set();
+        await HostHarness.Eventually(() => reports.Build(a).SettingsVersion == 2);
+        reports.Build(a).Status.ShouldBe("no work folder");
+
+        static void Reached(ManualResetEventSlim step) => step.Wait(TimeSpan.FromSeconds(10)).ShouldBeTrue();
+
+        static void Hold(ManualResetEventSlim started, ManualResetEventSlim mayGo)
+        {
+            started.Set();
+            mayGo.Wait(TimeSpan.FromSeconds(10));
+        }
+    }
+
     /// <summary>A probe that lets something happen in the middle of a report.</summary>
     private sealed class HookedProbe(Action onBranch) : IWorkspaceProbe
     {

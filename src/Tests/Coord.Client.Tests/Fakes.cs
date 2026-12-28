@@ -1131,6 +1131,9 @@ public sealed class FakeGit : IGitCommands
     /// <summary>Runs after a worktree is made (tests put things in it, to make a later step fail).</summary>
     public Action<string>? AfterWorktreeAdd { get; set; }
 
+    /// <summary>CB-3762: runs before each git call, with its folder (tests hold a check back with it).</summary>
+    public Action<string>? OnRun { get; set; }
+
     public List<(string Dir, string[] Args)> Calls { get; } = [];
 
     public IEnumerable<string[]> CallsOf(string first, string? second = null)
@@ -1143,6 +1146,7 @@ public sealed class FakeGit : IGitCommands
 
     public string? Run(string dir, params string[] args)
     {
+        OnRun?.Invoke(dir);
         lock (Calls)
         {
             Calls.Add((dir, args));

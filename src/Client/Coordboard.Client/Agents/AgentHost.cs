@@ -568,7 +568,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     /// <summary>CB-3608: a folder the board just gave the agent is judged now, not at its next wake: whoever set it hears at once that it is refused.</summary>
     private async Task CheckNewFolderAsync(string handle)
     {
-        _checkingFolder[handle] = true;
+        _checkingFolder.AddOrUpdate(handle, 1, (_, n) => n + 1);
         try
         {
             await EnsureWorkFolderAsync(handle).ConfigureAwait(false);
@@ -581,14 +581,15 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         }
         finally
         {
-            _checkingFolder.TryRemove(handle, out _);
+            _checkingFolder.AddOrUpdate(handle, 0, (_, n) => n - 1);
         }
     }
 
-    private readonly ConcurrentDictionary<string, bool> _checkingFolder = new(StringComparer.Ordinal);
+    /// <summary>CB-3762: how many checks run or wait per agent: with two saves shortly after each other, the end of the first is not the end of the second.</summary>
+    private readonly ConcurrentDictionary<string, int> _checkingFolder = new(StringComparer.Ordinal);
 
     /// <summary>CB-3608: the folder the board gave the agent is still being judged, so its settings don't count as applied yet.</summary>
-    internal bool CheckingFolder(string handle) => _checkingFolder.ContainsKey(handle);
+    internal bool CheckingFolder(string handle) => _checkingFolder.GetValueOrDefault(handle) > 0;
 
     public async Task<WakeResult> WakeAsync(string handle, string reason, CancellationToken ct = default)
     {
