@@ -94,10 +94,13 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
                 .Select(o => (Option: ClaudeOptionCatalog.Find(o.Key), o.Key, o.Value))
                 .OrderBy(o => o.Option is null ? int.MaxValue : order[o.Option.Name]).ThenBy(o => o.Key, StringComparer.Ordinal)
                 .Select(o => new StartOptionItem(o.Option?.Name ?? ClaudeStartArgs.Short(o.Key),
-                    o.Option?.Name == "append-system-prompt" ? "…" : ClaudeStartArgs.Short(Text(o.Value)), o.Option?.What)),
+                    o.Option?.Name == "append-system-prompt" ? "…" : Value(o.Key, Text(o.Value)), o.Option?.What)),
             .. (local?.ClaudeExtraOptions ?? []).OrderBy(e => e.Key, StringComparer.Ordinal)
-                .Select(e => new StartOptionItem(ClaudeStartArgs.Short(e.Key), e.Value?.Value is { } v ? ClaudeStartArgs.Short(v) : null, null)),
+                .Select(e => new StartOptionItem(ClaudeStartArgs.Short(e.Key), e.Value?.Value is { } v ? Value(e.Key, v) : null, null)),
         ];
+
+        // The name and the value travel apart, so a value whose name says that it is a secret is hidden here, all of it.
+        static string Value(string name, string value) => ReportRedactor.NamesSecret(name) ? ReportRedactor.Mask : ClaudeStartArgs.Short(value);
 
         static string Text(JsonElement v) => v.ValueKind == JsonValueKind.Array ? string.Join(", ", v.EnumerateArray().Select(Text))
             : v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText();

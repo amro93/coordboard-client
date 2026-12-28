@@ -680,6 +680,36 @@ public sealed class ClaudeOptionsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_secret_in_an_option_the_client_does_not_know_is_hidden_whole_by_its_name()
+    {
+        // CB-3617 (review): its name and value go to the board apart, and a value of two words lost only its first one.
+        const string Secret = "Sommer-2026 \"xyz zyx";
+        using var h = Harness(new { });
+        h.Host.ClaudeOptions = new ClaudeOptions(h.Config, new ClaudeHelp((_, what, _) => Task.FromResult<string?>(what == "--version"
+            ? "2.1.348 (Claude Code)" : "  --proxy-password <x>   What it does\n  --proxy-user <x>   What it does")));
+        var extras = new Dictionary<string, string?> { ["proxy-password"] = Secret, ["proxy-user"] = "anna b" };
+        (await h.Host.ClaudeOptions.SaveAsync(Handle, new Dictionary<string, JsonElement>(), extras, ["proxy-password", "proxy-user"], TestContext.Current.CancellationToken)).ShouldBeEmpty();
+
+        var args = await h.Host.ClaudeOptions.ForStartAsync(Handle, ClaudeStartKind.Run, null, h.Host.ClaudeOptions.Program(), TestContext.Current.CancellationToken);
+        args.Args.ShouldContain("--proxy-password=" + Secret, "the start itself gets it");
+
+        var report = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, x => x, _root).BuildClient();
+        report.Agents.Single().StartOptions!.Options.Select(o => (o.Name, o.Value)).ShouldBe([("proxy-password", ReportRedactor.Mask), ("proxy-user", "anna b")]);
+        report.Agents.Single().Command.ShouldNotBeNull().ShouldContain("--proxy-password=" + ReportRedactor.Mask);
+        foreach (var kind in new[] { "run", "window", "console" })
+        {
+            HidesIt(JsonSerializer.Serialize(await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, kind, null, null, null, TestContext.Current.CancellationToken)));
+        }
+
+        HidesIt(JsonSerializer.Serialize(report));
+
+        static void HidesIt(string text)
+        {
+            foreach (var word in new[] { "Sommer", "xyz", "zyx" }) text.ShouldNotContain(word);
+        }
+    }
+
+    [Fact]
     public async Task A_wrong_or_forbidden_option_in_the_settings_file_starts_nothing_and_is_named()
     {
         foreach (var (options, says) in new (object, string)[]
