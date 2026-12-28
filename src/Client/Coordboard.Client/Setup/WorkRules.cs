@@ -35,6 +35,9 @@ public static class WorkRules
     /// <summary>CB-2919: why an agent without a yes gets no work, with the command to type.</summary>
     public const string WaitsReason = "waits for the yes to its command list: run " + ApproveCommand + " in a terminal on its computer";
 
+    /// <summary>CB-3501: the same for a project with commands of its own.</summary>
+    public const string WaitsForProjectReason = "waits for the yes to its command list: run `coordboard-client headless-rules approve-project` in a terminal on its computer";
+
     /// <summary>What the rules cannot do, said before every yes (the PO's answers to plan-CB-2919).</summary>
     public static readonly string[] Limits =
     [

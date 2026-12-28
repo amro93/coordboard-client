@@ -514,4 +514,66 @@ public sealed class ReadingCommandsTests : IDisposable
         (await Run(false, "yes", "read-folder", _client, "--remove")).ShouldBe(0);
         store.Current.WorkRulesReadFolders.ShouldBeEmpty();
     }
+
+    // ---- the yes to a project's list, typed on the computer
+
+    private sealed class ProjectFile(string? text) : IGitCommands
+    {
+        public string? Run(string dir, params string[] args) => args is ["show", "origin/main:.coordboard/agent-commands.json"] ? text : null;
+    }
+
+    [Fact]
+    public async Task The_yes_to_a_projects_list_is_typed_on_the_computer_and_counts_for_what_was_shown()
+    {
+        _cfg.WorkRulesFingerprint = null;
+        _cfg.WorkRulesCommands = [];
+        var store = new ConfigStore(null, _cfg);
+        var git = new ProjectFile("""{"version":1,"reading":true,"commands":["bash .github/scripts/card-gate.sh *","git push origin main"]}""");
+        using var output = new StringWriter();
+        async Task<int> Run(bool redirected, string answer, params string[] rest)
+        {
+            using var input = new StringReader(answer);
+            return await HeadlessRulesCommand.ExecuteAsync(rest, store, output, output, redirected, input, git: git);
+        }
+
+        (await Run(true, "yes", "approve-project")).ShouldBe(2);
+        (await Run(false, "no", "approve-project")).ShouldBe(1);
+        (await Run(false, "yes", "approve-project", "--project", "OTHER")).ShouldBe(2);
+        WorkRules.ReadingAllowed(store.Current).ShouldBeFalse();
+        File.Exists(Path.Combine(_work, ".claude", "settings.local.json")).ShouldBeFalse();
+
+        (await Run(false, "yes", "approve-project")).ShouldBe(0);
+
+        WorkRules.ReadingAllowed(store.Current).ShouldBeTrue();
+        store.Current.WorkRulesCommands.ShouldBe(["bash .github/scripts/card-gate.sh *", ProjectCommands.Reading]);
+        var shown = output.ToString();
+        foreach (var line in ProjectCommands.ReadingLines.Append("bash .github/scripts/card-gate.sh *")) shown.ShouldContain(line);
+        var settings = File.ReadAllText(Path.Combine(_work, ".claude", "settings.local.json"));
+        settings.ShouldContain("Bash(bash .github/scripts/card-gate.sh *)");
+        settings.ShouldNotContain(ProjectCommands.Reading);
+        new ReadingCommands(store, new Worktrees(this), _log, claudeHome: Path.Combine(_base, "home")).Allows(Handle, "cat docs/a.md").ShouldBeTrue();
+
+        (await Run(false, "", "revoke")).ShouldBe(0);
+        WorkRules.ReadingAllowed(store.Current).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task A_second_projects_yes_is_its_own()
+    {
+        _cfg.WorkRulesFingerprint = null;
+        _cfg.WorkRulesCommands = [];
+        _cfg.Projects.Add(new EnrolmentConfig
+        {
+            Server = "https://board.test", Project = "TWO", Agents = { ["claude-two"] = new AgentLocalConfig { App = "claude-code", WorkDir = _own } },
+        });
+        var store = new ConfigStore(null, _cfg);
+        var git = new ProjectFile("""{"version":1,"reading":true,"commands":[]}""");
+        using var none = new StringReader("yes");
+        (await HeadlessRulesCommand.ExecuteAsync(["approve-project"], store, TextWriter.Null, TextWriter.Null, false, none, git: git)).ShouldBe(2, "two projects: it must be named");
+        using var yes = new StringReader("yes");
+        (await HeadlessRulesCommand.ExecuteAsync(["approve-project", "--project", "TWO"], store, TextWriter.Null, TextWriter.Null, false, yes, git: git)).ShouldBe(0);
+        WorkRules.ReadingAllowed(store.Current).ShouldBeFalse();
+        WorkRules.ReadingAllowed(ConfigStore.Compose(store.Current, store.Current.Projects[0].Key).ShouldNotBeNull()).ShouldBeTrue();
+        File.Exists(Path.Combine(_own, ".claude", "settings.local.json")).ShouldBeTrue();
+    }
 }
