@@ -229,12 +229,13 @@ public sealed class PortMoveTests : IDisposable
         var id = 10;
         do
         {
-            // The first attempt may still be on its way: ask until the reason of an attempt is there.
+            // The first attempt may still be on its way, and its reason comes in two steps: the plain one at once, the
+            // other port when the look for it has answered (seconds on Windows). Ask until the whole reason is there.
             wire.Send("{\"jsonrpc\":\"2.0\",\"id\":" + ++id + ",\"method\":\"tools/call\",\"params\":{\"name\":\"board_inbox\"}}");
             why = (await wire.AnswerAsync(id, cts.Token)).GetProperty("error").GetProperty("message").GetString()!;
             await Task.Delay(100, cts.Token);
         }
-        while (why.Contains("still connecting", StringComparison.Ordinal));
+        while (!why.Contains("a coordboard client answers on port", StringComparison.Ordinal) && !cts.IsCancellationRequested);
         wire.Close();
         await server;
 
