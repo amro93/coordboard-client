@@ -94,8 +94,8 @@ public sealed class ClientReportTests : IDisposable
         r.App.ShouldBe("Claude Code");
         var sid = run.SessionId;
         r.SessionId.ShouldBe(sid);
-        r.Command.ShouldBe($"claude -p --output-format stream-json --verbose --session-id {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
-        r.ResumeRunCommand.ShouldBe($"claude -p --output-format stream-json --verbose --resume {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
+        r.Command.ShouldBe($"claude --permission-mode=manual -p --output-format stream-json --verbose --session-id {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
+        r.ResumeRunCommand.ShouldBe($"claude --permission-mode=manual -p --output-format stream-json --verbose --resume {sid} --permission-prompt-tool mcp__coordboard__approval_request --allowedTools mcp__coordboard");
         r.CliFoundVia.ShouldBe(CliFoundVia.Path);
         r.CliFoundAt.ShouldBe(@"C:\Users\amr\AppData\Roaming\npm\claude.cmd");
         r.WorkDir.ShouldBe(Folder);

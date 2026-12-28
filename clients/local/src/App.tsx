@@ -125,7 +125,7 @@ export function App() {
       case "overview":
         return <OverviewPage agents={agents} metrics={metrics} />;
       case "agents":
-        return <AgentsPage agents={agents} selected={handle} onSelect={(h) => setSelected((cur) => (cur === h ? null : h))} />;
+        return <AgentsPage agents={agents} projectUrl={device?.projectUrl ?? null} selected={handle} onSelect={(h) => setSelected((cur) => (cur === h ? null : h))} />;
       case "sessions":
         return <SessionsPage />;
       case "alerts":

@@ -1,4 +1,5 @@
 using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.Claude;
 using Coordboard.Client.Config;
 
 namespace Coordboard.Client.Setup;
@@ -21,12 +22,12 @@ public static class RulesOverview
     private const int NamesShown = 8;
 
     /// <summary>Every such agent, of this project and of the other projects this client serves.</summary>
-    public static IReadOnlyList<AgentRules> Read(ClientConfig config, string? claudeHome = null)
+    public static IReadOnlyList<AgentRules> Read(ClientConfig config, string? claudeHome = null, Func<string, bool>? bypass = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         return
         [
-            .. Projects(config).SelectMany(c => c.Agents.Where(a => !a.Value.IsAttachedOnly).Select(a => Of(c, a.Key, a.Value, claudeHome)))
+            .. Projects(config).SelectMany(c => c.Agents.Where(a => !a.Value.IsAttachedOnly).Select(a => Of(c, a.Key, a.Value, claudeHome, bypass?.Invoke(a.Key) ?? false)))
                 .OfType<AgentRules>().OrderBy(a => a.Handle, StringComparer.Ordinal),
         ];
     }
@@ -39,17 +40,17 @@ public static class RulesOverview
     }
 
     /// <summary>One agent; null when it is no Claude Code agent or has no folder here.</summary>
-    public static AgentRules? Of(ClientConfig config, string handle, AgentLocalConfig agent, string? claudeHome = null)
+    public static AgentRules? Of(ClientConfig config, string handle, AgentLocalConfig agent, string? claudeHome = null, bool bypass = false)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(agent);
         if (agent.App is null || DefaultAdapters.NormalizeApp(agent.App) != "claude-code" || string.IsNullOrWhiteSpace(agent.WorkDir) || !Directory.Exists(agent.WorkDir)) return null;
-        var args = DefaultAdapters.Resolve(config, agent.App).FreshArgs;
-        var mode = agent.AcpMode ?? DefaultAdapters.DefaultAcpMode(agent.App);
-        var (allowed, why) = HeadlessPermissions.Assess(agent.WorkDir, args, claudeHome, mode);
+        // CB-3615: as the client starts it: with checks unless the board said bypass, whatever a settings file says.
+        var args = ClaudeStartArgs.RunArgs(DefaultAdapters.Resolve(config, agent.App).FreshArgs, bypass);
+        var (allowed, why) = HeadlessPermissions.Assess(agent.WorkDir, args, claudeHome);
         var approved = WorkRules.IfApproved(config) is not null;
         return new(handle, agent.WorkDir, allowed, allowed ? null : WithYes(config, why), !approved,
-            ClaudeWorkCheck.WiderThanFolder(agent.WorkDir, claudeHome ?? HeadlessPermissions.DefaultClaudeHome, args, mode, approved));
+            ClaudeWorkCheck.WiderThanFolder(agent.WorkDir, claudeHome ?? HeadlessPermissions.DefaultClaudeHome, args, acpMode: null, approved));
     }
 
     /// <summary>The reason an agent can't work, with what to type as long as nobody has said yes to the list.</summary>

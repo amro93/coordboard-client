@@ -46,7 +46,15 @@ public sealed record AgentInfo(
     int SettingsVersion = 0,
     int AppliedSettingsVersion = 0,
     string? Conversation = null, // CB-754: compact (default) or fresh: how a Kilo agent's conversation is kept
-    bool? AutoCompact = null); // CB-2018: false: never compact or replace a conversation because of its size (null: an older board, on)
+    bool? AutoCompact = null, // CB-2018: false: never compact or replace a conversation because of its size (null: an older board, on)
+    string? StartMode = null); // CB-3615: how a Claude Code agent starts next: checks or bypass (null: another app or an older board: checks)
+
+/// <summary>CB-3615: the board's answer before a start: <c>checks</c> or <c>bypass</c>, why, and who chose it when.</summary>
+public sealed record StartModeAnswer(string Mode, string Reason, string? By = null, DateTimeOffset? At = null)
+{
+    public const string Checks = "checks";
+    public const string Bypass = "bypass";
+}
 
 /// <summary>
 /// ClaimCard (CB-63): the board also claims the next card for a free agent with the task_claim rules. Supervised (CB-494):
@@ -207,7 +215,8 @@ public sealed record ClientActionDto(
     Guid Id, Guid DeviceId, string Handle, DateTimeOffset At, string Action, string Result, bool Ok, string? Who, string? Reason);
 
 public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents, IReadOnlyList<Agents.CliStatus>? Clis = null,
-    WorkRulesReport? WorkRules = null); // CB-2493
+    WorkRulesReport? WorkRules = null, // CB-2493
+    bool StartModes = true); // CB-3615: this client asks the board before every Claude Code start, so the board may offer bypass mode
 
 /// <summary>CB-2493: the command list of the Claude agents here, for the page that asks for the yes. The fingerprint names the exact list.</summary>
 public sealed record WorkRulesReport(int Version, string Fingerprint, IReadOnlyList<WorkRuleGroup> Groups, IReadOnlyList<string> Agents,
@@ -253,7 +262,8 @@ public sealed record AgentReport(
     bool? CanWork = null, // CB-2497: may a client-run Claude Code agent change files? null: not known (another app or mode)
     string? CannotWorkReason = null, // the end of "It can't work yet: ..."
     ReadinessReport? Readiness = null, // CB-2493
-    RulesNotice? RulesNotice = null); // CB-2919: only for a client-run Claude Code agent with something to say
+    RulesNotice? RulesNotice = null, // CB-2919: only for a client-run Claude Code agent with something to say
+    bool StartModeByHand = false); // CB-3615: somebody set bypass mode for a Claude Code agent in a file on this computer
 
 /// <summary>
 /// CB-2919: an agent that works, but with older or wider rules than the list. <c>WaitsForYes</c>: nobody has said yes to this

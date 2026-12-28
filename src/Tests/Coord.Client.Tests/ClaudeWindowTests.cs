@@ -136,7 +136,7 @@ public sealed class ClaudeWindowTests : IDisposable
         var r = await Opener(h, apps).OpenAsync(Agent);
 
         r.Status.ShouldBe(AgentWindowOpener.Done, r.Detail);
-        apps.Started.ShouldHaveSingleItem().Take(2).ShouldBe(["--resume", "sess-1"]);
+        apps.Started.ShouldHaveSingleItem().Take(3).ShouldBe(["--permission-mode=manual", "--resume", "sess-1"]);
     }
 
     [Theory]
@@ -153,7 +153,7 @@ public sealed class ClaudeWindowTests : IDisposable
         var r = await Restarter(h, apps).RestartAsync(Agent, confirmed: true);
 
         r.Outcome.ShouldBe(RestartOutcomes.Restarted, r.Detail);
-        apps.Started.ShouldHaveSingleItem().Take(2).ShouldBe(["--resume", "sess-1"]);
+        apps.Started.ShouldHaveSingleItem().Take(3).ShouldBe(["--permission-mode=manual", "--resume", "sess-1"]);
     }
 
     [Fact]

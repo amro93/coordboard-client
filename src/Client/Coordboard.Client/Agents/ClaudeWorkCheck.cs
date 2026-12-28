@@ -131,6 +131,11 @@ public sealed partial class ClaudeWorkCheck
         }
     }
 
+    /// <summary>CB-3615: whether a file on this computer puts the agent into bypass mode by itself (its settings files, or its start arguments).</summary>
+    public bool BypassByHand(string? folder, IReadOnlyList<string> args) =>
+        Rules(Files(string.IsNullOrWhiteSpace(folder) ? _configDir : folder).Select(f => (f.Name, f.Level, Text: Read(f.Path))).ToList(), folder ?? "", args, acpMode: null).Mode
+            == Claude.ClaudeStartArgs.BypassMode;
+
     private enum Level
     {
         User,

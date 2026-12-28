@@ -44,7 +44,8 @@ public sealed class HeadlessWorkRulesTests : IDisposable
     public async Task An_agent_whose_user_settings_need_no_questions_still_gets_work()
     {
         Settings(Path.Combine(_root, "home", ".claude"), "settings.json", new { defaultMode = "bypassPermissions" });
-        await StillGetsWork(Folder("work"), []);
+        // CB-3615: the board keeps such an agent going where the project allows bypass mode; the file alone does nothing.
+        await StillGetsWork(Folder("work"), [], startMode: "bypass");
     }
 
     [Fact]
@@ -101,7 +102,7 @@ public sealed class HeadlessWorkRulesTests : IDisposable
         HeadlessPermissions.Assess(folder, [], home).Allowed.ShouldBeFalse("a deny for edits refuses first, in every mode");
     }
 
-    private async Task StillGetsWork(string folder, string[] args)
+    private async Task StillGetsWork(string folder, string[] args, string? startMode = null)
     {
         var home = Folder("home");
         new ClaudeWorkCheck(home).Check(Agent, folder, args).CanWork.ShouldBe(true, "today's check says this agent can work");
@@ -112,6 +113,7 @@ public sealed class HeadlessWorkRulesTests : IDisposable
             if (args.Length > 0) cfg.Adapters["claude-code"] = new AdapterConfig { Command = "claude", FreshArgs = [.. args], ResumeArgs = [.. args], PromptVia = "stdin", Parser = "claude-stream-json" };
         });
         h.AddAgent(Agent, app: "claude-code");
+        h.Host.Find(Agent)!.StartMode = startMode;
         h.Host.CommandRulesCheck = (f, a, mode) => HeadlessPermissions.Assess(f, a, Path.Combine(home, ".claude"), mode).Allowed;
         h.Api.Claims.Enqueue(FakeServerApi.Batch("f1", "BIM-1", 1, 2));
 

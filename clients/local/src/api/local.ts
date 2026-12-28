@@ -27,6 +27,8 @@ export type DeviceState = {
   signInState?: string;
   signInNotice?: string | null;
   approvalUrl: string | null;
+  /** CB-3615: the project on the board (absent from an older client). */
+  projectUrl?: string | null;
   credentialStore: string;
   contextLimitTokens: number;
   maxRunMinutes: number;
@@ -54,6 +56,8 @@ export type Agent = {
   localPaused: boolean;
   forceFresh: boolean;
   runningRunId: string | null;
+  /** CB-3615: how a Claude Code agent starts next; null or absent for other apps. */
+  startMode?: "checks" | "bypass" | null;
 };
 
 /** CB-584: the machine's build and the CLIs, with the device and agents. The CLI shape is CB-420's CliStatus below. */
@@ -145,7 +149,7 @@ export type Settings = {
   autoInstallClaudeAcp?: boolean | null;
 };
 
-export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "stop" | "kill" | "interrupt" | "send-message";
+export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "with-checks" | "stop" | "kill" | "interrupt" | "send-message";
 
 /** Setup wizard step 3 (SOP 30): an agent app the client knows, found on PATH or not. */
 export type DetectedApp = { key: string; name: string; configFile: string; command: string | null; path: string | null; found: boolean;

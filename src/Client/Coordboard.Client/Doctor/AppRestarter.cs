@@ -342,6 +342,13 @@ public sealed class AppRestarter(
         AppRestartResult Refuse(string why, string? app = null, string? conversation = null) =>
             new(handle, RestartOutcomes.Refused, why + ": nothing was stopped", app, conversation);
 
+        // CB-3616: the agent's own start options; CB-3615: with checks or in bypass mode, as the board says (peek: only asked).
+        async Task<(ClaudeWindow? Window, string? Refusal)> PlanWindowAsync(string folder, string? resume, string program, bool peek)
+        {
+            var chosen = await host.ClaudeStartArgsAsync(handle, Agents.Claude.ClaudeStartKind.Window, program, peek, ct: ct).ConfigureAwait(false);
+            return (ClaudeWindow.Plan(config, handle, folder, resume, clientExe ?? AgentWindowOpener.CurrentClientExe(), out var why, chosen), why);
+        }
+
         if (host.Find(handle) is null)
         {
             return Refuse($"{handle} is not homed on this device");
@@ -386,8 +393,7 @@ public sealed class AppRestarter(
         ClaudeWindow? window = null;
         if (t.App == "claude-code")
         {
-            var chosen = await host.ClaudeOptions.ForStartAsync(handle, Agents.Claude.ClaudeStartKind.Window, host.Find(handle)?.Model, exe, ct).ConfigureAwait(false); // CB-3616
-            window = ClaudeWindow.Plan(config, handle, t.WorkDir, conversation, clientExe ?? AgentWindowOpener.CurrentClientExe(), out var refusal, chosen);
+            (window, var refusal) = await PlanWindowAsync(t.WorkDir, conversation, exe, peek: true).ConfigureAwait(false);
             if (window is null)
             {
                 return Refuse(refusal!, t.App, conversation);
@@ -434,6 +440,15 @@ public sealed class AppRestarter(
                 host.IsAtHome, log) is { } others)
         {
             return Refuse(others, t.App, conversation);
+        }
+
+        if (window is not null)
+        {
+            // CB-3615: now it starts: the board is asked again, and records the mode.
+            (window, var refusal) = await PlanWindowAsync(t.WorkDir, conversation, exe, peek: false).ConfigureAwait(false);
+            if (window is null) return Refuse(refusal!, t.App, conversation);
+            args = window.Args;
+            line = $"{exe} {window.Line()} (in {t.WorkDir})";
         }
 
         try
