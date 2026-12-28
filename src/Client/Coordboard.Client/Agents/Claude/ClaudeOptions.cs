@@ -36,15 +36,19 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
     // CB-3617: the options each agent's last start of a kind began with.
     private readonly ConcurrentDictionary<(string Handle, ClaudeStartKind Start), string> _startedWith = new();
 
-    /// <summary>The agent's options for one start; <see cref="ClaudeStartArgs.Error"/> says why it must not start.</summary>
-    public async Task<ClaudeStartArgs> ForStartAsync(string handle, ClaudeStartKind start, string? boardModel, string? program, CancellationToken ct = default)
+    /// <summary>
+    /// The agent's options for one start; <see cref="ClaudeStartArgs.Error"/> says why it must not start. <paramref name="starts"/>
+    /// false: nothing starts with them, so <see cref="ChangedSinceStart"/> goes on comparing with the last real start.
+    /// </summary>
+    public async Task<ClaudeStartArgs> ForStartAsync(string handle, ClaudeStartKind start, string? boardModel, string? program, CancellationToken ct = default,
+        bool starts = true)
     {
         var local = config.Current.Agents.GetValueOrDefault(handle);
         var saved = Saved(local);
         var args = local?.ClaudeOptions is not { Count: > 0 } && local?.ClaudeExtraOptions is not { Count: > 0 }
             ? ClaudeStartArgs.None
             : await BuildAsync(local.ClaudeOptions, local.ClaudeExtraOptions, start, boardModel, program, ct).ConfigureAwait(false);
-        if (args.Error is null) _startedWith[(handle, start)] = saved;
+        if (starts && args.Error is null) _startedWith[(handle, start)] = saved;
         return args;
     }
 
