@@ -38,8 +38,11 @@ public sealed record SetupWizardOptions(
 /// <summary>One agent CLI as the wizard shows it (all six apps: Claude Code, Kilo Code, Antigravity, Codex, OpenCode, Goose).</summary>
 public sealed record SetupCli(string Cli, string Name, bool Available, string? Version, string? Path, string? SignIn);
 
-/// <summary>How the sign-in ended: the agent this computer has now, or why it failed.</summary>
-public sealed record SetupSignIn(bool Ok, string? Agent = null, string? Problem = null);
+/// <summary>
+/// How the sign-in ended: the agent this computer has now, or why it failed. Way: the page or code the person was shown; null when
+/// it didn't get that far, because the board gave no answer (CB-3795).
+/// </summary>
+public sealed record SetupSignIn(bool Ok, string? Agent = null, string? Problem = null, string? Way = null);
 
 public sealed record SetupDoctorResult(bool Healthy, IReadOnlyList<string> Lines);
 
@@ -251,7 +254,10 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                 }
                 else
                 {
-                    Fail(end.Problem ?? "Sign-in did not finish.", signInFix);
+                    // CB-3795: the board answered, so its address is not what to look at.
+                    var code = end.Way == ConnectWays.Code;
+                    Fail(end.Problem ?? "Sign-in did not finish.", end.Way is null ? signInFix
+                        : $"run setup again for a new {(code ? "code" : "page")}: " + Command($"setup {(code ? "--code " : "")}--server {server} --project {project}", options));
                 }
             }
             catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException or TimeoutException

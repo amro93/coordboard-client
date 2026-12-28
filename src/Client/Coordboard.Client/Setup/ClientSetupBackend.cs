@@ -99,7 +99,7 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
 
         if (progress.State != DeviceConnect.Connected)
         {
-            return new SetupSignIn(false, Problem: progress.Lines.LastOrDefault(l => l.Error)?.Text);
+            return new SetupSignIn(false, Problem: progress.Lines.LastOrDefault(l => l.Error)?.Text, Way: progress.Way);
         }
 
         _connected = progress.Agent;

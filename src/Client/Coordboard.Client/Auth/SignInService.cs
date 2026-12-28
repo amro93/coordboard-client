@@ -169,7 +169,10 @@ public sealed class SignInService
             now.AddSeconds(Math.Max(1, answer.ExpiresIn)), Math.Max(0, answer.Interval));
     }
 
-    /// <summary>CB-3224: what to do for a new code. The board's setup wizard says the same (steps.json, step "client").</summary>
+    /// <summary>
+    /// CB-3224: what to do for a new code in a terminal window where <c>connect</c> ran. The board's setup wizard says the same
+    /// (steps.json, step "client"). CB-3795: not part of the reason itself, as the client's page and the setup wizard have their own way.
+    /// </summary>
     public const string NewCode = "For a new code, open a new terminal window and run the same connect command there; the client keeps running.";
 
     /// <summary>CB-2374: the longest pause between two tries while the board can't be reached.</summary>
@@ -231,9 +234,9 @@ public sealed class SignInService
             {
                 var message = e.ErrorCode switch
                 {
-                    "access_denied" => $"The sign-in was denied in the browser (access_denied). {NewCode}",
-                    "expired_token" => $"The code expired before it was approved (expired_token). {NewCode}",
-                    _ => $"The code is no longer valid ({e.ErrorCode}). {NewCode}",
+                    "access_denied" => "The sign-in was denied in the browser (access_denied).",
+                    "expired_token" => "The code expired before it was approved (expired_token).",
+                    _ => $"The code is no longer valid ({e.ErrorCode}).",
                 };
                 throw new DeviceSignInException(e.ErrorCode, message);
             }
@@ -244,7 +247,7 @@ public sealed class SignInService
             return new DeviceSignInResult(project, agent);
         }
 
-        throw new DeviceSignInException("expired_token", $"The code expired before it was approved (expired_token). {NewCode}");
+        throw new DeviceSignInException("expired_token", "The code expired before it was approved (expired_token).");
     }
 
     /// <summary>CB-2374: no answer from the board itself: no connection, a timeout, or a 5xx (from it or a proxy in front).</summary>

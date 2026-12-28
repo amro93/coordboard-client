@@ -211,6 +211,22 @@ public sealed class SetupWizardTests
         text.TrimEnd().ShouldEndWith("Guide: https://coordboard.com/setup-guide");
     }
 
+    /// <summary>CB-3795: once the board showed a page or a code, its address is fine; the way to a new one is to run setup again.</summary>
+    [Theory]
+    [InlineData("code", "Fix: run setup again for a new code: coordboard-client setup --code --server https://board.test --project BIM")]
+    [InlineData("browser", "Fix: run setup again for a new page: coordboard-client setup --server https://board.test --project BIM")]
+    [InlineData(null, "Fix: check that https://board.test opens from this computer")]
+    public async Task A_sign_in_that_did_not_finish_names_the_way_that_fits(string? way, string fix)
+    {
+        var backend = new FakeBackend { SignInEnd = new SetupSignIn(false, Problem: "Sign-in failed: The code expired before it was approved (expired_token).", Way: way) };
+        var console = new ScriptedConsole(new ThrowingReader());
+
+        (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(Yes: true, Unattended: true))).ShouldBe(1);
+
+        console.Output.ToString().ShouldContain(fix);
+        console.Output.ToString().ShouldNotContain("run the same connect command");
+    }
+
     [Theory]
     [InlineData("board.example.com", "BIM", "claude-code", 2)]
     [InlineData("https://board.test", "A_B!", "claude-code", 2)]
@@ -343,6 +359,8 @@ public sealed class SetupWizardTests
 
         public Exception? SignInError { get; set; }
 
+        public SetupSignIn? SignInEnd { get; set; }
+
         public string? HomedOn { get; set; }
 
         public string ConfigPath => "/home/me/.config/coordboard/client.json";
@@ -395,6 +413,8 @@ public sealed class SetupWizardTests
             {
                 throw SignInError;
             }
+
+            if (SignInEnd is not null) return Task.FromResult(SignInEnd);
 
             say("Waiting for your press in the browser...");
             SignedIn = true;

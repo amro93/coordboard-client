@@ -98,7 +98,7 @@ public static class ConnectCommand
     {
         foreach (var line in progress.Lines)
         {
-            await (line.Error ? error : output).WriteLineAsync(line.Text).ConfigureAwait(false);
+            await (line.Error ? error : output).WriteLineAsync(ConnectProgress.InTerminal(line, progress.CodeOver)).ConfigureAwait(false);
         }
 
         return progress.Lines.Count;
