@@ -24,7 +24,7 @@ async function open(page: Page, startMode: "checks" | "bypass" | null) {
 test("Start asks; with checks stores the answer first and then starts", async ({ page }) => {
   const { calls, drawer, question } = await open(page, "checks");
   await expect(drawer.getByTestId("drawer-start-mode")).toHaveText("with permission checks");
-  await drawer.getByTestId("action-start").click();
+  await drawer.getByRole("button", { name: "Start / resume" }).click();
   await expect(question).toContainText("Last time: with permission checks.");
   await expect(question.getByTestId("start-mode-checks")).toBeFocused();
   expect(calls).toEqual([]);
@@ -34,10 +34,10 @@ test("Start asks; with checks stores the answer first and then starts", async ({
 
 test("closing the question starts nothing, by button and by Escape", async ({ page }) => {
   const { calls, drawer, question } = await open(page, "checks");
-  await drawer.getByTestId("action-start").click();
+  await drawer.getByRole("button", { name: "Start / resume" }).click();
   await question.getByTestId("start-mode-cancel").click();
   await expect(question).toHaveCount(0);
-  await drawer.getByTestId("action-start").click();
+  await drawer.getByRole("button", { name: "Start / resume" }).click();
   await page.keyboard.press("Escape");
   await expect(question).toHaveCount(0);
   expect(calls).toEqual([]);
@@ -45,7 +45,7 @@ test("closing the question starts nothing, by button and by Escape", async ({ pa
 
 test("bypass is chosen on the board: the page links there and starts nothing", async ({ page }) => {
   const { calls, drawer, question } = await open(page, "checks");
-  await drawer.getByTestId("action-start").click();
+  await drawer.getByRole("button", { name: "Start / resume" }).click();
   await expect(question.getByTestId("start-mode-bypass")).toHaveAttribute("href", `${BOARD}/team/dev-agent`);
   expect(calls).toEqual([]);
 });
@@ -60,7 +60,7 @@ test("an agent in bypass mode is marked, and Back to checks starts nothing", asy
 test("an agent of another app starts without the question", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   const other = await open(page, null);
-  await other.drawer.getByTestId("action-start").click();
+  await other.drawer.getByRole("button", { name: "Start / resume" }).click();
   await expect(other.question).toHaveCount(0);
   await expect.poll(() => other.calls).toEqual(["wake"]);
 });
@@ -68,7 +68,7 @@ test("an agent of another app starts without the question", async ({ page }) => 
 test("the question fits a phone", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   const { drawer, question } = await open(page, "bypass");
-  await drawer.getByTestId("action-start").click();
+  await drawer.getByRole("button", { name: "Start / resume" }).click();
   await expect(question).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });

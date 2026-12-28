@@ -81,7 +81,7 @@ public sealed class ClaudeStartModeTests : IDisposable
     }
 
     private void UserSettings(string mode) =>
-        File.WriteAllText(Path.Combine(_home, "settings.json"), JsonSerializer.Serialize(new { permissions = new { defaultMode = mode } }));
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(_home, ".claude")).FullName, "settings.json"), JsonSerializer.Serialize(new { permissions = new { defaultMode = mode } }));
 
     [Theory]
     [InlineData("checks", "manual")]
