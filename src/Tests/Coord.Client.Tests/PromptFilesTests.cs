@@ -190,13 +190,36 @@ public sealed class PromptFilesTests : IDisposable
         PhotoMetadata.Clean(clean).ShouldBe(clean, "cleaning again finds the same direction and changes nothing");
     }
 
-    [Fact]
-    public void A_second_picture_behind_the_first_goes()
+    [Theory]
+    [InlineData(new byte[0])]
+    [InlineData(new byte[] { 0, 0, 0, 0 })]
+    [InlineData(new byte[] { 1, 0xFF, 0xD9, 2 })]
+    public void A_second_picture_behind_the_first_goes(byte[] between)
     {
-        var clean = PhotoMetadata.Clean([.. Jpeg(1), .. Jpeg(1)]);
+        var clean = PhotoMetadata.Clean([.. Jpeg(1), .. between, .. Jpeg(1)]);
 
         Tells(clean).ShouldBeFalse();
         clean.ShouldBe(PhotoMetadata.Clean(Jpeg(1)));
+    }
+
+    [Fact]
+    public void A_progressive_jpeg_stays_whole_and_loses_what_stands_between_its_scans()
+    {
+        // The data holds a stuffed FF, a restart and fill bytes; the table between the scans holds the bytes of an end.
+        byte[] first = [0xFF, 0xD8, .. Segment(0xDB, [1, 2, 3]), .. Segment(0xDA, [1, 2]), 0x11, 0xFF, 0x00, 0xD9, 0xFF, 0xD0, 0x22];
+        byte[] rest = [.. Segment(0xC4, [5, 0xFF, 0xD9, 6]), .. Segment(0xDA, [3, 4]), 0x33, 0xFF, 0xFF, 0xD9];
+
+        PhotoMetadata.Clean([.. first, .. rest]).ShouldBe([.. first, .. rest]);
+        PhotoMetadata.Clean([.. first, .. Segment(0xE1, Exif(1)), .. Segment(0xFE, Encoding.ASCII.GetBytes(Place)), .. rest, 0, 0, .. Jpeg(1)]).ShouldBe([.. first, .. rest]);
+    }
+
+    [Fact]
+    public void A_jpeg_without_its_end_stays_as_it_is_and_one_with_another_inside_is_refused()
+    {
+        var cut = PhotoMetadata.Clean(Jpeg(1))[..^2];
+
+        PhotoMetadata.Clean(cut).ShouldBe(cut);
+        Should.Throw<InvalidDataException>(() => PhotoMetadata.Clean([.. cut, .. Jpeg(1)]));
     }
 
     private static byte[] Chunk(string type, byte[] body)

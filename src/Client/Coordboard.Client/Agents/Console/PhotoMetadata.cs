@@ -29,12 +29,22 @@ public static class PhotoMetadata
         var at = 2;
         ushort direction = 1;
         var kept = new List<(int Start, int Length)>();
+        var scanned = false;
         while (true)
         {
             while (at + 1 < d.Length && d[at] == 0xFF && d[at + 1] == 0xFF) at++; // fill bytes
-            if (at + 4 > d.Length || d[at] != 0xFF) throw new InvalidDataException("the JPEG is damaged");
+            if (scanned && at >= d.Length) break; // cut off without its end: what is there stays
+            if (at + 2 > d.Length || d[at] != 0xFF) throw new InvalidDataException("the JPEG is damaged");
             var marker = d[at + 1];
-            if (marker == 0xDA) break; // the picture itself: copied to its end
+            if (scanned && marker == 0xD9)
+            {
+                // The end of the picture. A phone may keep a second one somewhere behind it, with its own data: it goes.
+                kept.Add((at, 2));
+                break;
+            }
+
+            // A start or an end where neither belongs: another picture may follow, with its own data.
+            if (marker is 0xD8 or 0xD9 || at + 4 > d.Length) throw new InvalidDataException("the JPEG is damaged");
             var length = 2 + BinaryPrimitives.ReadUInt16BigEndian(d.AsSpan(at + 2));
             if (length < 4 || at + length > d.Length) throw new InvalidDataException("the JPEG is damaged");
             var body = d.AsSpan(at + 4, length - 4);
@@ -42,15 +52,28 @@ public static class PhotoMetadata
             // Out: APP1 (Exif, XMP), APP3 to APP13 (camera makers, Photoshop) and comments. APP0, APP2 (colours) and APP14 stay.
             if (marker is not (0xE1 or (>= 0xE3 and <= 0xED) or 0xEF or 0xFE)) kept.Add((at, length));
             at += length;
+            if (marker != 0xDA) continue;
+            // The picture's data, to the next marker: its end, or tables and a further scan of a progressive picture.
+            var data = at;
+            at = EndOfScan(d, at);
+            kept.Add((data, at - data));
+            scanned = true;
         }
 
         if (direction != 1) clean.Write(DirectionOnly(direction));
         foreach (var (start, length) in kept) clean.Write(d, start, length);
-        // Behind the end of the picture a phone may keep a second one, with its own data.
-        var end = d.AsSpan(at).LastIndexOf((ReadOnlySpan<byte>)[0xFF, 0xD9]);
-        var next = d.AsSpan(at).IndexOf((ReadOnlySpan<byte>)[0xFF, 0xD9, 0xFF, 0xD8]);
-        clean.Write(d, at, next >= 0 ? next + 2 : end >= 0 ? end + 2 : d.Length - at);
         return clean.ToArray();
+    }
+
+    /// <summary>Where a scan's data ends: at the first marker that is not part of it (FF 00 is a byte of the picture, D0 to D7 restart it), or at the end of the file.</summary>
+    private static int EndOfScan(byte[] d, int at)
+    {
+        for (; at + 1 < d.Length; at++)
+        {
+            if (d[at] == 0xFF && d[at + 1] is not (0x00 or (>= 0xD0 and <= 0xD7) or 0xFF)) return at;
+        }
+
+        return d.Length;
     }
 
     /// <summary>The value of Exif's orientation tag (0x0112), 1 to 8.</summary>
