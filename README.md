@@ -120,7 +120,7 @@ instead. This is not the sign-in of Claude Code, Codex or another app to its own
 | `connect` again, also after a restart or an update | Nothing to do: the computer is connected and has its agent | The same |
 | `connect` in a second window while the client runs | The page or code that is open, else as the first time | The same |
 | `setup` (terminal wizard) | The board's page, one press | Short code |
-| **Sign in to coordboard** on the client's page | The board's page; **Use a code instead** is beside it | Short code |
+| **Sign in to coordboard** on the client's page | The board's page; **Use a code instead** is beside it | The address of the board's page; **Use a code instead** is beside it |
 | Any of them after the sign-in was lost or ended | *Sign in again on this computer?*, one press; the agents stay, no new one | Short code; the agents stay |
 
 A page or code is good for 10 minutes, and there is one at a time: a new one takes the place of the old. A computer that was

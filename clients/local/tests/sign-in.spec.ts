@@ -9,14 +9,14 @@ test("sign in waits for the press on the board's page, and a code can be used in
     const state = stateWith(1);
     return route.fulfill({ json: { ...state, device: { ...state.device, signedIn } } });
   });
-  const sent: unknown[] = [];
+  const sent: string[] = [];
   const base = { reused: false, lines: [], opened: true, agent: null };
   const inBrowser = { ...base, id: "00000000-0000-0000-0000-000000000001", state: "waiting", way: "browser", authorizeUrl: "https://board.test/connect/authorize?x=1", userCode: null, verificationUri: null };
   const byCode = { ...base, id: "00000000-0000-0000-0000-000000000002", state: "waiting", way: "code", authorizeUrl: null, userCode: "CODE-1", verificationUri: "https://board.test/connect/verify" };
-  await page.route(/\/api\/local\/signin$/, (route) => {
-    const body = route.request().postDataJSON() as { code: boolean };
-    sent.push(body);
-    return route.fulfill({ json: body.code ? byCode : inBrowser });
+  await page.route(/\/api\/local\/signin(\?.*)?$/, (route) => {
+    const { search } = new URL(route.request().url());
+    sent.push(search);
+    return route.fulfill({ json: search === "?code=true" ? byCode : inBrowser });
   });
   await page.route(/\/api\/local\/connect\//, (route) =>
     route.fulfill({ json: route.request().url().endsWith("1") ? inBrowser : { ...byCode, state: signedIn ? "connected" : "waiting" } }),
@@ -30,7 +30,7 @@ test("sign in waits for the press on the board's page, and a code can be used in
 
   await waiting.getByRole("button", { name: "Use a code instead" }).click();
   await expect(page.getByTestId("sign-in-code")).toHaveText("CODE-1");
-  expect(sent).toEqual([{ code: false }, { code: true }]);
+  expect(sent).toEqual(["", "?code=true"]);
 
   signedIn = true;
   await expect(waiting).toBeHidden();

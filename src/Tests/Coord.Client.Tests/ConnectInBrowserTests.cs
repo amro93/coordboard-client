@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Http.Json;
 using System.Text.Json;
 using Coordboard.Client;
 using Coordboard.Client.Agents;
@@ -41,6 +40,8 @@ public sealed class ConnectInBrowserTests : IAsyncLifetime
     {
         _api.TokenResponder = form => form["grant_type"] == "refresh_token"
             ? throw new ServerApiException(400, "the sign-in ended", "invalid_grant")
+            : form.ContainsKey("device_code")
+            ? throw new ServerApiException(400, "pending", "authorization_pending") // nobody approves a short code here
             : new OidcTokenResponse(ConnectAgainTests.Jwt(_agent is null ? new { project = "BIM" } : new { project = "BIM", agent = _agent }), 300, "refresh-1", null);
         _app = ClientApp.Build([], new ClientOverrides
         {
@@ -211,7 +212,7 @@ public sealed class ConnectInBrowserTests : IAsyncLifetime
         bare.StatusCode.ShouldBe(HttpStatusCode.OK, await bare.Content.ReadAsStringAsync(ct));
         JsonElement.Parse(await bare.Content.ReadAsStringAsync(ct)).GetProperty("authorizeUrl").GetString()!.ShouldStartWith("https://board.test/connect/authorize?");
 
-        using var code = await _http.PostAsJsonAsync("/api/local/signin", new { code = true }, ct);
+        using var code = await _http.PostAsync("/api/local/signin?code=true", null, ct);
         var shown = JsonElement.Parse(await code.Content.ReadAsStringAsync(ct));
         shown.GetProperty("way").GetString().ShouldBe("code");
         shown.GetProperty("userCode").GetString().ShouldNotBeNullOrEmpty();

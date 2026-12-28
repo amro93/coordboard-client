@@ -296,7 +296,7 @@ export type SignInProgress = {
   verificationUri: string | null;
   lines: { text: string; error: boolean }[];
 };
-export const signIn = (code: boolean) => apiFetch<SignInProgress>(`${BASE}/signin`, { method: "POST", body: JSON.stringify({ code }) });
+export const signIn = (code: boolean) => apiFetch<SignInProgress>(`${BASE}/signin${code ? "?code=true" : ""}`, { method: "POST" });
 export const getSignIn = (id: string) => apiFetch<SignInProgress>(`${BASE}/connect/${id}`);
 export const signOut = () => apiFetch<void>(`${BASE}/signout`, { method: "POST" });
 export const getSettings = () => apiFetch<Settings>(`${BASE}/settings`);

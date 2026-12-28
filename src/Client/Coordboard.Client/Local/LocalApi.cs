@@ -888,12 +888,13 @@ public static class LocalApi
         }).Audited("restart-client");
 
         // The page's own Sign in: the person reads this in a browser, so it is the browser way, or the short code when they
-        // pick it. A caller that sends nothing (the cloud script) gets the address, also when no browser can open here.
-        api.MapPost("/signin", async (SignInChoice? choice, Setup.DeviceConnect connect, ConfigStore config, CancellationToken ct) =>
+        // pick it (?code=true). In the address, not in a body: the cloud script posts without one and without a content type,
+        // and a route that reads a body would not match that. It gets the page's address, also when no browser can open here.
+        api.MapPost("/signin", async (bool? code, Setup.DeviceConnect connect, ConfigStore config, CancellationToken ct) =>
             await Try(async () =>
             {
                 var c = config.Current;
-                var way = choice?.Code == true ? Setup.ConnectWays.Code : Setup.ConnectWays.Browser;
+                var way = code == true ? Setup.ConnectWays.Code : Setup.ConnectWays.Browser;
                 var p = await connect.AskAsync(new Setup.ConnectRequest(c.Server, c.Project, null, way), ct);
                 return p.State == Setup.DeviceConnect.Failed
                     ? Results.Problem(detail: p.Lines[^1].Text, statusCode: 409)
@@ -1254,6 +1255,3 @@ public static class LocalApi
     private static async Task WriteEvent(HttpContext ctx, LogEntry e, CancellationToken ct) =>
         await ctx.Response.WriteAsync($"event: log\ndata: {JsonSerializer.Serialize(e, Json)}\n\n", ct);
 }
-
-/// <summary>The local page's Sign in: with a short code, or (not said) in the browser.</summary>
-public sealed record SignInChoice(bool Code = false);
