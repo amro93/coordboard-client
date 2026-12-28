@@ -29,6 +29,15 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>CB-725: the steps reported for board commands, and what the board answers to "received".</summary>
     public ConcurrentQueue<(Guid Command, string Status, string? Detail)> CommandSteps { get; } = new();
 
+    /// <summary>CB-1758: the files of console prompts, by id; another id is not there.</summary>
+    public Dictionary<Guid, byte[]> PromptFiles { get; } = [];
+
+    public async Task DownloadPromptFileAsync(string deviceToken, string project, Guid deviceId, Guid commandId, Guid fileId, Stream destination, long size, CancellationToken ct)
+    {
+        if (!PromptFiles.TryGetValue(fileId, out var data)) throw new HttpRequestException("no such file for this command");
+        await destination.WriteAsync(data, ct);
+    }
+
     public DeviceCommandProgressAnswer ReceivedAnswer { get; set; } = new(true, "received", null);
 
     public Task<DeviceCommandProgressAnswer> ReportDeviceCommandAsync(string deviceToken, string project, Guid deviceId, Guid commandId,

@@ -14,7 +14,8 @@ namespace Coordboard.Client.Hosting;
 
 /// <summary>CB-725: one board command as the push carries it; CB-1713 adds the console fields.</summary>
 public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? Agent, bool Force,
-    Guid? ConsoleSessionId = null, string? Text = null, string? Choice = null, string? RequestedBy = null, string? Fingerprint = null)
+    Guid? ConsoleSessionId = null, string? Text = null, string? Choice = null, string? RequestedBy = null, string? Fingerprint = null,
+    IReadOnlyList<PromptFile>? Files = null)
 {
     /// <summary>The command in a <c>control</c> push (<c>{kind:"command", id, deviceId, command, agent, force}</c>), or null.</summary>
     public static BoardCommand? From(PushEvent e)
@@ -33,7 +34,16 @@ public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? A
         var by = d.TryGetProperty("requestedBy", out var rb) && rb.ValueKind == JsonValueKind.String ? rb.GetString() : null;
         by ??= d.TryGetProperty("by", out var b) && b.ValueKind == JsonValueKind.String ? b.GetString() : null;
         var fingerprint = d.TryGetProperty("fingerprint", out var fp) && fp.ValueKind == JsonValueKind.String ? fp.GetString() : null;
-        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force, session, text, choice, by, fingerprint);
+        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force, session, text, choice, by, fingerprint, FilesOf(d));
+    }
+
+    /// <summary>CB-1758: the files of a console prompt. One this client can't read is kept as unknown, so the prompt is refused and never runs without it.</summary>
+    private static List<PromptFile>? FilesOf(JsonElement d)
+    {
+        if (!d.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array || files.GetArrayLength() == 0) return null;
+        return [.. files.EnumerateArray().Select(f => new PromptFile(TryGuid(f, "id", out var id) ? id : Guid.Empty,
+            f.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "", f.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "",
+            f.TryGetProperty("size", out var s) && s.TryGetInt64(out var size) ? size : 0))];
     }
 
     private static bool TryGuid(JsonElement obj, string property, out Guid id)
@@ -99,7 +109,8 @@ public sealed class BoardCommandRunner(
     AgentStateStore? state = null,
     TimeProvider? clock = null,
     ConsoleSessionManager? console = null,
-    WorkRulesService? rules = null)
+    WorkRulesService? rules = null,
+    PromptFiles? promptFiles = null)
 {
     /// <summary>CB-1448: the apps the board may ask this client to install: names with a recipe in <see cref="CliInstallCatalog"/>.</summary>
     public static readonly string[] BoardInstallApps = ["claude-code", "kilo-code", "codex", "antigravity"];
@@ -263,7 +274,18 @@ public sealed class BoardCommandRunner(
                         : await console.OpenAsync(h!, openId, ct).ConfigureAwait(false);
                     return new(opened.Status, opened.Detail);
                 case "console.prompt":
-                    var queued = await console.PromptAsync(h!, c.ConsoleSessionId, c.Text ?? "", c.RequestedBy, ct).ConfigureAwait(false);
+                    IReadOnlyList<LocalPromptFile> attached = [];
+                    if (c.Files is { Count: > 0 } wanted)
+                    {
+                        // CB-1758: first a look whether the session takes them, then the files, then the prompt.
+                        if (console.RefusesFiles(h!, wanted) is { } no) return new("refused", no);
+                        if (promptFiles is null) return new("refused", "this client can't take files with a prompt");
+                        await Working("fetching the attached files").ConfigureAwait(false);
+                        (attached, var refusal) = await promptFiles.FetchAsync(token, project, device, c.Id, h!, wanted, ct).ConfigureAwait(false);
+                        if (refusal is not null) return new("refused", refusal);
+                    }
+
+                    var queued = await console.PromptAsync(h!, c.ConsoleSessionId, c.Text ?? "", c.RequestedBy, ct, attached).ConfigureAwait(false);
                     return new(queued.Status, queued.Detail);
                 case "console.cancel":
                     var cancelled = await console.CancelAsync(h!, ct).ConfigureAwait(false);

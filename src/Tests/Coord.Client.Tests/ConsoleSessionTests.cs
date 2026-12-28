@@ -1087,6 +1087,44 @@ public sealed class ConsoleSessionTests
         public void RestartClient() { }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CB1758_a_prompt_with_a_file_reaches_the_session_with_it_or_not_at_all(bool takes)
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        acp.Session!.TakesFiles = takes;
+        var file = new PromptFile(Guid.NewGuid(), "notes.txt", "text/plain", 5);
+        h.Api.PromptFiles[file.Id] = "hello"u8.ToArray();
+        var runner = new BoardCommandRunner(h.Api, h.Config, new NoopBoardActions(), h.Log, console: manager, promptFiles: new PromptFiles(h.Api, h.Config));
+        var push = JsonSerializer.SerializeToElement(new
+        {
+            kind = "command", id = Guid.NewGuid(), deviceId = h.Config.Current.DeviceId, command = "console.prompt", agent = Handle,
+            consoleSessionId = sessionId, text = "read this", requestedBy = "alice", files = new[] { new { id = file.Id, name = file.Name, type = file.Type, size = file.Size } },
+        });
+
+        var outcome = await runner.RunAsync(BoardCommand.From(new PushEvent("control", push))!, CancellationToken.None);
+
+        outcome!.Status.ShouldBe(takes ? "done" : "refused", outcome.Detail);
+        if (takes)
+        {
+            await acp.Session.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+            File.ReadAllText(acp.Session.PromptedFiles.ShouldHaveSingleItem().ShouldHaveSingleItem().Path).ShouldBe("hello");
+            await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "user_prompt"));
+            Last(h.Api, "user_prompt").Data.GetProperty("files")[0].GetProperty("name").GetString().ShouldBe("notes.txt");
+        }
+        else
+        {
+            outcome.Detail.ShouldContain("takes no such files");
+            acp.Session.Prompts.ShouldBeEmpty("text without its file would mislead the agent");
+        }
+
+        await manager.CloseAsync(Handle, "test");
+    }
+
     [Fact]
     public async Task CB1937_a_board_console_mode_command_reaches_set_mode_and_reports_done()
     {
@@ -2304,6 +2342,18 @@ public sealed class ConsoleSessionTests
             if (RefuseEffort is not null) return Task.FromResult(AcpModelSwitch.Refused(RefuseEffort));
             Effort = Effort! with { Current = value };
             return Task.FromResult(AcpModelSwitch.Switched(value));
+        }
+
+        public bool TakesImages { get; set; }
+
+        public bool TakesFiles { get; set; }
+
+        public List<IReadOnlyList<LocalPromptFile>> PromptedFiles { get; } = [];
+
+        public Task<AcpDelivery> PromptAsync(string text, IReadOnlyList<LocalPromptFile> files, CancellationToken ct = default, TimeSpan? timeout = null)
+        {
+            lock (Prompts) PromptedFiles.Add(files);
+            return PromptAsync(text, ct, timeout);
         }
 
         public void Raise(string kind, object data) => UpdateReceived?.Invoke(new AcpSessionUpdateEvent(kind, data));
