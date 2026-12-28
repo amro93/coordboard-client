@@ -62,14 +62,16 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>CB-357: the client reports, by device.</summary>
     public List<(Guid DeviceId, ClientReport Report)> ClientReports { get; } = [];
 
-    public Task ReportClientAsync(string deviceToken, string project, Guid deviceId, ClientReport report, CancellationToken ct)
+    /// <summary>CB-3762: awaited by every client report before it is stored (a slow line).</summary>
+    public Func<ClientReport, Task>? OnClientReport { get; set; }
+
+    public async Task ReportClientAsync(string deviceToken, string project, Guid deviceId, ClientReport report, CancellationToken ct)
     {
+        if (OnClientReport is { } wait) await wait(report);
         lock (ClientReports)
         {
             ClientReports.Add((deviceId, report));
         }
-
-        return Task.CompletedTask;
     }
 
     /// <summary>CB-371: the doctor's health reports, in order.</summary>
@@ -1129,6 +1131,9 @@ public sealed class FakeGit : IGitCommands
     /// <summary>Runs after a worktree is made (tests put things in it, to make a later step fail).</summary>
     public Action<string>? AfterWorktreeAdd { get; set; }
 
+    /// <summary>CB-3762: runs before each git call, with its folder (tests hold a check back with it).</summary>
+    public Action<string>? OnRun { get; set; }
+
     public List<(string Dir, string[] Args)> Calls { get; } = [];
 
     public IEnumerable<string[]> CallsOf(string first, string? second = null)
@@ -1141,6 +1146,7 @@ public sealed class FakeGit : IGitCommands
 
     public string? Run(string dir, params string[] args)
     {
+        OnRun?.Invoke(dir);
         lock (Calls)
         {
             Calls.Add((dir, args));
