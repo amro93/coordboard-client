@@ -29,21 +29,39 @@ public static class WorkFolderCheck
     /// <summary>
     /// 1. Why <paramref name="folder"/> is no work folder when it is not a git repository or worktree; null when it is one. An
     /// empty folder (nothing but the client's own link files) passes: CB-1254 makes one for the first agent of a device with
-    /// no repository yet, and a new project starts there.
+    /// no repository yet, and a new project starts there. CB-3608: <see cref="AgentFolders"/> makes such a folder a worktree
+    /// before the first run, or the agent's own first file would make it a refused one. On a computer without git the client
+    /// hands out a plain folder, so there it passes with the agent's files in it too.
     /// </summary>
     public static string? NotARepository(IGitCommands git, string folder)
     {
         ArgumentNullException.ThrowIfNull(git);
-        if (git.Run(folder, "rev-parse", "--show-toplevel") is { Length: > 0 })
+        if (git.Run(folder, "rev-parse", "--show-toplevel") is { Length: > 0 } || HoldsOnlyClientFiles(folder))
         {
             return null;
         }
 
-        var entries = Directory.EnumerateFileSystemEntries(folder).Select(Path.GetFileName);
-        return entries.All(e => ClientFiles.Contains(e!))
-            ? null
-            : $"{folder} is not a git repository or worktree, so the agent's commits have nowhere to go. Give it a worktree of the project's repository.";
+        if (!HasGit(git, folder))
+        {
+            return Path.Exists(Path.Combine(folder, ".git"))
+                ? $"{folder} is a git checkout, but git can't be run on this computer, so the client can't check it and the agent can't commit. Install git, or put it on the client's PATH."
+                : null;
+        }
+
+        return $"{folder} is not a git repository or worktree, so the agent's commits have nowhere to go. Give it a worktree of the project's repository.";
     }
+
+    /// <summary>CB-3608: the folder has no git and only the client's own link files, and git is there to change that.</summary>
+    public static bool CanBecomeAWorktree(IGitCommands git, string folder)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        return HoldsOnlyClientFiles(folder) && git.Run(folder, "rev-parse", "--show-toplevel") is not { Length: > 0 } && HasGit(git, folder);
+    }
+
+    private static bool HoldsOnlyClientFiles(string folder) =>
+        Directory.EnumerateFileSystemEntries(folder).All(e => ClientFiles.Contains(Path.GetFileName(e)));
+
+    private static bool HasGit(IGitCommands git, string folder) => git.Run(folder, "--version") is not null;
 
     /// <summary>
     /// 2. Why <paramref name="folder"/> is no work folder when its <c>origin</c> is none of the repositories the device's other

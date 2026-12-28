@@ -2,6 +2,7 @@ using System.Text.Json;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
+using Coordboard.Client.Server;
 using Coordboard.Client.Setup;
 using Microsoft.Extensions.Time.Testing;
 using Shouldly;
@@ -150,8 +151,8 @@ public sealed class AgentFoldersTests : IDisposable
     [Fact]
     public async Task An_existing_folder_is_reused_as_it_is()
     {
-        BuilderInRepo();
         var folder = Path.Combine(_projects, "coordboard-" + Agent);
+        _git.AddRepo(_repo, _builder, folder); // CB-3608: a worktree from before; without git it is refused (the test below)
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "notes.txt"), "mine");
         var config = Config();
@@ -159,7 +160,7 @@ public sealed class AgentFoldersTests : IDisposable
         var made = await Folders(config).EnsureAsync(Agent, "claude-code");
 
         made.Folder.ShouldBe(folder);
-        _git.CallsOf("worktree").ShouldBeEmpty("a folder already there is never replaced");
+        _git.CallsOf("worktree", "add").ShouldBeEmpty("a folder already there is never replaced");
         File.ReadAllText(Path.Combine(folder, "notes.txt")).ShouldBe("mine");
         File.Exists(Path.Combine(folder, ".mcp.json")).ShouldBeTrue();
         config.Current.Agents[Agent].WorkDir.ShouldBe(folder);
@@ -169,7 +170,9 @@ public sealed class AgentFoldersTests : IDisposable
     public async Task A_recorded_folder_is_kept_nothing_is_set_up_and_only_its_missing_board_link_is_written()
     {
         // CB-1576 acceptance 3 changes CB-1254's "a chosen folder is not touched": a folder that only lacks the board link is
-        // linked, as the client links a folder it sets up. Nothing else in it changes, and no worktree is made.
+        // linked, as the client links a folder it sets up. Nothing else in it changes, and no worktree is made. (CB-3608: only
+        // on a computer without git; with git an empty folder is made a worktree.)
+        _git.Missing = true;
         var own = Path.Combine(_root, "own");
         Directory.CreateDirectory(own);
         var config = Config();
@@ -183,6 +186,226 @@ public sealed class AgentFoldersTests : IDisposable
         AgentLink.FolderLinksBoard(own).ShouldBeTrue("the missing board link is written");
         Directory.EnumerateFileSystemEntries(own).Select(Path.GetFileName).Order().ShouldBe([".claude", ".mcp.json"]);
         Notices().ShouldBeEmpty();
+    }
+
+    // ---- CB-3608: a recorded folder without git is judged the same before and after the agent's first file ----
+
+    /// <summary>The project's repository with real git, the builder's worktree of it, and the agent's recorded folder without git.</summary>
+    private (GitCli Git, string Own) RealRepositoryAndAFolderWithoutGit(HostHarness h)
+    {
+        var git = new GitCli();
+        git.Run(_repo, "init").ShouldNotBeNull();
+        git.Run(_repo, "config", "user.name", "test").ShouldNotBeNull();
+        git.Run(_repo, "config", "user.email", "test@localhost").ShouldNotBeNull();
+        git.Run(_repo, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "first").ShouldNotBeNull();
+        git.Run(_repo, "worktree", "add", "-b", "agent/claude-builder-home", _builder, "HEAD").ShouldNotBeNull();
+        var own = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(own);
+        AgentLink.Link("claude", Agent, own, Exe, null);
+        h.AddAgent(Agent, app: "claude-code");
+        h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        h.Host.Folders = new AgentFolders(h.Config, git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        return (git, own);
+    }
+
+    [Fact]
+    public async Task CB3608_a_run_that_writes_its_first_file_into_a_folder_without_git_does_not_stop_the_next_wake()
+    {
+        using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
+        var (git, own) = RealRepositoryAndAFolderWithoutGit(h);
+
+        await h.RunOnceAsync(0, TimeSpan.FromMinutes(3), Agent);
+        File.WriteAllText(Path.Combine(own, "CB-3521.md"), "the agent's first file");
+        var changes = git.Run(own, "status", "--porcelain"); // before the next run, which may commit what the last one left
+        h.Clock.Advance(AgentFolders.RetryAfter);
+        var (_, process) = await h.StartRunAsync(Agent);
+
+        process.Spec.WorkDir.ShouldBe(own);
+        h.Host.Folders!.HealthFindings().ShouldBeEmpty();
+        git.Run(own, "rev-parse", "--abbrev-ref", "HEAD").ShouldBe($"agent/{Agent}-home", "it was made a worktree before the first run");
+        AgentLink.FolderLinksBoard(own).ShouldBeTrue("the link files are still there");
+        changes.ShouldBe("?? CB-3521.md", "only the agent's own file is new, not the client's link files");
+        Directory.EnumerateDirectories(_projects).Select(Path.GetFileName).Order().ShouldBe(["coordboard", "coordboard-builder", "coordboard-" + Agent]);
+    }
+
+    [Fact]
+    public async Task CB3608_a_folder_with_files_and_no_git_under_the_agents_own_name_is_refused_at_once_not_after_one_run()
+    {
+        BuilderInRepo();
+        var folder = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "notes.txt"), "mine");
+        var config = Config();
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull().ShouldContain("is not a git repository or worktree");
+
+        Directory.EnumerateFileSystemEntries(folder).Select(Path.GetFileName).ShouldBe(["notes.txt"]);
+        config.Current.Agents.ContainsKey(Agent).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task CB3608_a_persons_own_rules_in_the_link_files_survive_the_change_to_a_worktree()
+    {
+        var (config, own) = Recorded();
+        var settings = Path.Combine(own, ".claude", "settings.local.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+        File.WriteAllText(settings, """{"permissions":{"allow":["Bash(make all)"]}}""");
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+
+        _git.CallsOf("worktree", "add").ShouldHaveSingleItem().ShouldBe(["worktree", "add", "-b", $"agent/{Agent}-home", own, "origin/main"]);
+        File.ReadAllText(settings).ShouldContain("Bash(make all)");
+    }
+
+    [Fact]
+    public async Task CB3608_a_link_file_the_checkout_has_too_is_not_overwritten_and_the_old_one_is_kept_next_to_the_folder()
+    {
+        var (config, own) = Recorded();
+        File.WriteAllText(Path.Combine(own, ".mcp.json"), """{"mcpServers":{"mine":{"command":"x"}}}""");
+        _git.AfterWorktreeAdd = folder => File.WriteAllText(Path.Combine(folder, ".mcp.json"), """{"mcpServers":{"theirs":{"command":"y"}}}""");
+        var log = new ActivityLog(_clock);
+
+        (await Folders(config, log).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+
+        File.ReadAllText(Path.Combine(own, ".mcp.json")).ShouldContain("theirs");
+        var aside = Directory.EnumerateDirectories(_projects, "coordboard-" + Agent + ".coordboard-*").ShouldHaveSingleItem();
+        File.ReadAllText(Path.Combine(aside, ".mcp.json")).ShouldContain("mine");
+        log.Snapshot(e => e.Agent == Agent).ShouldContain(e => e.Message.Contains(aside, StringComparison.Ordinal), "the log says where it is");
+    }
+
+    [Fact]
+    public async Task CB3608_a_folder_that_cannot_become_a_worktree_is_refused_before_the_first_run_and_gets_its_files_back()
+    {
+        var (config, own) = Recorded();
+        AgentLink.Link("claude", Agent, own, Exe, null);
+        var before = File.ReadAllText(Path.Combine(own, ".mcp.json"));
+        _git.FailWorktreeAdd = true;
+        var folders = Folders(config);
+        var woken = new List<string>();
+        folders.Repaired = woken.Add;
+
+        var refused = await folders.EnsureAsync(Agent, "claude-code");
+        await folders.EnsureAsync(Agent, "claude-code");
+
+        refused.Folder.ShouldBeNull();
+        refused.Problem.ShouldNotBeNull().ShouldStartWith($"setting up {own} failed: git worktree add");
+        File.ReadAllText(Path.Combine(own, ".mcp.json")).ShouldBe(before);
+        Directory.EnumerateDirectories(_projects, "*.coordboard-*").ShouldBeEmpty();
+        _git.CallsOf("worktree", "add").Count().ShouldBe(1, "not tried again on every wake");
+        folders.HealthFindings().ShouldHaveSingleItem("the finding stays while it is refused").Evidence.ShouldBe(refused.Problem);
+        woken.ShouldBeEmpty();
+
+        // After the wait it is tried again, and works.
+        _git.FailWorktreeAdd = false;
+        _clock.Advance(AgentFolders.RetryAfter);
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB3608_a_folder_linked_for_another_project_is_refused_and_not_made_a_worktree()
+    {
+        var (config, own) = Recorded();
+        AgentLink.Link("claude", "BIM/" + Agent, own, Exe, null);
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull().ShouldContain("linked to the board for project BIM, not CB");
+
+        _git.CallsOf("worktree", "add").ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB3608_without_git_on_the_computer_the_folder_stays_accepted_after_the_first_file()
+    {
+        _git.Missing = true;
+        var config = Config(withBuilder: false);
+        var folders = Folders(config);
+        var own = (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldNotBeNull();
+
+        File.WriteAllText(Path.Combine(own, "first.md"), "the agent's first file");
+        _clock.Advance(AgentFolders.RetryAfter);
+
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB3608_a_checkout_is_refused_while_git_is_missing_as_nothing_about_it_can_be_checked()
+    {
+        var (config, own) = Recorded();
+        File.WriteAllText(Path.Combine(own, ".git"), "gitdir: elsewhere");
+        _git.Repos.Clear();
+        _git.Missing = true;
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull().ShouldContain("git can't be run");
+    }
+
+    [Fact]
+    public async Task CB3608_asked_for_a_worktree_the_agent_gets_a_new_one_and_the_refused_folder_stays_as_it_is()
+    {
+        var (config, own) = Recorded(); // the refused folder has the name the client would give
+        File.WriteAllText(Path.Combine(own, "notes.txt"), "mine");
+        var folders = Folders(config);
+        var woken = new List<string>();
+        folders.Repaired = woken.Add;
+        (await folders.EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull();
+
+        var made = await folders.RetryAsync(Agent, "claude-code");
+
+        made.Folder.ShouldBe(own + "-2");
+        config.Current.Agents[Agent].WorkDir.ShouldBe(own + "-2");
+        AgentLink.FolderLinksBoard(own + "-2").ShouldBeTrue();
+        Directory.EnumerateFileSystemEntries(own).Select(Path.GetFileName).ShouldBe(["notes.txt"]);
+        folders.HealthFindings().ShouldBeEmpty();
+        woken.ShouldBe([Agent]);
+    }
+
+    [Fact]
+    public async Task CB3608_a_folder_the_board_sends_is_checked_at_once_and_not_at_the_next_wake()
+    {
+        using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
+        _git.AddRepo(_repo, _builder);
+        h.AddAgent(Agent, app: "claude-code");
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        var given = Path.Combine(_projects, "typed-by-hand");
+        Directory.CreateDirectory(given);
+        File.WriteAllText(Path.Combine(given, "notes.txt"), "mine");
+        var id = h.Host.Find(Agent)!.ParticipantId;
+
+        h.Host.SyncAgents([new AgentInfo(id, Agent, Agent, "claude-code", null, ["builder"], false, false, null) { WorkDir = given, SettingsVersion = 1 }]);
+
+        // The first report that says the settings are applied carries the refusal too: the board's edit window waits for it.
+        var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+        AgentReport? applied = null;
+        await HostHarness.Eventually(() => (applied = reports.Build(h.Host.Find(Agent)!)).SettingsVersion == 1);
+        applied!.Status.ShouldBe("no work folder");
+        applied.StatusReason!.ShouldContain($"{given} is not a git repository or worktree");
+        h.Host.Folders.HealthFindings()[0].Evidence.ShouldContain($"{given} is not a git repository or worktree");
+        h.Runner.Started.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB3608_a_refused_folder_is_reported_as_no_work_folder_with_the_reason_until_it_is_repaired()
+    {
+        using var h = new HostHarness();
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        File.WriteAllText(Path.Combine(own, "notes.txt"), "mine");
+        h.AddAgent(Agent, app: "claude-code");
+        h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+        var before = reports.StatusSignature();
+
+        (await h.Host.WakeAsync(Agent, "test")).Outcome.ShouldBe(WakeOutcome.NeedsFolder);
+
+        var report = reports.Build(h.Host.Find(Agent)!);
+        report.Status.ShouldBe("no work folder", "the board knows this status by these words");
+        report.StatusReason.ShouldBe($"{own} is not a git repository or worktree, so the agent's commits have nowhere to go. Give it a worktree of the project's repository.");
+        reports.StatusSignature().ShouldNotBe(before, "the board hears of it at the next pulse");
+
+        _git.AddRepo(own);
+        h.Host.Folders.HealthFindings().ShouldBeEmpty();
+        reports.Build(h.Host.Find(Agent)!).Status.ShouldNotBe("no work folder");
     }
 
     // ---- CB-1576: a recorded folder is validated on every device (first sight and before every headless run) ----

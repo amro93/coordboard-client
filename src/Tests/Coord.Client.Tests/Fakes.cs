@@ -1196,6 +1196,8 @@ public sealed class FakeGit : IGitCommands
                 return "";
             case ["log", ..]:
                 return repo.Found ? FirstCommits.GetValueOrDefault(repo.Value.CommonDir) : null;
+            case ["--version"]:
+                return Missing ? null : "git version 2.50.0"; // CB-3608
             default:
                 return "";
         }
