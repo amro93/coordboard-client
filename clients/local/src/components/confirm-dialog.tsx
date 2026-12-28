@@ -9,7 +9,7 @@ import { useDialog } from "@/lib/use-dialog";
  * what happens where it is not an agent's running session. */
 export function ConfirmDialog({ action, title, body, confirmLabel, variant = "danger", onConfirm, onCancel }: {
   onConfirm: () => void; onCancel: () => void; variant?: "primary" | "danger";
-} & ({ action: string; title?: undefined; body?: undefined; confirmLabel?: undefined } | { action?: undefined; title: string; body: string; confirmLabel: string })) {
+} & ({ action: string; title?: undefined; body?: string; confirmLabel?: undefined } | { action?: undefined; title: string; body: string; confirmLabel: string })) {
   const { t } = useTranslation();
   const ref = useDialog<HTMLDivElement>(onCancel);
   const titleId = useId();

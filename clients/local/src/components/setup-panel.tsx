@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { getSetup, setupAgent, testAgent, type AgentSetupResult, type DeviceState } from "@/api/local";
 import { Button, Card } from "@/components/ui";
 import { SetupFolder } from "@/components/setup-folder";
+import { Tooltip } from "@/components/tooltip";
 import { cn } from "@/lib/cn";
 import { copyFolder, firstFolderChoice, folderRequest, type FolderChoice } from "@/lib/setup-folder";
 
@@ -90,14 +91,16 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
             <label htmlFor="setup-agent" className="font-medium">
               {t("setup.agent")}
             </label>
-            <select id="setup-agent" className="rounded-md border bg-card px-2 py-1.5" value={chosenAgent?.handle ?? ""} onChange={(e) => setAgent(e.target.value)}>
-              {data.agents.map((a) => (
-                <option key={a.handle} value={a.handle}>
-                  {t("setup.agentKeep", { handle: a.handle })}
-                </option>
-              ))}
-              <option value="">{t("setup.agentNew")}</option>
-            </select>
+            <Tooltip text={t("hint.setupAgent")}>
+              <select id="setup-agent" className="rounded-md border bg-card px-2 py-1.5" value={chosenAgent?.handle ?? ""} onChange={(e) => setAgent(e.target.value)}>
+                {data.agents.map((a) => (
+                  <option key={a.handle} value={a.handle}>
+                    {t("setup.agentKeep", { handle: a.handle })}
+                  </option>
+                ))}
+                <option value="">{t("setup.agentNew")}</option>
+              </select>
+            </Tooltip>
             {chosenAgent?.workDir && chosenAgent.workDir !== request?.folder && (
               <p className="break-words text-xs text-muted-foreground">{t("setup.agentMoves", { handle: chosenAgent.handle, folder: chosenAgent.workDir })}</p>
             )}
@@ -113,6 +116,8 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
 
         <div className="flex flex-wrap items-center gap-2">
           <Button
+            hint={t("hint.connect")}
+            disabledHint={run.isPending ? undefined : t("hint.connectFill")}
             variant="primary"
             disabled={!ready || !chosenApp || !request || run.isPending}
             onClick={() => chosenApp && request && run.mutate({ app: chosenApp, ...request, ...(chosenAgent ? { handle: chosenAgent.handle } : {}) })}
@@ -140,7 +145,7 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
             </p>
             {!result.test.ok && (
               <div>
-                <Button onClick={() => retest.mutate(result.handle)} disabled={retest.isPending}>
+                <Button hint={t("hint.retest")} onClick={() => retest.mutate(result.handle)} disabled={retest.isPending}>
                   {t("setup.retest")}
                 </Button>
               </div>

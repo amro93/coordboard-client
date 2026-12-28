@@ -9,6 +9,7 @@ import type { DeviceState } from "@/api/local";
 import { NAV_ITEMS, type ConsoleRoute } from "@/lib/router";
 import { AppearanceSection } from "@/components/appearance-section";
 import { cn } from "@/lib/cn";
+import { HintButton } from "@/components/tooltip";
 
 function NavLink({ route, label, current }: { route: ConsoleRoute; label: string; current: boolean }) {
   return (
@@ -114,17 +115,18 @@ export function Shell({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <button
+                <HintButton
+                  hint={t("shortcuts.palette")}
                   type="button"
                   onClick={onOpenPalette}
-                  title={t("shortcuts.palette")}
                   aria-keyshortcuts="Control+K Meta+K"
                   className="inline-flex items-center gap-2 rounded-md border bg-card px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                 >
                   <span aria-hidden className="font-mono text-[11px]">⌘K</span>
                   <span>{t("shell.paletteShort")}</span>
-                </button>
-                <button
+                </HintButton>
+                <HintButton
+                  hint={t("shell.shortcuts")}
                   type="button"
                   onClick={onOpenHelp}
                   aria-label={t("shell.shortcuts")}
@@ -132,8 +134,9 @@ export function Shell({
                   className="inline-flex size-7 items-center justify-center rounded-md border bg-card text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                 >
                   <span aria-hidden>?</span>
-                </button>
-                <button
+                </HintButton>
+                <HintButton
+                  hint={t("hint.appearance")}
                   type="button"
                   onClick={() => setAppearanceOpen((open) => !open)}
                   aria-expanded={appearanceOpen}
@@ -142,7 +145,7 @@ export function Shell({
                 >
                   <span aria-hidden>◐</span>
                   <span>{t("shell.appearance")}</span>
-                </button>
+                </HintButton>
               </div>
             </div>
 

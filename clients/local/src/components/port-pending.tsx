@@ -54,7 +54,7 @@ export function PortPending({ port, savedPort }: { port: number; savedPort: numb
         </p>
       ) : (
         <div>
-          <Button onClick={() => setAsking(true)} disabled={restart.isPending} data-testid="port-restart">
+          <Button hint={t("hint.portRestart")} onClick={() => setAsking(true)} disabled={restart.isPending} data-testid="port-restart">
             {t("build.portRestart")}
           </Button>
         </div>

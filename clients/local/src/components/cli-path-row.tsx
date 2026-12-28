@@ -84,16 +84,17 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
           className="min-w-64 flex-1 rounded-md border bg-background px-2 py-1 font-mono text-[12px]"
           data-testid={`cli-path-${cli.name}`}
         />
-        <Button onClick={() => save.mutate()} disabled={save.isPending} data-testid={`cli-save-${cli.name}`}>
+        <Button hint={t("hint.cliSave")} onClick={() => save.mutate()} disabled={save.isPending} data-testid={`cli-save-${cli.name}`}>
           {t("build.checkAndSave")}
         </Button>
         {cli.path && (
-          <Button onClick={() => clear.mutate()} disabled={clear.isPending} data-testid={`cli-clear-${cli.name}`}>
+          <Button hint={t("hint.cliClear")} onClick={() => clear.mutate()} disabled={clear.isPending} data-testid={`cli-clear-${cli.name}`}>
             {t("build.clear")}
           </Button>
         )}
         {(!cli.available || cli.upgradeAvailable) && (
           <Button
+            hint={cli.upgradeAvailable ? t("hint.upgrade") : t("hint.install")}
             onClick={() => setAsking(true)}
             disabled={installMutation.isPending}
             data-testid={cli.upgradeAvailable ? `cli-upgrade-${cli.name}` : `cli-install-${cli.name}`}
@@ -127,7 +128,7 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
               {candidate.inUse ? (
                 <span className="text-status-ok-text">{t("build.inUse")}</span>
               ) : candidate.runs ? (
-                <Button onClick={() => choose.mutate(candidate.path)} disabled={choose.isPending} data-testid={`cli-use-${cli.name}-${candidate.source}`}>
+                <Button hint={t("hint.cliUse")} onClick={() => choose.mutate(candidate.path)} disabled={choose.isPending} data-testid={`cli-use-${cli.name}-${candidate.source}`}>
                   {t("build.use")}
                 </Button>
               ) : (

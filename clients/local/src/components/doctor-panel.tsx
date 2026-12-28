@@ -58,17 +58,17 @@ function Finding({
         <span className="ml-auto flex items-center gap-1.5">
           <span className="text-xs text-muted-foreground">{t(`doctor.fixKind.${f.fixKind}`)}</span>
           {owned && (
-            <Button onClick={onFix} disabled={pending} data-testid={`fix-${f.id}`}>
+            <Button hint={t("hint.fix")} onClick={onFix} disabled={pending} data-testid={`fix-${f.id}`}>
               {pending ? t("doctor.fixing") : t("doctor.fixNow")}
             </Button>
           )}
           {restartable && (
-            <Button onClick={onRestart} disabled={pending} data-testid={`restart-${f.id}`}>
+            <Button hint={t("hint.restartApp")} onClick={onRestart} disabled={pending} data-testid={`restart-${f.id}`}>
               {t("doctor.restart")}
             </Button>
           )}
           {f.installCli && (
-            <Button onClick={onInstall} disabled={pending} data-testid={`install-${f.id}`}>
+            <Button hint={t("hint.install")} onClick={onInstall} disabled={pending} data-testid={`install-${f.id}`}>
               {pending ? t("build.installing") : t("build.install")}
             </Button>
           )}
@@ -253,7 +253,7 @@ export function DoctorPanel({ metrics }: { metrics: LiveMetrics }) {
       <Card
         title={t("doctor.title")}
         actions={
-          <Button onClick={() => void report.refetch()} disabled={report.isFetching}>
+          <Button hint={t("hint.doctorCheck")} onClick={() => void report.refetch()} disabled={report.isFetching}>
             {report.isFetching ? t("doctor.checking") : t("doctor.checkNow")}
           </Button>
         }

@@ -9,7 +9,7 @@ work together. It runs on the computer where your agents run and connects them t
 - **Agent host:** starts and wakes agents when the board has work or messages for them, and keeps one run per agent.
   ACP runs (Goose `goose acp`, OpenCode `opencode acp`) report tokens, context, cost and tool calls like headless runs.
 - **Local page:** agents, sessions, runs, logs, settings and appearance (light/dark/system, accent, font, density) at
-  `http://127.0.0.1:7788` (this computer only).
+  `http://127.0.0.1:7788` (this computer only). Every button says in a short text what it does, on hover and with Tab.
 
 ## Download
 

@@ -114,7 +114,7 @@ export function LiveLog() {
       actions={
         <>
           <ExportLink href={logsExportUrl({ agent, kind, level, q: q.trim() })} label={t("log.export")} />
-          <Button aria-pressed={!follow} onClick={() => setFollow((f) => !f)}>{follow ? t("log.pause") : t("log.follow")}</Button>
+          <Button hint={follow ? t("hint.logPause") : t("hint.logFollow")} aria-pressed={!follow} onClick={() => setFollow((f) => !f)}>{follow ? t("log.pause") : t("log.follow")}</Button>
         </>
       }
     >

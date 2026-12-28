@@ -35,7 +35,7 @@ export function ProjectsPanel() {
   return (
     <Card
       title={t("projects.title")}
-      actions={<Button onClick={() => setAdding((a) => !a)}>{t("projects.add")}</Button>}
+      actions={<Button hint={t("hint.projectForm")} onClick={() => setAdding((a) => !a)}>{t("projects.add")}</Button>}
     >
       <p className="mb-3 text-xs text-muted-foreground">{t("projects.hint")}</p>
       <ul className="grid gap-1.5" data-testid="projects">
@@ -57,6 +57,7 @@ export function ProjectsPanel() {
               <span className="truncate text-xs text-muted-foreground">{p.agents.map((a) => `${a.handle} (${a.status})`).join(", ")}</span>
               {!p.first && p.project && (
                 <Button
+                  hint={t("hint.projectRemove")}
                   variant="danger"
                   className="ml-auto"
                   disabled={remove.isPending}
@@ -101,7 +102,7 @@ export function ProjectsPanel() {
             onChange={(e) => setProject(e.target.value)}
           />
           <input aria-label={t("projects.tenant")} placeholder={t("projects.tenant")} className="rounded-md border bg-background px-2 py-1.5 text-sm" value={tenant} onChange={(e) => setTenant(e.target.value)} />
-          <Button type="submit" variant="primary" disabled={!server.trim() || !projectKeyValid(project) || add.isPending}>
+          <Button hint={t("hint.projectAdd")} disabledHint={add.isPending ? undefined : t("hint.projectFill")} type="submit" variant="primary" disabled={!server.trim() || !projectKeyValid(project) || add.isPending}>
             {t("projects.add")}
           </Button>
           {project.trim().length > 0 && !projectKeyValid(project) && (
