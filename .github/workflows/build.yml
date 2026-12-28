@@ -331,14 +331,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
+      # The cloud set-up script is a file of the release (CB-3682): a cloud session downloads it and the client's zip, no
+      # repository. Script and client of one release belong together.
       - name: Checksums
         working-directory: dist
-        run: cat *.sha256 > SHA256SUMS.txt && rm *.sha256 && ls -l
+        run: |
+          cp ../deploy/cloud-session/coordboard-cloud.sh .
+          sha256sum coordboard-cloud.sh > coordboard-cloud.sh.sha256
+          cat *.sha256 > SHA256SUMS.txt && rm *.sha256 && ls -l
 
       - name: Create the release
         env:
