@@ -2249,6 +2249,9 @@ public sealed class ConsoleSessionTests
 
         public bool Cancelled { get; private set; }
 
+        /// <summary>CB-3484: the agent takes the cancel but never ends its turn.</summary>
+        public bool IgnoreCancel { get; set; }
+
         public bool Disposed { get; private set; }
 
         public string SessionId => id;
@@ -2318,6 +2321,7 @@ public sealed class ConsoleSessionTests
         public Task CancelAsync(CancellationToken ct = default)
         {
             Cancelled = true;
+            if (IgnoreCancel) return Task.CompletedTask;
             _cancelled.TrySetResult(AcpDelivery.Delivered("cancelled", "fake/1.0"));
             return Task.CompletedTask;
         }
