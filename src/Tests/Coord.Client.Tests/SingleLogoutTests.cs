@@ -108,7 +108,7 @@ public sealed class SingleLogoutTests
         h.SignIn.SignedOutReason.ShouldNotBeNull();
 
         h.Api.TokenResponder = null;
-        var url = await h.SignIn.BeginAsync(default);
+        var url = (await h.SignIn.BeginBrowserAsync(null, null, null, default)).Url;
         var state = System.Web.HttpUtility.ParseQueryString(url.Query)["state"]!;
         await h.SignIn.CompleteAsync("the-code", state, default);
 

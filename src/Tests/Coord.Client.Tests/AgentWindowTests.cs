@@ -121,7 +121,7 @@ public sealed class AgentWindowTests : IDisposable
         var (file, args, dir) = windows.Started.ShouldHaveSingleItem();
         file.ShouldBe(Claude);
         dir.ShouldBe(_cardDir);
-        args.Take(2).ShouldBe(["--resume", "sess-7"]);
+        args.Take(3).ShouldBe(["--permission-mode=manual", "--resume", "sess-7"]);
         // The card worktree has no .mcp.json: the window gets the board server for the agent, from a file.
         var mcp = File.ReadAllText(args[args.ToList().IndexOf("--mcp-config") + 1]);
         mcp.ShouldContain(Client.Replace("\\", "\\\\", StringComparison.Ordinal));

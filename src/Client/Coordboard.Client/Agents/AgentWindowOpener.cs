@@ -138,7 +138,7 @@ public sealed class AgentWindowOpener(
             return new(Refused, others, conversation, folder);
         }
 
-        var chosen = await host.ClaudeOptions.ForStartAsync(handle, Claude.ClaudeStartKind.Window, host.Find(handle)?.Model, exe, ct).ConfigureAwait(false); // CB-3616
+        var chosen = await host.ClaudeStartArgsAsync(handle, Claude.ClaudeStartKind.Window, exe, ct: ct).ConfigureAwait(false); // CB-3616, CB-3615
         // CB-3389: the window's own board connection; a window that could never join the board is refused before anything stops.
         if (ClaudeWindow.Plan(config, handle, folder, conversation, clientExe ?? CurrentClientExe(), out var refusal, chosen) is not { } window)
         {

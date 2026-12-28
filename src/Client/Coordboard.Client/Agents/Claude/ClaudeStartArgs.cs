@@ -50,6 +50,18 @@ public sealed partial record ClaudeStartArgs(
     /// <summary>The console's permission mode (ACP's name for it), set right after its session opens; null: nobody chose one.</summary>
     public string? Mode { get; init; }
 
+    /// <summary>CB-3615: the start asks nothing: a person chose bypass mode for this agent on this computer.</summary>
+    public bool Bypass { get; init; }
+
+    /// <summary>CB-3615: the permission mode on the command line; null: not decided yet (<see cref="WithMode"/>).</summary>
+    public string? PermissionMode { get; init; }
+
+    /// <summary>CB-3615: a person chose the permission mode among this agent's own start options.</summary>
+    public bool ModeChosen { get; init; }
+
+    /// <summary>CB-3615: what the agent's environment gets: the second lock inside git (<see cref="GitLock"/>).</summary>
+    public IReadOnlyDictionary<string, string> Env { get; init; } = new Dictionary<string, string>();
+
     public static ClaudeStartArgs None { get; } = new([], null, null, false, [], []);
 
     /// <summary>The problems in one sentence each; null when the agent may start.</summary>
@@ -208,6 +220,38 @@ public sealed partial record ClaudeStartArgs(
             args.Contains("--strict-mcp-config"), problems, notes) { Mode = mode };
     }
 
+    private const string ModeOption = "--permission-mode";
+    public const string BypassMode = "bypassPermissions";
+
+    /// <summary>
+    /// CB-3615: the one place that says how a start asks. Always said, for a run, a window and the console: a mode in a settings
+    /// file, or the last mode of a continued conversation, would win otherwise. With checks a mode the person chose on this
+    /// computer stays (all of them ask, or allow less). Bypass is refused before the start where Claude Code refuses it itself,
+    /// and where this computer's own options say something else.
+    /// </summary>
+    public ClaudeStartArgs WithMode(bool bypass, bool? root = null)
+    {
+        if (Problems.Count > 0) return this;
+        var chosen = Mode ?? Args.FirstOrDefault(a => Named(a) == ModeOption)?[(ModeOption.Length + 1)..];
+        var wrong = !bypass ? null
+            : root ?? (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess)
+                ? "bypass mode was chosen, but the client runs as root here and Claude Code refuses bypass mode for root. Run the client as a normal user, or choose \"with permission checks\"."
+            : chosen is not null
+                ? $"bypass mode was chosen on the board, but this agent's own start options say permission-mode {(chosen == "default" ? "manual" : chosen)}. Take that option out, or choose \"with permission checks\"."
+            : null;
+        if (wrong is not null) return this with { Problems = [new("permission-mode", wrong)] };
+        return this with
+        {
+            Bypass = bypass,
+            ModeChosen = chosen is not null,
+            PermissionMode = bypass ? BypassMode : chosen ?? "manual",
+            Mode = bypass ? BypassMode : Mode ?? "default",
+        };
+    }
+
+    /// <summary>CB-3615: the arguments of a run as it will start, for the checks whether it can work.</summary>
+    public static IReadOnlyList<string> RunArgs(IReadOnlyList<string> own, bool bypass) => None.WithMode(bypass, root: false).Before(own);
+
     /// <summary>Why the option <paramref name="name"/> can't be chosen in the list; null with the option when it can.</summary>
     public static string? Refusal(string name, out ClaudeOption? option)
     {
@@ -291,7 +335,35 @@ public sealed partial record ClaudeStartArgs(
     public IReadOnlyList<string> Before(IReadOnlyList<string> own)
     {
         ArgumentNullException.ThrowIfNull(own);
-        return [.. Args.Where(a => Named(a) is var name && (AddsUp(name) || !own.Any(o => Named(o) == name))), .. own];
+        if (PermissionMode is null) return [.. Args.Where(a => Named(a) is var name && (AddsUp(name) || !own.Any(o => Named(o) == name))), .. own];
+
+        // CB-3615: the mode is said once, here. Of the client's or this computer's own arguments only a stricter one stays.
+        var (rest, strict) = WithoutMode(own);
+        return [.. Args.Where(a => Named(a) is var name && name != ModeOption && (AddsUp(name) || !rest.Any(o => Named(o) == name))),
+            .. strict ? Array.Empty<string>() : [$"{ModeOption}={PermissionMode}"], .. rest];
+    }
+
+    /// <summary>The arguments without anything that skips the checks or names a mode; <c>plan</c> and <c>dontAsk</c> stay (Strict).</summary>
+    private static (IReadOnlyList<string> Args, bool Strict) WithoutMode(IReadOnlyList<string> own)
+    {
+        var rest = new List<string>();
+        var strict = false;
+        for (var i = 0; i < own.Count; i++)
+        {
+            if (own[i] is "--dangerously-skip-permissions" or "--allow-dangerously-skip-permissions") continue;
+            if (Named(own[i]) != ModeOption)
+            {
+                rest.Add(own[i]);
+                continue;
+            }
+
+            var value = own[i].Length > ModeOption.Length ? own[i][(ModeOption.Length + 1)..] : i + 1 < own.Count ? own[++i] : "";
+            if (value is not ("plan" or "dontAsk")) continue;
+            strict = true;
+            rest.Add($"{ModeOption}={value}");
+        }
+
+        return (rest, strict);
     }
 
     /// <summary>

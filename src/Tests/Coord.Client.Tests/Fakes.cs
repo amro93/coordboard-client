@@ -29,6 +29,24 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>CB-725: the steps reported for board commands, and what the board answers to "received".</summary>
     public ConcurrentQueue<(Guid Command, string Status, string? Detail)> CommandSteps { get; } = new();
 
+    /// <summary>CB-1758: the files of console prompts, by id; another id is not there.</summary>
+    public Dictionary<Guid, byte[]> PromptFiles { get; } = [];
+
+    /// <summary>CB-1758: how a file comes instead of at once (a slow line, one that stands still).</summary>
+    public Func<Stream, CancellationToken, Task>? PromptFileComes { get; set; }
+
+    public async Task DownloadPromptFileAsync(string deviceToken, string project, Guid deviceId, Guid commandId, Guid fileId, Stream destination, long size, CancellationToken ct)
+    {
+        if (!PromptFiles.TryGetValue(fileId, out var data)) throw new HttpRequestException("no such file for this command");
+        if (PromptFileComes is { } comes)
+        {
+            await comes(destination, ct);
+            return;
+        }
+
+        await destination.WriteAsync(data, ct);
+    }
+
     public DeviceCommandProgressAnswer ReceivedAnswer { get; set; } = new(true, "received", null);
 
     public Task<DeviceCommandProgressAnswer> ReportDeviceCommandAsync(string deviceToken, string project, Guid deviceId, Guid commandId,
@@ -36,6 +54,25 @@ public sealed class FakeServerApi : IServerApi
     {
         CommandSteps.Enqueue((commandId, status, detail));
         return Task.FromResult(status == "received" ? ReceivedAnswer : new DeviceCommandProgressAnswer(status is "working", status, null));
+    }
+
+    /// <summary>CB-3615: what the board answers before a start (null: with checks), and every question it got.</summary>
+    public Func<string, StartModeAnswer?>? StartMode { get; set; }
+
+    public ConcurrentQueue<(string Handle, string Start, bool ByHand, bool Peek)> StartAsks { get; } = new();
+
+    public ConcurrentQueue<string> ChecksChosen { get; } = new();
+
+    public Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, CancellationToken ct)
+    {
+        StartAsks.Enqueue((handle, start, setByHand, peek));
+        return Task.FromResult(StartMode?.Invoke(handle));
+    }
+
+    public Task ChooseChecksAsync(string deviceToken, string project, string handle, CancellationToken ct)
+    {
+        ChecksChosen.Enqueue(handle);
+        return Task.CompletedTask;
     }
 
     public List<(string Handle, RunReport Report)> Runs { get; } = [];
@@ -1243,5 +1280,17 @@ public sealed class FakeGit : IGitCommands
         }
 
         return string.Join('\n', lines);
+    }
+}
+
+/// <summary>A browser that opens nothing real: it remembers the pages, or says that none can open here.</summary>
+internal sealed class FakeBrowser(bool opens = true) : Coordboard.Client.Local.IBrowserLauncher
+{
+    public List<Uri> Pages { get; } = [];
+
+    public bool Open(Uri url)
+    {
+        if (opens) Pages.Add(url);
+        return opens;
     }
 }

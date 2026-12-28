@@ -15,6 +15,7 @@ public static class DeviceStatuses
     public const string Pending = "pending";
     public const string Approved = "approved";
     public const string Revoked = "revoked";
+    public const string Rejected = "rejected";
     public const string Unreachable = "unreachable";
 
     /// <summary>CB-336: the board refused the status check or errored; retried on the next tick, the push stream kept.</summary>

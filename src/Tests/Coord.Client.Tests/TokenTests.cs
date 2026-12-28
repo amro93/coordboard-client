@@ -192,7 +192,7 @@ public sealed class TokenTests
         var config = Config();
         var signIn = new SignInService(api, config, store, clock);
 
-        var url = await signIn.BeginAsync(default);
+        var url = (await signIn.BeginBrowserAsync("BIM", "Ana's laptop", null, default)).Url;
         var q = System.Web.HttpUtility.ParseQueryString(url.Query);
         url.GetLeftPart(UriPartial.Path).ShouldBe("https://board.test/connect/authorize");
         q["client_id"].ShouldBe("coordboard-client");
@@ -200,6 +200,11 @@ public sealed class TokenTests
         q["scope"].ShouldBe("openid profile offline_access coord.client"); // CB-2012
         q["code_challenge_method"].ShouldBe("S256");
         q["response_type"].ShouldBe("code");
+        // CB-3675: what the board's page shows and does.
+        q["project"].ShouldBe("BIM");
+        q["device_name"].ShouldBe("Ana's laptop");
+        q["connect"].ShouldBe("agent");
+        q["computer"].ShouldBeNull();
 
         await signIn.CompleteAsync("the-code", q["state"]!, default);
         var form = api.TokenRequests.Single().Form;
@@ -217,7 +222,7 @@ public sealed class TokenTests
     public async Task Sign_in_refuses_an_unknown_state()
     {
         var signIn = new SignInService(new FakeServerApi(), Config(), CredentialVault.InMemory(), new FakeTimeProvider());
-        await signIn.BeginAsync(default);
+        await signIn.BeginBrowserAsync(null, null, null, default);
         await Should.ThrowAsync<InvalidOperationException>(() => signIn.CompleteAsync("code", "forged-state", default));
     }
 

@@ -137,21 +137,24 @@ switch (command)
                                                    the folder is on PATH
             coordboard-client serve --port N       listen on another local port (1024-65535; saved in client.json; also
                                                    accepted by connect and setup)
-            coordboard-client setup [--server URL --project KEY] [--port N] [--app APP --folder DIR --handle NAME [--move]] [--yes]
+            coordboard-client setup [--server URL --project KEY] [--port N] [--app APP --folder DIR --handle NAME [--move]] [--yes] [--code]
                                                    terminal setup wizard: current state, port, server/project with browser
                                                    sign-in, CLI detection for all six apps with an optional install,
                                                    agent app/folder/handle, launchers, doctor check, summary with the
                                                    local page link; --yes takes the defaults without asking; --move
                                                    takes an agent another computer has. Without a terminal it ends by
                                                    itself: exit code 0 when every step worked, else not 0
-            coordboard-client connect --server URL --project KEY [--tenant T] [--name "Office PC"] [--app APP]
-                                                   set server/project, sign in in the browser (SSO), enrol this device
-                                                   (a project admin's device is approved at once), then choose the agent
-                                                   app and the repository folder in the local page that opens.
+            coordboard-client connect --server URL --project KEY [--tenant T] [--name "Office PC"] [--app APP] [--code]
+                                                   set server/project and connect this computer: your browser opens a
+                                                   page of the board, and one press there signs it in and gives it its
+                                                   agent (a project admin's device is approved at once). Where no
+                                                   browser can open (a cloud machine, SSH), or with --code, it shows a
+                                                   short code to approve in any browser instead. A computer that is
+                                                   connected already is not asked again and gets no second agent.
                                                    The new agent gets the app you name with --app, else the first
                                                    agent app found on this computer (it says which).
-                                                   While a client runs, the command gives a new code for it: when the
-                                                   first one ran out, run it again in a new terminal window
+                                                   While a client runs, the command asks it for a new page or code:
+                                                   when the first one ran out, run it again in a new terminal window
             coordboard-client connect --add --server URL --project KEY [--tenant T]
                                                    serve one more project from this client (its own device, sign-in,
                                                    agents and tokens; run slots and usage pauses are shared per machine)
@@ -281,6 +284,7 @@ if (!portOption.Ok)
 var autoSignIn = false;
 string? signInProject = null;
 string? signInApp = null; // CB-2364: connect --app
+var signInWay = rest.Contains(Coordboard.Client.Setup.ConnectWays.CodeOption) ? Coordboard.Client.Setup.ConnectWays.Code : null; // CB-3675
 if (command is "connect" or "enroll")
 {
     var server = Option(rest, "--server");
@@ -400,7 +404,7 @@ if (instanceLock is null || !Coordboard.Client.Setup.PortOption.IsFree(store.Loc
     if (command is "connect" or "enroll")
     {
         // CB-3224: the running client makes the code; this window shows it and how it ended.
-        return await ConnectCommand.ExecuteAsync(new(Option(rest, "--server"), signInProject, signInApp), store, startupCredentials, Console.Out, Console.Error);
+        return await ConnectCommand.ExecuteAsync(new(Option(rest, "--server"), signInProject, signInApp, signInWay), store, startupCredentials, Console.Out, Console.Error);
     }
     else if (command is "setup")
     {
@@ -443,9 +447,10 @@ app.Lifetime.ApplicationStarted.Register(() =>
     Console.WriteLine($"Open the local UI: {admin.SignInLink(port)}");
     if (autoSignIn)
     {
-        // CB-2168 / CB-2137: a web address and a short code, then the enrolment and the agent, all without this window's input.
+        // CB-3675: the board's page in this computer's browser, or a short code (CB-2168) where none opens; then the enrolment
+        // and the agent, all without this window's input.
         _ = Task.Run(() => app.Services.GetRequiredService<Coordboard.Client.Setup.DeviceConnect>().RunHereAsync(
-            new(Option(rest, "--server"), signInProject, signInApp),
+            new(Option(rest, "--server"), signInProject, signInApp, signInWay),
             line => (line.Error ? Console.Error : Console.Out).WriteLine(line.Text)));
     }
 });
@@ -468,6 +473,7 @@ if (command is "setup")
             Folder: Option(rest, "--folder"),
             Handle: Option(rest, "--handle"),
             Yes: rest.Contains("--yes"),
+            Code: signInWay is not null,
             Move: rest.Contains(Coordboard.Client.Setup.SetupArguments.Move),
             Unattended: unattended,
             Config: explicitConfig);

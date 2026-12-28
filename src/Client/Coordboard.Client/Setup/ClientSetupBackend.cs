@@ -1,9 +1,11 @@
 using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Doctor;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Local;
+using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Setup;
 
@@ -14,6 +16,8 @@ namespace Coordboard.Client.Setup;
 /// the wizard only applies after a restart.</param>
 public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore config, int? boundPort = null) : ISetupBackend
 {
+    private string? _connected; // CB-3675: the agent the sign-in made; its app is the one the person picks in the wizard
+
     public string ConfigPath => config.Path ?? "(in memory)";
 
     public int Port => config.Current.Port;
@@ -76,24 +80,30 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
         return Task.CompletedTask;
     }
 
-    public async Task<bool> SignInAsync(CancellationToken ct = default)
+    public async Task<SetupSignIn> SignInAsync(bool code, Action<string> say, CancellationToken ct = default)
     {
-        var signIn = services.GetRequiredService<SignInService>();
-        var url = await signIn.BeginAsync(ct).ConfigureAwait(false);
-        services.GetRequiredService<IBrowserLauncher>().Open(url);
-        // The local API (listening while the wizard runs) handles /callback and enrols the device.
-        var deadline = DateTime.UtcNow.AddMinutes(5);
-        while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+        ArgumentNullException.ThrowIfNull(say);
+        // The local API (listening while the wizard runs) takes the browser's answer.
+        var connect = services.GetRequiredService<DeviceConnect>();
+        var progress = await connect.AskAsync(new ConnectRequest(config.Current.Server, config.Current.Project, null, code ? ConnectWays.Code : null), ct).ConfigureAwait(false);
+        var shown = 0;
+        while (true)
         {
-            if (await signIn.IsSignedInAsync(ct).ConfigureAwait(false))
-            {
-                return true;
-            }
-
+            foreach (var line in progress.Lines.Where(l => !l.Error)) say(line.Text);
+            shown += progress.Lines.Count;
+            if (progress.State != DeviceConnect.Waiting) break;
             await Task.Delay(TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false);
+            if (connect.Read(progress.Id, shown) is not { } next) return new SetupSignIn(false, Problem: "Another sign-in took this one's place.");
+            progress = next;
         }
 
-        return await signIn.IsSignedInAsync(ct).ConfigureAwait(false);
+        if (progress.State != DeviceConnect.Connected)
+        {
+            return new SetupSignIn(false, Problem: progress.Lines.LastOrDefault(l => l.Error)?.Text, Way: progress.Way);
+        }
+
+        _connected = progress.Agent;
+        return new SetupSignIn(true, progress.Agent);
     }
 
     public Task<CliInstallResult> InstallCliAsync(string cli, CancellationToken ct = default) =>
@@ -102,6 +112,12 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
     public async Task<AgentSetupResult> SetupAgentAsync(AgentSetupRequest request, CancellationToken ct = default)
     {
         var result = await services.GetRequiredService<AgentSetupService>().SetupAsync(request, ct).ConfigureAwait(false);
+        if (string.Equals(result.Handle, _connected, StringComparison.OrdinalIgnoreCase) && config.Current.Project is { } project)
+        {
+            var (_, problem) = await LinkCommand.SetAppAsync(services.GetRequiredService<IServerApi>(), BoardBearer.Device, project, config, result.Handle, result.App, ct).ConfigureAwait(false);
+            if (problem is not null) services.GetRequiredService<ActivityLog>().Write(LogKinds.Error, result.Handle, problem);
+        }
+
         try
         {
             services.GetRequiredService<ClientWorker>().Kick();

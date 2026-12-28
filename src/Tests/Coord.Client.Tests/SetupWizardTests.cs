@@ -45,7 +45,7 @@ public sealed class SetupWizardTests
         text.ShouldContain("Local port (1024-65535) [7788]: ");
         text.ShouldContain("Board server URL [https://board.test]: ");
         text.ShouldContain("Project key [BIM]: ");
-        text.ShouldContain("Sign in in the browser now [Y/n]: ");
+        text.ShouldContain("Sign in to coordboard now [Y/n]: ");
         text.ShouldContain("Install Codex CLI now [y/N]: ");
         text.ShouldContain("Set up this agent now [Y/n]: ");
         text.ShouldContain("Agent setup-agent (claude-code) in " + backend.DefaultFolder);
@@ -54,6 +54,19 @@ public sealed class SetupWizardTests
         text.ShouldContain("Summary:");
         text.ShouldContain("Local page: http://127.0.0.1:8099/?t=secret");
         text.ShouldContain("Port:    8099");
+    }
+
+    [Fact]
+    public async Task The_agent_the_sign_in_made_is_the_one_that_is_set_up_so_there_is_no_second_one()
+    {
+        var backend = new FakeBackend { MadeAgent = "coord-client-1" };
+        var console = new ScriptedConsole(new ThrowingReader());
+
+        (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(Yes: true, Code: true, App: "claude-code"))).ShouldBe(0, console.Output.ToString());
+
+        backend.Calls.ShouldContain("signin:code");
+        backend.Calls.ShouldContain("agent:claude-code:" + backend.DefaultFolder + ":coord-client-1");
+        console.Output.ToString().ShouldContain("  Waiting for your press in the browser...");
     }
 
     [Fact]
@@ -76,7 +89,7 @@ public sealed class SetupWizardTests
         ]);
         var text = console.Output.ToString();
         text.ShouldContain("Local port (1024-65535): 8123");
-        text.ShouldContain("Sign in in the browser now: no");
+        text.ShouldContain("Sign in to coordboard now: no");
         text.ShouldContain("Install Codex CLI now: no");
         text.ShouldContain("Agent kilo-setup (kilo-code)");
         text.ShouldContain("Local page: http://127.0.0.1:8123/?t=secret");
@@ -128,7 +141,7 @@ public sealed class SetupWizardTests
 
         exit.ShouldBe(0, console.Output.ToString());
         backend.Calls.ShouldBe(["configure:https://board.test:BIM", "doctor"]);
-        console.Output.ToString().ShouldContain("Sign in in the browser now [y/N]: ");
+        console.Output.ToString().ShouldContain("Sign in to coordboard now [y/N]: ");
     }
 
     [Fact]
@@ -189,13 +202,29 @@ public sealed class SetupWizardTests
 
         var text = console.Output.ToString();
         text.ShouldContain("Sign-in failed: Connection refused");
-        text.ShouldContain("sign in with a code: coordboard-client connect --server https://board.test --project BIM");
+        text.ShouldContain("sign in with a code: coordboard-client setup --code --server https://board.test --project BIM");
         text.ShouldContain("Fix: first fix step 2 (Board and sign-in), then run setup again");
         text.ShouldContain("coordboard-client aliases --force");
         text.Split('\n').Count(l => l.StartsWith("  Fix: ", StringComparison.Ordinal)).ShouldBe(3);
         text.ShouldContain("Setup did not finish: step 2 (Board and sign-in), step 4 (Agent), step 5 (Launchers) failed.");
         text.ShouldContain("coordboard-client setup --server https://board.test --project BIM --app kilo --handle kilo-1 --yes");
         text.TrimEnd().ShouldEndWith("Guide: https://coordboard.com/setup-guide");
+    }
+
+    /// <summary>CB-3795: once the board showed a page or a code, its address is fine; the way to a new one is to run setup again.</summary>
+    [Theory]
+    [InlineData("code", "Fix: run setup again for a new code: coordboard-client setup --code --server https://board.test --project BIM")]
+    [InlineData("browser", "Fix: run setup again for a new page: coordboard-client setup --server https://board.test --project BIM")]
+    [InlineData(null, "Fix: check that https://board.test opens from this computer")]
+    public async Task A_sign_in_that_did_not_finish_names_the_way_that_fits(string? way, string fix)
+    {
+        var backend = new FakeBackend { SignInEnd = new SetupSignIn(false, Problem: "Sign-in failed: The code expired before it was approved (expired_token).", Way: way) };
+        var console = new ScriptedConsole(new ThrowingReader());
+
+        (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(Yes: true, Unattended: true))).ShouldBe(1);
+
+        console.Output.ToString().ShouldContain(fix);
+        console.Output.ToString().ShouldNotContain("run the same connect command");
     }
 
     [Theory]
@@ -330,6 +359,8 @@ public sealed class SetupWizardTests
 
         public Exception? SignInError { get; set; }
 
+        public SetupSignIn? SignInEnd { get; set; }
+
         public string? HomedOn { get; set; }
 
         public string ConfigPath => "/home/me/.config/coordboard/client.json";
@@ -373,16 +404,21 @@ public sealed class SetupWizardTests
             return Task.CompletedTask;
         }
 
-        public Task<bool> SignInAsync(CancellationToken ct = default)
+        public string? MadeAgent { get; set; }
+
+        public Task<SetupSignIn> SignInAsync(bool code, Action<string> say, CancellationToken ct = default)
         {
-            Calls.Add("signin");
+            Calls.Add(code ? "signin:code" : "signin");
             if (SignInError is not null)
             {
                 throw SignInError;
             }
 
+            if (SignInEnd is not null) return Task.FromResult(SignInEnd);
+
+            say("Waiting for your press in the browser...");
             SignedIn = true;
-            return Task.FromResult(true);
+            return Task.FromResult(new SetupSignIn(true, MadeAgent));
         }
 
         public Task<CliInstallResult> InstallCliAsync(string cli, CancellationToken ct = default)

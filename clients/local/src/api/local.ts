@@ -27,6 +27,8 @@ export type DeviceState = {
   signInState?: string;
   signInNotice?: string | null;
   approvalUrl: string | null;
+  /** CB-3615: the project on the board (absent from an older client). */
+  projectUrl?: string | null;
   credentialStore: string;
   contextLimitTokens: number;
   maxRunMinutes: number;
@@ -54,6 +56,8 @@ export type Agent = {
   localPaused: boolean;
   forceFresh: boolean;
   runningRunId: string | null;
+  /** CB-3615: how a Claude Code agent starts next; null or absent for other apps. */
+  startMode?: "checks" | "bypass" | null;
 };
 
 /** CB-584: the machine's build and the CLIs, with the device and agents. The CLI shape is CB-420's CliStatus below. */
@@ -145,7 +149,7 @@ export type Settings = {
   autoInstallClaudeAcp?: boolean | null;
 };
 
-export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "stop" | "kill" | "interrupt" | "send-message";
+export type AgentAction = "pause" | "resume" | "fresh" | "revoke-token" | "wake" | "with-checks" | "stop" | "kill" | "interrupt" | "send-message";
 
 /** Setup wizard step 3 (SOP 30): an agent app the client knows, found on PATH or not. */
 export type DetectedApp = { key: string; name: string; configFile: string; command: string | null; path: string | null; found: boolean;
@@ -290,7 +294,19 @@ export const agentAction = (handle: string, action: AgentAction, message?: strin
   });
 export const rotateKey = () => apiFetch<{ fingerprint: string }>(`${BASE}/device/rotate`, { method: "POST" });
 export const enrollDevice = () => apiFetch<unknown>(`${BASE}/device/enroll`, { method: "POST" });
-export const signIn = () => apiFetch<{ authorizeUrl: string }>(`${BASE}/signin`, { method: "POST" });
+/** CB-3675: a sign-in that runs: the board's page in the browser, or a short code to approve in any browser. */
+export type SignInProgress = {
+  id: string;
+  state: "waiting" | "connected" | "failed";
+  way: "browser" | "code" | null;
+  authorizeUrl: string | null;
+  opened: boolean;
+  userCode: string | null;
+  verificationUri: string | null;
+  lines: { text: string; error: boolean }[];
+};
+export const signIn = (code: boolean) => apiFetch<SignInProgress>(`${BASE}/signin${code ? "?code=true" : ""}`, { method: "POST" });
+export const getSignIn = (id: string) => apiFetch<SignInProgress>(`${BASE}/connect/${id}`);
 export const signOut = () => apiFetch<void>(`${BASE}/signout`, { method: "POST" });
 export const getSettings = () => apiFetch<Settings>(`${BASE}/settings`);
 export const saveSettings = (s: Settings) => apiFetch<void>(`${BASE}/settings`, { method: "PUT", body: JSON.stringify(s) });

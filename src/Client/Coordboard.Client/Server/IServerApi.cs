@@ -156,9 +156,23 @@ public interface IServerApi
     Task<ClientBuildManifest?> GetLatestClientBuildAsync(string deviceToken, string project, string os, CancellationToken ct) =>
         Task.FromResult<ClientBuildManifest?>(null);
 
+    /// <summary>CB-1758: copies a file of a console prompt into <paramref name="destination"/>; at most <paramref name="size"/> bytes and a little.</summary>
+    Task DownloadPromptFileAsync(string deviceToken, string project, Guid deviceId, Guid commandId, Guid fileId, Stream destination, long size, CancellationToken ct) =>
+        Task.FromException(new NotSupportedException("this board connection has no files"));
+
     /// <summary>CB-728: copies the build zip <paramref name="file"/> from the board into <paramref name="destination"/>.</summary>
     Task DownloadClientBuildAsync(string deviceToken, string project, string file, Stream destination, CancellationToken ct) =>
         Task.FromException(new NotSupportedException("this board connection has no client build feed"));
+
+    /// <summary>
+    /// CB-3615: POST /devices/{deviceId}/agents/{handle}/start-mode: how this Claude Code agent starts now. <paramref name="peek"/>:
+    /// only asked, nothing starts. Null: this board has no answer, so with permission checks.
+    /// </summary>
+    Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, CancellationToken ct) =>
+        Task.FromResult<StartModeAnswer?>(null);
+
+    /// <summary>CB-3615: PUT /agents/{handle}/start-mode: "with permission checks" from the client's own page. A computer can't choose bypass.</summary>
+    Task ChooseChecksAsync(string deviceToken, string project, string handle, CancellationToken ct) => Task.CompletedTask;
 
     /// <summary>The agent's role brief, read through MCP (<c>tools/call role_brief</c>) with the agent token. Null when unavailable.</summary>
     Task<string?> GetRoleBriefAsync(string agentToken, string project, string handle, CancellationToken ct);

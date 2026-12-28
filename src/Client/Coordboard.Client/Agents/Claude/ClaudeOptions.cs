@@ -184,6 +184,8 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         var kind = start switch { "window" => ClaudeStartKind.Window, "console" => ClaudeStartKind.Console, _ => ClaudeStartKind.Run };
         var program = kind == ClaudeStartKind.Console ? ConsoleProgram(local) : Program();
         var chosen = await BuildAsync(options ?? local?.ClaudeOptions, extras ?? local?.ClaudeExtraOptions, kind, agent?.Model, program, ct).ConfigureAwait(false);
+        // CB-3615: the board's last word; a start asks again.
+        chosen = chosen.WithMode(host.StartsInBypass(handle));
         if (chosen.Error is not null) return new(start, null, [], null, null, chosen.Problems, chosen.Notes);
         if (kind == ClaudeStartKind.Console)
         {
