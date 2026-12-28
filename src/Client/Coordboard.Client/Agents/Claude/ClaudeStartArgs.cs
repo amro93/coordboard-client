@@ -374,6 +374,9 @@ public sealed partial record ClaudeStartArgs(
     {
         ArgumentNullException.ThrowIfNull(arg);
         const string Added = "--append-system-prompt=";
+        // The whole value, also one with spaces: the redactor's patterns take its first word only.
+        var at = arg.AsSpan().IndexOfAny('=', ' ');
+        if (arg.StartsWith('-') && at > 0 && at < arg.Length - 1 && ReportRedactor.NamesSecret(arg[..at])) return arg[..(at + 1)] + ReportRedactor.Mask;
         return !withText && arg.StartsWith(Added, StringComparison.Ordinal) ? Added + "…" : ReportRedactor.RedactKeepLines(arg);
     }
 

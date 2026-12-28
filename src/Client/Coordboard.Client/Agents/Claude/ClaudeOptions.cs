@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Coordboard.Client.Config;
+using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Agents.Claude;
 
@@ -31,14 +33,49 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
 
     private readonly ClaudeHelp _help = help ?? new ClaudeHelp();
 
-    /// <summary>The agent's options for one start; <see cref="ClaudeStartArgs.Error"/> says why it must not start.</summary>
-    public Task<ClaudeStartArgs> ForStartAsync(string handle, ClaudeStartKind start, string? boardModel, string? program, CancellationToken ct = default)
+    // CB-3617: the options each agent's last start of a kind began with.
+    private readonly ConcurrentDictionary<(string Handle, ClaudeStartKind Start), string> _startedWith = new();
+
+    /// <summary>
+    /// The agent's options for one start; <see cref="ClaudeStartArgs.Error"/> says why it must not start. <paramref name="starts"/>
+    /// false: nothing starts with them, so <see cref="ChangedSinceStart"/> goes on comparing with the last real start.
+    /// </summary>
+    public async Task<ClaudeStartArgs> ForStartAsync(string handle, ClaudeStartKind start, string? boardModel, string? program, CancellationToken ct = default,
+        bool starts = true)
     {
         var local = config.Current.Agents.GetValueOrDefault(handle);
-        return local?.ClaudeOptions is not { Count: > 0 } && local?.ClaudeExtraOptions is not { Count: > 0 }
-            ? Task.FromResult(ClaudeStartArgs.None)
-            : BuildAsync(local.ClaudeOptions, local.ClaudeExtraOptions, start, boardModel, program, ct);
+        var saved = Saved(local);
+        var args = local?.ClaudeOptions is not { Count: > 0 } && local?.ClaudeExtraOptions is not { Count: > 0 }
+            ? ClaudeStartArgs.None
+            : await BuildAsync(local.ClaudeOptions, local.ClaudeExtraOptions, start, boardModel, program, ct).ConfigureAwait(false);
+        if (starts && args.Error is null) _startedWith[(handle, start)] = saved;
+        return args;
     }
+
+    /// <summary>
+    /// CB-3617: whether the options were changed since the agent's last start of this kind. False when this client did not see that
+    /// start (it was restarted since). Whether that session still goes on is the caller's to know.
+    /// </summary>
+    public bool ChangedSinceStart(string handle, ClaudeStartKind start) =>
+        _startedWith.TryGetValue((handle, start), out var with) && with != Saved(config.Current.Agents.GetValueOrDefault(handle));
+
+    /// <summary>Whether a session that goes on now began before the options were changed.</summary>
+    public bool RunsWithOld(AgentHost host, string handle)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        var console = host.Console?.IsOpen(handle) == true;
+        if (console && ChangedSinceStart(handle, ClaudeStartKind.Console)) return true;
+        if (host.AttachedFor(handle) is not null) return ChangedSinceStart(handle, ClaudeStartKind.Window);
+        // With the console open, a wake runs in its session.
+        return !console && host.IsWakeRunning(handle) && ChangedSinceStart(handle, ClaudeStartKind.Run);
+    }
+
+    /// <summary>The saved options as one text that is the same for the same options, whatever their order.</summary>
+    private static string Saved(AgentLocalConfig? local) => JsonSerializer.Serialize(new
+    {
+        Options = new SortedDictionary<string, JsonElement>(local?.ClaudeOptions ?? [], StringComparer.Ordinal),
+        Extra = new SortedDictionary<string, ClaudeExtraOption>(local?.ClaudeExtraOptions ?? [], StringComparer.Ordinal),
+    });
 
     /// <summary>The same from what is known already, for a report: nothing is started to find out more.</summary>
     public ClaudeStartArgs ForReport(string handle, string? boardModel, string? program)
@@ -46,6 +83,31 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         var local = config.Current.Agents.GetValueOrDefault(handle);
         return ClaudeStartArgs.Build(local?.ClaudeOptions, local?.ClaudeExtraOptions,
             Context(ClaudeStartKind.Run, boardModel, program, _help.Known(ClaudeStartArgs.RealProgram(program))));
+    }
+
+    /// <summary>
+    /// CB-3617: the saved options for the board to show, in the list's order. Secrets are hidden, and of the text added to the
+    /// instructions the board hears only that there is one.
+    /// </summary>
+    public IReadOnlyList<StartOptionItem> ForBoard(string handle)
+    {
+        var local = config.Current.Agents.GetValueOrDefault(handle);
+        var order = ClaudeOptionCatalog.Options.Select((o, i) => (o.Name, i)).ToDictionary(x => x.Name, x => x.i, StringComparer.Ordinal);
+        return [
+            .. (local?.ClaudeOptions ?? []).Where(o => o.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                .Select(o => (Option: ClaudeOptionCatalog.Find(o.Key), o.Key, o.Value))
+                .OrderBy(o => o.Option is null ? int.MaxValue : order[o.Option.Name]).ThenBy(o => o.Key, StringComparer.Ordinal)
+                .Select(o => new StartOptionItem(o.Option?.Name ?? ClaudeStartArgs.Short(o.Key),
+                    o.Option?.Name == "append-system-prompt" ? "…" : Value(o.Key, Text(o.Value)), o.Option?.What)),
+            .. (local?.ClaudeExtraOptions ?? []).OrderBy(e => e.Key, StringComparer.Ordinal)
+                .Select(e => new StartOptionItem(ClaudeStartArgs.Short(e.Key), e.Value?.Value is { } v ? Value(e.Key, v) : null, null)),
+        ];
+
+        // The name and the value travel apart, so a value whose name says that it is a secret is hidden here, all of it.
+        static string Value(string name, string value) => ReportRedactor.NamesSecret(name) ? ReportRedactor.Mask : ClaudeStartArgs.Short(value);
+
+        static string Text(JsonElement v) => v.ValueKind == JsonValueKind.Array ? string.Join(", ", v.EnumerateArray().Select(Text))
+            : v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText();
     }
 
     private async Task<ClaudeStartArgs> BuildAsync(IReadOnlyDictionary<string, JsonElement>? options, IReadOnlyDictionary<string, ClaudeExtraOption>? extras,

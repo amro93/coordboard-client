@@ -177,7 +177,12 @@ limit counts only the yes. The client never guesses it from the amount, and neve
 ## Claude Code's own start options
 
 Each agent that runs Claude Code can have start options of its own on this computer, for example how hard Claude thinks
-or one more folder it may work in. They are saved in `client.json` under the agent:
+or one more folder it may work in. Choose them on the local page: **Agents**, the agent, **Start options**. The page explains each
+option, shows an example and says at its field what is wrong with a value. Below stands the finished command for a new run, a
+continued run, a window and the console, with keys hidden. A change counts from the next run; the page says when the session that
+runs now still has the old options.
+
+They are saved in `client.json` under the agent:
 
 ```json
 "claudeOptions": { "effort": "high", "add-dir": ["D:\\Repos\\docs"], "disallowedTools": ["WebFetch"] }
@@ -217,6 +222,8 @@ a window and for the console. With one wrong value the agent does not start, and
   `max-budget-usd`, `strict-mcp-config`, `permission-mode`), the agent does not start instead.
 - An option this client doesn't know can be given after a person confirms it. The confirmation counts for the installed
   version of Claude Code.
+- The board shows the chosen options and the commands of a new and a continued run in the agent's edit window, with secrets hidden and
+  without the text of `append-system-prompt`. It can't change them.
 - Only the signed-in local page changes the options, through `/api/local/agents/{handle}/claude-options` (`GET`, `PUT`, `POST …/preview`
   for the whole command with secrets hidden, `POST …/old-args`). The board and the agents have no way to do it.
 

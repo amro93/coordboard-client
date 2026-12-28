@@ -126,6 +126,8 @@ public sealed partial class AgentReportBuilder
             // CB-2497: changed rules, or a refusal during a run, reach the board at the next pulse.
             var (canWork, whyNot) = CanWork(a);
             parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}:{permission}:{(canWork == false ? whyNot : canWork is null ? "-" : "w")}:{Notice(a)}");
+            // CB-3617: changed start options, and the end of the session that still had the old ones.
+            parts.Add($"{string.Join(';', _host.ClaudeOptions.ForBoard(a.Handle))}:{_host.ClaudeOptions.RunsWithOld(_host, a.Handle)}");
         }
 
         if (_rules is not null) parts.Add(_rules.Signature()); // CB-2493: a yes or a finished check shows at the next pulse
@@ -296,7 +298,8 @@ public sealed partial class AgentReportBuilder
             // An interactive session: the app keeps its own conversation, the board can't start its next turn.
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
-                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, StartModeByHand: byHand);
+                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, StartModeByHand: byHand,
+                StartOptions: StartOptions(appKey, a.Handle));
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
@@ -327,8 +330,14 @@ public sealed partial class AgentReportBuilder
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
             null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
-            status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a), byHand);
+            status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a), byHand,
+            StartOptions(appKey, a.Handle));
     }
+
+    /// <summary>CB-3617: a Claude Code agent's own start options, for the board to show; an empty list says that it has none.</summary>
+    private StartOptionsReport? StartOptions(string appKey, string handle) => appKey == Claude.ClaudeOptions.App
+        ? new StartOptionsReport(_host.ClaudeOptions.ForBoard(handle), _host.ClaudeOptions.RunsWithOld(_host, handle))
+        : null;
 
     /// <summary>
     /// The board's run-settings version applied here; 0 while the folder that came with it is still judged (CB-3608), so the board

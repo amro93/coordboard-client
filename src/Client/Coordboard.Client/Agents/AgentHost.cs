@@ -2491,12 +2491,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>
     /// CB-3615: every start of Claude Code by this client comes through here: a run, a window, the console. The board is asked how
     /// it starts now, and the answer is said on the command line. <paramref name="peek"/>: only to show what a start would be.
-    /// <paramref name="sameStart"/>: the answer this start got already, for its other way of running.
+    /// <paramref name="sameStart"/>: the answer this start got already, for its other way of running. <paramref name="running"/>:
+    /// the session is open already and only its mode is asked, so its options stay those it began with (CB-3617).
     /// </summary>
     public async Task<Claude.ClaudeStartArgs> ClaudeStartArgsAsync(string handle, Claude.ClaudeStartKind start, string? program, bool peek = false,
-        Claude.ClaudeStartArgs? sameStart = null, CancellationToken ct = default)
+        Claude.ClaudeStartArgs? sameStart = null, bool running = false, CancellationToken ct = default)
     {
-        var chosen = await ClaudeOptions.ForStartAsync(handle, start, Find(handle)?.Model, program, ct).ConfigureAwait(false);
+        var chosen = await ClaudeOptions.ForStartAsync(handle, start, Find(handle)?.Model, program, ct, starts: !peek && !running).ConfigureAwait(false);
         if (!peek) foreach (var note in chosen.Notes) _log.Write(LogKinds.Info, handle, $"start option {note.Message}");
         if (chosen.Error is not null) return chosen;
         if (sameStart is not null) return chosen.WithMode(sameStart.Bypass) with { Env = sameStart.Env };
@@ -2555,7 +2556,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     /// <summary>CB-3615: the same answer as a start of the console would get, also where this computer's options refuse bypass.</summary>
     public async Task<bool> ConsoleInBypassAsync(string handle, bool peek, CancellationToken ct = default) =>
-        await ClaudeStartArgsAsync(handle, Claude.ClaudeStartKind.Console, program: null, peek, ct: ct).ConfigureAwait(false) is { Error: null, Bypass: true };
+        await ClaudeStartArgsAsync(handle, Claude.ClaudeStartKind.Console, program: null, peek, running: true, ct: ct).ConfigureAwait(false) is { Error: null, Bypass: true };
 
     /// <summary>CB-3615: how long a start waits for the board's answer.</summary>
     public TimeSpan StartModeWait { get; set; } = TimeSpan.FromSeconds(10);

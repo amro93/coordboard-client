@@ -6,6 +6,7 @@ import {
   openApp, openWorktree, startKiloSession, type Agent,
 } from "@/api/local";
 import { Button, DotText, Empty, StatusBadge, Td, Th } from "@/components/ui";
+import { ClaudeOptionsDialog } from "@/components/claude-options";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { StartModeDialog } from "@/components/start-mode";
 import { cn } from "@/lib/cn";
@@ -26,6 +27,7 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
   const [confirm, setConfirm] = useState<{ label: string; run: () => void } | null>(null);
   // CB-582: interrupt and send-message need the operator's words; both ask first.
   const [messageDialog, setMessageDialog] = useState<"interrupt" | "send-message" | null>(null);
+  const [startOptions, setStartOptions] = useState(false);
   // CB-3615: the start that waits for the answer "with checks, or bypass?".
   const [asking, setAsking] = useState<{ label: string; start: () => Promise<unknown> } | null>(null);
   const [pending, setPending] = useState<string | null>(null);
@@ -164,6 +166,10 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
             <Button disabled={pending != null} onClick={() => setMessageDialog("send-message")} data-testid="action-send-message">
               {t("drawer.sendMessage")}
             </Button>
+            {/* CB-3617: the client has start options for Claude Code only. */}
+            {/^claude\b/i.test(agent.app ?? "") && (
+              <Button onClick={() => setStartOptions(true)} data-testid="action-start-options">{t("claude.open")}</Button>
+            )}
           </div>
         </section>
 
@@ -214,6 +220,7 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
         </section>
       </aside>
 
+      {startOptions && <ClaudeOptionsDialog handle={agent.handle} onClose={() => setStartOptions(false)} />}
       {confirm && <ConfirmDialog action={confirm.label} onConfirm={confirm.run} onCancel={() => setConfirm(null)} />}
       {asking && (
         <StartModeDialog
