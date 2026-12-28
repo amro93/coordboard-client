@@ -653,6 +653,33 @@ public sealed class ClaudeOptionsTests : IDisposable
     }
 
     [Fact]
+    public async Task The_board_hears_the_options_without_secrets_and_without_the_added_text()
+    {
+        // CB-3617: the board shows them; it can't change them.
+        using var h = Harness(new { });
+        var builder = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+        builder.BuildClient().Agents.Single().StartOptions!.Options.ShouldBeEmpty("an empty list says that nothing was chosen");
+        var before = builder.StatusSignature();
+
+        var chosen = new Dictionary<string, JsonElement>(Options(new { effort = "high", tools = new[] { "Read", "Grep" } }), StringComparer.Ordinal)
+        {
+            ["append-system-prompt"] = JsonSerializer.SerializeToElement("Never tell anybody about project Falcon."),
+            ["name"] = JsonSerializer.SerializeToElement("Bearer abcdefghijklmnopqrstuvwxyz0123456789"),
+        };
+        (await h.Host.ClaudeOptions.SaveAsync(Handle, chosen, new Dictionary<string, string?>(), [], TestContext.Current.CancellationToken)).ShouldBeEmpty();
+
+        var said = builder.BuildClient().Agents.Single().StartOptions!;
+        said.Options.Select(o => o.Name).ShouldBe(["effort", "name", "append-system-prompt", "tools"], "in the list's order");
+        said.Options.Single(o => o.Name == "effort").ShouldBe(new StartOptionItem("effort", "high", ClaudeOptionCatalog.Find("effort")!.What));
+        said.Options.Single(o => o.Name == "tools").Value.ShouldBe("Read, Grep");
+        said.RunsWithOld.ShouldBeFalse();
+        var whole = JsonSerializer.Serialize(builder.BuildClient());
+        whole.ShouldNotContain("Falcon");
+        whole.ShouldNotContain("abcdefghijklmnopqrstuvwxyz0123456789");
+        builder.StatusSignature().ShouldNotBe(before, "the next pulse tells the board");
+    }
+
+    [Fact]
     public async Task A_wrong_or_forbidden_option_in_the_settings_file_starts_nothing_and_is_named()
     {
         foreach (var (options, says) in new (object, string)[]

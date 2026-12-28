@@ -199,6 +199,8 @@ a window and for the console. With one wrong value the agent does not start, and
   `max-budget-usd`, `strict-mcp-config`, `permission-mode`), the agent does not start instead.
 - An option this client doesn't know can be given after a person confirms it. The confirmation counts for the installed
   version of Claude Code.
+- The board shows the chosen options and the commands of a new and a continued run in the agent's edit window, with secrets hidden and
+  without the text of `append-system-prompt`. It can't change them.
 - Only the signed-in local page changes the options, through `/api/local/agents/{handle}/claude-options` (`GET`, `PUT`, `POST …/preview`
   for the whole command with secrets hidden, `POST …/old-args`). The board and the agents have no way to do it.
 

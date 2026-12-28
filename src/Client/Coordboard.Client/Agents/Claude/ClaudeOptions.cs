@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Coordboard.Client.Config;
+using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Agents.Claude;
 
@@ -54,6 +55,17 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
     public bool ChangedSinceStart(string handle, ClaudeStartKind start) =>
         _startedWith.TryGetValue((handle, start), out var with) && with != Saved(config.Current.Agents.GetValueOrDefault(handle));
 
+    /// <summary>Whether a session that goes on now began before the options were changed.</summary>
+    public bool RunsWithOld(AgentHost host, string handle)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        var console = host.Console?.IsOpen(handle) == true;
+        if (console && ChangedSinceStart(handle, ClaudeStartKind.Console)) return true;
+        if (host.AttachedFor(handle) is not null) return ChangedSinceStart(handle, ClaudeStartKind.Window);
+        // With the console open, a wake runs in its session.
+        return !console && host.IsWakeRunning(handle) && ChangedSinceStart(handle, ClaudeStartKind.Run);
+    }
+
     /// <summary>The saved options as one text that is the same for the same options, whatever their order.</summary>
     private static string Saved(AgentLocalConfig? local) => JsonSerializer.Serialize(new
     {
@@ -67,6 +79,28 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         var local = config.Current.Agents.GetValueOrDefault(handle);
         return ClaudeStartArgs.Build(local?.ClaudeOptions, local?.ClaudeExtraOptions,
             Context(ClaudeStartKind.Run, boardModel, program, _help.Known(ClaudeStartArgs.RealProgram(program))));
+    }
+
+    /// <summary>
+    /// CB-3617: the saved options for the board to show, in the list's order. Secrets are hidden, and of the text added to the
+    /// instructions the board hears only that there is one.
+    /// </summary>
+    public IReadOnlyList<StartOptionItem> ForBoard(string handle)
+    {
+        var local = config.Current.Agents.GetValueOrDefault(handle);
+        var order = ClaudeOptionCatalog.Options.Select((o, i) => (o.Name, i)).ToDictionary(x => x.Name, x => x.i, StringComparer.Ordinal);
+        return [
+            .. (local?.ClaudeOptions ?? []).Where(o => o.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                .Select(o => (Option: ClaudeOptionCatalog.Find(o.Key), o.Key, o.Value))
+                .OrderBy(o => o.Option is null ? int.MaxValue : order[o.Option.Name]).ThenBy(o => o.Key, StringComparer.Ordinal)
+                .Select(o => new StartOptionItem(o.Option?.Name ?? ClaudeStartArgs.Short(o.Key),
+                    o.Option?.Name == "append-system-prompt" ? "…" : ClaudeStartArgs.Short(Text(o.Value)), o.Option?.What)),
+            .. (local?.ClaudeExtraOptions ?? []).OrderBy(e => e.Key, StringComparer.Ordinal)
+                .Select(e => new StartOptionItem(ClaudeStartArgs.Short(e.Key), e.Value?.Value is { } v ? ClaudeStartArgs.Short(v) : null, null)),
+        ];
+
+        static string Text(JsonElement v) => v.ValueKind == JsonValueKind.Array ? string.Join(", ", v.EnumerateArray().Select(Text))
+            : v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText();
     }
 
     private async Task<ClaudeStartArgs> BuildAsync(IReadOnlyDictionary<string, JsonElement>? options, IReadOnlyDictionary<string, ClaudeExtraOption>? extras,

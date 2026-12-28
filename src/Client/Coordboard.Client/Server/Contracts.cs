@@ -252,7 +252,17 @@ public sealed record AgentReport(
     bool? CanWork = null, // CB-2497: may a client-run Claude Code agent change files? null: not known (another app or mode)
     string? CannotWorkReason = null, // the end of "It can't work yet: ..."
     ReadinessReport? Readiness = null, // CB-2493
-    RulesNotice? RulesNotice = null); // CB-2919: only for a client-run Claude Code agent with something to say
+    RulesNotice? RulesNotice = null, // CB-2919: only for a client-run Claude Code agent with something to say
+    StartOptionsReport? StartOptions = null); // CB-3617: only for a Claude Code agent
+
+/// <summary>
+/// CB-3617: the start options a person chose for the agent on this computer, for the board to show. The board can't change them.
+/// <c>RunsWithOld</c>: the session that goes on now began before the last change.
+/// </summary>
+public sealed record StartOptionsReport(IReadOnlyList<StartOptionItem> Options, bool RunsWithOld);
+
+/// <summary>One option: its name without dashes, its value with secrets hidden, and what it does (null: this client doesn't know it).</summary>
+public sealed record StartOptionItem(string Name, string? Value, string? What);
 
 /// <summary>
 /// CB-2919: an agent that works, but with older or wider rules than the list. <c>WaitsForYes</c>: nobody has said yes to this
