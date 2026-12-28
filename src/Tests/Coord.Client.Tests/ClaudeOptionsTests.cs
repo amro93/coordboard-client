@@ -428,7 +428,7 @@ public sealed class ClaudeOptionsTests : IDisposable
         var help = new ClaudeHelp((_, what, _) =>
         {
             Interlocked.Increment(ref asked);
-            return fails ? throw new IOException("busy") : Task.FromResult<string?>(what == "--version" ? "2.1.348 (Claude Code)" : "  --effort <level>  How hard");
+            return fails ? Task.FromException<string?>(new IOException("busy")) : Task.FromResult<string?>(what == "--version" ? "2.1.348 (Claude Code)" : "  --effort <level>  How hard");
         }, clock);
 
         help.Known(program).ShouldBeNull();
@@ -481,6 +481,9 @@ public sealed class ClaudeOptionsTests : IDisposable
     [InlineData("permission-mode", "plan", "--permission-mode=acceptEdits", "--permission-mode")]
     [InlineData("permission-mode", "manual", "--dangerously-skip-permissions", "--dangerously-skip-permissions")]
     [InlineData("tools", "Read", "--tools Read,Bash", "--tools")]
+    [InlineData("tools", "Read", "--tools Read Bash", "--tools")]
+    [InlineData("tools", "Read", "--tools=Read Bash", "--tools")]
+    [InlineData("tools", "Read", "--tools Read --verbose", null)]
     [InlineData("permission-mode", "plan", "--permission-mode plan", null)]
     [InlineData("disallowedTools", "WebFetch", "--disallowedTools Edit", null)]
     public async Task An_own_argument_never_undoes_a_chosen_limit_without_a_word(string name, string value, string own, string? says)
