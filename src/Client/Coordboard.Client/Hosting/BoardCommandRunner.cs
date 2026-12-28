@@ -14,7 +14,8 @@ namespace Coordboard.Client.Hosting;
 
 /// <summary>CB-725: one board command as the push carries it; CB-1713 adds the console fields.</summary>
 public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? Agent, bool Force,
-    Guid? ConsoleSessionId = null, string? Text = null, string? Choice = null, string? RequestedBy = null, string? Fingerprint = null)
+    Guid? ConsoleSessionId = null, string? Text = null, string? Choice = null, string? RequestedBy = null, string? Fingerprint = null,
+    IReadOnlyList<PromptFile>? Files = null)
 {
     /// <summary>The command in a <c>control</c> push (<c>{kind:"command", id, deviceId, command, agent, force}</c>), or null.</summary>
     public static BoardCommand? From(PushEvent e)
@@ -33,7 +34,16 @@ public sealed record BoardCommand(Guid Id, Guid DeviceId, string Kind, string? A
         var by = d.TryGetProperty("requestedBy", out var rb) && rb.ValueKind == JsonValueKind.String ? rb.GetString() : null;
         by ??= d.TryGetProperty("by", out var b) && b.ValueKind == JsonValueKind.String ? b.GetString() : null;
         var fingerprint = d.TryGetProperty("fingerprint", out var fp) && fp.ValueKind == JsonValueKind.String ? fp.GetString() : null;
-        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force, session, text, choice, by, fingerprint);
+        return new BoardCommand(commandId, deviceId, c.GetString()!, agent, force, session, text, choice, by, fingerprint, FilesOf(d));
+    }
+
+    /// <summary>CB-1758: the files of a console prompt. One this client can't read is kept as unknown, so the prompt is refused and never runs without it.</summary>
+    private static List<PromptFile>? FilesOf(JsonElement d)
+    {
+        if (!d.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array || files.GetArrayLength() == 0) return null;
+        return [.. files.EnumerateArray().Select(f => new PromptFile(TryGuid(f, "id", out var id) ? id : Guid.Empty,
+            f.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "", f.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "",
+            f.TryGetProperty("size", out var s) && s.TryGetInt64(out var size) ? size : 0))];
     }
 
     private static bool TryGuid(JsonElement obj, string property, out Guid id)
@@ -99,7 +109,8 @@ public sealed class BoardCommandRunner(
     AgentStateStore? state = null,
     TimeProvider? clock = null,
     ConsoleSessionManager? console = null,
-    WorkRulesService? rules = null)
+    WorkRulesService? rules = null,
+    PromptFiles? promptFiles = null)
 {
     /// <summary>CB-1448: the apps the board may ask this client to install: names with a recipe in <see cref="CliInstallCatalog"/>.</summary>
     public static readonly string[] BoardInstallApps = ["claude-code", "kilo-code", "codex", "antigravity"];
@@ -118,7 +129,16 @@ public sealed class BoardCommandRunner(
         public SemaphoreSlim Turn { get; } = new(1, 1);
 
         public int Users { get; set; }
+
+        /// <summary>CB-1758: how many Stops wait in this lane; no files are fetched for a prompt before them.</summary>
+        public int Stops { get; set; }
+
+        /// <summary>CB-1758: ends the fetching of the files of the prompt that has the turn; null while none is fetched.</summary>
+        public CancellationTokenSource? Fetch { get; set; }
     }
+
+    /// <summary>CB-1758: what a person sends to end the agent's work: it doesn't wait for files that are on their way.</summary>
+    private static bool EndsFetch(string kind) => kind is "console.cancel" or "console.dequeue" or "console.close" or "agent.stop" or "agent.restart";
 
     internal (int Seen, int Lanes) Kept
     {
@@ -183,12 +203,15 @@ public sealed class BoardCommandRunner(
         ArgumentNullException.ThrowIfNull(c);
         if (config.Current is not { Project: { } project, DeviceId: { } device }) return null;
         var lane = Enter(c.Agent ?? "");
+        var stops = EndsFetch(c.Kind);
+        if (stops) StopFetch(lane);
         try
         {
             await lane.Turn.WaitAsync(ct).ConfigureAwait(false);
         }
         catch
         {
+            if (stops) StopDone(lane);
             Leave(c.Agent ?? "", lane);
             throw;
         }
@@ -206,7 +229,7 @@ public sealed class BoardCommandRunner(
             }
 
             started = true;
-            var outcome = await ExecuteAsync(c, token, project, device, ct).ConfigureAwait(false);
+            var outcome = await ExecuteAsync(c, lane, token, project, device, ct).ConfigureAwait(false);
             log.Write(outcome.Status == "done" ? LogKinds.Info : LogKinds.Error, c.Agent, $"board command {c.Kind}: {outcome.Status}: {outcome.Detail}");
             state?.AddAction(project, c.Agent ?? "device", _clock.GetUtcNow(), "board:" + c.Kind, outcome.Detail, outcome.Status == "done", "board");
             started = false; // the final step is being reported: a failure from here on is the report's, not the action's
@@ -235,12 +258,53 @@ public sealed class BoardCommandRunner(
         }
         finally
         {
+            if (stops) StopDone(lane);
             lane.Turn.Release();
             Leave(c.Agent ?? "", lane);
         }
     }
 
-    private async Task<BoardCommandOutcome> ExecuteAsync(BoardCommand c, string token, string project, Guid device, CancellationToken ct)
+    private void StopFetch(Lane lane)
+    {
+        lock (_gate)
+        {
+            lane.Stops++;
+            _ = lane.Fetch?.CancelAsync(); // its callbacks run elsewhere, not under this lock
+        }
+    }
+
+    private void StopDone(Lane lane)
+    {
+        lock (_gate)
+        {
+            lane.Stops--;
+        }
+    }
+
+    /// <summary>CB-1758: fetches the files of a prompt; a Stop that came or comes meanwhile ends it.</summary>
+    private async Task<(IReadOnlyList<LocalPromptFile> Files, string? Refusal)> FetchAsync(Lane lane, Func<CancellationToken, Task<(IReadOnlyList<LocalPromptFile>, string?)>> fetch)
+    {
+        using var stop = new CancellationTokenSource();
+        lock (_gate)
+        {
+            if (lane.Stops > 0) return ([], PromptFiles.Stopped);
+            lane.Fetch = stop;
+        }
+
+        try
+        {
+            return await fetch(stop.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                lane.Fetch = null;
+            }
+        }
+    }
+
+    private async Task<BoardCommandOutcome> ExecuteAsync(BoardCommand c, Lane lane, string token, string project, Guid device, CancellationToken ct)
     {
         var h = c.Agent;
         if ((c.Kind.StartsWith("agent.", StringComparison.Ordinal) || c.Kind.StartsWith("console.", StringComparison.Ordinal))
@@ -263,7 +327,19 @@ public sealed class BoardCommandRunner(
                         : await console.OpenAsync(h!, openId, ct).ConfigureAwait(false);
                     return new(opened.Status, opened.Detail);
                 case "console.prompt":
-                    var queued = await console.PromptAsync(h!, c.ConsoleSessionId, c.Text ?? "", c.RequestedBy, ct).ConfigureAwait(false);
+                    IReadOnlyList<LocalPromptFile> attached = [];
+                    if (c.Files is { Count: > 0 } wanted)
+                    {
+                        // CB-1758: first a look whether the session takes them, then the files, then the prompt.
+                        if (console.RefusesFiles(h!, wanted) is { } no) return new("refused", no);
+                        if (promptFiles is null) return new("refused", "this client can't take files with a prompt");
+                        await Working("fetching the attached files").ConfigureAwait(false);
+                        (attached, var refusal) = await FetchAsync(lane, stop => promptFiles.FetchAsync(token, project, device, c.Id, h!, wanted, ct, Working, stop))
+                            .ConfigureAwait(false);
+                        if (refusal is not null) return new("refused", refusal);
+                    }
+
+                    var queued = await console.PromptAsync(h!, c.ConsoleSessionId, c.Text ?? "", c.RequestedBy, ct, attached).ConfigureAwait(false);
                     return new(queued.Status, queued.Detail);
                 case "console.cancel":
                     var cancelled = await console.CancelAsync(h!, ct).ConfigureAwait(false);

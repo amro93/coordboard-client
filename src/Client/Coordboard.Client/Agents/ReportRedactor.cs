@@ -24,6 +24,7 @@ public static partial class ReportRedactor
         }
 
         var s = text.ReplaceLineEndings(" ").Trim();
+        s = SecretArgument().Replace(s, m => m.Groups[1].Value + Mask);
         s = SecretFlagSpace().Replace(s, m => m.Groups[1].Value + m.Groups[2].Value + Mask);
         s = Bearer().Replace(s, m => m.Groups[1].Value + Mask);
         s = SecretAssignment().Replace(s, m => m.Groups[1].Value + Mask);
@@ -40,11 +41,18 @@ public static partial class ReportRedactor
     {
         ArgumentNullException.ThrowIfNull(text);
         var s = JsonSecret().Replace(text, m => m.Groups[1].Value + "\"" + Mask + "\"");
+        s = SecretArgument().Replace(s, m => m.Groups[1].Value + Mask);
         s = SecretFlagSpace().Replace(s, m => m.Groups[1].Value + m.Groups[2].Value + Mask);
         s = Bearer().Replace(s, m => m.Groups[1].Value + Mask);
         s = SecretAssignment().Replace(s, m => m.Groups[1].Value + Mask);
         return KnownKey().Replace(s, Mask);
     }
+
+    /// <summary>
+    /// CB-3617: whether an option's name says that its value is a secret. The patterns here find a secret by the name in front of it,
+    /// so a value that travels without its name is hidden by this, and as a whole.
+    /// </summary>
+    public static bool NamesSecret(string name) => SecretName().IsMatch(name);
 
     /// <summary>A command and its arguments as one line (arguments with spaces quoted), secrets masked.</summary>
     public static string? CommandLine(string fileName, IEnumerable<string> args) => Redact(JoinCommandLine(fileName, args));
@@ -69,6 +77,13 @@ public static partial class ReportRedactor
 
     public static string Quote(string arg) =>
         arg.Length == 0 ? "\"\"" : arg.Any(c => char.IsWhiteSpace(c) || c == '"') ? "\"" + arg.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"" : arg;
+
+    [GeneratedRegex(@"token|key|secret|password|passwd|pwd|credential|auth", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SecretName();
+
+    // "--password=VALUE WITH SPACES": one quoted argument, hidden to its closing quote (CB-3617)
+    [GeneratedRegex(@"(?<=^|\s)""(--?[\w.-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w.-]*=)(?:\\""|[^""])*""", RegexOptions.IgnoreCase)]
+    private static partial Regex SecretArgument();
 
     // --api-key VALUE, -token VALUE, --password "VALUE" (the flag's own name says what follows)
     [GeneratedRegex(@"(?<=^|\s)(--?[\w-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w-]*)(\s+)(""[^""]*""|\S+)", RegexOptions.IgnoreCase)]

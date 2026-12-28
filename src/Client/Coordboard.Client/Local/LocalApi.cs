@@ -170,49 +170,36 @@ public static class LocalApi
             return Results.Redirect("/");
         });
 
-        app.MapGet("/callback", async (HttpContext ctx, SignInService signIn, DeviceService device, ClientWorker worker, ActivityLog log, LocalAdmin admin,
-            IServerApi api, ConfigStore config) =>
+        // CB-3675: the answer of the board's page to the browser sign-in that DeviceConnect started, for every entry.
+        app.MapGet("/callback", async (HttpContext ctx, Setup.DeviceConnect connect, SignInService signIn, LocalAdmin admin, IServerApi api, ConfigStore config, ActivityLog log) =>
         {
             var q = ctx.Request.Query;
-            if (q.TryGetValue("error", out var error))
+            var end = await connect.AnswerAsync(q["state"].ToString(), q["code"].ToString(), q["error"].ToString(), q["error_description"].ToString());
+            if (end.Problem is null)
             {
-                log.Write(LogKinds.Error, null, $"sign-in failed: {error} {q["error_description"]}");
-                return Results.Content(EnrolRecovery.Render(config.Current, EnrolRecovery.SignInTitle, $"{error}: {q["error_description"]}",
-                    intro: "The browser sign-in did not complete, so this device was not enrolled."), "text/html");
-            }
-
-            var signedIn = false;
-            try
-            {
-                await signIn.CompleteAsync(q["code"].ToString(), q["state"].ToString(), ctx.RequestAborted);
-                signedIn = true;
-                log.Write(LogKinds.Info, null, "signed in");
-                if (device.Status is DeviceStatuses.NotEnrolled or DeviceStatuses.SignedOut or DeviceStatuses.NotConfigured)
-                {
-                    await device.EnrollAsync(ctx.RequestAborted);
-                }
-
-                worker.Kick();
-
                 // The browser that finished the sign-in (it held the PKCE state) is the person at this machine:
-                // let it into the local UI, where the setup continues (choose the agent app and folder).
+                // let it into the local UI, where the setup continues (the agent's app and folder).
                 SetAdminCookie(ctx, admin);
                 return Results.Redirect("/?setup=1");
             }
-            catch (Exception e) when (e is InvalidOperationException or ServerApiException or HttpRequestException)
+
+            if (end.Cancelled)
             {
-                log.Write(LogKinds.Error, null, $"sign-in failed: {e.Message}");
-                // CB-1568: the signed-in person's own claims and accessible projects, to tell a typo, a wrong tenant
-                // and missing access apart without asking the board whether an inaccessible project exists.
-                var (tokenTenant, accessible, lookupProblem) = signedIn
-                    ? await EnrolContextAsync(signIn, api, ctx.RequestAborted)
-                    : (null, null, null);
-                var title = signedIn ? EnrolRecovery.EnrolTitle : EnrolRecovery.SignInTitle;
-                var intro = signedIn
-                    ? "You are signed in, but the board refused to enrol this device in the project below."
-                    : "The sign-in did not complete, so this device was not enrolled.";
-                return Results.Content(EnrolRecovery.Render(config.Current, title, e.Message, tokenTenant, accessible, lookupProblem, intro), "text/html");
+                log.Write(LogKinds.Info, null, "sign-in cancelled on the board's page");
+                return Results.Content(EnrolRecovery.RenderCancelled(), "text/html");
             }
+
+            log.Write(LogKinds.Error, null, $"sign-in failed: {end.Problem}");
+            // CB-1568: the signed-in person's own claims and accessible projects, to tell a typo, a wrong tenant
+            // and missing access apart without asking the board whether an inaccessible project exists.
+            var (tokenTenant, accessible, lookupProblem) = end.SignedIn
+                ? await EnrolContextAsync(signIn, api, ctx.RequestAborted)
+                : (null, null, null);
+            var title = end.SignedIn ? EnrolRecovery.EnrolTitle : EnrolRecovery.SignInTitle;
+            var intro = end.SignedIn
+                ? "You are signed in, but the board refused to enrol this device in the project below."
+                : "The sign-in did not complete, so this device was not enrolled.";
+            return Results.Content(EnrolRecovery.Render(config.Current, title, end.Problem, tokenTenant, accessible, lookupProblem, intro), "text/html");
         });
 
         var api = app.MapGroup("/api/local");
@@ -242,6 +229,8 @@ public static class LocalApi
                     signInState = signedIn ? "Signed in" : signIn.SignedOutReason is not null ? SignInService.SignedOutText : "Not signed in",
                     signInNotice = signIn.SignedOutReason,
                     approvalUrl = device.ApprovalUrl(),
+                    // CB-3615: the project on the board, where bypass mode is chosen.
+                    projectUrl = cfg.ServerUri is { } web && cfg.Project is { } key ? $"{web.GetLeftPart(UriPartial.Authority)}/projects/{Uri.EscapeDataString(key)}" : null,
                     credentialStore = store.StoreName,
                     contextLimitTokens = cfg.ContextLimitTokens,
                     maxRunMinutes = cfg.MaxRunMinutes,
@@ -254,7 +243,7 @@ public static class LocalApi
                 clis = await CliStatusesAsync(clis, paths, ct),
                 agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal),
                 // CB-2919: the agents that wait for the yes to the command list, can't work, or may change files elsewhere.
-                rules = Setup.RulesOverview.Read(cfg).Where(r => r.WaitsForYes || !r.CanWork || r.Wider is not null)
+                rules = Setup.RulesOverview.Read(cfg, bypass: host.StartsInBypass).Where(r => r.WaitsForYes || !r.CanWork || r.Wider is not null)
                     .Select(r => new { r.Handle, r.CanWork, r.Why, r.WaitsForYes, r.Wider }),
                 // CB-728: the last update from the board (updated, or rolled back with its reason).
                 lastUpdate = Update.ClientBuilds.Read(Update.ClientBuilds.PathFor(config.FilePath))?.LastUpdate,
@@ -707,6 +696,8 @@ public static class LocalApi
                 "interrupt" => (host.Interrupt(handle, message!), "interrupted; the next turn starts with the message"),
                 "send-message" => (await host.SendMessageAsync(handle, message!, ct), "message sent (next turn, or the inbox for an assist session)"),
                 "wake" => await WakeAsync(handle, host),
+                // CB-3615: the answer "with permission checks". Bypass is chosen on the board only, where the person is known.
+                "with-checks" => await ChecksAsync(handle, host, ct),
                 _ => (false, "unknown action"),
             };
             Record(store, config, clock, handle, action, result, ok, queue);
@@ -906,12 +897,18 @@ public static class LocalApi
             return Results.Json(new { restarting = true }, Json);
         }).Audited("restart-client");
 
-        api.MapPost("/signin", async (SignInService signIn, IBrowserLauncher browser, CancellationToken ct) =>
+        // The page's own Sign in: the person reads this in a browser, so it is the browser way, or the short code when they
+        // pick it (?code=true). In the address, not in a body: the cloud script posts without one and without a content type,
+        // and a route that reads a body would not match that. It gets the page's address, also when no browser can open here.
+        api.MapPost("/signin", async (bool? code, Setup.DeviceConnect connect, ConfigStore config, CancellationToken ct) =>
             await Try(async () =>
             {
-                var url = await signIn.BeginAsync(ct);
-                browser.Open(url);
-                return Results.Json(new { authorizeUrl = url }, Json);
+                var c = config.Current;
+                var way = code == true ? Setup.ConnectWays.Code : Setup.ConnectWays.Browser;
+                var p = await connect.AskAsync(new Setup.ConnectRequest(c.Server, c.Project, null, way), ct);
+                return p.State == Setup.DeviceConnect.Failed
+                    ? Results.Problem(detail: p.Lines[^1].Text, statusCode: 409)
+                    : Results.Json(p, Json);
             })).Audited("sign-in");
 
         // CB-3224: connect from another terminal window (coordboard-client connect while this client runs).
@@ -1144,6 +1141,19 @@ public static class LocalApi
         return (w.Outcome != WakeOutcome.Unknown, w.Outcome.ToString());
     }
 
+    /// <summary>CB-3615: the board keeps the answer, so without the board there is none; a start is with checks then anyway.</summary>
+    private static async Task<(bool Ok, string Result)> ChecksAsync(string handle, AgentHost host, CancellationToken ct)
+    {
+        try
+        {
+            return await host.ChooseChecksAsync(handle, ct) ? (true, "starts with permission checks from now on") : (false, "not a Claude Code agent of this computer");
+        }
+        catch (Exception e) when (e is ServerApiException or HttpRequestException or InvalidOperationException)
+        {
+            return (true, $"the board could not store the answer: {e.Message}. A start asks the board again and is with checks while the board can't be reached");
+        }
+    }
+
     private static void OpenFolder(string path)
     {
         var psi = OperatingSystem.IsWindows()
@@ -1268,46 +1278,3 @@ public static class LocalApi
     private static async Task WriteEvent(HttpContext ctx, LogEntry e, CancellationToken ct) =>
         await ctx.Response.WriteAsync($"event: log\ndata: {JsonSerializer.Serialize(e, Json)}\n\n", ct);
 }
-
-public interface IBrowserLauncher
-{
-    void Open(Uri url);
-}
-
-public sealed class SystemBrowserLauncher : IBrowserLauncher
-{
-    public void Open(Uri url)
-    {
-        if (url.Scheme is not ("http" or "https"))
-        {
-            throw new ArgumentException("Only http(s) URLs are opened.", nameof(url));
-        }
-
-        // Always print the link: on a remote or headless machine (or when no browser opens) the user
-        // opens it on any browser that can reach this machine's loopback callback.
-        Console.WriteLine($"Sign-in page: {url.AbsoluteUri}");
-        if (Environment.GetEnvironmentVariable("COORDBOARD_NO_BROWSER") is "1" or "true")
-        {
-            return;
-        }
-
-        var psi = OperatingSystem.IsWindows()
-            ? new System.Diagnostics.ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true }
-            : new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsMacOS() ? "open" : "xdg-open") { UseShellExecute = false, ArgumentList = { url.AbsoluteUri } };
-        try
-        {
-            using var _ = System.Diagnostics.Process.Start(psi);
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            // No browser opener on this machine (a container or a cloud sandbox without xdg-open): the link printed
-            // above is the way in, so starting sign-in must not fail.
-        }
-    }
-}
-
-
-
-
-
-

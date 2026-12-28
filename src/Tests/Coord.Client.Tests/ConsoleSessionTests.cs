@@ -1088,6 +1088,82 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB1758_a_stop_does_not_wait_for_files_on_their_way()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        acp.Session!.TakesFiles = true;
+        var file = Guid.NewGuid();
+        h.Api.PromptFiles[file] = "hello"u8.ToArray();
+        var fetching = new TaskCompletionSource();
+        h.Api.PromptFileComes = async (_, ct) =>
+        {
+            fetching.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var runner = new BoardCommandRunner(h.Api, h.Config, new NoopBoardActions(), h.Log, console: manager, promptFiles: new PromptFiles(h.Api, h.Config));
+        Task<BoardCommandOutcome?> RunAsync(string command, bool withFile = false) => runner.RunAsync(BoardCommand.From(new PushEvent("control", JsonSerializer.SerializeToElement(new
+        {
+            kind = "command", id = Guid.NewGuid(), deviceId = h.Config.Current.DeviceId, command, agent = Handle, consoleSessionId = sessionId, text = "read this", requestedBy = "alice",
+            files = withFile ? new[] { new { id = file, name = "notes.txt", type = "text/plain", size = 5 } } : null,
+        })))!, CancellationToken.None);
+
+        var first = RunAsync("console.prompt", withFile: true);
+        await fetching.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        var second = RunAsync("console.prompt", withFile: true); // waits behind the first; the Stop is for it too
+        var stop = RunAsync("console.cancel");
+
+        (await stop.WaitAsync(TimeSpan.FromSeconds(20))).ShouldNotBeNull();
+        (await first)!.Detail.ShouldContain("stopped before its files were here");
+        (await second)!.Detail.ShouldContain("stopped before its files were here");
+        acp.Session.Prompts.ShouldBeEmpty();
+
+        h.Api.PromptFileComes = null;
+        (await RunAsync("console.prompt", withFile: true))!.Status.ShouldBe("done", "a prompt after the Stop brings its files again");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CB1758_a_prompt_with_a_file_reaches_the_session_with_it_or_not_at_all(bool takes)
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, sessionId)).Status.ShouldBe("done");
+        acp.Session!.TakesFiles = takes;
+        var file = new PromptFile(Guid.NewGuid(), "notes.txt", "text/plain", 5);
+        h.Api.PromptFiles[file.Id] = "hello"u8.ToArray();
+        var runner = new BoardCommandRunner(h.Api, h.Config, new NoopBoardActions(), h.Log, console: manager, promptFiles: new PromptFiles(h.Api, h.Config));
+        var push = JsonSerializer.SerializeToElement(new
+        {
+            kind = "command", id = Guid.NewGuid(), deviceId = h.Config.Current.DeviceId, command = "console.prompt", agent = Handle,
+            consoleSessionId = sessionId, text = "read this", requestedBy = "alice", files = new[] { new { id = file.Id, name = file.Name, type = file.Type, size = file.Size } },
+        });
+
+        var outcome = await runner.RunAsync(BoardCommand.From(new PushEvent("control", push))!, CancellationToken.None);
+
+        outcome!.Status.ShouldBe(takes ? "done" : "refused", outcome.Detail);
+        if (takes)
+        {
+            await acp.Session.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5));
+            File.ReadAllText(acp.Session.PromptedFiles.ShouldHaveSingleItem().ShouldHaveSingleItem().Path).ShouldBe("hello");
+            await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "user_prompt"));
+            Last(h.Api, "user_prompt").Data.GetProperty("files")[0].GetProperty("name").GetString().ShouldBe("notes.txt");
+        }
+        else
+        {
+            outcome.Detail.ShouldContain("takes no such files");
+            acp.Session.Prompts.ShouldBeEmpty("text without its file would mislead the agent");
+        }
+
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task CB1937_a_board_console_mode_command_reaches_set_mode_and_reports_done()
     {
         var (h, manager, acp) = Make(modes: ThreeModes);
@@ -1316,6 +1392,41 @@ public sealed class ConsoleSessionTests
         (await answer).ShouldBeTrue();
         await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "permission.answered"));
         manager.PendingPermissionSummary(Handle).ShouldBeNull();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB3762_a_permission_that_waits_in_the_console_does_not_hide_a_refused_folder_behind_applied_settings()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        var root = Directory.CreateTempSubdirectory("cb3762-").FullName;
+        var refused = Path.Combine(root, "typed-by-hand");
+        Directory.CreateDirectory(refused);
+        await File.WriteAllTextAsync(Path.Combine(refused, "notes.txt"), "mine");
+        h.Host.Folders = new AgentFolders(h.Config, new FakeGit(), "/opt/coordboard-client", null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(root, "home"));
+        var reports = new AgentReportBuilder(h.Host, h.Config, new NoBranchProbe(), h.Clock, _ => null, root);
+        var a = h.Host.Find(Handle)!;
+        var session = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, session)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Permissions is not null);
+        var (answer, asked) = await AskAsync(h, acp, "edit", "Edit");
+
+        h.Host.SyncAgents([new AgentInfo(a.ParticipantId, Handle, Handle, a.App, null, ["web"], false, false, null) { WorkDir = refused, SettingsVersion = 1 }]);
+        await HostHarness.Eventually(() => h.Host.Folders!.Refusal(Handle) is not null && !h.Host.CheckingFolder(Handle));
+
+        var hidden = reports.Build(a);
+        hidden.Status.ShouldBe("waiting");
+        hidden.StatusReason!.ShouldStartWith("waiting for approval");
+        hidden.SettingsVersion.ShouldBe(0, "the board's edit window goes on waiting");
+
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(asked), "deny", "alice")).Status.ShouldBe("done");
+        (await answer).ShouldBeFalse();
+        await HostHarness.Eventually(() => manager.PendingPermissionSummary(Handle) is null);
+
+        var told = reports.Build(a);
+        told.Status.ShouldBe("no work folder");
+        told.SettingsVersion.ShouldBe(1);
         await manager.CloseAsync(Handle, "test");
     }
 
@@ -2203,6 +2314,9 @@ public sealed class ConsoleSessionTests
         /// <summary>The session each open asked to resume (null: a new one).</summary>
         public List<string?> Resumes { get; } = [];
 
+        /// <summary>CB-3616: the mode each open asked for (null: the agent's own).</summary>
+        public List<string?> AskedModes { get; } = [];
+
         public Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default,
             IReadOnlyList<AcpMcpServer>? mcpServers = null, Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null,
             string? mode = null, string? resumeSessionId = null)
@@ -2212,6 +2326,7 @@ public sealed class ConsoleSessionTests
             {
                 Opens.Add((agent, folder, mcpServers ?? []));
                 Resumes.Add(resumeSessionId);
+                AskedModes.Add(mode);
                 n = Opens.Count;
             }
 
@@ -2304,6 +2419,18 @@ public sealed class ConsoleSessionTests
             if (RefuseEffort is not null) return Task.FromResult(AcpModelSwitch.Refused(RefuseEffort));
             Effort = Effort! with { Current = value };
             return Task.FromResult(AcpModelSwitch.Switched(value));
+        }
+
+        public bool TakesImages { get; set; }
+
+        public bool TakesFiles { get; set; }
+
+        public List<IReadOnlyList<LocalPromptFile>> PromptedFiles { get; } = [];
+
+        public Task<AcpDelivery> PromptAsync(string text, IReadOnlyList<LocalPromptFile> files, CancellationToken ct = default, TimeSpan? timeout = null)
+        {
+            lock (Prompts) PromptedFiles.Add(files);
+            return PromptAsync(text, ct, timeout);
         }
 
         public void Raise(string kind, object data) => UpdateReceived?.Invoke(new AcpSessionUpdateEvent(kind, data));

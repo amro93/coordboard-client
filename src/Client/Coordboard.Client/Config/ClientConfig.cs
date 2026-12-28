@@ -411,6 +411,19 @@ public sealed class AgentLocalConfig
     /// </summary>
     public string? AcpMode { get; set; }
 
+    /// <summary>
+    /// CB-3616: Claude Code's start options a person chose for this agent on this computer: option name (no dashes) to a text, a
+    /// number, true/false or a list. Checked again at every start (<see cref="Agents.Claude.ClaudeOptions"/>), so a value written
+    /// here by hand gets no further than one from the local page.
+    /// </summary>
+    public Dictionary<string, System.Text.Json.JsonElement>? ClaudeOptions { get; set; }
+
+    /// <summary>CB-3616: options this client does not know, each confirmed by a person for one version of Claude Code.</summary>
+    public Dictionary<string, Agents.Claude.ClaudeExtraOption>? ClaudeExtraOptions { get; set; }
+
+    /// <summary>CB-3616: the board's old free text of arguments (its hash) that a person has taken over or thrown away here.</summary>
+    public string? ClaudeOldArgsSettled { get; set; }
+
     /// <summary>True when the client must never start or claim for this agent itself.</summary>
     public bool IsAttachedOnly => AttachedOnly || KiloSessionPort is not null // CB-545: while its Kilo session is registered
         || string.Equals(App, AttachedSessionApp, StringComparison.OrdinalIgnoreCase);
@@ -445,7 +458,7 @@ public static class DefaultAdapters
             // write plan-<KEY> nor call approval_request. The board MCP server is already allowed by every run's
             // args (CB-588); disallow wins over a folder's own allow (spiked on 2.1.331). The board's hand-over gate
             // is the real enforcement.
-            ReadOnlyArgs = ["--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash"],
+            ReadOnlyArgs = ["--disallowedTools", "Edit Write MultiEdit NotebookEdit Bash PowerShell"],
             PromptVia = "stdin",
             Parser = "claude-stream-json",
         },

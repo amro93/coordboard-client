@@ -60,7 +60,11 @@ public static class ConnectCommand
 
             asked.EnsureSuccessStatusCode();
             var progress = await ReadAsync(asked, ct).ConfigureAwait(false);
-            if (progress.Reused) await output.WriteLineAsync("The code from before is still valid:").ConfigureAwait(false);
+            if (progress.Reused)
+            {
+                await output.WriteLineAsync(progress.Way == ConnectWays.Browser ? "The page from before is still open:" : "The code from before is still valid:").ConfigureAwait(false);
+            }
+
             var shown = await ShowAsync(progress, output, error).ConfigureAwait(false);
             while (progress.State == DeviceConnect.Waiting)
             {
@@ -68,7 +72,7 @@ public static class ConnectCommand
                 using var answer = await http.GetAsync(new Uri($"{Path}/{progress.Id}?from={shown.ToString(CultureInfo.InvariantCulture)}", UriKind.Relative), ct).ConfigureAwait(false);
                 if (answer.StatusCode == HttpStatusCode.NotFound)
                 {
-                    await error.WriteLineAsync("A later connect took this code's place: use the code it printed.").ConfigureAwait(false);
+                    await error.WriteLineAsync("A later connect took this one's place: go on with what it printed.").ConfigureAwait(false);
                     return 1;
                 }
 
@@ -94,7 +98,7 @@ public static class ConnectCommand
     {
         foreach (var line in progress.Lines)
         {
-            await (line.Error ? error : output).WriteLineAsync(line.Text).ConfigureAwait(false);
+            await (line.Error ? error : output).WriteLineAsync(ConnectProgress.InTerminal(line, progress.CodeOver)).ConfigureAwait(false);
         }
 
         return progress.Lines.Count;

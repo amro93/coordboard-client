@@ -225,6 +225,17 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task<ConsoleWatchersAnswer> GetConsoleWatchersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
         GetAsync<ConsoleWatchersAnswer>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/console/watchers", deviceToken, ct);
 
+    public async Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, CancellationToken ct) =>
+        await PostAsync<StartModeAnswer?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/agents/{Esc(handle)}/start-mode", deviceToken,
+            new { start, setByHand, peek }, ct).ConfigureAwait(false);
+
+    public async Task ChooseChecksAsync(string deviceToken, string project, string handle, CancellationToken ct)
+    {
+        using var req = Request(HttpMethod.Put, $"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/start-mode", deviceToken);
+        req.Content = JsonContent.Create(new { mode = StartModeAnswer.Checks }, options: Json);
+        using var _ = await SendAsync(req, ct).ConfigureAwait(false);
+    }
+
     public Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct) =>
         GetAsync<MergeCommits>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/merge-commits{(string.IsNullOrWhiteSpace(card) ? "" : "?card=" + Esc(card))}", deviceToken, ct);
 
@@ -291,6 +302,31 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
             await body.CopyToAsync(destination, ct).ConfigureAwait(false);
         }
     }
+
+    /// <summary>CB-1758: the board answers a short-lived link to the file store; the device token goes to the board only, never there.</summary>
+    public async Task DownloadPromptFileAsync(string deviceToken, string project, Guid deviceId, Guid commandId, Guid fileId, Stream destination, long size, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        var link = await GetAsync<PromptFileLink>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/commands/{commandId}/files/{fileId}", deviceToken, ct).ConfigureAwait(false);
+        if (!Uri.TryCreate(link.Url, UriKind.Absolute, out var url) || url.Scheme is not ("https" or "http")) throw new InvalidDataException("the board gave no usable address for the file");
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        using var resp = await SendAsync(req, ct, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+        var most = size + Math.Max(1024, size / 100); // the board allows the same slack
+        var body = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using (body.ConfigureAwait(false))
+        {
+            var buffer = new byte[81920];
+            long total = 0;
+            int read;
+            while ((read = await body.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            {
+                if ((total += read) > most) throw new InvalidDataException("the file is bigger than the board said");
+                await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private sealed record PromptFileLink(string Url);
 
     public async Task<IReadOnlyList<ClientActionDto>> GetClientActionsAsync(string deviceToken, string project, Guid deviceId,
         string? agent, int max, CancellationToken ct) =>

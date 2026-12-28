@@ -46,7 +46,15 @@ public sealed record AgentInfo(
     int SettingsVersion = 0,
     int AppliedSettingsVersion = 0,
     string? Conversation = null, // CB-754: compact (default) or fresh: how a Kilo agent's conversation is kept
-    bool? AutoCompact = null); // CB-2018: false: never compact or replace a conversation because of its size (null: an older board, on)
+    bool? AutoCompact = null, // CB-2018: false: never compact or replace a conversation because of its size (null: an older board, on)
+    string? StartMode = null); // CB-3615: how a Claude Code agent starts next: checks or bypass (null: another app or an older board: checks)
+
+/// <summary>CB-3615: the board's answer before a start: <c>checks</c> or <c>bypass</c>, why, and who chose it when.</summary>
+public sealed record StartModeAnswer(string Mode, string Reason, string? By = null, DateTimeOffset? At = null)
+{
+    public const string Checks = "checks";
+    public const string Bypass = "bypass";
+}
 
 /// <summary>
 /// ClaimCard (CB-63): the board also claims the next card for a free agent with the task_claim rules. Supervised (CB-494):
@@ -129,7 +137,8 @@ public sealed record ReceiptStateDto(
 public sealed record WorkspaceReport(bool Repo, string? Remote, string? Head);
 
 /// <summary>CB-1202: whether the agent speaks ACP v1, as a live handshake found (POST /agents/{handle}/acp).</summary>
-public sealed record AcpReport(bool Supported, int? Protocol, string? Agent, List<string> AuthMethods, string? Reason);
+public sealed record AcpReport(bool Supported, int? Protocol, string? Agent, List<string> AuthMethods, string? Reason,
+    bool? TakesImages = null, bool? TakesFiles = null);
 
 /// <summary>CB-1713: one numbered console session event uploaded by the device.</summary>
 public sealed record ConsoleEventUpload(long Sequence, string Kind, JsonElement Data);
@@ -155,6 +164,7 @@ public sealed record TrunkCandidate(string Card, IReadOnlyList<string> Commits);
 /// <summary>Every commit of the card is on the trunk in the agent's workspace (CB-99).</summary>
 public sealed record OnTrunkReport(string Card, string Trunk, string? Head, string? Repo, IReadOnlyList<string> Commits);
 
+/// <summary>One ended run. CB-3760: <c>PaidByUse</c> says whether the run is charged by use; left out when it is not known. Never how the app is signed in.</summary>
 public sealed record RunReport(
     Guid SessionId,
     DateTimeOffset StartedAt,
@@ -173,7 +183,8 @@ public sealed record RunReport(
     string? Summary = null,
     decimal? CostUsd = null,
     string? TranscriptPath = null,
-    bool HandStarted = false);
+    bool HandStarted = false,
+    bool? PaidByUse = null);
 
 /// <summary>
 /// CB-357: what the client reports about itself and each agent homed on it, on every sync (replaced on the board each
@@ -204,7 +215,8 @@ public sealed record ClientActionDto(
     Guid Id, Guid DeviceId, string Handle, DateTimeOffset At, string Action, string Result, bool Ok, string? Who, string? Reason);
 
 public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents, IReadOnlyList<Agents.CliStatus>? Clis = null,
-    WorkRulesReport? WorkRules = null); // CB-2493
+    WorkRulesReport? WorkRules = null, // CB-2493
+    bool StartModes = true); // CB-3615: this client asks the board before every Claude Code start, so the board may offer bypass mode
 
 /// <summary>CB-2493: the command list of the Claude agents here, for the page that asks for the yes. The fingerprint names the exact list.</summary>
 public sealed record WorkRulesReport(int Version, string Fingerprint, IReadOnlyList<WorkRuleGroup> Groups, IReadOnlyList<string> Agents,
@@ -250,7 +262,18 @@ public sealed record AgentReport(
     bool? CanWork = null, // CB-2497: may a client-run Claude Code agent change files? null: not known (another app or mode)
     string? CannotWorkReason = null, // the end of "It can't work yet: ..."
     ReadinessReport? Readiness = null, // CB-2493
-    RulesNotice? RulesNotice = null); // CB-2919: only for a client-run Claude Code agent with something to say
+    RulesNotice? RulesNotice = null, // CB-2919: only for a client-run Claude Code agent with something to say
+    bool StartModeByHand = false, // CB-3615: somebody set bypass mode for a Claude Code agent in a file on this computer
+    StartOptionsReport? StartOptions = null); // CB-3617: only for a Claude Code agent
+
+/// <summary>
+/// CB-3617: the start options a person chose for the agent on this computer, for the board to show. The board can't change them.
+/// <c>RunsWithOld</c>: the session that goes on now began before the last change.
+/// </summary>
+public sealed record StartOptionsReport(IReadOnlyList<StartOptionItem> Options, bool RunsWithOld);
+
+/// <summary>One option: its name without dashes, its value with secrets hidden, and what it does (null: this client doesn't know it).</summary>
+public sealed record StartOptionItem(string Name, string? Value, string? What);
 
 /// <summary>
 /// CB-2919: an agent that works, but with older or wider rules than the list. <c>WaitsForYes</c>: nobody has said yes to this

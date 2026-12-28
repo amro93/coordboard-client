@@ -107,9 +107,9 @@ public sealed partial class AgentReportBuilder
             lock (a.Gate)
             {
                 status = Status(a, now).Status + (a.SignedOutReason is null ? "" : ":signed out");
-                status += _host.CheckingFolder(a.Handle) ? "" : $":v{a.AppliedSettingsVersion}"; // CB-3608: whoever changed the settings waits for this
             }
 
+            status += $":v{AppliedSettings(a)}"; // CB-3608: whoever changed the settings waits for this
             if (FolderRefusal(a.Handle) is { } refusal) status += ":" + refusal; // CB-3608: a refusal, or its end, is heard of at once
 
             var attached = _host.AttachedFor(a.Handle) is not null ? "a" : "-";
@@ -126,6 +126,8 @@ public sealed partial class AgentReportBuilder
             // CB-2497: changed rules, or a refusal during a run, reach the board at the next pulse.
             var (canWork, whyNot) = CanWork(a);
             parts.Add($"{a.Handle}:{status}:{attached}:{kilo}:{gated}:{permission}:{(canWork == false ? whyNot : canWork is null ? "-" : "w")}:{Notice(a)}");
+            // CB-3617: changed start options, and the end of the session that still had the old ones.
+            parts.Add($"{string.Join(';', _host.ClaudeOptions.ForBoard(a.Handle))}:{_host.ClaudeOptions.RunsWithOld(_host, a.Handle)}");
         }
 
         if (_rules is not null) parts.Add(_rules.Signature()); // CB-2493: a yes or a finished check shows at the next pulse
@@ -143,6 +145,7 @@ public sealed partial class AgentReportBuilder
 
     public AgentReport Build(AgentState a)
     {
+        var applied = AppliedSettings(a); // CB-3762: before the folder and its refusal are read below, so both belong to this version
         var cfg = _config.Current;
         var local = cfg.Agents.GetValueOrDefault(a.Handle);
         var now = _clock.GetUtcNow();
@@ -180,6 +183,7 @@ public sealed partial class AgentReportBuilder
         // CB-1310: a test gate running in the agent's work folder is work, whatever the mode: an attached session running a
         // long gate makes no board call for half an hour, and its card must keep its claim lease.
         var gate = GateFor(_gates?.Running() ?? [], a.Handle);
+        var refusal = FolderRefusal(a.Handle);
         // CB-1708: an agent whose work folder is gone can't run: the board's sync view says so and how to fix it.
         if (workDir is not null && status is "idle" or "listening" or "no session" && !_probe.FolderExists(workDir))
         {
@@ -187,7 +191,8 @@ public sealed partial class AgentReportBuilder
             reason = $"its work folder {workDir} does not exist";
         }
         // CB-3608: so can one whose folder the client refuses: idle would mean it is free, and the board would offer it work.
-        else if (status is "idle" or "no session" && FolderRefusal(a.Handle) is { } refusal)
+        // CB-3762: also while it waits after failed runs: no run starts after the wait either.
+        else if (refusal is not null && status is "idle" or "no session" or "waiting")
         {
             status = NoWorkFolder;
             reason = refusal;
@@ -270,6 +275,14 @@ public sealed partial class AgentReportBuilder
             }
         }
 
+        // CB-3762: the report has one status, and another one (working, paused, at its limit, waiting for an approval) can stand
+        // where the refusal belongs. Then the settings don't count as applied yet, or the board's edit window would take the new
+        // folder for a good one. Decided here, after the last line that changes the status.
+        if (refusal is not null && status != NoWorkFolder)
+        {
+            applied = 0;
+        }
+
         // CB-705: the model the live Kilo session really runs, so the board shows that instead of the model given at
         // agent_connect. Other modes leave it null: their model is the one the board configured.
         var model = _host.KiloSession(a.Handle) is not null ? _kiloModel?.Invoke(a.Handle) : null;
@@ -278,27 +291,24 @@ public sealed partial class AgentReportBuilder
         // model names), and the run-settings version applied here.
         var models = _host.KiloSession(a.Handle) is not null ? _host.SessionPusher?.ModelChoices(a.Handle)
             : appKey == "claude-code" ? ClaudeModels : null;
-        int applied;
-        lock (a.Gate)
-        {
-            // CB-3608: the answer about a new folder goes with the version, so the board never calls a refused one applied.
-            applied = _host.CheckingFolder(a.Handle) ? 0 : a.AppliedSettingsVersion;
-        }
 
+        var byHand = appKey == Claude.ClaudeOptions.App && _host.BypassSetByHand(a.Handle); // CB-3615
         if (mode != AgentModes.ClientRun)
         {
             // An interactive session: the app keeps its own conversation, the board can't start its next turn.
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
-                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove);
+                attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, StartModeByHand: byHand,
+                StartOptions: StartOptions(appKey, a.Handle));
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
         string? fresh = null, resume = null, foundAt = null, via = null;
         if (!string.IsNullOrWhiteSpace(template.Command))
         {
-            fresh = Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: true, a.Model);
-            resume = template.ResumeArgs.Count > 0 ? Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: false, a.Model) : null;
+            var claude = appKey == Claude.ClaudeOptions.App ? _host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(template.Command)).WithMode(_host.StartsInBypass(a.Handle)) : null;
+            fresh = Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: true, a.Model, claude);
+            resume = template.ResumeArgs.Count > 0 ? Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: false, a.Model, claude) : null;
             foundAt = _find(template.Command);
             if (foundAt is not null)
             {
@@ -320,7 +330,28 @@ public sealed partial class AgentReportBuilder
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
             null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
-            status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a));
+            status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a), byHand,
+            StartOptions(appKey, a.Handle));
+    }
+
+    /// <summary>CB-3617: a Claude Code agent's own start options, for the board to show; an empty list says that it has none.</summary>
+    private StartOptionsReport? StartOptions(string appKey, string handle) => appKey == Claude.ClaudeOptions.App
+        ? new StartOptionsReport(_host.ClaudeOptions.ForBoard(handle), _host.ClaudeOptions.RunsWithOld(_host, handle))
+        : null;
+
+    /// <summary>
+    /// The board's run-settings version applied here; 0 while the folder that came with it is still judged (CB-3608), so the board
+    /// never calls a refused one applied. CB-3762: the version is read first: when its check is over by then, its refusal is known.
+    /// </summary>
+    private int AppliedSettings(AgentState a)
+    {
+        int version;
+        lock (a.Gate)
+        {
+            version = a.AppliedSettingsVersion;
+        }
+
+        return _host.CheckingFolder(a.Handle) ? 0 : version;
     }
 
     /// <summary>CB-3608: why the client starts no run for the agent; null for one that works in a session of its own, which needs no run.</summary>
@@ -335,13 +366,18 @@ public sealed partial class AgentReportBuilder
         var local = cfg.Agents.GetValueOrDefault(a.Handle);
         var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App ?? "generic";
         if (DefaultAdapters.NormalizeApp(app) != "claude-code") return (null, null);
-        var args = DefaultAdapters.Resolve(cfg, app).FreshArgs;
-        var acpMode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
-        var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args, acpMode);
+        var args = _host.AsItStarts(a.Handle, DefaultAdapters.Resolve(cfg, app).FreshArgs); // CB-3615: the mode it starts in, not one set by hand
+        var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args);
+        // CB-3616: a wrong start option starts nothing: the board hears which one, never its value.
+        if (_host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(DefaultAdapters.Resolve(cfg, app).Command ?? "")).WithMode(_host.StartsInBypass(a.Handle)).Problems is { Count: > 0 } wrong)
+        {
+            return (false, $"a start option for Claude Code is wrong ({string.Join(", ", wrong.Select(p => Claude.ClaudeStartArgs.Short(p.Option)).Distinct())}), so the agent does not start: correct it in the client on that computer");
+        }
+
         if (_rules?.HeldBack(a.Handle) is { } held) return (false, held); // CB-2493
         // CB-2304 (review round 2): the same answer as the hold on claims and the doctor: the rules a headless run reads (no
         // command permissions approved, or an edit or git commit they refuse) mean the agent can't work yet, with the reason.
-        var (allowed, why) = local?.WorkDir is { Length: > 0 } folder ? Setup.HeadlessPermissions.Assess(folder, args, _claudeHome, acpMode) : (true, null);
+        var (allowed, why) = local?.WorkDir is { Length: > 0 } folder ? Setup.HeadlessPermissions.Assess(folder, args, _claudeHome) : (true, null);
         // CB-2493: no rules because nobody said yes yet is said in those words, before any rule that is missing is named.
         if (!allowed && why == Setup.HeadlessPermissions.NoRulesReason && _rules?.WaitsForYes == true) return (false, Setup.WorkRules.WaitsReason);
         if (check.CanWork == false) return (false, Setup.RulesOverview.WithYes(cfg, check.Reason));
@@ -355,7 +391,7 @@ public sealed partial class AgentReportBuilder
     {
         var cfg = _config.Current;
         return cfg.Agents.GetValueOrDefault(a.Handle) is { IsAttachedOnly: false } local
-               && Setup.RulesOverview.Of(cfg, a.Handle, local, _claudeHome) is { } r && (r.WaitsForYes || r.Wider is not null)
+               && Setup.RulesOverview.Of(cfg, a.Handle, local, _claudeHome, _host.StartsInBypass(a.Handle)) is { } r && (r.WaitsForYes || r.Wider is not null)
             ? new(r.WaitsForYes, r.Wider) : null;
     }
 
@@ -398,11 +434,13 @@ public sealed partial class AgentReportBuilder
     private DateTimeOffset Since(string handle, string status, string? reason, DateTimeOffset now) =>
         _since.AddOrUpdate(handle, _ => (status, reason, now), (_, old) => old.Status == status && old.Reason == reason ? old : (status, reason, now)).Since;
 
-    private static string? Line(AdapterConfig template, string handle, string project, Guid? session, string? workDir, bool freshSession, string? model)
+    private static string? Line(AdapterConfig template, string handle, string project, Guid? session, string? workDir, bool freshSession, string? model,
+        Claude.ClaudeStartArgs? claude = null)
     {
         var spec = new TemplateAdapter("report", template).Build(new RunContext(
             handle, project, model, session ?? Guid.Empty, freshSession, "<prompt>", workDir, LocalToken: "", McpUrl: "<mcp-url>"));
-        var line = ReportRedactor.CommandLine(spec.FileName, spec.Args);
+        // CB-3616: the agent's own start options, without the text a person added to its instructions.
+        var line = ReportRedactor.CommandLine(spec.FileName, (claude?.Before(spec.Args) ?? spec.Args).Select(x => Claude.ClaudeStartArgs.Show(x)));
         // No session yet: show where its id goes rather than a zero guid.
         return session is null ? line?.Replace(Guid.Empty.ToString(), "<session>", StringComparison.Ordinal) : line;
     }

@@ -72,6 +72,9 @@ public sealed class RunRecord
 
     public decimal? CostUsd { get; set; }
 
+    /// <summary>CB-3760: <see cref="CostUsd"/> is money charged for use (true) or covered by a subscription (false); null: not known.</summary>
+    public bool? PaidByUse { get; set; }
+
     public string? TranscriptPath { get; set; }
 
     public int? ExitCode { get; set; }
@@ -122,7 +125,9 @@ public sealed record AgentView(
     int SameUnreadRepeats,
     bool LocalPaused,
     bool ForceFresh,
-    Guid? RunningRunId);
+    Guid? RunningRunId,
+    // CB-3615: how a Claude Code agent starts next (checks or bypass); null for other apps.
+    string? StartMode = null);
 
 /// <summary>CB-357: which launcher attached a hand-started run.</summary>
 public static class AttachVia
@@ -270,6 +275,9 @@ public sealed class AgentState(string handle)
 
     /// <summary>CB-727: the board's run-settings version this client applied (reported back, so the board shows it).</summary>
     public int AppliedSettingsVersion { get; set; }
+
+    /// <summary>CB-3615: the board's last word on how this Claude Code agent starts: bypass, or (anything else) with checks. Asked again before every start.</summary>
+    public string? StartMode { get; set; }
 
     /// <summary>CB-2018: the board's auto compact setting: off never starts a fresh session because the context got long.</summary>
     public bool AutoCompact { get; set; } = true;

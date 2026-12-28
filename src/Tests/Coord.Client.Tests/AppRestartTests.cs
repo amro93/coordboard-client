@@ -164,7 +164,7 @@ public sealed class AppRestartTests : IDisposable
         result.Outcome.ShouldBe(RestartOutcomes.Restarted, result.Detail);
         result.Conversation.ShouldBe(current.ToString());
         processes.Killed.ShouldBe([700]);
-        processes.Started.Single().Args.Take(2).ShouldBe(["--resume", current.ToString()]);
+        processes.Started.Single().Args.Take(3).ShouldBe(["--permission-mode=manual", "--resume", current.ToString()]);
         processes.Started.Single().File.ShouldBe(Claude);
     }
 

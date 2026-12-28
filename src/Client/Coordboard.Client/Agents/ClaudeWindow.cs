@@ -15,21 +15,28 @@ namespace Coordboard.Client.Agents;
 /// <param name="Args">The arguments of <c>claude</c>.</param>
 /// <param name="File">The setting <see cref="Write"/> makes for the window; null when this client can't name its own program and the folder's own link serves it.</param>
 /// <param name="Content">What that file holds.</param>
-public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, string? Content)
+/// <param name="Program">CB-3616: the program to start instead of a <c>claude.cmd</c>, when the agent has start options of its own.</param>
+public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, string? Content, string? Program = null)
 {
+    /// <summary>CB-3615: the settings file with the git lock's environment (a window gets no environment of its own); null: none.</summary>
+    public (string Path, string Content)? Settings { get; init; }
+
     /// <summary>
     /// The window's plan; nothing is written yet. Null, with the reason, when the window could never join the board: this
-    /// client can't name its own program and the folder has no link that works in a window.
+    /// client can't name its own program and the folder has no link that works in a window, or when one of the agent's own start
+    /// options (<paramref name="chosen"/>, CB-3616) is wrong.
     /// </summary>
-    public static ClaudeWindow? Plan(ConfigStore config, string handle, string folder, string? conversation, string? clientExe, out string? refusal)
+    public static ClaudeWindow? Plan(ConfigStore config, string handle, string folder, string? conversation, string? clientExe, out string? refusal,
+        Claude.ClaudeStartArgs? chosen = null)
     {
         ArgumentNullException.ThrowIfNull(config);
-        refusal = null;
+        refusal = chosen?.Error is { } wrong ? $"a start option of @{handle} is wrong. {wrong}" : null;
+        if (refusal is not null) return null;
         List<string> args = conversation is null ? [] : [.. AppConversationLocator.ResumeArgs("claude-code", conversation)];
         string? file = null;
         string? content = null;
         var cfg = config.Current;
-        if (clientExe is not null || !AgentLink.FolderLinksWindow(folder) || !FolderOwner.ClaudeJoinsAs(handle, folder, cfg.Project))
+        if (clientExe is not null || chosen?.StrictMcp == true || !AgentLink.FolderLinksWindow(folder) || !FolderOwner.ClaudeJoinsAs(handle, folder, cfg.Project))
         {
             // CB-342: an agent of a further project is named PROJECT/handle, or it would attach in the first project.
             var address = cfg.EnrolmentKey is null ? handle : new AgentAddress(cfg.Project, handle).ToString();
@@ -48,15 +55,29 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
         }
 
         args.AddRange(["--allowedTools", TemplateAdapter.BoardToolsAllow]);
-        return new(args, file, content);
+        (string, string)? settings = null;
+        if (chosen is { Env.Count: > 0 })
+        {
+            var path = Path.Combine(SettingsFolder(config), $"{new AgentAddress(cfg.Project, handle).ToString().Replace('/', '-')}.settings.json");
+            settings = (path, Claude.GitLock.Settings(chosen.Env));
+            args.AddRange(["--settings", path]);
+        }
+
+        return new(chosen?.Before(args) ?? args, file, content, chosen?.Program) { Settings = settings };
     }
 
-    /// <summary>Writes the window's setting, when it needs one.</summary>
+    /// <summary>The arguments as one line for a person or the board: secrets hidden, added instructions left out.</summary>
+    public string Line() => AppProcesses.JoinArgs([.. Args.Select(a => Claude.ClaudeStartArgs.Show(a))]);
+
+    /// <summary>Writes the window's settings, when it needs any.</summary>
     public void Write()
     {
-        if (File is null) return;
-        Directory.CreateDirectory(Path.GetDirectoryName(File)!);
-        System.IO.File.WriteAllText(File, Content);
+        foreach (var (path, text) in new[] { (File, Content), (Settings?.Path, Settings?.Content) })
+        {
+            if (path is null) continue;
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            System.IO.File.WriteAllText(path, text);
+        }
     }
 
     /// <summary>

@@ -88,7 +88,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             _options = options;
             _logger = logger;
             _permissions = permissions;
-            _guard = new FrameGuard(transport, options.NoiseLinesTolerated, logger, command.Executable);
+            _guard = new FrameGuard(transport, options.NoiseLinesTolerated, logger, command.Executable) { SessionMeta = command.SessionMeta };
             _ended = WatchEndAsync();
             _client = new AcpClient(_guard, null, null, null);
             _client.PermissionRequestReceived += OnPermissionRequest;
@@ -477,6 +477,8 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 return AcpDelivery.Failed(AcpFailure.ProtocolVersion, $"the agent speaks ACP protocol {init.ProtocolVersion}, not 1", Agent);
             }
 
+            TakesImages = init.AgentCapabilities?.SupportsImage == true;
+            TakesFiles = init.AgentCapabilities?.SupportsEmbeddedContext == true;
             // CB-1204: the board's MCP only to an agent that takes HTTP MCP servers (Kilo, Claude Code); one that doesn't
             // (agy) keeps its own configuration, and an unsupported server type in session/new could fail the session.
             McpPassed = mcpServers.Count > 0 && init.AgentCapabilities?.SupportsHttp == true;
@@ -669,8 +671,37 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             return AcpModeSwitch.Switched(modeId);
         }
 
-        public async Task<AcpDelivery> PromptAsync(string text, CancellationToken ct = default, TimeSpan? timeout = null)
+        public bool TakesImages { get; private set; }
+
+        public bool TakesFiles { get; private set; }
+
+        /// <summary>CB-1758: pictures as image blocks, texts and other files as embedded resources, each with its place on this computer.</summary>
+        private static async Task<ContentBlock> BlockAsync(AgentConsole.LocalPromptFile file, CancellationToken ct)
         {
+            var uri = new Uri(file.Path).AbsoluteUri;
+            var data = await File.ReadAllBytesAsync(file.Path, ct).ConfigureAwait(false);
+            if (file.IsImage) return new ImageContentBlock(Convert.ToBase64String(data), file.Type, uri);
+            if (!data.Contains((byte)0))
+            {
+                try
+                {
+                    var text = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(data);
+                    return new ResourceContentBlock(EmbeddedResource.CreateText(uri, text, "text/plain"));
+                }
+                catch (System.Text.DecoderFallbackException)
+                {
+                    // Not UTF-8: as it is.
+                }
+            }
+
+            return new ResourceContentBlock(EmbeddedResource.CreateBinary(uri, Convert.ToBase64String(data), file.Type));
+        }
+
+        public Task<AcpDelivery> PromptAsync(string text, CancellationToken ct = default, TimeSpan? timeout = null) => PromptAsync(text, [], ct, timeout);
+
+        public async Task<AcpDelivery> PromptAsync(string text, IReadOnlyList<AgentConsole.LocalPromptFile> files, CancellationToken ct = default, TimeSpan? timeout = null)
+        {
+            ArgumentNullException.ThrowIfNull(files);
             ObjectDisposedException.ThrowIf(_disposed == 1, this);
             if (_ended.IsCompleted)
             {
@@ -679,11 +710,15 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 return AcpDelivery.Failed(_guard.Malformed.IsCompleted ? AcpFailure.Malformed : AcpFailure.Eof, $"session/prompt: {why}", Agent);
             }
 
+            List<ContentBlock> blocks = [new TextContentBlock { Text = text }];
+            if (files.Any(f => f.IsImage ? !TakesImages : !TakesFiles))
+                return AcpDelivery.Failed(AcpFailure.Refused, "the agent's app doesn't take these files in a prompt", Agent);
+            foreach (var file in files) blocks.Add(await BlockAsync(file, ct).ConfigureAwait(false));
             var (res, failed) = await StepAsync(
                 t => _client.SendPromptAsync(new SessionPromptParams
                 {
                     SessionId = SessionId,
-                    Prompt = [new TextContentBlock { Text = text }],
+                    Prompt = blocks,
                 }, t),
                 timeout ?? _options.PromptTimeout, AcpFailure.Refused, "session/prompt", ct).ConfigureAwait(false);
             if (failed is not null)
@@ -883,10 +918,29 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         {
         }
 
-        public Task<bool> SendMessageAsync(string message, CancellationToken ct = default) => _inner.SendMessageAsync(message, ct);
+        public Task<bool> SendMessageAsync(string message, CancellationToken ct = default) => _inner.SendMessageAsync(WithMeta(message), ct);
 
         public Task<bool> SendMessageAsync(string message, AcpTransportSendOptions options, CancellationToken ct = default) =>
-            _inner.SendMessageAsync(message, options, ct);
+            _inner.SendMessageAsync(WithMeta(message), options, ct);
+
+        /// <summary>CB-3616: added to session/new and session/load on their way out; the library has no field for it.</summary>
+        public System.Text.Json.Nodes.JsonObject? SessionMeta { get; init; }
+
+        private string WithMeta(string message)
+        {
+            if (SessionMeta is null || !message.Contains("\"session/", StringComparison.Ordinal)) return message;
+            if (System.Text.Json.Nodes.JsonNode.Parse(message) is not System.Text.Json.Nodes.JsonObject frame
+                || frame["method"]?.GetValue<string>() is not ("session/new" or "session/load")
+                || frame["params"] is not System.Text.Json.Nodes.JsonObject parameters)
+            {
+                return message;
+            }
+
+            var meta = parameters["_meta"] as System.Text.Json.Nodes.JsonObject ?? [];
+            foreach (var (name, value) in SessionMeta) meta[name] = value?.DeepClone();
+            parameters["_meta"] = meta.DeepClone();
+            return frame.ToJsonString();
+        }
 
         private Frame Inspect(string? raw)
         {
