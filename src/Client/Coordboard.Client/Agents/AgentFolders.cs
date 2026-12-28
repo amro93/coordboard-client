@@ -80,7 +80,10 @@ public sealed class AgentFolders(
     /// </summary>
     public event Action<string>? Refused;
 
-    private const string LinkFailed = "linking ";
+    internal const string LinkFailed = "linking ";
+
+    /// <summary>CB-3461: whether an agent still works on this computer (the host's list). Without a host every agent counts as here.</summary>
+    public Func<string, bool> AtHome { get; set; } = _ => true;
 
     /// <summary>The device's name as the board knows it (the finding and the notice name it).</summary>
     private string Device => config.Current.DeviceName is { Length: > 0 } name ? name : Environment.MachineName;
@@ -129,7 +132,8 @@ public sealed class AgentFolders(
                 var now = _clock.GetUtcNow();
                 var ownApp = cfg.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } recordedApp ? recordedApp : appKey;
                 if (!_checked.TryGetValue(handle, out var seen) || !GitCheckout.SamePath(seen.Folder, own) || seen.App != ownApp
-                    || seen.Problem is not null || now - seen.At >= RetryAfter)
+                    || seen.Problem is not null || now - seen.At >= RetryAfter
+                    || FolderOwner.Other(handle, ownApp, own, cfg.Project, configPath, _apps) is not null) // CB-3461: linked for another agent since
                 {
                     seen = (own, ownApp, FolderProblem(handle, own, cfg) ?? LinkProblem(handle, ownApp, own, cfg), now);
                     _checked[handle] = seen;
@@ -182,7 +186,8 @@ public sealed class AgentFolders(
         var agents = config.Current.Agents;
         foreach (var handle in _problems.Keys.Where(h => agents.GetValueOrDefault(h)?.WorkDir is { Length: > 0 } w && Directory.Exists(w)
                      && FolderProblem(h, w, config.Current) is null
-                     && WorkFolderCheck.BoardLink(AppOf(h), w, config.Current.Project, configPath).OtherProject is null).ToList())
+                     && WorkFolderCheck.BoardLink(AppOf(h), w, config.Current.Project, configPath).OtherProject is null
+                     && !(FolderOwner.Other(h, AppOf(h), w, config.Current.Project, configPath, _apps) is { } other && AtHome(other))).ToList())
         {
             // given a folder by hand (link, the local page), or its folder repaired: the finding goes
             if (_problems.TryRemove(handle, out var was) && !was.Problem.StartsWith(LinkFailed, StringComparison.Ordinal))
@@ -299,6 +304,12 @@ public sealed class AgentFolders(
         if (link.OtherProject is { } other)
         {
             return WorkFolderCheck.OtherProjectLink(folder, other, cfg.Project);
+        }
+
+        // CB-3461: a folder taken over from another agent.
+        if (FolderOwner.Settle(handle, app, folder, config, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath, AtHome, log, _apps) is { } others)
+        {
+            return others;
         }
 
         if (link.Linked || !_apps.For(app).Linkable)

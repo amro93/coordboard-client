@@ -8,7 +8,8 @@ namespace Coordboard.Client.Agents;
 /// <summary>How a recorded folder is linked to the board: not at all, to this project, or to another one.</summary>
 /// <param name="Linked">The app's setting in the folder has the <c>coordboard</c> server.</param>
 /// <param name="OtherProject">The project the link serves when it is not this client's project (null: this one, or unknown).</param>
-public sealed record FolderLink(bool Linked, string? OtherProject);
+/// <param name="Agent">CB-3461: the agent the link starts the board connection for (null: not linked, or the link names none).</param>
+public sealed record FolderLink(bool Linked, string? OtherProject, string? Agent = null);
 
 /// <summary>
 /// CB-1576: the checks a recorded work folder must pass on a device before an agent runs there (the folder exists; the
@@ -143,7 +144,29 @@ public static class WorkFolderCheck
             return new(false, null);
         }
 
-        return new(true, LinkedProject(args, project, configPath));
+        return new(true, LinkedProject(args, project, configPath), LinkedAgent(args) ?? (profile.SettingsKind == AgentSettingsKind.ClaudeMcpJson ? HttpAgent(folder) : null));
+    }
+
+    private static string? LinkedAgent(string[] args)
+    {
+        var i = Array.IndexOf(args, "mcp");
+        return i >= 0 && i + 1 < args.Length && !string.IsNullOrWhiteSpace(args[i + 1]) && !args[i + 1].StartsWith('-') ? AgentAddress.Parse(args[i + 1]).Handle : null;
+    }
+
+    /// <summary>The agent in the address of an old link (CB-334: <c>…/agents/&lt;handle&gt;/mcp</c>, with that agent's own key).</summary>
+    private static string? HttpAgent(string folder)
+    {
+        try
+        {
+            var url = JsonNode.Parse(File.ReadAllText(Path.Combine(folder, ".mcp.json")))?["mcpServers"]?[AgentLink.ServerName]?["url"]?.GetValue<string>();
+            var parts = url?.Split('?')[0].Split('/') ?? [];
+            var i = Array.IndexOf(parts, "agents");
+            return i >= 0 && i + 2 < parts.Length && parts[i + 2] == "mcp" && parts[i + 1].Length > 0 ? Uri.UnescapeDataString(parts[i + 1]) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     /// <summary>Why a folder linked to another project is no work folder here (the client never rewrites it).</summary>

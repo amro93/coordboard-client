@@ -260,6 +260,12 @@ public sealed class KiloSessionManager(
 {
     public static readonly TimeSpan RecentActivityWindow = TimeSpan.FromMinutes(2);
 
+    /// <summary>CB-3461: the folder's kilo.json is linked for this agent, or why a session can't start there (<see cref="FolderOwner.Settle"/>).</summary>
+    public string? SettleFolder(string handle, string? workDir) =>
+        workDir is { Length: > 0 } && Directory.Exists(workDir)
+            ? FolderOwner.Settle(handle, "kilo-code", workDir, config, ResolveClientExe() ?? Environment.ProcessPath ?? "coordboard-client", config.FilePath, host.IsAtHome, log)
+            : null;
+
     public static readonly TimeSpan DirectStartHold = TimeSpan.FromMinutes(2);
 
     private readonly IKiloProcessLauncher _launcher = launcher ?? new RealKiloProcessLauncher();
@@ -640,6 +646,12 @@ public sealed class KiloSessionManager(
         var clientExe = ResolveClientExe();
         if (Directory.Exists(workDir))
         {
+            // CB-3461: a folder linked for another agent is linked again, or refused while that agent works here.
+            if (SettleFolder(handle, workDir) is { } others)
+            {
+                return new(handle, KiloSessionOutcomes.Refused, others);
+            }
+
             try
             {
                 var kiloJson = Path.Combine(workDir, "kilo.json");

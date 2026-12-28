@@ -376,6 +376,12 @@ public sealed class AppRestarter(
             return Refuse($"{t.App} is not installed here ({command} was not found)", t.App, conversation);
         }
 
+        // CB-3461: not in a folder linked for another agent that works here; one of an agent that is gone is linked again below.
+        if (FolderOwner.HeldByOther(handle, t.App, t.WorkDir, config, host.IsAtHome) is { } held)
+        {
+            return Refuse(held, t.App, conversation);
+        }
+
         // CB-3389: a Claude Code window gets its own board connection, as Open window gives it.
         ClaudeWindow? window = null;
         if (t.App == "claude-code")
@@ -421,6 +427,12 @@ public sealed class AppRestarter(
         {
             return new(handle, RestartOutcomes.NeedsConfirm, $"would {plan}: confirm with --yes (or set agents.{handle}.allowRestart)",
                 t.App, conversation, old?.Pid, null, line);
+        }
+
+        if (FolderOwner.Settle(handle, t.App, t.WorkDir, config, clientExe ?? AgentWindowOpener.CurrentClientExe() ?? Environment.ProcessPath, config.FilePath,
+                host.IsAtHome, log) is { } others)
+        {
+            return Refuse(others, t.App, conversation);
         }
 
         try
