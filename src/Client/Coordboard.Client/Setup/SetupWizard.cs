@@ -29,13 +29,17 @@ public sealed record SetupWizardOptions(
     bool Yes = false,
     bool Move = false,
     bool Unattended = false,
-    string? Config = null);
+    string? Config = null,
+    bool Code = false);
 
 // CB-2610: Move = take an agent another computer has; Unattended = no terminal, so the client ends after the wizard;
 // Config = the --config the caller named, repeated in the commands the wizard prints.
 
 /// <summary>One agent CLI as the wizard shows it (all six apps: Claude Code, Kilo Code, Antigravity, Codex, OpenCode, Goose).</summary>
 public sealed record SetupCli(string Cli, string Name, bool Available, string? Version, string? Path, string? SignIn);
+
+/// <summary>How the sign-in ended: the agent this computer has now, or why it failed.</summary>
+public sealed record SetupSignIn(bool Ok, string? Agent = null, string? Problem = null);
 
 public sealed record SetupDoctorResult(bool Healthy, IReadOnlyList<string> Lines);
 
@@ -68,8 +72,11 @@ public interface ISetupBackend
 
     Task ConfigureAsync(string server, string project, CancellationToken ct = default);
 
-    /// <summary>Opens the browser and waits for the sign-in (and enrolment) to finish; true when signed in.</summary>
-    Task<bool> SignInAsync(CancellationToken ct = default);
+    /// <summary>
+    /// Signs in as <c>connect</c> does (the board's page in the browser, or a short code), tells the person through
+    /// <paramref name="say"/> and waits until it ended.
+    /// </summary>
+    Task<SetupSignIn> SignInAsync(bool code, Action<string> say, CancellationToken ct = default);
 
     Task<CliInstallResult> InstallCliAsync(string cli, CancellationToken ct = default);
 
@@ -229,20 +236,22 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         w.WriteLine($"  Board: {server} project {project}");
         var signedIn = await backend.IsSignedInAsync(ct).ConfigureAwait(false);
         var signInFix = $"check that {server} opens from this computer, then run setup again. Without a browser here, sign in with a code: "
-                        + Command($"connect --server {server} --project {project}", options);
-        var signInNow = AskYesNo("Sign in in the browser now", defaultYes: !signedIn || changed);
+                        + Command($"setup --code --server {server} --project {project}", options);
+        var signInNow = AskYesNo("Sign in to coordboard now", defaultYes: !signedIn || changed);
+        string? connectedAgent = null;
         if (signInNow)
         {
-            w.WriteLine("  Opening the browser; waiting for the sign-in to finish...");
             try
             {
-                if (await backend.SignInAsync(ct).ConfigureAwait(false))
+                var end = await backend.SignInAsync(options.Code, line => w.WriteLine("  " + line), ct).ConfigureAwait(false);
+                connectedAgent = end.Agent;
+                if (end.Ok)
                 {
                     w.WriteLine("  Signed in and enrolled.");
                 }
                 else
                 {
-                    Fail("Sign-in did not finish within 5 minutes.", signInFix);
+                    Fail(end.Problem ?? "Sign-in did not finish.", signInFix);
                 }
             }
             catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException or TimeoutException
@@ -308,7 +317,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
               ?? apps.FirstOrDefault(a => a.Found)?.Key ?? appKeys.FirstOrDefault() ?? "claude-code";
         var app = AskApp(appKeys, defaultApp);
         var folder = AskFolder(options.Folder ?? backend.DefaultFolder);
-        var handle = Ask("Agent handle (empty: the next free)", options.Handle ?? "");
+        var handle = Ask("Agent handle (empty: the next free)", options.Handle ?? connectedAgent ?? ""); // CB-3675: the sign-in made it
         var setUp = AskYesNo("Set up this agent now", defaultYes: true);
         if (setUp)
         {

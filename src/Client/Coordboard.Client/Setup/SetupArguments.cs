@@ -13,7 +13,7 @@ public static class SetupArguments
     public const string Move = "--move";
 
     private static readonly string[] WithValue = ["--server", "--project", "--port", "--app", "--folder", "--handle", "--config"];
-    private static readonly string[] Flags = ["--yes", Move];
+    private static readonly string[] Flags = ["--yes", Move, ConnectWays.CodeOption];
 
     /// <summary>What is wrong with <paramref name="args"/> in one line, or null when setup knows them all.</summary>
     public static string? Problem(IReadOnlyList<string> args)

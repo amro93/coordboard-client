@@ -1,28 +1,46 @@
 using Coordboard.Client.Agents;
 using Coordboard.Client.Auth;
 using Coordboard.Client.Config;
+using Coordboard.Client.Connection;
 using Coordboard.Client.Hosting;
+using Coordboard.Client.Local;
 using Coordboard.Client.Server;
 
 namespace Coordboard.Client.Setup;
 
-/// <summary>What <c>connect</c> asks for. No project: the board links the one of the person who approves.</summary>
-public sealed record ConnectRequest(string? Server, string? Project, string? App);
+/// <summary>The two ways to sign in; <see cref="ConnectRequest.Way"/> without one is the browser where one can open, else the code.</summary>
+public static class ConnectWays
+{
+    public const string Browser = "browser";
+    public const string Code = "code";
+
+    /// <summary>The option of <c>connect</c> and <c>setup</c> that picks the short code.</summary>
+    public const string CodeOption = "--code";
+}
+
+/// <summary>What a sign-in asks for. No project: the board links the one of the person who approves.</summary>
+public sealed record ConnectRequest(string? Server, string? Project, string? App, string? Way = null);
 
 /// <summary>One line for the terminal; an error goes to the error stream.</summary>
 public sealed record ConnectLine(string Text, bool Error = false);
 
 /// <summary>
-/// How a sign-in stands: <see cref="DeviceConnect"/>'s states, and its lines from the asked one on. Reused: the code was given
-/// before and is still valid.
+/// How a sign-in stands: <see cref="DeviceConnect"/>'s states, and its lines from the asked one on. Reused: the page or code was
+/// given before and is still valid. The browser way has the page's address and whether a browser opened it; the other its code.
 /// </summary>
-public sealed record ConnectProgress(Guid Id, string State, bool Reused, IReadOnlyList<ConnectLine> Lines);
+public sealed record ConnectProgress(Guid Id, string State, bool Reused, IReadOnlyList<ConnectLine> Lines, string? Way = null,
+    Uri? AuthorizeUrl = null, bool Opened = false, string? UserCode = null, string? VerificationUri = null, string? Agent = null);
+
+/// <summary>What the browser that came back from the board's page is shown: nothing went wrong, or what did.</summary>
+public sealed record BrowserAnswer(string? Problem = null, bool SignedIn = false);
 
 /// <summary>
-/// CB-2168 / CB-2137: the device sign-in of <c>connect</c>, like a TV app: a web address and a short code, a wait for the
-/// approval in any browser, then this device is enrolled and the agent the board created gets its home here.
-/// CB-3224: it lives in the running client, so a <c>connect</c> from another terminal window can ask for it again. Every
-/// approved code makes an agent on the board, so there is one open code at a time, and none for a computer that has its agent.
+/// Every sign-in of this client: <c>connect</c>, the setup wizard and the local page (CB-3675). On a person's own computer the
+/// browser opens a page of the board and one press there is the yes; where no browser can open, or when the person picks it, a
+/// short code is approved in any browser (CB-2168 / CB-2137, RFC 8628). Both end the same way: this device is enrolled and the
+/// agent the board made gets its home here. A computer that has its agents only signs in again, or is not asked at all.
+/// CB-3224: it lives in the running client, so another terminal window can ask for it again. Every yes to a new computer makes
+/// an agent on the board, so there is one open sign-in at a time.
 /// </summary>
 public sealed class DeviceConnect : IDisposable
 {
@@ -62,23 +80,23 @@ public sealed class DeviceConnect : IDisposable
     /// <summary>The sign-in of the terminal window the client itself runs in: its lines go to <paramref name="echo"/>.</summary>
     public async Task RunHereAsync(ConnectRequest request, Action<ConnectLine> echo, CancellationToken ct = default)
     {
-        var (attempt, _) = await StartAsync(request, evenWithAgents: true, ct).ConfigureAwait(false);
+        var (attempt, _) = await StartAsync(request, ct).ConfigureAwait(false);
         attempt.Follow(echo);
     }
 
     /// <summary>
-    /// CB-3224: another terminal window asks for a code: the open one while it is still valid, else a new one.
+    /// CB-3224: another terminal window or the local page asks: the open page or code while it is still valid, else a new one.
     /// </summary>
     public async Task<ConnectProgress> AskAsync(ConnectRequest request, CancellationToken ct = default)
     {
-        var (attempt, reused) = await StartAsync(request, evenWithAgents: false, ct).ConfigureAwait(false);
+        var (attempt, reused) = await StartAsync(request, ct).ConfigureAwait(false);
         return attempt.Snapshot(0, reused);
     }
 
     /// <summary>How the sign-in <paramref name="id"/> stands; null when a later one took its place or it never was.</summary>
     public ConnectProgress? Read(Guid id, int from) => _last is { } last && last.Id == id ? last.Snapshot(from, reused: false) : null;
 
-    private async Task<(Attempt Attempt, bool Reused)> StartAsync(ConnectRequest request, bool evenWithAgents, CancellationToken ct)
+    private async Task<(Attempt Attempt, bool Reused)> StartAsync(ConnectRequest request, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
         await _starting.WaitAsync(ct).ConfigureAwait(false);
@@ -98,31 +116,36 @@ public sealed class DeviceConnect : IDisposable
 
             if (_last is { } last && last.IsFor(project, request.Server))
             {
-                if (last.IsOpen(_clock.GetUtcNow())) return (last, true);
+                if (last.IsOpen(_clock.GetUtcNow()) && (last.Approved || request.Way is null || request.Way == last.Way))
+                {
+                    if (!last.Approved && last.Url is { } page) last.Opened = Browser.Open(page); // the person may have closed it
+                    return (last, true);
+                }
+
                 if (last.Agent is { } linked && _clock.GetUtcNow() - last.EndedAt < AgentListDelay)
                 {
-                    return (Ended(project, request.Server, Connected, AlreadyConnected(services, project, [linked])), false);
+                    return (Ended(project, request.Server, Connected, AlreadyConnected(services, project, [linked]), linked), false);
                 }
             }
 
-            var agents = services.GetRequiredService<AgentHost>().Agents.Select(a => a.Handle).Order(StringComparer.Ordinal).ToList();
-            if (!evenWithAgents && services.GetRequiredService<ConfigStore>().Current.DeviceId is not null && agents.Count > 0)
+            var signIn = services.GetRequiredService<SignInService>();
+            var agents = await AgentsHereAsync(services, ct).ConfigureAwait(false);
+            Guid? computer = agents.Count > 0 ? services.GetRequiredService<ConfigStore>().Current.DeviceId : null;
+            if (computer is not null && await IsSignedInAsync(signIn, ct).ConfigureAwait(false))
             {
-                return (Ended(project, request.Server, Connected, AlreadyConnected(services, project, agents)), false);
+                return (Ended(project, request.Server, Connected, AlreadyConnected(services, project, agents), agents is [var only] ? only : null), false);
             }
 
-            var attempt = Replace(new Attempt(project, request.Server, CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token)));
-            var signIn = services.GetRequiredService<SignInService>();
+            var attempt = Replace(new Attempt(project, request.Server, CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token))
+            {
+                Services = services, App = request.App, Again = computer is not null,
+            });
             try
             {
-                var prompt = await signIn.BeginDeviceAsync(project, _config.Current.DeviceName, ct).ConfigureAwait(false);
-                attempt.ExpiresAt = prompt.ExpiresAt;
-                attempt.Say("Open this URL in any browser on any device to approve this computer:");
-                attempt.Say($"  {prompt.VerificationUri}");
-                attempt.Say($"Enter this code: {prompt.UserCode}");
-                if (!string.IsNullOrWhiteSpace(prompt.VerificationUriComplete)) attempt.Say($"Or open this link: {prompt.VerificationUriComplete}");
-                attempt.Say("Waiting for the board approval...");
-                _ = Task.Run(() => FinishAsync(attempt, services, signIn, prompt, request.App), CancellationToken.None);
+                if (request.Way == ConnectWays.Code || !await StartInBrowserAsync(attempt, signIn, computer, request.Way, ct).ConfigureAwait(false))
+                {
+                    await StartWithCodeAsync(attempt, signIn, computer, ct).ConfigureAwait(false);
+                }
             }
             catch (Exception e) when (!ct.IsCancellationRequested)
             {
@@ -130,7 +153,7 @@ public sealed class DeviceConnect : IDisposable
             }
             catch (OperationCanceledException)
             {
-                attempt.Fail("The window that asked for the code was closed.", _clock.GetUtcNow());
+                attempt.Fail("The window that asked for the sign-in was closed.", _clock.GetUtcNow());
                 throw;
             }
 
@@ -142,10 +165,11 @@ public sealed class DeviceConnect : IDisposable
         }
     }
 
-    private Attempt Ended(string? project, string? server, string state, ConnectLine line)
+    private Attempt Ended(string? project, string? server, string state, ConnectLine line, string? agent = null)
     {
         // Not kept as the last one: an open code of another project stays good.
         var attempt = new Attempt(project, server, new CancellationTokenSource());
+        if (agent is not null) attempt.Agent = agent;
         attempt.End(state, line, _clock.GetUtcNow());
         return attempt;
     }
@@ -161,63 +185,170 @@ public sealed class DeviceConnect : IDisposable
         var status = services.GetRequiredService<DeviceService>().Status;
         var state = status is DeviceStatuses.Approved ? "" : $" (this computer on the board: {status})";
         return new($"This computer is already connected to project {project ?? services.GetRequiredService<ConfigStore>().Current.Project} " +
-            $"with {(agents.Count == 1 ? "agent" : "agents")} {string.Join(", ", agents)}{state}. No new code is needed: another approval would make a second agent.");
+            $"with {(agents.Count == 1 ? "agent" : "agents")} {string.Join(", ", agents)}{state}. Nothing to do: another approval would make a second agent.");
     }
 
     private static bool SameServer(string? a, string? b) =>
         string.Equals(a?.TrimEnd('/'), b?.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
 
-    private async Task FinishAsync(Attempt attempt, IServiceProvider services, SignInService signIn, DeviceSignInPrompt prompt, string? app)
+    private IBrowserLauncher Browser => _services.GetRequiredService<IBrowserLauncher>();
+
+    /// <summary>
+    /// CB-3675: opens the board's page in this computer's browser. False when none can open here: then the code is the way,
+    /// unless the caller asked for the browser way itself and shows the address.
+    /// </summary>
+    private async Task<bool> StartInBrowserAsync(Attempt attempt, SignInService signIn, Guid? computer, string? way, CancellationToken ct)
     {
-        var ct = attempt.Token;
+        var page = await signIn.BeginBrowserAsync(attempt.Project, NameOf(attempt), computer, ct).ConfigureAwait(false);
+        var opened = Browser.Open(page.Url);
+        if (!opened && way != ConnectWays.Browser)
+        {
+            signIn.Forget(page.State);
+            return false;
+        }
+
+        attempt.ShowPage(page, opened);
+        attempt.Say($"Your browser opens a page of the board. Press \"{(computer is null ? "Connect this computer" : "Sign in again on this computer")}\" there.");
+        attempt.Say($"If no page opened, open this address in a browser on this computer: {page.Url.AbsoluteUri}");
+        attempt.Say($"To approve it in a browser on another device, run the same command with {ConnectWays.CodeOption}.");
+        attempt.Say("Waiting for your press in the browser...");
+        _ = Task.Run(() => ExpireAsync(attempt), CancellationToken.None);
+        return true;
+    }
+
+    private async Task StartWithCodeAsync(Attempt attempt, SignInService signIn, Guid? computer, CancellationToken ct)
+    {
+        var prompt = await signIn.BeginDeviceAsync(attempt.Project, NameOf(attempt), ct, computer).ConfigureAwait(false);
+        attempt.ShowCode(prompt);
+        attempt.Say("Open this URL in any browser on any device to approve this computer:");
+        attempt.Say($"  {prompt.VerificationUri}");
+        attempt.Say($"Enter this code: {prompt.UserCode}");
+        if (!string.IsNullOrWhiteSpace(prompt.VerificationUriComplete)) attempt.Say($"Or open this link: {prompt.VerificationUriComplete}");
+        attempt.Say("Waiting for the board approval...");
+        _ = Task.Run(() => FinishCodeAsync(attempt, signIn, prompt), CancellationToken.None);
+    }
+
+    /// <summary>The name the board's page shows and the device gets: the same one, or a retry would not find its agent.</summary>
+    private static string NameOf(Attempt attempt) =>
+        attempt.Services.GetRequiredService<ConfigStore>().Current.DeviceName is { Length: > 0 } name ? name : Environment.MachineName;
+
+    /// <summary>
+    /// The agents of this computer. The client's own list is empty right after a start, so the board is asked; when it can't be
+    /// reached, client.json tells. A computer the board removed has none any more.
+    /// </summary>
+    private static async Task<IReadOnlyList<string>> AgentsHereAsync(IServiceProvider services, CancellationToken ct)
+    {
+        var known = services.GetRequiredService<AgentHost>().Agents.Select(a => a.Handle).Order(StringComparer.Ordinal).ToList();
+        var cfg = services.GetRequiredService<ConfigStore>().Current;
+        if (known.Count > 0 || cfg.DeviceId is not { } deviceId || !cfg.IsConfigured)
+        {
+            return known;
+        }
+
+        List<string> written = [.. cfg.Agents.Keys.Order(StringComparer.Ordinal)];
         try
         {
-            var result = await signIn.WaitDeviceAsync(prompt, m => attempt.Say($"  {m}"), ct).ConfigureAwait(false);
-            attempt.Approved = true;
-            var cfg = services.GetRequiredService<ConfigStore>();
-            var project = result.Project ?? attempt.Project ?? cfg.Current.Project
-                ?? throw new InvalidOperationException("The board approval did not link a project to this computer.");
-            attempt.Project = project;
-            if (cfg.EnrolmentKey is null && !string.Equals(cfg.Current.Project, project, StringComparison.OrdinalIgnoreCase))
-            {
-                cfg.Update(c => c.Project = project);
-            }
-
-            var device = services.GetRequiredService<DeviceService>();
-            if (cfg.Current.DeviceId is null || device.Status is DeviceStatuses.NotEnrolled or DeviceStatuses.SignedOut or DeviceStatuses.NotConfigured)
-            {
-                await device.EnrollAsync(ct).ConfigureAwait(false);
-            }
-
-            if (result.Agent is { Length: > 0 } agent)
-            {
-                if (cfg.Current.DeviceId is not { } deviceId)
-                {
-                    throw new InvalidOperationException("The board did not return a device id for this computer.");
-                }
-
-                var access = await signIn.GetAccessTokenAsync(ct).ConfigureAwait(false);
-                await services.GetRequiredService<IServerApi>()
-                    .CallToolAsync(access, project, "agent_save", new { handle = agent, home_device = deviceId.ToString() }, ct).ConfigureAwait(false);
-                services.GetRequiredService<ActivityLog>().Write(LogKinds.Info, agent, "linked by device sign-in; homed on this device");
-                attempt.Agent = agent;
-                attempt.Say($"Connected: project {project}, agent {agent} created by the board and linked to this computer.");
-                foreach (var line in await services.GetRequiredService<SignInAgentApp>().ChooseAsync(agent, app, ct).ConfigureAwait(false))
-                {
-                    attempt.Say(line);
-                }
-            }
-            else
-            {
-                attempt.Say($"Signed in to project {project}; no agent was linked (the approving account has no project access).");
-            }
-
-            services.GetRequiredService<ClientWorker>().Kick();
-            attempt.End(Connected, null, _clock.GetUtcNow());
+            var homed = await services.GetRequiredService<IServerApi>().GetAgentsAsync(BoardBearer.Device, cfg.Project!, deviceId, ct).ConfigureAwait(false);
+            return [.. homed.Where(a => !a.Retired).Select(a => a.Handle).Order(StringComparer.Ordinal)];
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (Exception e) when (!ct.IsCancellationRequested && e is ServerApiException or HttpRequestException or TimeoutException or OperationCanceledException or InvalidOperationException)
         {
-            attempt.Fail("A later connect took its place, or the client stopped.", _clock.GetUtcNow());
+            var status = await services.GetRequiredService<DeviceService>().RefreshStatusAsync(ct).ConfigureAwait(false);
+            return IsGone(status) ? [] : written;
+        }
+    }
+
+    private static bool IsGone(string status) => status is DeviceStatuses.Revoked or DeviceStatuses.Rejected or DeviceStatuses.NotEnrolled;
+
+    /// <summary>
+    /// Whether the board still takes this computer's sign-in: a stored one may have ended there. A board that can't be reached
+    /// says nothing about it.
+    /// </summary>
+    private static async Task<bool> IsSignedInAsync(SignInService signIn, CancellationToken ct)
+    {
+        try
+        {
+            await signIn.GetAccessTokenAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (NotSignedInException)
+        {
+            return false;
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested && e is ServerApiException or HttpRequestException or TimeoutException or OperationCanceledException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// CB-3675: the browser came back from the board's page with its answer (the local <c>/callback</c>). It goes on when the
+    /// person closes the tab.
+    /// </summary>
+    public async Task<BrowserAnswer> AnswerAsync(string state, string code, string error, string errorDescription)
+    {
+        if (_last is not { } attempt || attempt.State is not { } own || !string.Equals(own, state, StringComparison.Ordinal) || !attempt.TakeAnswer(_clock.GetUtcNow()))
+        {
+            return new BrowserAnswer("Unknown or expired sign-in attempt. Start the sign-in again.");
+        }
+
+        var signIn = attempt.Services.GetRequiredService<SignInService>();
+        if (error.Length > 0)
+        {
+            signIn.Forget(state);
+            var why = error == "access_denied" ? "It was cancelled on the board's page, and nothing was connected." : $"{error}: {errorDescription}";
+            attempt.Fail(why, _clock.GetUtcNow());
+            return new BrowserAnswer(why);
+        }
+
+        var signedIn = false;
+        try
+        {
+            var result = await signIn.CompleteAsync(code, state, attempt.Token).ConfigureAwait(false);
+            signedIn = true;
+            attempt.Services.GetRequiredService<ActivityLog>().Write(LogKinds.Info, null, "signed in");
+            await LinkAsync(attempt, signIn, result).ConfigureAwait(false);
+            return new BrowserAnswer();
+        }
+        catch (Exception e)
+        {
+            var why = attempt.Token.IsCancellationRequested ? "The client stopped." : e.Message;
+            attempt.Fail(why, _clock.GetUtcNow());
+            return new BrowserAnswer(why, signedIn);
+        }
+    }
+
+    /// <summary>Nobody pressed: says so when the page is no longer good.</summary>
+    private async Task ExpireAsync(Attempt attempt)
+    {
+        try
+        {
+            var left = attempt.ExpiresAt - _clock.GetUtcNow();
+            if (left > TimeSpan.Zero) await Task.Delay(left, _clock, attempt.Token).ConfigureAwait(false);
+            if (attempt.TakeAnswer(null))
+            {
+                attempt.Fail("Nobody pressed the button on the board's page in time. Start the sign-in again for a new page.", _clock.GetUtcNow());
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (attempt.TakeAnswer(null)) attempt.Fail(Replaced, _clock.GetUtcNow());
+        }
+    }
+
+    private const string Replaced = "A later connect took its place, or the client stopped.";
+
+    private async Task FinishCodeAsync(Attempt attempt, SignInService signIn, DeviceSignInPrompt prompt)
+    {
+        try
+        {
+            var result = await signIn.WaitDeviceAsync(prompt, m => attempt.Say($"  {m}"), attempt.Token).ConfigureAwait(false);
+            attempt.Approved = true;
+            await LinkAsync(attempt, signIn, result).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (attempt.Token.IsCancellationRequested)
+        {
+            attempt.Fail(Replaced, _clock.GetUtcNow());
         }
         catch (Exception e)
         {
@@ -225,7 +356,64 @@ public sealed class DeviceConnect : IDisposable
         }
     }
 
-    /// <summary>One code: what it is for, its lines so far, and how it ended.</summary>
+    /// <summary>After the yes, for both ways: this device is enrolled and the agent the board made gets its home and app here.</summary>
+    private async Task LinkAsync(Attempt attempt, SignInService signIn, DeviceSignInResult result)
+    {
+        var ct = attempt.Token;
+        var services = attempt.Services;
+        var cfg = services.GetRequiredService<ConfigStore>();
+        var project = result.Project ?? attempt.Project ?? cfg.Current.Project
+            ?? throw new InvalidOperationException("The board did not link a project to this computer.");
+        attempt.Project = project;
+        if (cfg.EnrolmentKey is null && !string.Equals(cfg.Current.Project, project, StringComparison.OrdinalIgnoreCase))
+        {
+            cfg.Update(c => c.Project = project);
+        }
+
+        var device = services.GetRequiredService<DeviceService>();
+        if (cfg.Current.DeviceId is not null && IsGone(await device.RefreshStatusAsync(ct).ConfigureAwait(false)))
+        {
+            // The board removed this computer: it comes back as a new one, with a new key.
+            await device.ForgetAsync(ct).ConfigureAwait(false);
+        }
+
+        if (cfg.Current.DeviceId is null)
+        {
+            await device.EnrollAsync(ct).ConfigureAwait(false);
+        }
+
+        if (result.Agent is { Length: > 0 } agent)
+        {
+            if (cfg.Current.DeviceId is not { } deviceId)
+            {
+                throw new InvalidOperationException("The board did not return a device id for this computer.");
+            }
+
+            var access = await signIn.GetAccessTokenAsync(ct).ConfigureAwait(false);
+            await services.GetRequiredService<IServerApi>()
+                .CallToolAsync(access, project, "agent_save", new { handle = agent, home_device = deviceId.ToString() }, ct).ConfigureAwait(false);
+            services.GetRequiredService<ActivityLog>().Write(LogKinds.Info, agent, "linked by device sign-in; homed on this device");
+            attempt.Agent = agent;
+            attempt.Say($"Connected: project {project}, agent {agent} created by the board and linked to this computer.");
+            foreach (var line in await services.GetRequiredService<SignInAgentApp>().ChooseAsync(agent, attempt.App, ct).ConfigureAwait(false))
+            {
+                attempt.Say(line);
+            }
+        }
+        else if (attempt.Again)
+        {
+            attempt.Say($"Signed in again to project {project}. This computer keeps its agents.");
+        }
+        else
+        {
+            attempt.Say($"Signed in to project {project}, but the board made no agent for this computer. Set one up on this client's local page.");
+        }
+
+        services.GetRequiredService<ClientWorker>().Kick();
+        attempt.End(Connected, null, _clock.GetUtcNow());
+    }
+
+    /// <summary>One page or code: what it is for, its lines so far, and how it ended.</summary>
     private sealed class Attempt(string? project, string? server, CancellationTokenSource stop) : IDisposable
     {
         private readonly Lock _gate = new();
@@ -240,10 +428,46 @@ public sealed class DeviceConnect : IDisposable
         /// <summary>The project asked for; without one, the approval names it.</summary>
         public string? Project { get; set; } = project;
 
-        public DateTimeOffset ExpiresAt { get; set; }
+        /// <summary>The project's own services in this client, the app the person named, and whether the computer keeps its agents.</summary>
+        public IServiceProvider Services { get; init; } = null!;
 
-        /// <summary>Approved, and the client still enrols the device: a new code now would make a second agent.</summary>
+        public string? App { get; init; }
+
+        public bool Again { get; init; }
+
+        public string? Way { get; private set; }
+
+        /// <summary>The browser way: the page's address, the attempt it answers, and whether a browser opened it.</summary>
+        public Uri? Url { get; private set; }
+
+        public string? State { get; private set; }
+
+        public bool Opened { get; set; }
+
+        private DeviceSignInPrompt? Code { get; set; }
+
+        public DateTimeOffset ExpiresAt { get; private set; }
+
+        /// <summary>Approved, and the client still enrols the device: a new sign-in now would make a second agent.</summary>
         public bool Approved { get; set; }
+
+        public void ShowPage(BrowserSignInPrompt page, bool opened) =>
+            (Way, Url, State, Opened, ExpiresAt) = (ConnectWays.Browser, page.Url, page.State, opened, page.ExpiresAt);
+
+        public void ShowCode(DeviceSignInPrompt prompt) => (Way, Code, ExpiresAt) = (ConnectWays.Code, prompt, prompt.ExpiresAt);
+
+        /// <summary>
+        /// The page has one end: its answer (<paramref name="now"/>, while it is still good) or nobody's press (null). False
+        /// when it had one already.
+        /// </summary>
+        public bool TakeAnswer(DateTimeOffset? now)
+        {
+            lock (_gate)
+            {
+                if (_state != Waiting || Approved || stop.IsCancellationRequested && now is not null || now >= ExpiresAt) return false;
+                return Approved = true;
+            }
+        }
 
         public string? Agent { get; set; }
 
@@ -259,7 +483,7 @@ public sealed class DeviceConnect : IDisposable
 
         public void Say(string text) => Add(new ConnectLine(text));
 
-        public void Fail(string why, DateTimeOffset now) => End(Failed, new ConnectLine($"Device sign-in failed: {why}", true), now);
+        public void Fail(string why, DateTimeOffset now) => End(Failed, new ConnectLine($"Sign-in failed: {why}", true), now);
 
         public void End(string state, ConnectLine? line, DateTimeOffset now)
         {
@@ -282,7 +506,8 @@ public sealed class DeviceConnect : IDisposable
 
         public ConnectProgress Snapshot(int from, bool reused)
         {
-            lock (_gate) return new ConnectProgress(Id, _state, reused, [.. _lines.Skip(Math.Max(0, from))]);
+            lock (_gate) return new ConnectProgress(Id, _state, reused, [.. _lines.Skip(Math.Max(0, from))], Way, Url, Opened,
+                Code?.UserCode, Code?.VerificationUriComplete ?? Code?.VerificationUri, Agent);
         }
 
         // Only cancelled: its waiting task still reads the token.

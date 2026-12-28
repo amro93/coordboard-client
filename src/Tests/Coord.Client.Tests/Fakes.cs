@@ -1239,3 +1239,15 @@ public sealed class FakeGit : IGitCommands
         return string.Join('\n', lines);
     }
 }
+
+/// <summary>A browser that opens nothing real: it remembers the pages, or says that none can open here.</summary>
+internal sealed class FakeBrowser(bool opens = true) : Coordboard.Client.Local.IBrowserLauncher
+{
+    public List<Uri> Pages { get; } = [];
+
+    public bool Open(Uri url)
+    {
+        if (opens) Pages.Add(url);
+        return opens;
+    }
+}

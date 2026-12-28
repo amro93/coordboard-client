@@ -52,6 +52,7 @@ public sealed class ConnectAgainTests : IAsyncLifetime
             CredentialStore = CredentialVault.InMemory(),
             ServerApi = _api,
             EnrolmentServerApi = _ => _api,
+            Browser = new FakeBrowser(opens: false), // the short code: the browser way is in ConnectInBrowserTests
             StateStore = new AgentStateStore(Path.Combine(_root, AgentStateStore.FileName)),
             Clock = _clock,
             ProcessRunner = new FakeProcessRunner(),
@@ -86,7 +87,7 @@ public sealed class ConnectAgainTests : IAsyncLifetime
     {
         var first = await FirstWindowAsync(Bim);
         await PassAsync(TimeSpan.FromMinutes(11), () => first.Any(l => l.Error));
-        first.Last().Text.ShouldBe("Device sign-in failed: The code expired before it was approved (expired_token). " + Coordboard.Client.Auth.SignInService.NewCode);
+        first.Last().Text.ShouldBe("Sign-in failed: The code expired before it was approved (expired_token). " + Coordboard.Client.Auth.SignInService.NewCode);
 
         var exit = await ConnectAsync(Bim, onPoll: () => _approved = "dev-2");
 
@@ -175,7 +176,7 @@ public sealed class ConnectAgainTests : IAsyncLifetime
         var answers = _api.DeviceAuthorizationResponder;
         _api.DeviceAuthorizationResponder = () => throw new HttpRequestException("the board is away");
         (await ConnectAsync(Bim)).ShouldBe(1);
-        _error.ToString().ShouldContain("Device sign-in failed: the board is away");
+        _error.ToString().ShouldContain("Sign-in failed: the board is away");
 
         _api.DeviceAuthorizationResponder = answers;
         (await ConnectAsync(Bim, onPoll: () => _approved = "dev-1")).ShouldBe(0, _error.ToString());

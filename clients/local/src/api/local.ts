@@ -285,7 +285,19 @@ export const agentAction = (handle: string, action: AgentAction, message?: strin
   });
 export const rotateKey = () => apiFetch<{ fingerprint: string }>(`${BASE}/device/rotate`, { method: "POST" });
 export const enrollDevice = () => apiFetch<unknown>(`${BASE}/device/enroll`, { method: "POST" });
-export const signIn = () => apiFetch<{ authorizeUrl: string }>(`${BASE}/signin`, { method: "POST" });
+/** CB-3675: a sign-in that runs: the board's page in the browser, or a short code to approve in any browser. */
+export type SignInProgress = {
+  id: string;
+  state: "waiting" | "connected" | "failed";
+  way: "browser" | "code" | null;
+  authorizeUrl: string | null;
+  opened: boolean;
+  userCode: string | null;
+  verificationUri: string | null;
+  lines: { text: string; error: boolean }[];
+};
+export const signIn = (code: boolean) => apiFetch<SignInProgress>(`${BASE}/signin`, { method: "POST", body: JSON.stringify({ code }) });
+export const getSignIn = (id: string) => apiFetch<SignInProgress>(`${BASE}/connect/${id}`);
 export const signOut = () => apiFetch<void>(`${BASE}/signout`, { method: "POST" });
 export const getSettings = () => apiFetch<Settings>(`${BASE}/settings`);
 export const saveSettings = (s: Settings) => apiFetch<void>(`${BASE}/settings`, { method: "PUT", body: JSON.stringify(s) });
