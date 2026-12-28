@@ -38,6 +38,7 @@ public sealed class McpEarlyAnswer
     private readonly SemaphoreSlim _lock = new(1, 1);
     private string? _initializeLine;
     private bool _answeredEmptyTools;
+    private volatile string? _error;
 
     /// <param name="handle">The agent.</param>
     /// <param name="output">What the app reads (a <see cref="FilteringWriter"/>: the upstream initialize answer is dropped).</param>
@@ -119,12 +120,12 @@ public sealed class McpEarlyAnswer
 
     private async Task ConnectAsync(CancellationToken ct)
     {
-        var ok = await _attach(true, ct).ConfigureAwait(false);
+        var ok = await TryAsync(true, ct).ConfigureAwait(false);
         var delay = RetryFrom;
         while (!ok && !_final())
         {
             await Task.Delay(delay, _clock, ct).ConfigureAwait(false);
-            ok = await _attach(false, ct).ConfigureAwait(false);
+            ok = await TryAsync(false, ct).ConfigureAwait(false);
             delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, RetryUpTo.Ticks));
         }
 
@@ -160,6 +161,41 @@ public sealed class McpEarlyAnswer
             _lock.Release();
         }
     }
+
+    /// <summary>
+    /// One try. Whatever goes wrong in it (a client that accepts the connection and never answers, an unreadable answer,
+    /// the credential store) is a failed try: it is logged, the calls say it, and the next try comes. Only the end of this
+    /// server stops the tries.
+    /// </summary>
+    private async Task<bool> TryAsync(bool first, CancellationToken ct)
+    {
+        try
+        {
+            var ok = await _attach(first, ct).ConfigureAwait(false);
+            _error = null;
+            return ok;
+        }
+#pragma warning disable CA1031 // any error of one try must leave the next try possible
+        catch (Exception e) when (!ct.IsCancellationRequested)
+#pragma warning restore CA1031
+        {
+            _error = e is OperationCanceledException ? "the coordboard client did not answer in time" : $"{e.GetType().Name}: {e.Message}";
+            try
+            {
+                await _log.WriteLineAsync($"{_handle}: the attach failed ({_error}); trying again").ConfigureAwait(false);
+            }
+            catch (Exception l) when (l is IOException or InvalidOperationException or ObjectDisposedException)
+            {
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>What a call is answered with while not attached: the last try's own error, else the attacher's reason.</summary>
+    private string Why() => _error is { } e
+        ? $"This agent is not attached to the coordboard client yet ({e}). Try again shortly."
+        : _why();
 
     private async Task HandleAsync(string line, CancellationToken ct)
     {
@@ -220,7 +256,7 @@ public sealed class McpEarlyAnswer
                     ["protocolVersion"] = version,
                     ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = true } },
                     ["serverInfo"] = new JsonObject { ["name"] = $"coordboard ({_handle})", ["version"] = "1" },
-                    ["instructions"] = $"Board tools for agent {_handle}. They are not there yet: {_why()} The tools appear by themselves once the coordboard client is reached.",
+                    ["instructions"] = $"Board tools for agent {_handle}. They are not there yet: {Why()} The tools appear by themselves once the coordboard client is reached.",
                 })).ConfigureAwait(false);
                 return;
             case "ping":
@@ -243,7 +279,7 @@ public sealed class McpEarlyAnswer
             return;
         }
 
-        await WriteAsync(Error(id, -32000, _why())).ConfigureAwait(false);
+        await WriteAsync(Error(id, -32000, Why())).ConfigureAwait(false);
     }
 
     private static string Result(JsonNode id, JsonObject result) =>

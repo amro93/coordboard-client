@@ -300,6 +300,127 @@ public sealed class PortMoveTests : IDisposable
     }
 
     [Fact]
+    public async Task The_plain_reason_is_there_while_the_look_for_another_client_still_runs()
+    {
+        // Review r1: on Windows the look at the other ports takes seconds, and the reason was stored only after it.
+        var looked = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var attacher = new LocalAttacher(() => 7784, Agent, TextWriter.Null, (_, _) => looked.Task,
+            (_, _) => Task.FromResult<string?>(null));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var attach = attacher.TryAttachAsync(takeover: false, TimeSpan.Zero, cts.Token);
+        while (attacher.LastReason is null && !attach.IsCompleted)
+        {
+            await Task.Delay(20, cts.Token);
+        }
+
+        attach.IsCompleted.ShouldBeFalse("the look for another client has not answered yet");
+        attacher.LastReason.ShouldBe("the coordboard client is not running on this device");
+        McpStdioCommand.NotAttached(attacher.LastReason, attacher.LastPort).ShouldContain("port 7784: the coordboard client is not running on this device");
+
+        looked.SetResult(7788);
+        (await attach).ShouldBeFalse();
+        attacher.LastReason!.ShouldContain("a coordboard client answers on port 7788, not on 7784");
+    }
+
+    [Fact]
+    public async Task The_other_ports_are_asked_at_the_same_moment_and_one_that_fails_counts_as_no_answer()
+    {
+        var config = ConfigWithPort(7784);
+        ListeningPort.Write(ConfigPath, 7790, 999_999, DateTimeOffset.UtcNow);
+        var slow = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var asked = new List<int>();
+
+        var found = McpStdioCommand.OtherClientAsync(config, 7784, (p, _) =>
+        {
+            asked.Add(p);
+            return p == 7790 ? slow.Task : Task.FromResult(true);
+        });
+        asked.ShouldBe([7790, 7788], "the second port is asked before the first has answered");
+        slow.SetException(new HttpRequestException("refused"));
+
+        (await found).ShouldBe(7788);
+    }
+
+    [Fact]
+    public async Task An_attach_that_throws_is_a_failed_try_and_a_later_one_still_connects()
+    {
+        // Review r1: a client that accepts the connection and never answers ends the try with TaskCanceledException.
+        var tries = 0;
+        var output = new LineSink();
+        var log = new StringWriter();
+        using var writer = new FilteringWriter(output);
+        var early = new McpEarlyAnswer(Agent, writer, log, (_, _) =>
+            ++tries == 1 ? Task.FromException<bool>(new TaskCanceledException("the request timed out")) : Task.FromResult(true),
+            () => "This agent is not attached to the coordboard client yet (port 7784: still connecting). Try again shortly.", () => false,
+            TimeSpan.FromMilliseconds(50));
+        var input = new LineFeed();
+        var forwarded = early.Forwarded;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var run = early.RunAsync(input, cts.Token);
+
+        input.Send(Initialize);
+        await output.AnswerAsync(1, cts.Token);
+        input.Send("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_inbox"}}""");
+        var why = (await output.AnswerAsync(2, cts.Token)).GetProperty("error").GetProperty("message").GetString()!;
+
+        var upstreamInit = await forwarded.ReadLineAsync(cts.Token); // the second try (after 5 s) attached
+        input.Close();
+        await run;
+
+        why.ShouldContain("the coordboard client did not answer in time");
+        upstreamInit!.ShouldContain(WorkspaceGate.UpstreamInitId);
+        early.State.ShouldBe(McpEarlyAnswer.Mode.Forwarding);
+        tries.ShouldBe(2);
+        log.ToString().ShouldContain("the attach failed (the coordboard client did not answer in time); trying again");
+    }
+
+    [Fact]
+    public async Task The_log_takes_lines_from_several_tasks_one_at_a_time()
+    {
+        // Review r1: the launcher lookup, the background connect and the read loop write to the same log.
+        var file = new OneAtATimeWriter();
+        using var log = new TeeWriter(TextWriter.Null, file);
+
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(t => Task.Run(async () =>
+        {
+            for (var i = 0; i < 50; i++)
+            {
+                await log.WriteLineAsync($"task {t} line {i}");
+            }
+        })));
+
+        file.Overlaps.ShouldBe(0);
+        file.Lines.ShouldBe(400);
+    }
+
+    /// <summary>Counts writes that began while another one was still running (a StreamWriter throws on those).</summary>
+    private sealed class OneAtATimeWriter : TextWriter
+    {
+        private int _busy;
+        private int _overlaps;
+        private int _lines;
+
+        public int Overlaps => _overlaps;
+
+        public int Lines => _lines;
+
+        public override System.Text.Encoding Encoding => System.Text.Encoding.UTF8;
+
+        public override async Task WriteLineAsync(string? value)
+        {
+            if (Interlocked.Exchange(ref _busy, 1) == 1)
+            {
+                Interlocked.Increment(ref _overlaps);
+            }
+
+            await Task.Yield();
+            Interlocked.Increment(ref _lines);
+            Volatile.Write(ref _busy, 0);
+        }
+    }
+
+    [Fact]
     public async Task A_refusal_for_good_is_the_whole_answer_and_is_not_tried_again()
     {
         var tries = 0;

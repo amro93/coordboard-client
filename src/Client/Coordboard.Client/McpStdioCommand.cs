@@ -192,15 +192,29 @@ public static class McpStdioCommand
             config.FilePath is { } file ? Hosting.ListeningPort.ReadFile(file)?.Port : null,
             new ClientConfig().Port,
         ];
-        foreach (var port in candidates.OfType<int>().Distinct().Where(p => p != tried))
+        // All ports are asked at the same moment (each has its own time limit of seconds); the first in the order above wins.
+        var ports = candidates.OfType<int>().Distinct().Where(p => p != tried).ToList();
+        var asked = ports.Select(p => (answers ?? Setup.PortOption.IsCoordboardClientAsync)(p, ct)).ToList();
+        int? found = null;
+        for (var i = 0; i < ports.Count; i++)
         {
-            if (await (answers ?? Setup.PortOption.IsCoordboardClientAsync)(port, ct).ConfigureAwait(false))
+            bool answered;
+            try
             {
-                return port;
+                answered = await asked[i].ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException || (e is OperationCanceledException && !ct.IsCancellationRequested))
+            {
+                answered = false;
+            }
+
+            if (answered && found is null)
+            {
+                found = ports[i];
             }
         }
 
-        return null;
+        return found;
     }
 
     private static async Task<int> GatedAsync(string handle, string workspace, LocalAttacher attacher, Func<bool, TimeSpan, CancellationToken, Task<bool>> attach,
@@ -493,19 +507,51 @@ public static class McpStdioCommand
 }
 
 /// <summary>Writes each line to two writers (stderr and the per-agent log).</summary>
+/// <remarks>
+/// CB-3462: several tasks write to it (the launcher lookup, the background connect, the read loop), and a StreamWriter
+/// throws when two writes meet. One line at a time.
+/// </remarks>
 internal sealed class TeeWriter(TextWriter a, TextWriter b) : TextWriter
 {
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
     public override System.Text.Encoding Encoding => a.Encoding;
 
     public override void WriteLine(string? value)
     {
-        a.WriteLine(value);
-        b.WriteLine($"{DateTimeOffset.UtcNow:u} {value}");
+        _gate.Wait();
+        try
+        {
+            a.WriteLine(value);
+            b.WriteLine($"{DateTimeOffset.UtcNow:u} {value}");
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public override async Task WriteLineAsync(string? value)
     {
-        await a.WriteLineAsync(value).ConfigureAwait(false);
-        await b.WriteLineAsync($"{DateTimeOffset.UtcNow:u} {value}").ConfigureAwait(false);
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await a.WriteLineAsync(value).ConfigureAwait(false);
+            await b.WriteLineAsync($"{DateTimeOffset.UtcNow:u} {value}").ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _gate.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 }

@@ -31,7 +31,7 @@ public sealed class LocalAttacher : IAsyncDisposable
     private (Guid RunId, string Url, string Token, int? Port)? _current;
     private (int Tried, int? Other, DateTimeOffset At)? _otherSeen;
     private DateTimeOffset _lastTry = DateTimeOffset.MinValue;
-    private string? _lastReason;
+    private volatile string? _lastReason;
     private bool _restartLogged;
     private bool _final;
 
@@ -192,7 +192,7 @@ public sealed class LocalAttacher : IAsyncDisposable
         if (secret is null)
         {
             // The client stores its CLI secret under the port it listens on: none there means no client started on it.
-            return Fail("the coordboard client is not running on this device" + await ElsewhereAsync(port, ct).ConfigureAwait(false), retry: true);
+            return await FailElsewhereAsync("the coordboard client is not running on this device", port, ct).ConfigureAwait(false);
         }
 
         HttpResponseMessage response;
@@ -208,7 +208,7 @@ public sealed class LocalAttacher : IAsyncDisposable
         }
         catch (HttpRequestException e)
         {
-            return Fail($"the coordboard client is not reachable ({e.Message})" + await ElsewhereAsync(port, ct).ConfigureAwait(false), retry: true);
+            return await FailElsewhereAsync($"the coordboard client is not reachable ({e.Message})", port, ct).ConfigureAwait(false);
         }
 
         using (response)
@@ -300,6 +300,28 @@ public sealed class LocalAttacher : IAsyncDisposable
         return seen.Other is { } o
             ? string.Create(CultureInfo.InvariantCulture, $"; a coordboard client answers on port {o}, not on {tried}: if it runs with this client.json, restart it or put port {o} back into client.json")
             : "";
+    }
+
+    /// <summary>
+    /// CB-3462: a failure that may be tried again. The plain reason is there for a call at once; looking for a client on
+    /// another port can take seconds (each port has its own time limit), and its result is added when it is known.
+    /// </summary>
+    private async Task<(bool, bool)> FailElsewhereAsync(string plain, int? port, CancellationToken ct)
+    {
+        var before = _lastReason;
+        if (before is null || !before.StartsWith(plain, StringComparison.Ordinal))
+        {
+            _lastReason = plain; // an earlier, longer form of the same reason stays until the new look is done
+        }
+
+        var reason = plain + await ElsewhereAsync(port, ct).ConfigureAwait(false);
+        if (reason != before)
+        {
+            await _log.WriteLineAsync(reason).ConfigureAwait(false);
+        }
+
+        _lastReason = reason;
+        return (false, true);
     }
 
     private (bool, bool) Fail(string reason, bool retry)
