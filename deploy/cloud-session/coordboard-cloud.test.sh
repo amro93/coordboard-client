@@ -75,12 +75,13 @@ code() {
 }
 board() { cat "$work/board"; }
 [ "$(board)" != old-client ] || { echo "The project is saved in client.json; the running client picks it up. Sign in for it on the local page."; exit 0; }
-[ "$(board)" != connected ] || { echo "This computer is already connected to project ACME with agent cloud-1. No new code is needed: another approval would make a second agent."; exit 0; }
+[ "$(board)" != connected ] || { echo "This computer is already connected to project ACME with agent cloud-1. Nothing to do: another approval would make a second agent."; exit 0; }
 code
 while [ "$(board)" = asks ]; do sleep 0.2; done
 sleep 0.5
 case "$(board)" in
   approves) echo connected > "$work/board"; echo "Connected: project ACME, agent cloud-1 created by the board and linked to this computer."; echo "Agent app: Claude Code (as you chose).";;
+  approves-again) echo connected > "$work/board"; echo "Signed in again to project ACME. This computer keeps its agents.";;
   expires) rm "$work/code-given"; echo "Device sign-in failed: The code expired before it was approved (expired_token). For a new code, open a new terminal window and run the same connect command there; the client keeps running." >&2; exit 1;;
   refuses) rm "$work/code-given"; echo "Device sign-in failed: The sign-in was denied in the browser (access_denied). For a new code, open a new terminal window and run the same connect command there; the client keeps running." >&2; exit 1;;
 esac
@@ -104,7 +105,10 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_PUT(self):
         c = read(); c.update(json.loads(self.rfile.read(int(self.headers["Content-Length"])))); json.dump(c, open(conf, "w")); self.send_response(204); self.end_headers()
     def do_POST(self):
-        open("$work/signins", "a").write("signin\n"); self.answer(200, {"authorizeUrl": "https://board.test/connect/authorize?x=1"})
+        open("$work/signins", "a").write("signin\n")
+        if open("$work/board").read().strip() == "connected":
+            return self.answer(200, {"state": "connected", "lines": [{"text": "This computer is already connected to project ACME with agent cloud-1."}]})
+        self.answer(200, {"authorizeUrl": "https://board.test/connect/authorize?x=1"})
 http.server.ThreadingHTTPServer.allow_reuse_address = True
 http.server.ThreadingHTTPServer(("127.0.0.1", $port), H).serve_forever()
 PAGE
@@ -248,6 +252,18 @@ refute "nothing big is downloaded" grep -q '\.zip' "$work/downloads"
 expect "the client is not restarted" test ! -s "$work/starts"
 expect "no new sign-in" test ! -s "$work/signins"
 refute "and no code" said "Enter this code"
+expect "and it names the agent the computer has" said "Ready: cloud-1"
+expect "signin --browser on a signed-in machine ends well" cloud "$kept" signin --browser
+expect "and says that nothing is to do" said "Signed in already. This computer is already connected to project ACME with agent cloud-1."
+refute "and gives no link" said "connect/authorize"
+echo asks > "$work/board"; rm -f "$work/code-given"
+expect "a lost sign-in on a machine with its agent: signin gives a code" cloud "$kept" signin
+(sleep 1; echo approves-again > "$work/board") &
+waits=20
+expect "and signin --wait ends well after the approval" cloud "$kept" signin --wait
+waits=
+expect "and says that the agents are kept" said "Ready: signed in again"
+refute "not that there is no agent" said "no agent yet"
 refute "another project is refused" cloud "$kept" up --server "$board" --project OTHER
 expect "and the first one stays" grep -q '"project": "ACME"' "$home/.config/coordboard/client.json"
 

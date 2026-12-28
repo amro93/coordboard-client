@@ -262,7 +262,7 @@ cmd_signin() {
   [ -n "$(client_pid)" ] || die "the client is not running: run '$SELF up'"
   if [ "$mode" = browser ]; then browser_signin; return; fi
 
-  local lines pid line rc=0 end asked="" agent="" old="" same=""
+  local lines pid line rc=0 end asked="" agent="" again="" old="" same=""
   end=$(( $(date +%s) + seconds ))
   exec {lines}< <(in_client_session exec timeout -k 5 "$((seconds + 10))" coordboard-client connect --server "$server" --project "$project" --app claude 2>&1 < /dev/null)
   pid=$!
@@ -275,7 +275,8 @@ cmd_signin() {
       "coordboard-client is already running"*|"Open the local UI:"*) continue;; # the page link holds a secret
       *"Sign in for it on the local page."*|*"is an older build and can't make a new code"*) old=1; continue;;
     esac
-    [[ "$line" =~ agents?\ ([a-z0-9][a-z0-9,\ -]*[a-z0-9])(\ created\ by|\.\ No\ new|\ \(this) ]] && agent="${BASH_REMATCH[1]}"
+    [[ "$line" =~ agents?\ ([a-z0-9][a-z0-9,\ -]*[a-z0-9])(\ created\ by|\.\ Nothing\ to\ do|\.\ No\ new|\ \(this) ]] && agent="${BASH_REMATCH[1]}"
+    [[ "$line" != "Signed in again to project "* ]] || again=1
     printf '%s\n' "${line/For a new code, open a new terminal window and run the same connect command there; the client keeps running./For a new code, run: $SELF signin}"
     [ "$line" != "The code from before is still valid:" ] || same=1
     # A code nobody was shown yet is never waited on without a terminal: the person has to get it first.
@@ -307,13 +308,19 @@ MSG
   fi
   [ "$rc" = 0 ] || exit 1
   if [ -n "$agent" ]; then say "Ready: $agent. The client makes its work folder in ~/projects and starts it when the board has work for it. See '$SELF status'."
+  elif [ -n "$again" ]; then say "Ready: signed in again, with the agents this computer had. See '$SELF status'."
   else say "Signed in, but this computer has no agent yet: add one on the board's Team page, then run '$SELF link <handle>'."; fi
 }
 
-# The browser way: only for "signin --browser" and a client that can't make a code. It signs this computer in and makes no agent.
+# The browser way: only for "signin --browser" and a client that can't make a code. A computer that has its agents keeps them;
+# for one without, the board makes an agent (a client up to 1.3.0 only signs it in). Signed in already: the client gives no link.
 browser_signin() {
   local_page
-  local url; url="$(API_PATH=signin api -X POST | python3 -c 'import json,sys;print(json.load(sys.stdin).get("authorizeUrl",""))' 2>/dev/null || true)"
+  local url; url="$(API_PATH=signin api -X POST | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print(d.get("authorizeUrl") or ("connected "+" ".join(l["text"] for l in d.get("lines") or []) if d.get("state")=="connected" else ""))' 2>/dev/null || true)"
+  if [[ "$url" == "connected "* ]]; then say "Signed in already. ${url#connected }"; return; fi
   [ -n "$url" ] || die "the client refused to start sign-in: see '$SELF status'"
   cat <<MSG
 
