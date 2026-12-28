@@ -562,7 +562,7 @@ public sealed class ConsoleSessionManager(
         // the reason and offers Send again (prompt.lost, as on session close).
         foreach (var q in dropped)
         {
-            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, reason = StopDroppedReason });
+            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, files = Names(q.Files), reason = StopDroppedReason });
         }
         if (turn is not null)
         {
@@ -1750,7 +1750,7 @@ public sealed class ConsoleSessionManager(
         // CB-1943: prompts still waiting when the session closes never run: say so with a reason the page can show.
         foreach (var q in dropped)
         {
-            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, reason = $"the console session closed ({reason})" });
+            open.Uploader.Enqueue("prompt.lost", new { text = q.Text, by = q.By, files = Names(q.Files), reason = $"the console session closed ({reason})" });
         }
 
         // CB-1716: a request still waiting when the session closes is denied, and the page says so.
