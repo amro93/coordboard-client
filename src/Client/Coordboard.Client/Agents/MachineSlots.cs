@@ -43,7 +43,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
                 if (until > now)
                 {
                     retryAt = until;
-                    why = $"{key} paused on this machine until {until:u} (usage limit)";
+                    why = $"{key} paused on this machine until {until:u} (a usage limit or a failed sign-in)";
                     return false;
                 }
 
