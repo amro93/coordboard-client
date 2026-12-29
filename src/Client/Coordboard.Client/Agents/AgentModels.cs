@@ -392,6 +392,15 @@ public sealed class AgentState(string handle)
 
     public List<long> InterruptedMessages { get; set; } = [];
 
+    /// <summary>CB-3801: the messages of the current run: those it claimed and those it took over from a run that was cut off.</summary>
+    public List<long> RunMessages { get; set; } = [];
+
+    /// <summary>
+    /// CB-3801: runs in a row whose program ended by itself with an error. Above 0 the next wake resumes such a run; the
+    /// board is told after <see cref="AgentHost.MaxDiedRetries"/> retries. A run that ends well sets it back.
+    /// </summary>
+    public int DiedRuns { get; set; }
+
     public Task<RunRecord>? RunTask { get; set; }
 
     // guards

@@ -1932,8 +1932,13 @@ public sealed class ConsoleSessionManager(
             {
                 try
                 {
-                    _delivery = await owner.RunTurnAsync(open, prompt, "wake", timeout, isWake: true, _cts.Token).ConfigureAwait(false);
-                    return 0;
+                    var delivery = await owner.RunTurnAsync(open, prompt, "wake", timeout, isWake: true, _cts.Token).ConfigureAwait(false);
+                    _delivery = delivery;
+                    if (delivery.Ok || delivery.Failure == AcpFailure.Cancelled) return 0;
+                    // CB-3801: a turn whose program died is no good run. The same neutral line as AcpTurnProcess writes, so
+                    // that a usage limit and a missing sign-in are seen here too.
+                    _output.Writer.TryWrite(JsonSerializer.Serialize(new { acp = new { error = $"{delivery.Failure}: {delivery.Detail}" } }));
+                    return 1;
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
@@ -1963,8 +1968,12 @@ public sealed class ConsoleSessionManager(
 
         public Task<int> Exit => _exit;
 
-        public string? ResultOverride =>
-            _delivery?.Failure == AcpFailure.Cancelled ? RunResults.Cancelled : null;
+        public string? ResultOverride => _delivery?.Failure switch
+        {
+            AcpFailure.Cancelled => RunResults.Cancelled,
+            AcpFailure.Timeout => RunResults.Timeout,
+            _ => null,
+        };
 
         public string? ErrorOverride =>
             _delivery?.Failure == AcpFailure.Cancelled ? _delivery.Detail ?? "cancelled" : null;

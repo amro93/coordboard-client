@@ -21,6 +21,12 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 {
     public const int StuckAfterRepeats = 3;
     public static readonly TimeSpan FastFailure = TimeSpan.FromSeconds(60);
+
+    /// <summary>CB-3801: how often a run whose program died by itself is started again before the board is told.</summary>
+    public const int MaxDiedRetries = 3;
+
+    /// <summary>CB-3801: the pause before that, when the run was no fast failure (those wait for their back-off).</summary>
+    public static readonly TimeSpan DiedRetryPause = TimeSpan.FromSeconds(15);
     public static readonly TimeSpan MaxBackoff = TimeSpan.FromMinutes(30);
 
     /// <summary>Why a run was stopped by the client stopping or restarting (it is resumed after the start).</summary>
@@ -835,7 +841,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                      || (Driver.IsSupervised(a.Handle) && Driver.IsNudging(claim.CurrentCard))
                      || a.LostBackground is not null; // CB-2351: the agent waits for a result that will never come
             a.ForceRun = false;
-            resumed = a.ResumeInterrupted ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages]) : null;
+            resumed = a.ResumeInterrupted ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages], a.DiedRuns > 0) : null;
         }
 
         // CB-543: with auto-claim off, a free agent starts when the board says work waits for it (WorkWaiting: a "Work ready",
@@ -1112,6 +1118,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             a.Card = claim.CurrentCard;
             a.ResumeInterrupted = false;
             a.InterruptedCard = null;
+            // CB-3801: a resumed run that is cut off again must not lose what it took over.
+            a.RunMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
             a.InterruptedMessages = [];
             a.SameUnreadRepeats = 0;
             a.StuckReported = false;
@@ -1606,6 +1614,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
         DateTimeOffset? backoffUntil = null;
         bool pending;
         LostBackground? lost = null;
+        DateTimeOffset? diedRetryAt = null;
+        IReadOnlyList<long>? gaveUpOn = null;
         // One locked step: a save in between sees either the running run or the ended run with its resume flags.
         lock (a.Gate)
         {
@@ -1739,7 +1749,34 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 a.ResumeInterrupted = true;
                 a.InterruptedCard = run.Card;
-                a.InterruptedMessages = [.. run.MessageNumbers];
+                a.InterruptedMessages = [.. a.RunMessages];
+            }
+
+            // CB-3801: the program ended by itself with an error, in the middle of its work. The board gives a claimed message
+            // out only once, so without this nothing would go on until the next message comes. A supervised card has its own
+            // check after each turn; a usage limit, a missing sign-in and a refused tool are not solved by another try. A program
+            // that never started did not die (CB-3424), unless it was to go on with a run that did: that work must not be lost.
+            if (run.Result == RunResults.Ok)
+            {
+                a.DiedRuns = 0;
+            }
+            else if (stopResult is null && run.Result == RunResults.Error && !usage.LimitHit && a.SignedOutReason is null
+                     && !usage.PermissionDenied && !Driver.IsSupervised(a.Handle)
+                     && (a.Process is not null || a.DiedRuns > 0) && (a.RunMessages.Count > 0 || run.Card is not null))
+            {
+                if (++a.DiedRuns <= MaxDiedRetries)
+                {
+                    a.ResumeInterrupted = true;
+                    a.InterruptedCard = run.Card;
+                    a.InterruptedMessages = [.. a.RunMessages];
+                    diedRetryAt = backoffUntil ?? end + DiedRetryPause;
+                }
+                else
+                {
+                    gaveUpOn = [.. a.RunMessages];
+                    a.DiedRuns = 0; // the next message gets its own tries
+                    a.StuckReason = $"its program ended with an error {MaxDiedRetries + 1} times in a row";
+                }
             }
 
             // CB-2351: what the agent had in the background ended with a run the client stopped: the next prompt and the card say so.
@@ -1791,7 +1828,21 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
+        if (diedRetryAt is { } retryAt)
+        {
+            _log.Write(LogKinds.Wake, a.Handle, $"the program ended in the middle of its work: it is started again at {retryAt:HH:mm:ss} UTC");
+            if (!_stopping && backoffUntil is null)
+            {
+                ScheduleWake(a, retryAt, "the last run died");
+            }
+        }
+
         await SaveAndReportAsync(run);
+        if (gaveUpOn is not null)
+        {
+            await ReportDiedRunsAsync(a, run, gaveUpOn);
+        }
+
         if (lost is not null && run.Card is { } lostCard)
         {
             Task SendNoteAsync() => SendCardNoteAsync(a.Handle, lostCard, lost.CardNote());
@@ -2334,6 +2385,34 @@ var readOnly = a.Card?.PlanRequired ?? false;
         {
             _log.Write(LogKinds.Error, handle, $"reading the project's agents from the board failed: {e.Message}");
             return null;
+        }
+    }
+
+    /// <summary>
+    /// CB-3801: the program died again and again: the client stops trying and says so. The board hands the messages on (a
+    /// "stuck" run); a card in progress gets a note. Without messages no stuck run is sent: the board would hand on all of the
+    /// agent's open messages.
+    /// </summary>
+    private async Task ReportDiedRunsAsync(AgentState a, RunRecord run, IReadOnlyList<long> messages)
+    {
+        var why = $"its program ended with an error {MaxDiedRetries + 1} times in a row";
+        _log.Write(LogKinds.Stuck, a.Handle, $"stuck: {why}; not started again until something new comes");
+        if (messages.Count > 0)
+        {
+            var at = run.EndedAt ?? _clock.GetUtcNow();
+            await TryReportAsync(a.Handle, new RunReport(
+                run.SessionId, at, at, RunResults.Stuck, null, false, null, null, null,
+                messages, run.UnreadFingerprint, $"{why}: {run.Error}", false), CancellationToken.None);
+        }
+
+        if (run.Card is { } card)
+        {
+            Task SendNoteAsync() => SendCardNoteAsync(a.Handle, card,
+                $"{a.Handle} on {Environment.MachineName}: {why}; the reason is with its last run. The client starts it again when a message comes or somebody presses Start.");
+            if (!await TrySendAsync(a.Handle, "card note", SendNoteAsync))
+            {
+                QueueReportRetry(new PendingReport(a.Handle, "card note", SendNoteAsync, null));
+            }
         }
     }
 
@@ -4227,6 +4306,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 ResumeInterrupted = a.ResumeInterrupted,
                 InterruptedCard = a.InterruptedCard,
                 InterruptedMessages = [.. a.InterruptedMessages],
+                DiedRuns = a.DiedRuns,
                 Background = [.. a.Activity.Background],
                 LostBackground = a.LostBackground,
                 RunStarts = [.. a.RunStarts],
@@ -4391,6 +4471,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         a.ResumeInterrupted = s.ResumeInterrupted;
         a.InterruptedCard = s.InterruptedCard;
         a.InterruptedMessages = s.InterruptedMessages ?? [];
+        a.DiedRuns = s.DiedRuns;
         a.LostBackground = s.LostBackground;
         a.RunStarts.AddRange(s.RunStarts ?? []);
         a.Runs.AddRange(s.Runs ?? []);

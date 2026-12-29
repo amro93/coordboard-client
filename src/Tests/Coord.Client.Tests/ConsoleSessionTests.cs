@@ -2033,6 +2033,34 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB3801_a_program_that_dies_during_a_board_message_in_the_live_session_gets_the_message_again()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true);
+        using var host = h;
+        h.Api.Claims.Enqueue(FakeServerApi.Batch("fp-1", null, 7));
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-1", null);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        var wake = await h.Host.WakeAsync(Handle, "push");
+        wake.Outcome.ShouldBe(WakeOutcome.Started);
+        await acp.Session!.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        h.Clock.Advance(TimeSpan.FromMinutes(2));
+
+        acp.Session.DieInTurn("the agent exited");
+
+        var run = await wake.Run!;
+        run.Result.ShouldBe(RunResults.Error, "it was recorded as a good run before");
+        run.Error!.ShouldContain("the agent exited");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.lost"));
+        h.Clock.Advance(AgentHost.DiedRetryPause);
+
+        // The dead session takes no wake, so the run goes on by itself, with the message.
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Last.Spec.StdIn!.ShouldContain("#7");
+        h.Runner.Last.ExitWith(0);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task A_dead_session_takes_no_wake()
     {
         var (h, manager, acp) = Make();
@@ -2388,6 +2416,13 @@ public sealed class ConsoleSessionTests
 
         /// <summary>The agent process ends on its own (crash, exit) with this reason.</summary>
         public void Die(string why) => _ended.TrySetResult(why);
+
+        /// <summary>CB-3801: the same in the middle of a turn, which then fails too, like the real session's.</summary>
+        public void DieInTurn(string why)
+        {
+            _cancelled.TrySetResult(AcpDelivery.Failed(AcpFailure.Eof, why));
+            Die(why);
+        }
 
         private readonly TaskCompletionSource _promptSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<AcpDelivery> _cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
