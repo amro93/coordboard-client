@@ -250,6 +250,15 @@ public static class CommandAliases
 
         var exe = ResolveClientExe();
         var target = dir ?? DefaultDirectory(exe);
-        return Install(target, exe, force, output, error);
+        try
+        {
+            return Install(target, exe, force, output, error);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // CB-2687: the folder can't be made or written.
+            error.WriteLine($"The launchers can't be written: {e.Message.TrimEnd('.')}. Give this user write access to {Path.GetFullPath(target)}, or pass --dir with another folder.");
+            return 2;
+        }
     }
 }

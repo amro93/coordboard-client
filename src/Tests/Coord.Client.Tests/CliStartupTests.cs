@@ -209,6 +209,116 @@ public sealed class CliStartupTests
         }
     }
 
+    [Theory]
+    [InlineData("cli", "clear-path", "kilo-code")]
+    [InlineData("remove", "--project", "TWO")]
+    [InlineData("merge-key", "generate", "--project", "ONE")]
+    [InlineData("merge-key", "set-handle", "--project", "ONE", "--handle", "merge-one")]
+    [InlineData("merge-key", "enable", "--project", "ONE")]
+    [InlineData("merge-key", "disable", "--project", "ONE")]
+    [InlineData("merge-key", "set-workdir", "--project", "ONE", "--dir", "/")]
+    [InlineData("headless-rules", "revoke")]
+    [InlineData("card-commands", "revoke", "--project", "ONE")]
+    public void A_command_that_saves_ends_with_one_plain_line_in_a_read_only_settings_folder(params string[] args)
+    {
+        // CB-2687: client.json can be read there but not written.
+        InReadOnlyFolder((dir, config) =>
+        {
+            var before = File.ReadAllText(config);
+            var (exitCode, stdout, stderr, _) = RunIn(dir, config, args);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            OneLine(stderr).ShouldStartWith($"The settings folder {Path.GetDirectoryName(config)} can't be used.");
+            File.ReadAllText(config).ShouldBe(before);
+        });
+    }
+
+    [Theory]
+    [InlineData("cli", "status", "all")]
+    [InlineData("merge-key", "--project", "ONE")]
+    [InlineData("merge-key", "status", "--project", "ONE")]
+    [InlineData("headless-rules", "show")]
+    [InlineData("card-commands", "show", "--project", "ONE")]
+    public void A_command_that_only_reads_still_works_in_a_read_only_settings_folder(params string[] args)
+    {
+        InReadOnlyFolder((dir, config) =>
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, config, args);
+            exitCode.ShouldBe(0, stderr);
+            stdout.ShouldNotBeEmpty();
+        });
+    }
+
+    [Fact]
+    public void Launchers_for_a_read_only_folder_end_with_one_plain_line()
+    {
+        InReadOnlyFolder((dir, config) =>
+        {
+            var folder = Path.GetDirectoryName(config)!;
+            foreach (var target in new[] { folder, Path.Combine(folder, "new") })
+            {
+                var (exitCode, stdout, stderr, _) = RunIn(dir, Path.Combine(dir, "client.json"), ["aliases", "--dir", target]);
+                exitCode.ShouldBe(2, stderr);
+                stdout.ShouldBeEmpty();
+                OneLine(stderr).ShouldStartWith("The launchers can't be written: ");
+                stderr.ShouldContain($"Give this user write access to {target}, or pass --dir with another folder.");
+            }
+        });
+    }
+
+    [Fact]
+    public void Launchers_for_a_folder_under_a_file_end_with_one_plain_line_on_every_system()
+    {
+        var dir = Directory.CreateTempSubdirectory("cb-2687-").FullName;
+        var blocker = Path.Combine(dir, "blocker");
+        File.WriteAllText(blocker, "not a folder");
+        try
+        {
+            var (exitCode, stdout, stderr, _) = RunIn(dir, Path.Combine(dir, "client.json"), ["aliases", "--dir", Path.Combine(blocker, "bin")]);
+            exitCode.ShouldBe(2, stderr);
+            stdout.ShouldBeEmpty();
+            OneLine(stderr).ShouldStartWith("The launchers can't be written: ");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static string OneLine(string text)
+    {
+        text.TrimEnd().Split('\n').Length.ShouldBe(1, text);
+        return text;
+    }
+
+    /// <summary>A settings folder that can be read but not written, with two projects in its client.json. Linux only, and not as
+    /// root: see the test above.</summary>
+    private static void InReadOnlyFolder(Action<string, string> test)
+    {
+        if (!OperatingSystem.IsLinux() || Environment.UserName == "root") return;
+        var dir = Directory.CreateTempSubdirectory("cb-2687-").FullName;
+        var readOnly = Path.Combine(dir, "config");
+        Directory.CreateDirectory(readOnly);
+        var config = Path.Combine(readOnly, "client.json");
+        File.WriteAllText(config, """
+            {
+              "server": "http://127.0.0.1:9", "project": "ONE",
+              "projects": [{ "server": "http://127.0.0.1:9", "project": "TWO" }],
+              "agentClis": { "kilo-code": { "path": "/nowhere/kilo" } }
+            }
+            """);
+        File.SetUnixFileMode(readOnly, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            test(dir, config);
+        }
+        finally
+        {
+            File.SetUnixFileMode(readOnly, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public void A_read_only_command_is_not_refused_while_a_running_client_holds_its_lock()
     {
