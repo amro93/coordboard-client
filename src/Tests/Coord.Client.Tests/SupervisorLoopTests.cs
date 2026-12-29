@@ -346,6 +346,29 @@ public sealed class SupervisorLoopTests
         (await loop.PassAsync()).ShouldBe(1);
         h.Api.ClaimCalls.Select(c => c.Handle).Distinct().ShouldBe(["claude-web-1", "claude-web-2"], ignoreOrder: true);
     }
+
+    [Fact]
+    public async Task CB3069_a_claim_that_got_no_answer_does_not_end_the_loop_and_a_real_stop_does()
+    {
+        using var h = Supervised();
+        h.AddAgent();
+        h.Api.ClaimFactory = _ => throw new TaskCanceledException("the board did not answer");
+        await using var none = new ServiceCollection().BuildServiceProvider();
+        using var loop = new SupervisorLoop(h.Host, new Enrolments(none, h.Config, new ClientOverrides { RunWorker = false }), h.Slots,
+            new SupervisorState(), h.Config, h.Clock, h.Log);
+
+        await loop.StartAsync(CancellationToken.None);
+        for (var i = 0; i < 200 && h.Api.ClaimCalls.Count < 2; i++)
+        {
+            h.Clock.Advance(TimeSpan.FromMinutes(1));
+            await Task.Delay(20);
+        }
+
+        h.Api.ClaimCalls.Count.ShouldBeGreaterThanOrEqualTo(2, "the next pass asks again");
+        loop.ExecuteTask!.IsCompleted.ShouldBeFalse("an ended loop stops the whole client");
+        h.Log.Snapshot(_ => true, 50).ShouldContain(e => e.Message.Contains("the board did not answer", StringComparison.Ordinal));
+
+        await loop.StopAsync(CancellationToken.None);
+        loop.ExecuteTask.IsCompleted.ShouldBeTrue();
+    }
 }
-
-

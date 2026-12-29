@@ -515,6 +515,36 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB3069_the_sweep_goes_on_after_a_question_without_an_answer_and_after_a_session_that_fails_to_close()
+    {
+        const string other = "claude-web-9";
+        var (h, manager, acp) = Make();
+        using var host = h;
+        h.Config.Current.Agents[other] = new AgentLocalConfig { WorkDir = Directory.CreateTempSubdirectory("cb3069-").FullName, Acp = "fake-acp" };
+        h.AddAgent(other);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session is not null);
+        var first = acp.Session!;
+        first.DisposeFailure = new TaskCanceledException("the app did not answer");
+        (await manager.OpenAsync(other, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session != first);
+        var second = acp.Session!;
+        h.Api.ConsoleWatchersFailure = n => n <= 2 ? new TaskCanceledException("no answer") : null; // the first sweep, both sessions
+
+        await manager.StartAsync(CancellationToken.None);
+        h.Clock.Advance(TimeSpan.FromMinutes(31));
+        for (var i = 0; i < 200 && !(first.Disposed && second.Disposed); i++)
+        {
+            await Task.Delay(20);
+            h.Clock.Advance(TimeSpan.FromSeconds(30));
+        }
+
+        first.Disposed.ShouldBeTrue();
+        second.Disposed.ShouldBeTrue("the sweep goes on with the others");
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
     public async Task A_wake_shares_the_open_console_session_instead_of_starting_another_process()
     {
         var (h, manager, acp) = Make();
@@ -2438,6 +2468,9 @@ public sealed class ConsoleSessionTests
 
         public bool Disposed { get; private set; }
 
+        /// <summary>CB-3069: when set, closing the session ends with it.</summary>
+        public Exception? DisposeFailure { get; set; }
+
         public string SessionId => id;
 
         public string? Agent => "fake/1.0";
@@ -2526,7 +2559,7 @@ public sealed class ConsoleSessionTests
         {
             Disposed = true;
             _ended.TrySetResult("the session was closed");
-            return ValueTask.CompletedTask;
+            return DisposeFailure is { } e ? ValueTask.FromException(e) : ValueTask.CompletedTask;
         }
     }
 }

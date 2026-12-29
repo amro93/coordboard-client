@@ -38,7 +38,7 @@ public sealed class RunFeedPublisher : IAsyncDisposable
                     var accessToken = await token(_stop.Token).ConfigureAwait(false);
                     await api.PostRunFeedAsync(accessToken, project, handle, card, runId, fence, batch, _stop.Token).WaitAsync(_stop.Token).ConfigureAwait(false);
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
+                catch (Exception e) when (e is not OperationCanceledException || !_stop.IsCancellationRequested)
                 {
                     // Feed is best effort; the run and its report are not affected.
                 }

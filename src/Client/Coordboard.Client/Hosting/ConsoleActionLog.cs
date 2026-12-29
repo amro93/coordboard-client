@@ -65,7 +65,7 @@ public static class ConsoleAudit
                     await api.RecordClientActionAsync(token, project, device,
                         new ClientActionReport(on, action, clipped, ok, who, null, at), timeout.Token);
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
+                catch (Exception) // CB-3069: also our own 5 s limit
                 {
                     // the board is offline: the local action log still has the row
                 }
