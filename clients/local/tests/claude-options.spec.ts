@@ -54,7 +54,7 @@ async function open(page: Page, start: { chosen?: Record<string, unknown>; runsW
     const console = c.start === "console";
     const line = ["claude", ...args, ...(c.start === "window" ? [] : ["-p", c.start === "resume" ? "--resume" : "--session-id"]), "Bearer", "•••"].join(" ");
     return route.fulfill({
-      json: { start: c.start, program: "claude", args: [], line: console || problems.length > 0 ? null : line, console: console && args.length > 0 ? { claudeCode: { options: c.options } } : null, mode: null, problems, notes: [] },
+      json: { start: c.start, program: "claude", args: [], line: console || problems.length > 0 ? null : line, shell: console || problems.length > 0 ? null : "powershell", console: console && args.length > 0 ? { claudeCode: { options: c.options } } : null, mode: null, problems, notes: [] },
     });
   });
   await page.route(/\/claude-options\/old-args$/, (route) => {
@@ -96,6 +96,9 @@ test("options are chosen, seen in the command, saved, and there again", async ({
   await expect(page.getByTestId("claude-command-resume")).toContainText("--resume");
   await expect(page.getByTestId("claude-command-console")).toContainText('"effort": "max"');
   await expect(page.getByTestId("claude-command-run")).toContainText("•••");
+  // CB-3879: each shell reads quotes in its own way, so the page names the one the line is for.
+  await expect(page.getByTestId("claude-command-run")).toContainText("To paste into PowerShell, not into the Command Prompt (cmd).");
+  await expect(page.getByTestId("claude-command-console")).not.toContainText("To paste into");
 
   await page.getByTestId("claude-save").click();
   await expect(dialog(page)).toContainText("Saved. It counts from the next run.");

@@ -2957,6 +2957,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
         var mode = chosenMode ?? local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
+        command = command with { Owner = new Acp.AcpProcessOwner(cfg.Project ?? "", a.Handle, _localTokens.TryResolve(token, out var binding) ? binding.RunId : null) }; // CB-1971
         var opened = await acp.OpenAsync(command, workDir, CancellationToken.None, [board],
             (request, ct) => AskBoardPermissionAsync(a.Handle, workDir, request, ct), mode, resumeSessionId).ConfigureAwait(false);
         if (opened.Session is not { } session)

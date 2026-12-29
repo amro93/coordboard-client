@@ -179,12 +179,44 @@ limit counts only the yes. The client never guesses it from the amount, and neve
 | Claude Code, run without a window | yes with an API key, no with a subscription; not known with Bedrock, Vertex or another server, and while a subscription charges extra usage |
 | Claude Code over ACP, and every other app | not known: their output doesn't say it |
 
+## Limits for console sessions
+
+An agent's live console keeps the agent's program running between prompts. So that forgotten sessions don't fill the
+computer's memory, the client closes them by itself. The next prompt opens the session again and, when the agent's app can
+load a conversation (Claude Code can), goes on with it. The console says why a session closed and, over a limit, how much it used.
+
+The limits are for the whole computer, whichever project an agent belongs to. They stand in `client.json` and count at once
+when you save the file; a value you leave out has its default:
+
+```json
+"acp": {
+  "maxSessions": 3,
+  "maxTreeRssMb": 1500,
+  "maxTotalRssMb": 4000,
+  "idleClose": { "unwatchedMinutes": 10, "watchedMinutes": 30 }
+}
+```
+
+| Setting | Default | What happens |
+|---|---|---|
+| `maxSessions` | 3 | One more session closes the one that did nothing for the longest. When all are in a turn, the new one is refused. |
+| `maxTreeRssMb` | 1,500 MB | One agent with everything it started. Above it the session closes, **also in the middle of a turn**. |
+| `maxTotalRssMb` | 4,000 MB | All console sessions together. Above it the ones that did nothing for the longest close. |
+| `idleClose` | 10 and 30 minutes | A session without a turn closes after this long: with nobody watching, and with the console open on somebody's screen. |
+
+- Except for `maxTreeRssMb`, a running turn is never ended. Raise `maxTreeRssMb` for an agent that builds or runs tests in its
+  console: a build counts as something it started.
+- A command the agent left running in the background ends with its session, also when the session closes for being idle.
+- The memory is read every 30 seconds. A wrong value is named in the client's log and its default counts.
+- Runs without a console are not counted.
+
 ## Claude Code's own start options
 
 Each agent that runs Claude Code can have start options of its own on this computer, for example how hard Claude thinks
 or one more folder it may work in. Choose them on the local page: **Agents**, the agent, **Start options**. The page explains each
 option, shows an example and says at its field what is wrong with a value. Below stands the finished command for a new run, a
-continued run, a window and the console, with keys hidden. A change counts from the next run; the page says when the session that
+continued run, a window and the console, with keys hidden. A copied command can be pasted into the shell the page names
+(PowerShell on Windows; bash, zsh or sh on Linux and macOS) and gives Claude exactly the values shown. A change counts from the next run; the page says when the session that
 runs now still has the old options.
 
 They are saved in `client.json` under the agent:

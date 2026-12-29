@@ -146,6 +146,8 @@ public static class ClientApp
         // CB-342: the machine's run slots and provider pauses, and the local database (keyed by project), are shared by
         // every project this client serves; the rest is per project (see AddProjectServices).
         s.AddSingleton(sp => new MachineSlots(config, sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<Hosting.SupervisorMetrics>()));
+        // CB-1974: one budget for the console sessions of all projects on this computer.
+        s.AddSingleton(sp => new Agents.AgentConsole.ConsoleBudget(config, sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ActivityLog>()));
         s.AddSingleton<SupervisorState>();
         s.AddSingleton<WorktreeManager>();
         s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
@@ -176,6 +178,7 @@ public static class ClientApp
         s.AddSingleton<IOutputParser, TextOutputParser>();
         s.AddSingleton<IOutputParserRegistry>(sp => new OutputParserRegistry(sp.GetServices<IOutputParser>()));
         // CB-1207: ACP v1 sessions with local agents (SalmonEgg.Acp); used by the nudge bridge (CB-1204), MCP stays the fallback.
+        s.AddSingleton<Agents.Acp.AcpProcessLedger>(); // CB-1971
         s.AddSingleton<Agents.Acp.AcpOptions>();
         s.AddSingleton<Agents.Acp.IAcpTransportFactory, Agents.Acp.StdioAcpTransportFactory>();
         s.AddSingleton<Agents.Acp.IAcpSessionClient, Agents.Acp.AcpSessionClient>();
@@ -214,6 +217,7 @@ public static class ClientApp
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         if (o.RunWorker)
         {
+            s.AddHostedService<Agents.Acp.AcpLeftovers>(); // CB-1971: before the worker, so before any agent starts
             s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
             s.AddHostedService<AttachedLimitWatch>(); // CB-794: a usage limit in an attached Claude Code / Antigravity session
             s.AddHostedService<ClientStatusPulse>(); // CB-724: a closed agent window shows on the board's Devices page within seconds
@@ -292,7 +296,7 @@ public static class ClientApp
                 config, sp.GetRequiredService<LocalTokenRegistry>(), sp.GetRequiredService<IAgentTokenSource>(), sp.GetRequiredService<IServerApi>(),
                 sp.GetRequiredService<IDeviceTokenSource>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>(),
                 kilo: sp.GetService<IKiloServeAttach>(), reading: sp.GetRequiredService<ReadingCommands>(),
-                supervisor: sp.GetRequiredService<IAcpSessionSupervisor>());
+                supervisor: sp.GetRequiredService<IAcpSessionSupervisor>(), budget: sp.GetRequiredService<Agents.AgentConsole.ConsoleBudget>());
             sp.GetRequiredService<AgentHost>().AttachConsole(manager);
             sp.GetRequiredService<AgentHost>().Reading = sp.GetRequiredService<ReadingCommands>(); // CB-3949
             return manager;

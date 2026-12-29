@@ -43,6 +43,12 @@ public sealed class ClientConfig
     /// </summary>
     public int IdleTimeoutSeconds { get; set; } = 1200;
 
+    /// <summary>
+    /// CB-1974: the limits for the agents' console sessions on this computer (<see cref="AcpLimits"/>). Kept as it is written, so
+    /// a wrong value in it does not make the whole file unreadable. Machine-level.
+    /// </summary>
+    public System.Text.Json.JsonElement? Acp { get; set; }
+
     /// <summary>Messages per claimed batch (SOP 12: at most 5).</summary>
     public int BatchSize { get; set; } = 5;
 

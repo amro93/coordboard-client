@@ -34,7 +34,14 @@ public sealed class BoardCommandRunnerTests
         }
         public string Stop(string handle) { lock (Calls) Calls.Add("stop " + handle); return "stopped"; }
         public Task<BoardCommandOutcome> RestartAsync(string handle, CancellationToken ct) { Calls.Add("restart " + handle); return Task.FromResult(new BoardCommandOutcome("done", "restarted")); }
-        public Task<BoardCommandOutcome> OpenWindowAsync(string handle, CancellationToken ct) { Calls.Add("window " + handle); return Task.FromResult(new BoardCommandOutcome("done", "window open")); }
+        public async Task<BoardCommandOutcome> OpenWindowAsync(string handle, Func<string, Task>? progress, CancellationToken ct) 
+        {
+            Calls.Add("window " + handle);
+            if (WindowWaits is { } waits && progress is not null) await progress(waits);
+            return new BoardCommandOutcome("done", "window open");
+        }
+
+        public string? WindowWaits { get; set; }
         public string Fresh(string handle) { lock (Calls) Calls.Add("fresh " + handle); return "fresh next wake"; }
         public Task<BoardCommandOutcome> FixAsync(CancellationToken ct) { Calls.Add("fix"); return Task.FromResult(new BoardCommandOutcome("done", "healthy now")); }
         public void RestartClient() => Calls.Add("restart-client");
@@ -48,6 +55,18 @@ public sealed class BoardCommandRunnerTests
     }
 
     private static readonly Guid Device = Guid.NewGuid();
+
+    [Fact] // CB-3636
+    public async Task What_a_window_waits_for_goes_to_the_board_while_the_command_works()
+    {
+        var (runner, api, actions) = Make();
+        actions.WindowWaits = "a person has to answer there";
+
+        await runner.Handle(Push(Guid.NewGuid(), Device, "agent.open_window", "claude-main"))!;
+
+        api.CommandSteps.Select(r => (r.Item2, r.Item3)).ShouldBe([("received", null), ("working", "opening a window for @claude-main"),
+            ("working", "a person has to answer there"), ("done", "window open")]);
+    }
 
     private static (BoardCommandRunner Runner, FakeServerApi Api, FakeActions Actions) Make()
     {

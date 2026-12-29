@@ -55,8 +55,10 @@ public sealed class AgentWindowTests : IDisposable
 
         public bool Throw { get; set; }
 
+        public List<ProcessInfo> Running { get; } = [];
+
         public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) =>
-            Task.FromResult(new SystemSnapshot([], new Dictionary<int, IReadOnlyList<int>>()));
+            Task.FromResult(new SystemSnapshot([.. Running], new Dictionary<int, IReadOnlyList<int>>()));
 
         public void KillTree(int pid) => throw new InvalidOperationException("Open window never stops an app");
 
@@ -286,6 +288,82 @@ public sealed class AgentWindowTests : IDisposable
         r.Detail.ShouldContain("did not attach");
         r.Detail.ShouldContain("--resume sess-7");
         h.Host.IsLocallyPaused(Agent).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task While_the_window_waits_the_page_says_that_a_person_has_to_answer_in_it()
+    {
+        // CB-3636: "Trust this repository?" is asked only in a window, after weeks of headless runs, and nobody knew.
+        using var h = Harness(cliSession: "sess-7", cliDir: _cardDir);
+        var told = new List<string>();
+        var windows = new FakeWindows();
+        windows.Running.Add(new(9100, 1, "claude.exe", "claude.exe")); // open, and nobody has answered in it
+        var waits = await Opener(h, windows).OpenAsync(Agent, t => { told.Add(t); return Task.CompletedTask; });
+
+        var note = told.ShouldHaveSingleItem();
+        note.ShouldContain("trust the folder");
+        note.ShouldContain("a person has to answer there: the client never answers for you");
+        waits.Status.ShouldBe("failed");
+        waits.Detail.ShouldContain("trust the folder"); // and the reason still names it at the end
+    }
+
+    [Fact]
+    public async Task A_window_that_joins_at_once_has_nothing_to_say()
+    {
+        using var h = Harness();
+        var windows = new FakeWindows();
+        Attaches(h, windows);
+        var told = new List<string>();
+
+        var r = await Opener(h, windows).OpenAsync(Agent, t => { told.Add(t); return Task.CompletedTask; });
+
+        r.Status.ShouldBe("done", r.Detail);
+        told.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_note_the_board_does_not_take_does_not_end_the_window()
+    {
+        using var h = Harness();
+        var windows = new FakeWindows();
+        var opener = Opener(h, windows);
+
+        var r = await opener.OpenAsync(Agent, _ =>
+        {
+            h.Host.AttachAsync(Agent, 9101, takeover: true).GetAwaiter().GetResult(); // the person answered meanwhile
+            throw new HttpRequestException("the board is away");
+        });
+
+        r.Status.ShouldBe("done", r.Detail);
+    }
+
+    [Fact]
+    public async Task A_window_that_waits_does_not_hold_up_another_agents()
+    {
+        const string Other = "claude-other";
+        using var h = Harness();
+        var folder = Path.Combine(_root, "other");
+        Directory.CreateDirectory(folder);
+        h.Config.Update(c => c.Agents[Other] = new AgentLocalConfig { WorkDir = folder, App = "claude-code" });
+        h.AddAgent(Other, app: "claude-code");
+        var windows = new FakeWindows();
+        var opener = Opener(h, windows);
+        var waiting = new TaskCompletionSource();
+        var goOn = new TaskCompletionSource();
+        var first = opener.OpenAsync(Agent, async _ => { waiting.SetResult(); await goOn.Task; });
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        windows.OnStart = () =>
+        {
+            h.Host.AttachAsync(Other, 9301, takeover: true).GetAwaiter().GetResult();
+            return 9300;
+        };
+        var second = await opener.OpenAsync(Other).WaitAsync(TimeSpan.FromSeconds(30));
+
+        second.Status.ShouldBe("done", second.Detail);
+        first.IsCompleted.ShouldBeFalse();
+        goOn.SetResult();
+        (await first).Status.ShouldBe("failed"); // nobody answered in it
     }
 
     [Fact]

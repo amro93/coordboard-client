@@ -90,6 +90,9 @@ public interface IAcpSession : IAsyncDisposable
         return true;
     }
 
+    /// <summary>CB-1974: what the agent and everything it started use now; null when nobody can tell.</summary>
+    TreeUse? Memory() => null;
+
     /// <summary>
     /// Raised for each normalized turn event while a prompt runs (agent text, usage, tool call, error). Subscribe before
     /// <see cref="PromptAsync(string, CancellationToken, TimeSpan?)"/>; handlers run on the transport's read thread and must not block it.
