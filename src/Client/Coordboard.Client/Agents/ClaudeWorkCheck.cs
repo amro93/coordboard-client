@@ -248,8 +248,9 @@ public sealed partial class ClaudeWorkCheck
     /// <summary>
     /// The rules of a run folder: why an edit is refused (null when it is allowed), the permission mode in force, and the allow
     /// and deny rules. A file that can't be read or parsed is named in the refusal, and the other files are still read.
+    /// CB-3958: Ask, the rules for which a person wants to be asked; Unreadable, a file is missing from all three lists.
     /// </summary>
-    internal sealed record RuleView(string? EditRefusal, string? Mode, IReadOnlyList<string> Allow, IReadOnlyList<string> Deny);
+    internal sealed record RuleView(string? EditRefusal, string? Mode, IReadOnlyList<string> Allow, IReadOnlyList<string> Deny, IReadOnlyList<string> Ask, bool Unreadable);
 
     private static RuleView Rules(IEnumerable<(string Name, Level Level, (string? Text, string? Error) Text)> files, string folder, IReadOnlyList<string> args, string? acpMode)
     {
@@ -294,19 +295,20 @@ public sealed partial class ClaudeWorkCheck
         mode = args.Contains("--dangerously-skip-permissions") ? "bypassPermissions" : Values(args, many: false, "--permission-mode").LastOrDefault() ?? mode;
         var allowed = allow.ToList();
         var denied = deny.Select(d => d.Rule).ToList();
-        if (unreadable is not null) return new RuleView(unreadable, mode, allowed, denied);
+        var asks = ask.Select(a => a.Rule).ToList();
+        if (unreadable is not null) return new RuleView(unreadable, mode, allowed, denied, asks, Unreadable: true);
         if (deny.Find(r => CoversAll(r.Rule, "Edit") || CoversAll(r.Rule, "Write")) is { Rule: not null } hit)
-            return new RuleView($"a deny rule ({hit.Rule}) in {hit.File} forbids changing files", mode, allowed, denied);
-        if (mode == "plan") return new RuleView("its permission mode is plan, which doesn't change files", mode, allowed, denied);
-        if (FreeModes.Contains(mode, StringComparer.Ordinal) || FreeModes.Contains(acpMode, StringComparer.Ordinal)) return new RuleView(null, mode, allowed, denied);
+            return new RuleView($"a deny rule ({hit.Rule}) in {hit.File} forbids changing files", mode, allowed, denied, asks, Unreadable: false);
+        if (mode == "plan") return new RuleView("its permission mode is plan, which doesn't change files", mode, allowed, denied, asks, Unreadable: false);
+        if (FreeModes.Contains(mode, StringComparer.Ordinal) || FreeModes.Contains(acpMode, StringComparer.Ordinal)) return new RuleView(null, mode, allowed, denied, asks, Unreadable: false);
         if (ask.Find(r => CoversAll(r.Rule, "Edit") || CoversAll(r.Rule, "Write")) is { Rule: not null } asked)
-            return new RuleView($"a rule ({asked.Rule}) in {asked.File} asks a person before every change", mode, allowed, denied);
+            return new RuleView($"a rule ({asked.Rule}) in {asked.File} asks a person before every change", mode, allowed, denied, asks, Unreadable: false);
         // An Edit rule covers every tool that changes files, so creating too. A rule for some folders counts: a refusal elsewhere shows.
-        if (allow.Exists(r => Allows(r, "Edit", folder))) return new RuleView(null, mode, allowed, denied);
+        if (allow.Exists(r => Allows(r, "Edit", folder))) return new RuleView(null, mode, allowed, denied, asks, Unreadable: false);
         var why = allow.Exists(r => Allows(r, "Write", folder))
             ? "Claude Code may create files but not edit them (no allow rule for Edit)"
             : "Claude Code may not edit or create files (no allow rule for Edit)";
-        return new RuleView(why, mode, allowed, denied);
+        return new RuleView(why, mode, allowed, denied, asks, Unreadable: false);
     }
 
     private static bool CoversAll(string rule, string tool) =>

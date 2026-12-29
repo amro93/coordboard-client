@@ -60,18 +60,19 @@ public sealed class ReadingCommands
 
     /// <summary>
     /// CB-3949: the same for a request over ACP (the console, a wake turn). Only Claude Code's own shape of a Bash call counts:
-    /// the tool's name and its raw input. The title is for people and is not judged.
+    /// the tool's name and its raw input. The title is for people and is not judged. CB-3958: <paramref name="folder"/> is
+    /// the one this session works in, since the agent's last run may have been in another; without one the board is asked.
     /// </summary>
-    public bool Allows(string handle, Acp.AcpPermissionRequest request)
+    public bool Allows(string handle, Acp.AcpPermissionRequest request, string? folder)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (request.InputJson is not { Length: > 0 } json || !WorkRules.ReadingAllowed(_config.Current)
+        if (request.InputJson is not { Length: > 0 } json || string.IsNullOrWhiteSpace(folder) || !WorkRules.ReadingAllowed(_config.Current)
             || DefaultAdapters.NormalizeApp(_config.Current.Agents.GetValueOrDefault(handle)?.App ?? "") != Claude.ClaudeOptions.App) return false;
         try
         {
             using var doc = JsonDocument.Parse(json);
             return doc.RootElement is { ValueKind: JsonValueKind.Object } call && Is(call, "name", "Bash") && Is(call, "kind", "execute")
-                && call.TryGetProperty("rawInput", out var input) && CommandOf(input) is { } command && Allows(handle, command);
+                && call.TryGetProperty("rawInput", out var input) && CommandOf(input) is { } command && Allows(handle, command, folder);
         }
         catch (JsonException)
         {
@@ -87,17 +88,23 @@ public sealed class ReadingCommands
         && !input.EnumerateObject().Any(a => a.Name is not ("command" or "description" or "timeout" or "run_in_background"))
         && input.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.String ? command.GetString() : null;
 
-    /// <summary>Whether the command needs no answer from the board. One that passes is written to the client's log.</summary>
-    public bool Allows(string handle, string command)
+    /// <summary>
+    /// Whether the command needs no answer from the board. One that passes is written to the client's log.
+    /// <paramref name="sessionFolder"/>: where the session works; null for the folder of the agent's run.
+    /// </summary>
+    public bool Allows(string handle, string command, string? sessionFolder = null)
     {
         ArgumentNullException.ThrowIfNull(command);
         var cfg = _config.Current;
-        if (!WorkRules.ReadingAllowed(cfg) || cfg.Agents.GetValueOrDefault(handle)?.WorkDir is not { Length: > 0 } work || !Directory.Exists(work)) return false;
+        if (!WorkRules.ReadingAllowed(cfg) || cfg.Agents.GetValueOrDefault(handle)?.WorkDir is not { Length: > 0 } work || !Directory.Exists(work)
+            || (sessionFolder is not null && !Directory.Exists(sessionFolder))) return false;
         try
         {
-            var folder = _runFolder(handle) is { Length: > 0 } run && Directory.Exists(run) ? run : work;
-            var denies = ClaudeWorkCheck.Evaluate(folder, _claudeHome, [], acpMode: null).Deny;
-            if (!ReadingPrograms.OnlyReads(command, folder, new ReadingPlaces(Folders(handle, cfg, folder, work), denies), _git)) return false;
+            var folder = sessionFolder ?? (_runFolder(handle) is { Length: > 0 } run && Directory.Exists(run) ? run : work);
+            var rules = ClaudeWorkCheck.Evaluate(folder, _claudeHome, [], acpMode: null);
+            // CB-3958: a person's own ask rule is a wish to be asked: Read(...) counts like a refusal here, Bash(...) for each part.
+            if (rules.Unreadable || ReadingPrograms.AsksFor(command, rules.Ask)) return false;
+            if (!ReadingPrograms.OnlyReads(command, folder, new ReadingPlaces(Folders(handle, cfg, folder, work), rules.Deny.Concat(rules.Ask)), _git)) return false;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
         {

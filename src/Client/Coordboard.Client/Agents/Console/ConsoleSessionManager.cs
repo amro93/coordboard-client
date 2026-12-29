@@ -1164,7 +1164,7 @@ public sealed class ConsoleSessionManager(
         for (var attempt = 1; attempt <= OpenAttempts; attempt++)
         {
             opened = await acp.OpenAsync(command!, folder, ct, [mcp],
-                (request, tokenCt) => DecidePermissionAsync(handle, open, request, tokenCt), mode: mode, resumeSessionId: resume).ConfigureAwait(false);
+                (request, tokenCt) => DecidePermissionAsync(handle, open, workDir, request, tokenCt), mode: mode, resumeSessionId: resume).ConfigureAwait(false);
             if (opened.Ok || attempt == OpenAttempts || !IsTransient(opened.Failure?.Failure)) break;
             // A slow cold start (npx, a first run) or an agent that died during the handshake: one more try after a pause.
             _log.Write(LogKinds.Info, handle, $"console session not opened ({opened.Failure?.Failure}); trying again");
@@ -1671,7 +1671,7 @@ public sealed class ConsoleSessionManager(
     /// Waiting for you and push) and waits up to <see cref="PermissionTimeout"/> (then it is denied). The board answers it
     /// from the console page or the approval popup through the same console.permission command.
     /// </summary>
-    private async Task<bool> DecidePermissionAsync(string handle, OpenConsole open, AcpPermissionRequest request, CancellationToken ct)
+    private async Task<bool> DecidePermissionAsync(string handle, OpenConsole open, string? workDir, AcpPermissionRequest request, CancellationToken ct)
     {
         var (kind, toolCallId) = ToolCallFacts(request.InputJson);
         var key = $"{kind ?? "other"}|{request.ToolName ?? request.Title ?? "tool"}"; // stays here, so not masked: two commands stay two
@@ -1687,7 +1687,7 @@ public sealed class ConsoleSessionManager(
         }
 
         // CB-3949: the same answer as in a headless run; the client's log has the line. Asks git, so not on the session's own thread.
-        if (reading is not null && await Task.Run(() => reading.Allows(handle, request), ct).ConfigureAwait(false))
+        if (reading is not null && await Task.Run(() => reading.Allows(handle, request, workDir), ct).ConfigureAwait(false))
         {
             lock (open.Gate) return !open.Closed;
         }

@@ -100,6 +100,30 @@ public static partial class ReadingPrograms
     [GeneratedRegex(@"^\s*(\d+|\$)(\s*,\s*(\d+|\$|\+\d+))?\s*p\s*([;\n]\s*(\d+|\$)(\s*,\s*(\d+|\$|\+\d+))?\s*p\s*)*;?\s*$")]
     private static partial Regex PrintLines();
 
+    /// <summary>
+    /// CB-3958: whether one of a person's ask rules names the command or a part of it. Git is also compared without its
+    /// options before the subcommand (<c>git -C folder log</c> is a <c>git log</c>). What can't be taken apart asks anyway.
+    /// </summary>
+    public static bool AsksFor(string command, IReadOnlyList<string> rules)
+    {
+        ArgumentNullException.ThrowIfNull(rules);
+        if (rules.Count == 0) return false;
+        if (ShellLine.Read(command) is not { } parts) return true;
+        var texts = new List<string> { command };
+        foreach (var words in parts.SelectMany(p => p.Programs))
+        {
+            var text = words.Select(w => w.Text).ToList();
+            texts.Add(string.Join(' ', text));
+            if (text[0] != "git") continue;
+            var i = 1;
+            while (i < text.Count && text[i].StartsWith('-')) i += text[i] == "-C" ? 2 : 1;
+            texts.Add(string.Join(' ', text.Skip(i).Prepend("git")));
+        }
+
+        // A rule's star stops at a line break, also one inside quotes.
+        return texts.Select(t => t.ReplaceLineEndings(" ")).Any(t => rules.Any(r => r == "*" || HeadlessPermissions.Covers(r, "Bash", t)));
+    }
+
     /// <summary>Whether the whole command only reads, starting in <paramref name="folder"/>. <paramref name="git"/> says which files a git command would print.</summary>
     public static bool OnlyReads(string command, string folder, ReadingPlaces places, IGitCommands git)
     {
