@@ -218,6 +218,7 @@ public sealed class CliStartupTests
     [InlineData("merge-key", "disable", "--project", "ONE")]
     [InlineData("merge-key", "set-workdir", "--project", "ONE", "--dir", "/")]
     [InlineData("headless-rules", "revoke")]
+    [InlineData("card-commands", "revoke", "--project", "ONE")]
     public void A_command_that_saves_ends_with_one_plain_line_in_a_read_only_settings_folder(params string[] args)
     {
         // CB-2687: client.json can be read there but not written.
@@ -237,6 +238,7 @@ public sealed class CliStartupTests
     [InlineData("merge-key", "--project", "ONE")]
     [InlineData("merge-key", "status", "--project", "ONE")]
     [InlineData("headless-rules", "show")]
+    [InlineData("card-commands", "show", "--project", "ONE")]
     public void A_command_that_only_reads_still_works_in_a_read_only_settings_folder(params string[] args)
     {
         InReadOnlyFolder((dir, config) =>

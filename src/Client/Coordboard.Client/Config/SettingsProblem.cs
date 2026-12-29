@@ -18,6 +18,7 @@ public static class SettingsProblem
         "cli" => action is "clear-path", // set-path answers for itself
         "merge-key" => action is "generate" or "set-handle" or "enable" or "disable" or "set-workdir",
         "headless-rules" => action is "approve" or "approve-project" or "revoke" or "read-folder",
+        "card-commands" => action is "approve" or "revoke",
         _ => false,
     };
 
