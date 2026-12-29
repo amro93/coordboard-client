@@ -988,6 +988,7 @@ public sealed class ClientReportTests : IDisposable
         var calls = 0;
         h.Api.OnClientReport = _ => Interlocked.Increment(ref calls) == 1 ? throw new TaskCanceledException("no answer") : Task.CompletedTask;
         using var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.Config, builder, h.Clock, h.Log), h.Clock, h.Log);
+        (await pulse.TickAsync(default)).ShouldBeFalse(); // the first pulse only remembers the state
         await pulse.StartAsync(CancellationToken.None);
         async Task Until(Func<bool> done)
         {
@@ -1000,8 +1001,6 @@ public sealed class ClientReportTests : IDisposable
             done().ShouldBeTrue();
         }
 
-        h.Clock.Advance(ClientStatusPulse.Interval); // the first pulse only remembers the state
-        await Task.Delay(200);
         alive = false; // the window was closed
         await Until(() => Volatile.Read(ref calls) == 1);
         h.Api.ClientReports.ShouldBeEmpty();

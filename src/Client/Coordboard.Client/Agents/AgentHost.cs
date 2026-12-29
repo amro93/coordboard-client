@@ -701,7 +701,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         {
             return await WakeCoreAsync(a, reason, ct);
         }
-        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) // CB-3069: a call that got no answer is "cancelled" too
+        catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.Write(LogKinds.Error, handle, $"wake failed: {e.Message}");
             if (e is ServerApiException { IsUnauthorized: true })

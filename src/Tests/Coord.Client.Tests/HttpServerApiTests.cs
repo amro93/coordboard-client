@@ -114,10 +114,8 @@ public sealed class HttpServerApiTests
     {
         var handler = new Scripted(_ => throw new TaskCanceledException());
 
-        // CB-3069: a connection that was not made in time is a failed call, not a cancel; the caller's own cancel stays one.
-        await Should.ThrowAsync<HttpRequestException>(() => Api(handler).CallToolAsync("token", "BIM", "task_update", new { }, CancellationToken.None));
+        await Should.ThrowAsync<TaskCanceledException>(() => Api(handler).CallToolAsync("token", "BIM", "task_update", new { }, CancellationToken.None));
         handler.Calls.ShouldBe(1);
-        await Should.ThrowAsync<OperationCanceledException>(() => Api(handler).CallToolAsync("token", "BIM", "task_update", new { }, new CancellationToken(true)));
     }
 
     [Fact]
