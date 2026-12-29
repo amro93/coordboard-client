@@ -40,7 +40,7 @@ public sealed class AgentHttpAddress(ConfigStore config, AgentStateStore store, 
     /// <summary>One call to the address, answered or refused: a refused one still shows an app that was not moved.</summary>
     public void Count(string handle)
     {
-        var first = false;
+        bool first;
         lock (_gate)
         {
             LoadOnce();

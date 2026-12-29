@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Coordboard.Client.Config;
+using Coordboard.Client.Server;
 using Microsoft.Data.Sqlite;
 
 namespace Coordboard.Client.Agents;
