@@ -459,7 +459,11 @@ cmd_link() {
     local key; key="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("project","").lower())' "$CONF/client.json")"
     folder="$HOME/projects/${key:+$key-}$handle"
   fi
-  if [ ! -d "$folder" ]; then
+  # The client may have made this folder already, empty: --from still has to fill it.
+  if [ -n "$from" ] && [ -d "$folder" ] && ! git -C "$folder" remote get-url origin >/dev/null 2>&1 && [ -n "$(ls -A "$folder")" ]; then
+    die "$folder has files but no repository, so --from can't be used there. Look at them, then move the folder away, or name another one with --folder and --from"
+  fi
+  if [ ! -d "$folder" ] || { [ -n "$from" ] && [ -z "$(ls -A "$folder")" ]; }; then
     if [ -n "$from" ]; then
       command -v git >/dev/null || die "--from needs git"
       say "Adding a worktree of $from for $handle in $folder (branch agent/$handle)"
