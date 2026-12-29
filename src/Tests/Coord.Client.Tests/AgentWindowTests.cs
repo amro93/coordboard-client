@@ -52,8 +52,10 @@ public sealed class AgentWindowTests : IDisposable
 
         public bool Throw { get; set; }
 
+        public List<ProcessInfo> Running { get; } = [];
+
         public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) =>
-            Task.FromResult(new SystemSnapshot([], new Dictionary<int, IReadOnlyList<int>>()));
+            Task.FromResult(new SystemSnapshot([.. Running], new Dictionary<int, IReadOnlyList<int>>()));
 
         public void KillTree(int pid) => throw new InvalidOperationException("Open window never stops an app");
 
@@ -256,7 +258,9 @@ public sealed class AgentWindowTests : IDisposable
         // CB-3636: "Trust this repository?" is asked only in a window, after weeks of headless runs, and nobody knew.
         using var h = Harness(cliSession: "sess-7", cliDir: _cardDir);
         var told = new List<string>();
-        var waits = await Opener(h, new FakeWindows()).OpenAsync(Agent, t => { told.Add(t); return Task.CompletedTask; });
+        var windows = new FakeWindows();
+        windows.Running.Add(new(9100, 1, "claude.exe", "claude.exe")); // open, and nobody has answered in it
+        var waits = await Opener(h, windows).OpenAsync(Agent, t => { told.Add(t); return Task.CompletedTask; });
 
         var note = told.ShouldHaveSingleItem();
         note.ShouldContain("trust the folder");
