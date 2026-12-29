@@ -54,6 +54,14 @@ public static partial class ReportRedactor
     /// </summary>
     public static bool NamesSecret(string name) => SecretName().IsMatch(name);
 
+    /// <summary>CB-3631: one argument of a list, masked. <c>--password=two words</c> is one value to its end there: no quotes say so.</summary>
+    public static string RedactArgument(string argument)
+    {
+        ArgumentNullException.ThrowIfNull(argument);
+        var m = SecretListArgument().Match(argument);
+        return m.Success ? m.Value + Mask : RedactKeepLines(argument);
+    }
+
     /// <summary>A command and its arguments as one line (arguments with spaces quoted), secrets masked.</summary>
     public static string? CommandLine(string fileName, IEnumerable<string> args) => Redact(JoinCommandLine(fileName, args));
 
@@ -78,6 +86,9 @@ public static partial class ReportRedactor
     public static string Quote(string arg) =>
         arg.Length == 0 ? "\"\"" : arg.Any(c => char.IsWhiteSpace(c) || c == '"') ? "\"" + arg.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"" : arg;
 
+    [GeneratedRegex(@"^--?[\w.-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w.-]*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SecretListArgument();
+
     [GeneratedRegex(@"token|key|secret|password|passwd|pwd|credential|auth", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SecretName();
 
@@ -85,19 +96,22 @@ public static partial class ReportRedactor
     [GeneratedRegex(@"(?<=^|\s)""(--?[\w.-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w.-]*=)(?:\\""|[^""])*""", RegexOptions.IgnoreCase)]
     private static partial Regex SecretArgument();
 
+    // Between a name and its value here: spaces and tabs, never a line break. In a command of several lines the next line is a
+    // command of its own, and who approves it has to see it (CB-3631).
+
     // --api-key VALUE, -token VALUE, --password "VALUE" (the flag's own name says what follows)
-    [GeneratedRegex(@"(?<=^|\s)(--?[\w-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w-]*)(\s+)(""[^""]*""|\S+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<=^|\s)(--?[\w-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w-]*)([^\S\r\n]+)(""[^""]*""|\S+)", RegexOptions.IgnoreCase)]
     private static partial Regex SecretFlagSpace();
 
     // --token=VALUE, API_KEY=VALUE, password:VALUE
-    [GeneratedRegex(@"((?:^|[\s""'])-{0,2}[\w.-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w.-]*\s*[=:]\s*)(?!Bearer\s|Basic\s|\[REDACTED\])(""[^""]*""|'[^']*'|\S+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"((?:^|[\s""'])-{0,2}[\w.-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w.-]*[^\S\r\n]*[=:][^\S\r\n]*)(?!Bearer\s|Basic\s|\[REDACTED\])(""[^""]*""|'[^']*'|\S+)", RegexOptions.IgnoreCase)]
     private static partial Regex SecretAssignment();
 
     // CB-1716: "api_key": "VALUE", "password":"VALUE" (a JSON property whose name says what its value is)
     [GeneratedRegex(@"(""[\w.-]*(?:token|key|secret|password|passwd|pwd|credential|auth)[\w.-]*""\s*:\s*)""(?:[^""\\]|\\.)*""", RegexOptions.IgnoreCase)]
     private static partial Regex JsonSecret();
 
-    [GeneratedRegex(@"(\b(?:Bearer|Basic|token)\s+)[\w.~+/=-]{8,}", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(\b(?:Bearer|Basic|token)[^\S\r\n]+)[\w.~+/=-]{8,}", RegexOptions.IgnoreCase)]
     private static partial Regex Bearer();
 
     [GeneratedRegex(@"\b(?:sk-[\w-]{8,}|ghp_\w{8,}|gho_\w{8,}|github_pat_\w{8,}|xox[abprs]-[\w-]{8,}|AKIA[0-9A-Z]{12,}|cbl_[\w-]{8,}|cb[spd]_[\w-]{8,}|eyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]+)")]

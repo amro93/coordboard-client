@@ -1775,7 +1775,12 @@ public sealed class ConsoleSessionManager(
                 break;
             case JsonValueKind.Array:
                 to.WriteStartArray();
-                foreach (var item in value.EnumerateArray()) WriteMasked(to, item, name: null);
+                foreach (var item in value.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String) to.WriteStringValue(ReportRedactor.RedactArgument(item.GetString()!));
+                    else WriteMasked(to, item, name: null);
+                }
+
                 to.WriteEndArray();
                 break;
             case JsonValueKind.String:

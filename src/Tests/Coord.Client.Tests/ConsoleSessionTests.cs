@@ -1580,6 +1580,29 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
+    [Theory]
+    [InlineData("deploy --use-key\n./wipe.sh")]
+    [InlineData("export TOKEN=\n./wipe.sh")]
+    [InlineData("echo token\r\n./wipe.sh")]
+    [InlineData("echo password:\n./wipe.sh")]
+    public void CB3631_the_line_after_the_name_of_a_secret_is_a_command_and_stays_readable(string command)
+    {
+        ConsoleSessionManager.PermissionPreview(ClaudeCall(command)).Text!.ShouldContain("./wipe.sh");
+        ConsoleSessionManager.PermissionText(command).ShouldBe(command);
+    }
+
+    [Fact]
+    public void CB3631_a_secret_in_a_list_of_arguments_is_masked_to_its_end()
+    {
+        var text = ConsoleSessionManager.PermissionPreview("""{"kind":"execute","rawInput":{"command":"deploy","args":["--password=two quokka-7","--to=the server","-v"]}}""").Text.ShouldNotBeNull();
+        text.ShouldNotContain("quokka");
+        text.ShouldContain("--password=[REDACTED]");
+        text.ShouldContain("--to=the server");
+
+        // A command as a text: what comes after the value stays readable.
+        ConsoleSessionManager.PermissionText("--password=quokka-7 rm -rf /srv").ShouldBe("--password=[REDACTED] rm -rf /srv");
+    }
+
     [Fact]
     public void CB3631_a_command_that_is_also_the_title_counts_once_and_a_title_that_says_more_stays()
     {
