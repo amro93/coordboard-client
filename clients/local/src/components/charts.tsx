@@ -227,7 +227,8 @@ export function AgentTimeline({
         {rows.map((row) => {
           const status = statuses[row.agent] ?? { status: "no session" as AgentStatus };
           return (
-            <div key={row.agent} className="grid grid-cols-[12rem_1fr] items-center gap-3">
+            // CB-3840: on a phone the strip stands under the name; beside it there is no room for sixty minutes.
+            <div key={row.agent} className="grid items-center gap-x-3 gap-y-1 sm:grid-cols-[12rem_1fr]">
               <div className="flex min-w-0 items-center gap-2">
                 <span className="truncate text-xs font-medium" title={row.agent}>
                   {row.agent}
@@ -249,7 +250,7 @@ export function AgentTimeline({
           );
         })}
       </div>
-      <div className="mt-2 flex justify-between pl-[13.5rem] text-[10px] text-muted-foreground">
+      <div className="mt-2 flex justify-between sm:pl-[13.5rem] text-[10px] text-muted-foreground">
         <span>{t("overview.timeline.hourAgo")}</span>
         <span>{t("overview.timeline.now")}</span>
       </div>

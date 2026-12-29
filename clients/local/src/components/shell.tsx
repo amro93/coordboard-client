@@ -2,7 +2,7 @@
 // page area. The navigation is real links on the URL hash, so back/forward and deep links work without a
 // routing dependency; aria-current marks the page.
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import type { DeviceState } from "@/api/local";
@@ -54,12 +54,16 @@ export function Shell({
 }) {
   const { t } = useTranslation();
   const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const appearanceButton = useRef<HTMLButtonElement>(null);
   const conn = connection(device, t);
 
   useEffect(() => {
     if (!appearanceOpen) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setAppearanceOpen(false);
+      // CB-3840: the first Escape closes the text of a button (the tooltip marks the key as used); the next one the panel.
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (document.getElementById("appearance-panel")?.contains(document.activeElement)) appearanceButton.current?.focus();
+      setAppearanceOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -136,6 +140,7 @@ export function Shell({
                   <span aria-hidden>?</span>
                 </HintButton>
                 <HintButton
+                  ref={appearanceButton}
                   hint={t("hint.appearance")}
                   type="button"
                   onClick={() => setAppearanceOpen((open) => !open)}

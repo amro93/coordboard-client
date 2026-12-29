@@ -71,6 +71,24 @@ test("it comes on hover and at once with the keyboard; the first Escape closes i
   await expect(page.getByTestId("agent-drawer")).toHaveCount(0);
 });
 
+test("CB-3840: in the Appearance panel the first Escape closes only the hint, the next one the panel", async ({ page }) => {
+  await open(page, "/");
+  const opener = page.getByRole("button", { name: "Appearance" });
+  const panel = page.getByTestId("appearance-section");
+  await opener.click();
+  await page.keyboard.press("Tab");
+  const light = panel.getByRole("button", { name: "Light" });
+  await expect(light).toBeFocused();
+  await expect(tooltip(page)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(tooltip(page)).toHaveCount(0);
+  await expect(panel).toBeVisible();
+  await expect(light).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(opener).toBeFocused();
+});
+
 test("a grey button gives its reason to the mouse and the keyboard, and does nothing", async ({ page }) => {
   await open(page, "/#/agents");
   const idle = stateWith(1);

@@ -128,7 +128,7 @@ export function PoliciesPanel() {
                         <DotText tone={a.cliAvailable ? "ok" : "bad"}>{a.cliAvailable ? t("policies.cliReady") : t("policies.cliMissing")}</DotText>
                       )}
                     </Td>
-                    <Td className="break-all font-mono">{a.workDir ?? "—"}</Td>
+                    <Td className="min-w-48 break-all font-mono">{a.workDir ?? "—"}</Td>
                   </tr>
                 ))}
               </tbody>
@@ -143,32 +143,34 @@ export function PoliciesPanel() {
         {clis.length === 0 ? (
           <Empty>{t("policies.clisNotChecked")}</Empty>
         ) : (
-          <table className="w-full">
-            <thead>
-              <tr>
-                <Th>{t("policies.cliName")}</Th>
-                <Th>{t("policies.provider")}</Th>
-                <Th>{t("policies.status")}</Th>
-                <Th>{t("policies.version")}</Th>
-                <Th>{t("policies.path")}</Th>
-              </tr>
-            </thead>
-            <tbody>
-              {clis.map((c) => (
-                <tr key={c.name} className="border-t">
-                  <Td className="font-semibold">{c.name}</Td>
-                  <Td>{c.provider}</Td>
-                  <Td>
-                    <DotText tone={c.available ? "ok" : "bad"}>
-                      {c.available ? t("policies.cliReady") : `${t("policies.cliDisabled")}${c.reason ? `: ${c.reason}` : ""}`}
-                    </DotText>
-                  </Td>
-                  <Td>{c.version ?? "—"}</Td>
-                  <Td className="break-all font-mono">{c.path ?? "—"}</Td>
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead>
+                <tr>
+                  <Th>{t("policies.cliName")}</Th>
+                  <Th>{t("policies.provider")}</Th>
+                  <Th>{t("policies.status")}</Th>
+                  <Th>{t("policies.version")}</Th>
+                  <Th>{t("policies.path")}</Th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {clis.map((c) => (
+                  <tr key={c.name} className="border-t">
+                    <Td className="font-semibold">{c.name}</Td>
+                    <Td>{c.provider}</Td>
+                    <Td>
+                      <DotText tone={c.available ? "ok" : "bad"}>
+                        {c.available ? t("policies.cliReady") : `${t("policies.cliDisabled")}${c.reason ? `: ${c.reason}` : ""}`}
+                      </DotText>
+                    </Td>
+                    <Td>{c.version ?? "—"}</Td>
+                    <Td className="min-w-48 break-all font-mono">{c.path ?? "—"}</Td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </Card>
     </div>
