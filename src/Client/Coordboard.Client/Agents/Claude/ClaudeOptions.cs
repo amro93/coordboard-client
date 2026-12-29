@@ -18,6 +18,9 @@ public sealed record ClaudePreviewArg(string Text, string From);
 public sealed record ClaudePreview(string Start, string? Program, IReadOnlyList<ClaudePreviewArg> Args, string? Line, JsonNode? Console,
     IReadOnlyList<ClaudeOptionNote> Problems, IReadOnlyList<ClaudeOptionNote> Notes)
 {
+    /// <summary>CB-3879: the shell <see cref="Line"/> can be pasted into (<see cref="PastedCommand"/>); null without a line.</summary>
+    public string? Shell { get; init; }
+
     /// <summary>The permission mode the console's session is set to right after it opens; null: its own.</summary>
     public string? Mode { get; init; }
 }
@@ -219,9 +222,13 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
 
         var exe = chosen.Program ?? program ?? "claude";
         var own = chosen.Args.ToHashSet(StringComparer.Ordinal);
-        var shown = args.Select((a, i) => new ClaudePreviewArg(ClaudeStartArgs.Show(a, withText: true),
+        // The value behind "--some-key" as an argument of its own is hidden by that name. All is hidden before the line is quoted: a
+        // search in the quoted line could take one of its quotes.
+        var shown = args.Select((a, i) => new ClaudePreviewArg(
+            i > 0 && args[i - 1].StartsWith('-') && args[i - 1].AsSpan().IndexOfAny('=', ' ') < 0 && ReportRedactor.NamesSecret(args[i - 1])
+                ? ReportRedactor.Mask : ClaudeStartArgs.Show(a, withText: true),
             own.Contains(a) ? "you" : agent?.Model is { Length: > 0 } && (a == "--model" || (i > 0 && args[i - 1] == "--model")) ? "board" : "client")).ToList();
-        return new(start, exe, shown, ReportRedactor.RedactKeepLines(Doctor.AppProcesses.JoinArgs([exe, .. shown.Select(a => a.Text)])), null, [], notes);
+        return new(start, exe, shown, PastedCommand.Line(exe, [.. shown.Select(a => a.Text)], PastedCommand.Shell), null, [], notes) { Shell = PastedCommand.Shell };
     }
 
     /// <summary>The Claude Code the console's adapter starts, when the client chose it; null: the adapter's own.</summary>

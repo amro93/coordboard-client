@@ -184,7 +184,8 @@ limit counts only the yes. The client never guesses it from the amount, and neve
 Each agent that runs Claude Code can have start options of its own on this computer, for example how hard Claude thinks
 or one more folder it may work in. Choose them on the local page: **Agents**, the agent, **Start options**. The page explains each
 option, shows an example and says at its field what is wrong with a value. Below stands the finished command for a new run, a
-continued run, a window and the console, with keys hidden. A change counts from the next run; the page says when the session that
+continued run, a window and the console, with keys hidden. A copied command can be pasted into the shell the page names
+(PowerShell on Windows; bash, zsh or sh on Linux and macOS) and gives Claude exactly the values shown. A change counts from the next run; the page says when the session that
 runs now still has the old options.
 
 They are saved in `client.json` under the agent:
