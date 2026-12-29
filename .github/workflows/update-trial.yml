@@ -1,11 +1,10 @@
 name: Update trial on Windows
-# Trial of the update from 1.4.1 to the not yet published 1.4.2, never merged. The new build is a Build run's files.
+# Trial of the update between two published versions, never merged.
 on:
   workflow_dispatch:
     inputs:
       from: { required: true }
-      to: { required: true, description: "only the name of the file; the build comes from build_run" }
-      build_run: { required: true }
+      to: { required: true }
       only_wake: { type: boolean, default: false }
 permissions:
   contents: read
@@ -13,7 +12,6 @@ permissions:
 env:
   FROM: ${{ inputs.from }}
   TO: ${{ inputs.to }}
-  BUILD_RUN: ${{ inputs.build_run }}
 jobs:
   wake:
     name: wake, stop and way back, ${{ matrix.os }}
@@ -34,8 +32,8 @@ jobs:
           [ "$RUNNER_OS" = Windows ] && rid=win-x64 || rid=linux-x64
           gh release download "v$FROM" --repo "$GITHUB_REPOSITORY" --dir old --pattern "*-$rid.zip" --pattern SHA256SUMS.txt
           (cd old && grep -- "-$rid.zip" SHA256SUMS.txt > one.txt && sha256sum -c one.txt)
-          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name "coordboard-client-$rid" --dir built
-          (cd built && sha256sum -c ./*.sha256)
+          gh release download "v$TO" --repo "$GITHUB_REPOSITORY" --dir built --pattern "*-$rid.zip" --pattern SHA256SUMS.txt
+          (cd built && grep -- "-$rid.zip" SHA256SUMS.txt > one.txt && sha256sum -c one.txt)
           $([ "$RUNNER_OS" = Windows ] && echo python || echo python3) -m zipfile -e old/*.zip installed; chmod +x installed/coordboard-client* ; mv built/*.zip new-build.zip
           echo "RID=$rid" >> "$GITHUB_ENV"
       - name: Try it
@@ -69,11 +67,11 @@ jobs:
           case "$RUNNER_OS" in Windows) rid=win-x64;; macOS) rid=osx-arm64;; *) rid=linux-x64;; esac
           gh release download "v$FROM" --repo "$GITHUB_REPOSITORY" --dir "zips/$FROM" --pattern "*-$rid.zip" --pattern SHA256SUMS.txt
           (cd "zips/$FROM" && grep -- "-$rid.zip" SHA256SUMS.txt > one.txt && if command -v sha256sum > /dev/null; then sha256sum -c one.txt; else shasum -a 256 -c one.txt; fi)
-          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name "coordboard-client-$rid" --dir built
-          (cd built && if command -v sha256sum > /dev/null; then sha256sum -c ./*.sha256; else shasum -a 256 -c ./*.sha256; fi)
+          gh release download "v$TO" --repo "$GITHUB_REPOSITORY" --dir built --pattern "*-$rid.zip" --pattern SHA256SUMS.txt
+          (cd built && grep -- "-$rid.zip" SHA256SUMS.txt > one.txt && if command -v sha256sum > /dev/null; then sha256sum -c one.txt; else shasum -a 256 -c one.txt; fi)
           mkdir -p "zips/$TO"; cp built/*.zip "zips/$TO/coordboard-client-$TO-$rid.zip"
           echo "RID=$rid" >> "$GITHUB_ENV"
-          echo "old: v$FROM is $(gh api "repos/$GITHUB_REPOSITORY/commits/v$FROM" --jq .sha); new: build run $BUILD_RUN of $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" --jq .head_sha)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "old: v$FROM is $(gh api "repos/$GITHUB_REPOSITORY/commits/v$FROM" --jq .sha); new: v$TO is $(gh api "repos/$GITHUB_REPOSITORY/commits/v$TO" --jq .sha)" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - name: What presses the button
