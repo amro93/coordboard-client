@@ -116,6 +116,9 @@ public interface IAcpSession : IAsyncDisposable
     /// </summary>
     AcpModes? Modes => null;
 
+    /// <summary>CB-1938: the slash commands the agent advertises, as it last reported them; null when it never did, empty when it took them back.</summary>
+    IReadOnlyList<AcpCommand>? Commands => null;
+
     /// <summary>
     /// CB-1937: switches the session's mode with <c>session/set_mode</c>. The result carries the mode the agent now
     /// runs, or the agent's reason when it refused.

@@ -75,6 +75,28 @@ public sealed class LoopWindowTests
     }
 
     [Fact]
+    public void CB3995_a_call_without_an_answer_is_taken_back_by_its_own_time()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var loops = new LoopDetector(clock);
+        var run = Guid.NewGuid();
+        loops.Observe(run, "task_update", Update, out var lost).ShouldBeFalse();
+        clock.Advance(LoopDetector.Window + TimeSpan.FromSeconds(1)); // it waited past the window before it was given up
+        for (var i = 1; i < LoopDetector.Threshold; i++)
+        {
+            loops.Observe(run, "task_update", Update).ShouldBeFalse();
+        }
+
+        loops.TakeBack(run, lost.ShouldNotBeNull());
+
+        loops.Observe(run, "task_update", Update).ShouldBeTrue(); // the four answered calls after it kept their count
+        loops.Observe(run, "board_wait", NoArgs, out var none);
+        none.ShouldBeNull();
+        loops.TakeBack(Guid.NewGuid(), lost); // a run that ended meanwhile
+        loops.RunsKept.ShouldBe(1);
+    }
+
+    [Fact]
     public void A_loop_clears_once_the_window_is_quiet_and_the_run_can_go_on()
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);

@@ -480,6 +480,45 @@ public sealed class RobustMcpSessionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CB3995_an_outage_in_an_http_session_is_not_a_loop_and_answered_repeats_still_are()
+    {
+        var sid = await InitSessionAsync();
+        var away = true;
+        var sent = 0;
+        _board.Handler = (_, _, _) =>
+        {
+            sent++;
+            return Task.FromResult(away
+                ? new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent("<html>Bad Gateway</html>", Encoding.UTF8, "text/html") }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"jsonrpc":"2.0","id":1,"result":{"ok":true}}""", Encoding.UTF8, "application/json") });
+        };
+        async Task<string> Call(int id)
+        {
+            var r = await _client.SendAsync(PostMcp($$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"tools/call","params":{"name":"board_done","arguments":{"id":7} } }""", sid));
+            r.StatusCode.ShouldBe(HttpStatusCode.OK);
+            r.Headers.GetValues("Mcp-Session-Id").Single().ShouldBe(sid);
+            return await r.Content.ReadAsStringAsync();
+        }
+
+        for (var i = 1; i <= 5; i++)
+        {
+            var text = await Call(i);
+            text.ShouldContain("Wait about 30 seconds");
+            text.ShouldContain($"\"id\":{i}");
+        }
+
+        away = false;
+        for (var i = 6; i <= 9; i++)
+        {
+            (await Call(i)).ShouldContain("\"ok\":true");
+        }
+
+        sent.ShouldBe(9);
+        (await Call(10)).ShouldContain("Loop detected");
+        sent.ShouldBe(9);
+    }
+
+    [Fact]
     public async Task Stdio_shim_retries_transient_drops_and_tracks_Last_Event_ID()
     {
         var seenLastEventIds = new List<string?>();
