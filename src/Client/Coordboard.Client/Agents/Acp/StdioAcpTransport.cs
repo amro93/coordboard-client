@@ -12,6 +12,16 @@ public interface IAcpProcessTransport : IAcpTransport, IDisposable
 
     /// <summary>Completes when the agent's output ends (the process exited or closed stdout).</summary>
     Task Exited { get; }
+
+    /// <summary>
+    /// CB-1970: ends the agent and proves it: its input is closed, it gets <paramref name="grace"/> to go by itself, then what
+    /// is left of its process tree is ended. True when nothing of it runs any more. May be asked again, also after a dispose.
+    /// </summary>
+    Task<bool> EndAsync(TimeSpan grace)
+    {
+        Dispose();
+        return Task.FromResult(true);
+    }
 }
 
 /// <summary>CB-1207: makes the transport for an agent command in a folder (the seam tests replace).</summary>
@@ -47,6 +57,8 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
     private readonly CancellationTokenSource _readCts = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private Process? _proc;
+    private AgentTree? _tree;
+    private volatile bool _treeEnded;
     private int _stderrLines;
     private int _disposed;
 
@@ -108,6 +120,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
             throw new AcpStartException(AcpFailure.StartFailed, $"'{_agent}' did not start: {ex.Message}", ex);
         }
 
+        _tree = new AgentTree(_proc.Id);
         var token = _readCts.Token;
         var proc = _proc;
         _ = Task.Run(() => ReadOutputAsync(proc, token), CancellationToken.None);
@@ -136,9 +149,9 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
             await _proc.StandardInput.FlushAsync(ct).ConfigureAwait(false);
             return true;
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or ObjectDisposedException)
         {
-            // The agent closed its stdin (it exited): the reader reports the end of its output.
+            // The agent closed its stdin (it exited), or it is being ended: the reader reports the end of its output.
             return false;
         }
         finally
@@ -149,6 +162,38 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
 
     public Task<bool> SendMessageAsync(string message, AcpTransportSendOptions options, CancellationToken ct = default) =>
         SendMessageAsync(message, ct);
+
+    /// <summary>After the grace: how long the killed processes may take to be gone.</summary>
+    internal static readonly TimeSpan KillLimit = TimeSpan.FromSeconds(5);
+
+    public async Task<bool> EndAsync(TimeSpan grace)
+    {
+        if (_tree is not { } tree) return true; // never started
+        tree.Running(); // what it has started by now: once it has gone, its children can't be found any more
+        if (grace > TimeSpan.Zero && Volatile.Read(ref _disposed) == 0)
+        {
+            await CloseInputAsync().ConfigureAwait(false);
+            _treeEnded = await tree.GoneAsync(grace, kill: false).ConfigureAwait(false);
+        }
+
+        if (!_treeEnded) _treeEnded = await tree.GoneAsync(KillLimit, kill: true).ConfigureAwait(false);
+        if (!_treeEnded) _logger.LogWarning("ACP agent {Agent}: {Count} of its processes still run after they were killed", _agent.Executable, tree.Running().Count);
+        return _treeEnded;
+    }
+
+    /// <summary>The end of its input tells an agent to go. Its output is still read, so it can finish what it writes.</summary>
+    private async Task CloseInputAsync()
+    {
+        try
+        {
+            // The stream itself: the writer would first wait for a message that an agent which reads nothing never takes.
+            await Task.Run(() => _proc!.StandardInput.BaseStream.Dispose()).WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is TimeoutException or IOException or InvalidOperationException)
+        {
+            _logger.LogDebug(e, "ACP agent {Agent}: its input could not be closed", _agent.Executable);
+        }
+    }
 
     public void Dispose()
     {
@@ -223,7 +268,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
 
         try
         {
-            if (_proc is not null)
+            if (_proc is not null && !_treeEnded)
             {
                 _proc.Kill(entireProcessTree: true);
                 if (!_proc.TryWaitForExitStatus(TimeSpan.FromSeconds(2), out _))

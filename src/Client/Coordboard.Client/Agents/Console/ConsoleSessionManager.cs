@@ -85,7 +85,8 @@ public sealed class ConsoleSessionManager(
     TimeProvider clock,
     ConsoleSessionMemory? memory = null,
     IKiloServeAttach? kilo = null,
-    ReadingCommands? reading = null) : IHostedService, IAsyncDisposable
+    ReadingCommands? reading = null,
+    IAcpSessionSupervisor? supervisor = null) : IHostedService, IAsyncDisposable
 {
     /// <summary>CB-3910: whether Claude Code would run as root here (a test says it itself).</summary>
     internal bool RunsAsRoot { get; set; } = Claude.ClaudeStartArgs.RunsAsRoot;
@@ -146,6 +147,13 @@ public sealed class ConsoleSessionManager(
     private readonly TimeProvider _clock = clock;
     private readonly ConsoleSessionMemory _memory = memory ?? ConsoleSessionMemory.For(config);
     private readonly IKiloServeAttach _kilo = kilo ?? new NoKiloServeAttach();
+    private readonly IAcpSessionSupervisor _supervisor = supervisor ?? new AcpSessionSupervisor(new SessionRegistry(clock, log), clock, log);
+
+    /// <summary>CB-1970: one open or attach of an agent's console at a time, so two that come together don't both start an agent.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _openTurns = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>CB-1970: how long a closing session waits for the agent to take the cancel of its turn.</summary>
+    private static readonly TimeSpan CancelLimit = TimeSpan.FromSeconds(2);
 
     private sealed record QueuedPrompt(string Text, string? By, IReadOnlyList<LocalPromptFile> Files);
 
@@ -165,6 +173,12 @@ public sealed class ConsoleSessionManager(
         /// <summary>Set (under <see cref="Gate"/>) when this console is forgotten: its later uploads are not remembered again.</summary>
         public bool Forgotten { get; set; }
         public IAcpSession? Session { get; set; }
+
+        /// <summary>CB-1970: the hold on the agent's process, from before its start; null for an attached session.</summary>
+        public AcpLease? Lease { get; set; }
+
+        /// <summary>CB-1970: a prompt and a reopen that come together open one session.</summary>
+        public SemaphoreSlim Opening { get; } = new(1, 1);
 
         /// <summary>The agent's ACP session id, kept after the session is lost so the reopened one resumes it (session/load).</summary>
         public string? LastAcpSessionId { get; set; }
@@ -272,6 +286,27 @@ public sealed class ConsoleSessionManager(
     public async Task<ConsoleOutcome> OpenAsync(string handle, Guid sessionId, CancellationToken ct = default)
     {
         if (sessionId == Guid.Empty) return new ConsoleOutcome("refused", "the console session id is required");
+        // CB-1970: another console, also one that is only starting, makes way now and not when its start is over.
+        if (Find(handle) is { } other && other.SessionId != sessionId) await CloseAsync(handle, "replaced by a new session", ct).ConfigureAwait(false);
+        return await InTurnAsync(handle, () => OpenInTurnAsync(handle, sessionId, ct), ct).ConfigureAwait(false);
+    }
+
+    private async Task<ConsoleOutcome> InTurnAsync(string handle, Func<Task<ConsoleOutcome>> open, CancellationToken ct)
+    {
+        var turn = _openTurns.GetOrAdd(handle, _ => new SemaphoreSlim(1, 1));
+        await turn.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await open().ConfigureAwait(false);
+        }
+        finally
+        {
+            turn.Release();
+        }
+    }
+
+    private async Task<ConsoleOutcome> OpenInTurnAsync(string handle, Guid sessionId, CancellationToken ct)
+    {
         var existing = Find(handle);
         if (existing is not null)
         {
@@ -325,7 +360,10 @@ public sealed class ConsoleSessionManager(
     /// reuses that console: a device with no remembered console (expired after 24 h, or reinstalled) numbers its events
     /// past it instead of starting at 1 and having the board drop them as duplicates.
     /// </summary>
-    public async Task<ConsoleOutcome> AttachAsync(string handle, Guid sessionId, long? boardSequence, CancellationToken ct = default)
+    public Task<ConsoleOutcome> AttachAsync(string handle, Guid sessionId, long? boardSequence, CancellationToken ct = default) =>
+        InTurnAsync(handle, () => AttachInTurnAsync(handle, sessionId, boardSequence, ct), ct);
+
+    private async Task<ConsoleOutcome> AttachInTurnAsync(string handle, Guid sessionId, long? boardSequence, CancellationToken ct)
     {
         if (sessionId == Guid.Empty) return new ConsoleOutcome("refused", "the console session id is required");
         var existing = Find(handle);
@@ -865,7 +903,8 @@ public sealed class ConsoleSessionManager(
 
         List<string> handles;
         lock (_gate) handles = [.. _open.Keys];
-        foreach (var h in handles) await CloseAsync(h, "client stopped", CancellationToken.None).ConfigureAwait(false);
+        // CB-1970: together, so that one agent that doesn't react does not use up the time of the others.
+        await Task.WhenAll(handles.Select(h => CloseAsync(h, "client stopped", CancellationToken.None))).ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
@@ -948,7 +987,15 @@ public sealed class ConsoleSessionManager(
     {
         var open = new OpenConsole(handle, sessionId, this, startSequence, unsent ?? []) { LastActivityAt = _clock.GetUtcNow() };
         open.Uploader.Sent = sequence => Remember(open, sequence);
-        lock (_gate) _open[handle] = open;
+        OpenConsole? before;
+        lock (_gate)
+        {
+            _open.TryGetValue(handle, out before);
+            _open[handle] = open;
+        }
+
+        // CB-1970: a prompt opened one of its own while this one was on its way: it is closed, not forgotten with its agent running.
+        if (before is not null) _ = CloseOpenAsync(before, "replaced by a new session", CancellationToken.None);
         return open;
     }
 
@@ -1106,6 +1153,21 @@ public sealed class ConsoleSessionManager(
     private async Task<bool> EnsureSessionAsync(string handle, OpenConsole open, CancellationToken ct)
     {
         if (open.Session is not null) return true;
+        await open.Opening.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return open.Session is not null || await OpenSessionAsync(handle, open, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            open.Opening.Release();
+        }
+    }
+
+    private const string ClosedMeanwhile = "the console session was closed";
+
+    private async Task<bool> OpenSessionAsync(string handle, OpenConsole open, CancellationToken ct)
+    {
         open.OpenError = null;
         if (!ResolveCommand(handle, out var command, out var why))
         {
@@ -1116,7 +1178,6 @@ public sealed class ConsoleSessionManager(
         var cfg = _config.Current;
         var local = cfg.Agents.GetValueOrDefault(handle);
         var workDir = local?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir) ? dir : null;
-        var folder = workDir ?? Path.GetTempPath();
         // CB-2176: a headless Kilo console session gets auto-approve on before its ACP process starts (default on;
         // agents.<handle>.kiloAutoApprove = false opts out). Only the agent's own work folder is written: never the
         // temp fallback, where every Kilo run started under %TEMP% would pick the config up.
@@ -1154,23 +1215,74 @@ public sealed class ConsoleSessionManager(
             }
         }
 
+        AcpLease? lease;
+        try
+        {
+            lease = await _supervisor.AcquireAsync(cfg.Project ?? "", handle, StillOpen, ct).ConfigureAwait(false);
+        }
+        catch (AcpStartException e)
+        {
+            _log.Write(LogKinds.Error, handle, $"console session not opened: {e.Message}");
+            open.OpenError = Short(e.Message);
+            open.Uploader.Enqueue("session.open_failed", new { failure = e.Failure.ToString(), message = Short(e.Message), after = (string?)null });
+            return false;
+        }
+
+        if (lease is null)
+        {
+            open.OpenError = ClosedMeanwhile;
+            return false;
+        }
+
         var token = localTokens.Issue(new AgentBinding(cfg.Project ?? "", handle, open.SessionId, Guid.NewGuid()) { Console = true });
+        var opened = false;
+        try
+        {
+            return opened = await OpenLeasedAsync(handle, open, lease, token, command!, workDir, mode, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!opened)
+            {
+                localTokens.Revoke(token);
+                await _supervisor.EndAsync(lease, "could not open").ConfigureAwait(false);
+            }
+        }
+
+        bool StillOpen()
+        {
+            lock (open.Gate) return !open.Closed;
+        }
+    }
+
+    /// <summary>Starts the agent under <paramref name="lease"/> and takes its session; false (nothing kept) when that fails or the console closes meanwhile.</summary>
+    private async Task<bool> OpenLeasedAsync(string handle, OpenConsole open, AcpLease lease, string token, AcpAgentCommand command, string? workDir, string? mode,
+        CancellationToken ct)
+    {
         var mcp = new AcpMcpServer("coordboard", _host.McpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
         string? resume;
         string? lostReason;
         lock (open.Gate)
         {
+            if (open.Closed)
+            {
+                open.OpenError = ClosedMeanwhile;
+                return false;
+            }
+
+            open.Lease = lease; // from here on a close ends it, also while it starts
             resume = open.LastAcpSessionId;
             lostReason = open.LostReason;
         }
 
         if (lostReason is not null) open.Uploader.Enqueue("session.reopening", new { after = lostReason });
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Ending);
         AcpOpenResult opened = default!;
         for (var attempt = 1; attempt <= OpenAttempts; attempt++)
         {
-            opened = await acp.OpenAsync(command!, folder, ct, [mcp],
-                (request, tokenCt) => DecidePermissionAsync(handle, open, workDir, request, tokenCt), mode: mode, resumeSessionId: resume).ConfigureAwait(false);
-            if (opened.Ok || attempt == OpenAttempts || !IsTransient(opened.Failure?.Failure)) break;
+            opened = await lease.OpenAsync(_ => acp.OpenAsync(command, workDir ?? Path.GetTempPath(), stop.Token, [mcp],
+                (request, tokenCt) => DecidePermissionAsync(handle, open, workDir, request, tokenCt), mode: mode, resumeSessionId: resume)).ConfigureAwait(false);
+            if (opened.Ok || lease.Ending.IsCancellationRequested || attempt == OpenAttempts || !IsTransient(opened.Failure?.Failure)) break;
             // A slow cold start (npx, a first run) or an agent that died during the handshake: one more try after a pause.
             _log.Write(LogKinds.Info, handle, $"console session not opened ({opened.Failure?.Failure}); trying again");
             open.Uploader.Enqueue("session.retrying", new
@@ -1181,13 +1293,36 @@ public sealed class ConsoleSessionManager(
                 of = OpenAttempts,
                 inSeconds = (int)OpenRetryDelay.TotalSeconds,
             });
-            await Task.Delay(OpenRetryDelay, _clock, ct).ConfigureAwait(false);
+            try
+            {
+                await Task.Delay(OpenRetryDelay, _clock, stop.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                break; // it is to end: no second try
+            }
+        }
+
+        bool closed;
+        lock (open.Gate)
+        {
+            closed = open.Closed;
+            if (!closed && opened.Session is { } mine)
+            {
+                open.Session = mine;
+                open.LocalToken = token;
+            }
+        }
+
+        if (closed)
+        {
+            open.OpenError = ClosedMeanwhile;
+            return false;
         }
 
         if (opened.Session is not { } session)
         {
-            localTokens.Revoke(token);
-            var detail = opened.Failure?.Detail ?? why ?? "the ACP session could not be opened";
+            var detail = opened.Failure?.Detail ?? "the ACP session could not be opened";
             open.OpenError = Short(detail);
             if (ReportAuthRequired(open, opened.Failure)) _log.Write(LogKinds.Error, handle, "console session refused: the agent app is signed out");
             // Its own kind, so the page shows a failed open (and what sending a prompt does next), not a generic error.
@@ -1195,8 +1330,6 @@ public sealed class ConsoleSessionManager(
             return false;
         }
 
-        open.Session = session;
-        open.LocalToken = token;
         var app = AppFor(handle);
         open.OnUpdate = ev =>
         {
@@ -1235,7 +1368,7 @@ public sealed class ConsoleSessionManager(
             open.Steps.Forget(); // CB-3484: a new process has no background agents
         }
 
-        open.Uploader.Enqueue("session.started", new { agent = session.Agent, acp = command!.Executable, mcpPassed = session.McpPassed, resumed = session.Resumed });
+        open.Uploader.Enqueue("session.started", new { agent = session.Agent, acp = command.Executable, mcpPassed = session.McpPassed, resumed = session.Resumed });
         if (lostReason is not null)
         {
             open.Uploader.Enqueue("session.reconnected", new { resumed = session.Resumed, after = lostReason });
@@ -1302,10 +1435,13 @@ public sealed class ConsoleSessionManager(
         string? token;
         Action<AcpSessionUpdateEvent>? onUpdate;
         List<(Guid Id, PendingPermission P)> pending;
+        AcpLease? lease;
         lock (open.Gate)
         {
             if (open.Closed || !ReferenceEquals(open.Session, session)) return;
             open.Session = null;
+            lease = open.Lease;
+            open.Lease = null;
             open.LostReason = why;
             token = open.LocalToken;
             open.LocalToken = null;
@@ -1329,11 +1465,20 @@ public sealed class ConsoleSessionManager(
         _log.Write(LogKinds.Error, handle, attachedOnly
             ? $"attached Kilo session lost ({why}); the person's window ended it or closed"
             : $"console session lost ({why}); the next prompt or Restart opens a new one");
+        await EndSessionAsync(handle, session, lease, why).ConfigureAwait(false);
+    }
+
+    /// <summary>CB-1970: ends the agent of a console and waits until its process is gone; an attached session is only let go.</summary>
+    private async Task EndSessionAsync(string handle, IAcpSession? session, AcpLease? lease, string reason)
+    {
         try
         {
-            await session.DisposeAsync().ConfigureAwait(false);
+            if (lease is not null) await _supervisor.EndAsync(lease, reason).ConfigureAwait(false);
+            else if (session is not null) await session.DisposeAsync().ConfigureAwait(false);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+#pragma warning disable CA1031 // the rest of the close goes on
+        catch (Exception e)
+#pragma warning restore CA1031
         {
             _log.Write(LogKinds.Info, handle, $"console session dispose failed: {e.Message}");
         }
@@ -1941,6 +2086,7 @@ public sealed class ConsoleSessionManager(
     {
         CancellationTokenSource? turn;
         IAcpSession? session;
+        AcpLease? lease;
         List<(Guid Id, PendingPermission P)> pending;
         List<QueuedPrompt> dropped;
         lock (open.Gate)
@@ -1952,6 +2098,7 @@ public sealed class ConsoleSessionManager(
             open.QueueReason = null;
             turn = open.TurnCts;
             session = open.Session;
+            lease = open.Lease;
             pending = [.. open.Pending.Select(kv => (kv.Key, kv.Value))];
             open.Pending.Clear();
         }
@@ -1974,7 +2121,7 @@ public sealed class ConsoleSessionManager(
             await CancelTurnAsync(turn).ConfigureAwait(false);
             if (session is not null)
             {
-                try { await session.CancelAsync(ct).ConfigureAwait(false); }
+                try { await session.CancelAsync(ct).WaitAsync(CancelLimit, ct).ConfigureAwait(false); }
                 catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { _log.Write(LogKinds.Info, null, $"console close cancel failed: {e.Message}"); }
             }
         }
@@ -1983,12 +2130,10 @@ public sealed class ConsoleSessionManager(
         // A stopped client, an idle close or a failed open keep what is remembered: the board may name this console again.
         if (EndsForGood(reason)) Forget(open);
         open.Uploader.Enqueue("session.closed", new { reason, code = CloseCode(reason) });
+        // CB-1970: the agent ends whether or not the board can be told, and neither waits for the other.
+        var ended = EndSessionAsync(open.Handle, session, lease, reason);
         await open.Uploader.CloseAsync(ct).ConfigureAwait(false);
-        if (session is not null)
-        {
-            try { await session.DisposeAsync().ConfigureAwait(false); }
-            catch (Exception e) { _log.Write(LogKinds.Info, null, $"console session dispose failed: {e.Message}"); }
-        }
+        await ended.ConfigureAwait(false);
 
         if (open.LocalToken is { } token)
         {

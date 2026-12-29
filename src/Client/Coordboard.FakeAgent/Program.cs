@@ -31,6 +31,9 @@ namespace Coordboard.FakeAgent;
 /// <c>fake-agent verify</c> is a test command for the verify gate: exit 1 when the folder holds the FAKE_TESTS_FAIL marker.
 /// <c>fake-agent echo-args ...</c> prints its arguments as a JSON array and exits 7 (CB-2635).
 /// With <c>FAKE_ECHO_ARGS=1</c> it does the same for any arguments, so a start can be compared with what the page showed (CB-3619).
+/// <c>fake-agent acp</c> speaks ACP over stdin and stdout until its input ends (CB-1970). <c>FAKE_ACP</c> adds: <c>child</c>, a
+/// process of its own that never ends; <c>deaf</c>, it answers no prompt and no cancel and stays when its input ends. Each process
+/// adds a line with its id to the file <c>FAKE_PIDS</c> names.
 /// Arguments like a real CLI are accepted and ignored except <c>--resume &lt;id&gt;</c>, which keeps the session id.
 /// </summary>
 public static class Program
@@ -53,6 +56,13 @@ public static class Program
         {
             Console.WriteLine(JsonSerializer.Serialize(args));
             return 7;
+        }
+
+        if (args.Length > 0 && args[0] == "acp") return Acp();
+        if (args.Length > 0 && args[0] == "acp-child")
+        {
+            WritePid();
+            Thread.Sleep(Timeout.Infinite);
         }
 
         if (args.Length > 0 && args[0] == "--version")
@@ -139,6 +149,54 @@ public static class Program
             default:
                 Console.Error.WriteLine($"fake-agent: unknown mode '{mode}' (modes: {string.Join(", ", Modes)})");
                 return 2;
+        }
+    }
+
+    private static int Acp()
+    {
+        var what = (Environment.GetEnvironmentVariable("FAKE_ACP") ?? "").Split(',');
+        var deaf = what.Contains("deaf");
+        WritePid();
+        if (what.Contains("child"))
+        {
+            var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
+            if (Path.GetFileNameWithoutExtension(start.FileName) == "dotnet") start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "fake-agent.dll"));
+            start.ArgumentList.Add("acp-child");
+            using var child = Process.Start(start);
+        }
+
+        while (Console.In.ReadLine() is { } line)
+        {
+            using var message = JsonDocument.Parse(line);
+            if (!message.RootElement.TryGetProperty("id", out var id) || !message.RootElement.TryGetProperty("method", out var method)) continue;
+            var result = method.GetString() switch
+            {
+                "initialize" => """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[],"agentInfo":{"name":"fake","version":"1.0"}}""",
+                "session/new" => """{"sessionId":"s1"}""",
+                "session/prompt" => deaf ? null : """{"stopReason":"end_turn"}""",
+                _ => "{}",
+            };
+            if (result is not null) Console.WriteLine($"{{\"jsonrpc\":\"2.0\",\"id\":{id.GetRawText()},\"result\":{result}}}");
+        }
+
+        if (deaf) Thread.Sleep(Timeout.Infinite);
+        return 0;
+    }
+
+    private static void WritePid()
+    {
+        if (Environment.GetEnvironmentVariable("FAKE_PIDS") is not { Length: > 0 } file) return;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.AppendAllText(file, Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "\n");
+                return;
+            }
+            catch (IOException) when (attempt < 100)
+            {
+                Thread.Sleep(10); // another of them is writing
+            }
         }
     }
 

@@ -81,6 +81,16 @@ public interface IAcpSession : IAsyncDisposable
     Task CancelAsync(CancellationToken ct = default);
 
     /// <summary>
+    /// CB-1970: disposes the session, but lets the agent go by itself first: at most <paramref name="grace"/>, then its process
+    /// tree is ended. True when nothing of it runs any more. May be asked again when it was false.
+    /// </summary>
+    async Task<bool> EndAsync(TimeSpan grace)
+    {
+        await DisposeAsync().ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
     /// Raised for each normalized turn event while a prompt runs (agent text, usage, tool call, error). Subscribe before
     /// <see cref="PromptAsync(string, CancellationToken, TimeSpan?)"/>; handlers run on the transport's read thread and must not block it.
     /// </summary>
@@ -174,4 +184,7 @@ public static class AcpSessionEnd
 public sealed record AcpOpenResult(IAcpSession? Session, AcpDelivery? Failure)
 {
     public bool Ok => Session is not null;
+
+    /// <summary>CB-1970: the session of a failed open whose process could not be ended; null when nothing runs.</summary>
+    public IAcpSession? Left { get; init; }
 }
