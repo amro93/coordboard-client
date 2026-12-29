@@ -282,6 +282,37 @@ public sealed class DeviceStatusTests
     }
 
     [Fact]
+    public async Task A_stop_that_waits_for_a_report_sends_no_heartbeat_meanwhile()
+    {
+        // CB-3862: with a board that did not answer, the client went on with its signs of life for as long as the stop took.
+        const string Agent = "claude-web-1";
+        using var h = WorkerHarness.Create(new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() },
+            beat: TimeSpan.FromMilliseconds(20));
+        h.Host.Host.ReportWait = TimeSpan.FromSeconds(1);
+        h.Api.AgentList.Add(new AgentInfo(Guid.NewGuid(), Agent, Agent, "fake", "opus", ["web"], false, false, null));
+        var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.OnRunReport = _ =>
+        {
+            sending.TrySetResult();
+            return never.Task;
+        };
+        await h.Worker.StartAsync(default);
+        await HostHarness.Eventually(() => h.Host.Runner.Started.Count == 1, timeoutMs: 60_000);
+        h.Host.Runner.Last.ExitWith(0);
+        await sending.Task.WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => h.Api.SupervisorHeartbeats >= 2, timeoutMs: 60_000);
+
+        var stopping = h.Worker.StopAsync(default);
+        var asked = h.Api.SupervisorHeartbeats;
+        await stopping;
+
+        h.Api.SupervisorHeartbeats.ShouldBeLessThanOrEqualTo(asked + 1, "only a beat that was on its way already");
+        h.Api.SupervisorUnregisters.ShouldBe([h.Supervisor.InstanceId]);
+        never.SetResult();
+    }
+
+    [Fact]
     public async Task A_client_that_does_not_hold_the_device_sends_no_heartbeat()
     {
         using var h = WorkerHarness.Create(new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() },
