@@ -70,7 +70,7 @@ class Board(http.server.BaseHTTPRequestHandler):
             self.wfile.write(f'event: ready\ndata: {{"head":{seq[0]}}}\n\n'.encode()); self.wfile.flush(); streams.append(q)
             try:
                 while True:
-                    try: e = q.get(timeout=5)
+                    try: e = q.get(timeout=0.5)
                     except queue.Empty: e = ": beat\n\n"
                     self.wfile.write(e.encode()); self.wfile.flush()
             except OSError: pass
@@ -143,6 +143,7 @@ def ends(which, before, n):
 def live(which, v):
     k = len(versions)
     check(bool(wait(lambda: v in versions[k:], 90)), f"{which}: it reports {v}")
+    time.sleep(2)  # the stream of the client before it is noticed as gone by then
     check(bool(wait(lambda: streams, 60)), f"{which}: it listens to the board")
     signins = sum(c in ("POST /connect/device",) for c in calls); enrols = sum(c.endswith("/devices/enroll") for c in calls)
     check(signins == 1 and enrols == 1, f"{which}: the sign-in from the start holds (codes asked: {signins}, enrolled: {enrols})")
