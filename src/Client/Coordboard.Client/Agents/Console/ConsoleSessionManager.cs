@@ -211,6 +211,11 @@ public sealed class ConsoleSessionManager(
         /// <summary>CB-1937: the last <c>modes</c> state sent, so an unchanged choice is not sent again.</summary>
         public string? ModesKey { get; set; }
 
+        /// <summary>CB-1938: the commands the board has last been told of ("" for none), and the event that said so.</summary>
+        public string CommandsKey { get; set; } = "";
+
+        public long CommandsSequence { get; set; }
+
         /// <summary>CB-1937: the mode a <c>console.mode</c> asked for and who asked, until the agent reports its mode.</summary>
         public string? PendingMode { get; set; }
         public string? PendingModeBy { get; set; }
@@ -1201,6 +1206,13 @@ public sealed class ConsoleSessionManager(
                 ReportModes(open, session);
                 return;
             }
+
+            if (ev.Kind == "commands")
+            {
+                ReportCommands(open, session);
+                return;
+            }
+
             open.Uploader.Enqueue(ev.Kind, ev.Data);
             if (ev.Kind == "tool_call")
             {
@@ -1231,6 +1243,7 @@ public sealed class ConsoleSessionManager(
 
         ReportModels(open, session, always: true);
         ReportModes(open, session, always: true);
+        ReportCommands(open, session);
         _log.Write(LogKinds.Info, handle, lostReason is null
             ? $"console session opened ({session.Agent ?? command.Executable})"
             : $"console session reopened ({session.Agent ?? command.Executable}; {(session.Resumed ? "conversation resumed" : "new conversation")}) after: {lostReason}");
@@ -1381,6 +1394,25 @@ public sealed class ConsoleSessionManager(
             by,
         });
     }
+
+    /// <summary>
+    /// CB-1938: tells the page which slash commands the agent offers (<c>commands</c>), when they changed. The board keeps the
+    /// last 2,000 events of an agent, so in a long session they are said again before that one is gone.
+    /// </summary>
+    private static void ReportCommands(OpenConsole open, IAcpSession session)
+    {
+        lock (open.Gate)
+        {
+            var commands = session.Commands ?? [];
+            var key = commands.Count == 0 ? "" : JsonSerializer.Serialize(commands);
+            if (key == open.CommandsKey && (key.Length == 0 || open.Uploader.LastSequence - open.CommandsSequence < CommandsAgainAfter)) return;
+            open.CommandsKey = key;
+            open.Uploader.Enqueue("commands", AcpCommands.Data(commands));
+            open.CommandsSequence = open.Uploader.LastSequence;
+        }
+    }
+
+    internal const int CommandsAgainAfter = 1000;
 
     /// <summary>
     /// CB-1717: <c>console.model</c>: switches the open session's model over ACP. Refused while a turn runs, when the
@@ -1603,6 +1635,7 @@ public sealed class ConsoleSessionManager(
         }
 
         open.Uploader.Enqueue("turn.started", new { source = isWake ? "wake" : "console", by });
+        ReportCommands(open, session);
         open.Uploader.Enqueue("user_prompt", new { text = prompt, by = by ?? (isWake ? "wake" : "you"), files = Names(files) });
         AcpDelivery delivery;
         try

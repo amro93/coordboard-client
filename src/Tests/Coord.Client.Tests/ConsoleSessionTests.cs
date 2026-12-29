@@ -1255,6 +1255,42 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB1938_the_agents_commands_are_reported_when_they_change_and_an_agent_without_any_reports_none()
+    {
+        var (h, manager, acp) = Make(modes: ThreeModes);
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "modes"));
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "commands");
+
+        acp.Session!.Commands = [new AcpCommand("compact", "Compact the conversation", "[focus]")];
+        acp.Session.Raise("commands", new { });
+        acp.Session.Raise("commands", new { });
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "commands"));
+        var command = Last(h.Api, "commands").Data.GetProperty("commands").EnumerateArray().ShouldHaveSingleItem();
+        command.GetProperty("name").GetString().ShouldBe("compact");
+        command.GetProperty("hint").GetString().ShouldBe("[focus]");
+
+        acp.Session.Commands = [];
+        acp.Session.Raise("commands", new { });
+        await HostHarness.Eventually(() => Last(h.Api, "commands").Data.GetProperty("commands").GetArrayLength() == 0);
+        Uploaded(h.Api).Count(e => e.Kind == "commands").ShouldBe(2, "the same list twice is one event");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1938_commands_the_agent_sent_while_the_session_opened_are_reported()
+    {
+        var (h, manager, acp) = Make();
+        using var host = h;
+        acp.Commands = [new AcpCommand("compact")];
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "commands"));
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task CB1937_an_agent_without_modes_reports_none_and_refuses_a_switch()
     {
         var (h, manager, acp) = Make();
@@ -2454,6 +2490,8 @@ public sealed class ConsoleSessionTests
 
         public AcpModes? Modes { get; init; }
 
+        public IReadOnlyList<AcpCommand>? Commands { get; set; }
+
         public string? RefuseMode { get; init; }
 
         public AcpEffort? Effort { get; init; }
@@ -2498,7 +2536,7 @@ public sealed class ConsoleSessionTests
             }
 
             Permissions = permissions;
-            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Modes = Modes, RefuseMode = RefuseMode, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null, RefusePrompt = RefusePrompt };
+            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Modes = Modes, Commands = Commands, RefuseMode = RefuseMode, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null, RefusePrompt = RefusePrompt };
             return Task.FromResult(new AcpOpenResult(Session, null));
         }
 
@@ -2566,6 +2604,8 @@ public sealed class ConsoleSessionTests
         }
 
         public AcpModes? Modes { get; set; }
+
+        public IReadOnlyList<AcpCommand>? Commands { get; set; }
 
         public string? RefuseMode { get; init; }
 
