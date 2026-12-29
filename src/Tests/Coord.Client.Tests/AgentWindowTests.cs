@@ -194,6 +194,48 @@ public sealed class AgentWindowTests : IDisposable
         args.Take(3).ShouldBe(["--permission-mode=manual", "--resume", "sess-7"]);
     }
 
+    /// <summary>What Claude Code 2.1.358 writes first, with the fields the client reads.</summary>
+    private static string StartLine(string conversation) =>
+        $$"""{"type":"system","subtype":"init","session_id":"{{conversation}}","mcp_servers":[{"name":"coordboard","status":"connected"}],"tools":["mcp__coordboard__board_inbox"]}""";
+
+    /// <summary>The agent never had a window: only its own run says which conversation it works in (test case CB-4055).</summary>
+    [Theory]
+    [InlineData("after the run")]
+    [InlineData("during the run")]
+    [InlineData("before its first line")]
+    public async Task CB3635_after_a_move_the_window_opens_the_conversation_a_real_run_began(string moved)
+    {
+        using var h = Harness();
+        var (wake, process) = await h.StartRunAsync(Agent);
+        if (moved == "before its first line") MoveTo(h, _movedDir);
+        process.Emit(StartLine("01a2c3ab-0000-7000-8000-00000000000a"));
+        await HostHarness.Eventually(() => h.Host.HeadlessConversation(Agent) is not null);
+        if (moved == "during the run") MoveTo(h, _movedDir);
+        process.ExitWith(0);
+        await wake.Run!;
+        if (moved == "after the run") MoveTo(h, _movedDir);
+        var windows = new FakeWindows();
+        Attaches(h, windows);
+
+        var r = await Opener(h, windows).OpenAsync(Agent);
+
+        r.Status.ShouldBe("done", r.Detail);
+        var (_, args, dir) = windows.Started.ShouldHaveSingleItem();
+        dir.ShouldBe(_movedDir);
+        args.Take(3).ShouldBe(["--permission-mode=manual", "--resume", "01a2c3ab-0000-7000-8000-00000000000a"]);
+    }
+
+    [Fact]
+    public void CB3635_only_the_start_line_names_the_conversation_not_the_result_of_a_failed_resume()
+    {
+        var usage = new RunUsage();
+        OutputParsers.ParseClaudeStreamJson("""{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"01a2c3ab-0000-7000-8000-0000000000ff","errors":["No conversation found with session ID: 01a2c3ab-0000-7000-8000-0000000000ff"]}""", usage);
+        usage.ClaudeConversation.ShouldBeNull();
+
+        OutputParsers.ParseClaudeStreamJson(StartLine("sess-8"), usage);
+        (usage.ClaudeConversation, usage.ExternalSessionId).ShouldBe(("sess-8", null));
+    }
+
     [Fact]
     public async Task CB3635_a_conversation_of_a_cards_own_worktree_stays_there_after_a_move()
     {

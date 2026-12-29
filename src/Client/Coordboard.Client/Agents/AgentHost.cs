@@ -610,6 +610,15 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         }
     }
 
+    /// <summary>The conversation of the agent's runs, and its folder: the new work folder when the agent was moved during the run. Called in its gate.</summary>
+    private void RecordConversation(AgentState a, string id)
+    {
+        a.CliSessionId = id;
+        a.CliSessionDir = a.MovedFrom is { } left && a.RunDir is { } ran && GitCheckout.SamePath(left, ran)
+            ? _config.Current.Agents.GetValueOrDefault(a.Handle)?.WorkDir ?? ran
+            : a.RunDir;
+    }
+
     /// <summary>
     /// CB-3608: a folder the board just gave the agent is judged now, not at its next wake: whoever set it hears at once that it is
     /// refused. CB-3635: a good one is ready for work here, so the agent is woken for what waited; nobody has to press Start.
@@ -1440,6 +1449,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             // CB-516: a supervised run feeds the card; Add never blocks the reader.
             await using var feed = driven is null ? null : new RunFeedPublisher(_api, _deviceTokens.GetAsync, project, a.Handle, driven.Key, run.RunId, driven.Fence, _clock);
             var lastOutputTicks = _clock.GetUtcNow().UtcTicks;
+            string? recorded = null;
             var reader = Task.Run(async () =>
             {
                 await foreach (var line in process.Output.ReadAllAsync())
@@ -1447,6 +1457,16 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     Interlocked.Exchange(ref lastOutputTicks, _clock.GetUtcNow().UtcTicks);
                     adapter.ParseLine(line, usage, _clock.GetUtcNow());
                     ActivityChanged(a, process, usage.Activity, canTell: driven is null);
+                    // CB-3635: at once, so Open window during the first run, or after a move, finds the runs' conversation.
+                    if (usage.ClaudeConversation is { } conversation && conversation != recorded)
+                    {
+                        recorded = conversation;
+                        lock (a.Gate)
+                        {
+                            if (a.RunId == run.RunId) RecordConversation(a, conversation);
+                        }
+                    }
+
                     while (usage.WorkOutcomes.TryDequeue(out var outcome))
                     {
                         // CB-2497: the next status check (4 s) tells the board; a refusal that doesn't stop the work is only logged.
@@ -1750,10 +1770,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
             if (!string.IsNullOrWhiteSpace(usage.ExternalSessionId))
             {
-                a.CliSessionId = usage.ExternalSessionId;
-                a.CliSessionDir = a.MovedFrom is { } left && a.RunDir is { } ran && GitCheckout.SamePath(left, ran)
-                    ? _config.Current.Agents.GetValueOrDefault(a.Handle)?.WorkDir ?? ran
-                    : a.RunDir;
+                RecordConversation(a, usage.ExternalSessionId);
             }
 
             if (usage.ContextTokens is not null)
