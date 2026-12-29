@@ -137,6 +137,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         ChildProcessJob.Add(_proc); // CB-1971: Windows ends it, and all it starts, when this client ends in any way
         _root = _proc.Id;
         _tree = new AgentTree(_root);
+        if (_agent.OnlyChecked) AcpChecks.Add(_tree, _exited.Task);
         _row = _ledger?.Add(_root, _agent.Owner);
         var token = _readCts.Token;
         var proc = _proc;

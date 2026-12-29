@@ -36,6 +36,16 @@ internal sealed class AgentTree
         }
     }
 
+    /// <summary>CB-3609: whether the process is one of the tree, or was until it ended (its number not given to another one since).</summary>
+    public bool Knows(int pid)
+    {
+        lock (_gate)
+        {
+            Look();
+            return _members.TryGetValue(pid, out var since) && (Started(pid) is not { } now || now == since);
+        }
+    }
+
     /// <summary>Waits until nothing of the tree runs, at most <paramref name="limit"/>; with <paramref name="kill"/> it ends what is left at every look.</summary>
     public async Task<bool> GoneAsync(TimeSpan limit, bool kill)
     {

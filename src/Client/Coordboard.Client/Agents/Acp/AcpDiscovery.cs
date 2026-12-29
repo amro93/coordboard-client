@@ -131,7 +131,7 @@ public sealed class AcpDiscovery(IAcpSessionClient acp, IServerApi api, IDeviceT
         AcpOpenResult opened;
         try
         {
-            opened = await acp.OpenAsync(command, folder, ct).ConfigureAwait(false);
+            opened = await acp.OpenAsync(command with { OnlyChecked = true }, folder, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
