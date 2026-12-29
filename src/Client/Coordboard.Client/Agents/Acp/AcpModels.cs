@@ -12,6 +12,9 @@ public sealed record AcpAgentCommand(string Executable, IReadOnlyList<string> Ar
     /// <summary>CB-1971: for whom it runs, kept with its process number; null for a check nobody owns.</summary>
     public AcpProcessOwner? Owner { get; init; }
 
+    /// <summary>CB-3609: started only to see whether it speaks ACP: nothing it starts may join the board (<see cref="AcpChecks"/>).</summary>
+    public bool OnlyChecked { get; init; }
+
     /// <summary>CB-3615: the command with what a Claude Code start adds: the session's options and the git lock's environment.</summary>
     public AcpAgentCommand For(Claude.ClaudeStartArgs claude)
     {

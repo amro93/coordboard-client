@@ -61,6 +61,9 @@ public static class AttachRefusals
     /// </summary>
     public const string WrongFolder = "wrong-folder";
 
+    /// <summary>CB-3609: the problem title of an <c>mcp</c> attach from the app the client started only to check it (final: not retried).</summary>
+    public const string OnlyChecked = "only-checked";
+
     /// <summary>
     /// CB-1304: the refusal of an <c>mcp</c> attach from <paramref name="cwd"/> when the agent's recorded work folder
     /// <paramref name="workDir"/> is a worktree and <paramref name="cwd"/> is the main checkout of the same repository
@@ -981,6 +984,13 @@ public static class LocalApi
         // coordboard-client run <handle> -- <command>
         api.MapPost("/attach", async (AttachRequest req, AgentHost host, Coordboard.Client.Hosting.ClientWorker worker, IServerApi server, IDeviceTokenSource deviceTokens, ConfigStore config, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, Coordboard.Client.Doctor.AntigravityHomesSource antigravity, IGitCommands git, Coordboard.Client.Hosting.HandAttachedRestarter? handAttached, CancellationToken ct) =>
         {
+            // CB-3609: before anything is recorded: no run, no health finding, nothing for Open window to report.
+            if (req.Via == AttachVia.Mcp && Agents.Acp.AcpChecks.Started(req.Pid, req.LauncherPid))
+            {
+                return Results.Problem(detail: $"{req.Handle}: the coordboard client started this app only to see how it can be reached; it does not join the board",
+                    statusCode: 409, title: AttachRefusals.OnlyChecked);
+            }
+
             var result = await AttachAsync(req, host, worker, server, deviceTokens, config, antigravity, git, handAttached, ct);
             if (result is IStatusCodeHttpResult { StatusCode: 409 })
             {

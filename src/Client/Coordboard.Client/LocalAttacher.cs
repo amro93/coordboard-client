@@ -244,8 +244,8 @@ public sealed class LocalAttacher : IAsyncDisposable
     }
 
     /// <summary>
-    /// The detail of a refusal retrying can't fix: CB-697 wrong app (<see cref="AttachRefusals.WrongApp"/>) or CB-1304 wrong
-    /// folder (<see cref="AttachRefusals.WrongFolder"/>); else null.
+    /// The detail of a refusal retrying can't fix: CB-697 wrong app (<see cref="AttachRefusals.WrongApp"/>), CB-1304 wrong
+    /// folder (<see cref="AttachRefusals.WrongFolder"/>) or CB-3609 an app that is only checked; else null.
     /// </summary>
     private static string? FinalRefusal(string body)
     {
@@ -254,7 +254,7 @@ public sealed class LocalAttacher : IAsyncDisposable
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
             return root.ValueKind == JsonValueKind.Object
-                && root.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String && title.GetString() is AttachRefusals.WrongApp or AttachRefusals.WrongFolder
+                && root.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String && title.GetString() is AttachRefusals.WrongApp or AttachRefusals.WrongFolder or AttachRefusals.OnlyChecked
                 && root.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String
                 ? detail.GetString()
                 : null;
