@@ -267,6 +267,8 @@ public static class ClientApp
         // CB-1969: the one list of this project's runs and sessions; it ends what is left when the client stops.
         s.AddSingleton<Connection.SessionRegistry>();
         s.AddSingleton<Connection.ISessionRegistry>(sp => sp.GetRequiredService<Connection.SessionRegistry>());
+        s.AddSingleton<IAcpSessionSupervisor>(sp => new AcpSessionSupervisor(sp.GetRequiredService<Connection.ISessionRegistry>(),
+            sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ActivityLog>())); // CB-1970
         s.AddSingleton<LocalTokenRegistry>();
         s.AddSingleton<McpSessionStore>();
         s.AddSingleton<LoopDetector>();
@@ -289,7 +291,8 @@ public static class ClientApp
             var manager = new ConsoleSessionManager(sp.GetRequiredService<IAcpSessionClient>(), sp.GetRequiredService<AgentHost>(),
                 config, sp.GetRequiredService<LocalTokenRegistry>(), sp.GetRequiredService<IAgentTokenSource>(), sp.GetRequiredService<IServerApi>(),
                 sp.GetRequiredService<IDeviceTokenSource>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>(),
-                kilo: sp.GetService<IKiloServeAttach>(), reading: sp.GetRequiredService<ReadingCommands>());
+                kilo: sp.GetService<IKiloServeAttach>(), reading: sp.GetRequiredService<ReadingCommands>(),
+                supervisor: sp.GetRequiredService<IAcpSessionSupervisor>());
             sp.GetRequiredService<AgentHost>().AttachConsole(manager);
             sp.GetRequiredService<AgentHost>().Reading = sp.GetRequiredService<ReadingCommands>(); // CB-3949
             return manager;

@@ -34,9 +34,9 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         var opened = await session.OpenAsync(folder, mcpServers ?? [], mode, resumeSessionId, ct).ConfigureAwait(false);
         if (opened is not null)
         {
-            await session.DisposeAsync().ConfigureAwait(false);
+            var gone = await session.EndAsync(TimeSpan.Zero).ConfigureAwait(false); // CB-1970: gone before the next try starts one
             logger.LogInformation("ACP agent {Agent} session not opened: {Failure}", agent.Executable, opened.Failure);
-            return new AcpOpenResult(null, opened);
+            return new AcpOpenResult(null, opened) { Left = gone ? null : session };
         }
 
         return new AcpOpenResult(session, null);
@@ -764,9 +764,14 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             }
         }
 
-        public async ValueTask DisposeAsync()
+        public async ValueTask DisposeAsync() => await CloseAsync(null).ConfigureAwait(false);
+
+        public Task<bool> EndAsync(TimeSpan grace) => CloseAsync(grace);
+
+        /// <param name="grace">Null: the agent is killed at once and nobody asks whether all of it is gone.</param>
+        private async Task<bool> CloseAsync(TimeSpan? grace)
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+            if (Interlocked.Exchange(ref _disposed, 1) == 1) return grace is not { } again || await _transport.EndAsync(again).ConfigureAwait(false);
             _disposedSignal.TrySetResult();
             _client.PermissionRequestReceived -= OnPermissionRequest;
             _client.SessionUpdateReceived -= OnSessionUpdate;
@@ -775,6 +780,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
             _guard.MessageReceived -= OnRawFrame;
             await _lifetime.CancelAsync().ConfigureAwait(false);
             _lifetime.Dispose();
+            var gone = grace is not { } wait || await _transport.EndAsync(wait).ConfigureAwait(false);
             try
             {
                 await _client.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
@@ -786,6 +792,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
 
             _client.Dispose();
             _transport.Dispose();
+            return gone;
         }
 
         /// <summary>

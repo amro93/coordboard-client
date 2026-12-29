@@ -84,7 +84,7 @@ public interface ISessionRegistry
     /// </summary>
     ValueTask EndAsync(Guid runId, string reason, CancellationToken ct = default);
 
-    /// <summary>Ends every entry past its <see cref="SessionEntry.ExpiresAt"/>; returns how many. Nothing calls it yet: the ACP sessions (CB-1970, CB-1957) will.</summary>
+    /// <summary>Ends every entry past its <see cref="SessionEntry.ExpiresAt"/>; returns how many. Nothing calls it yet: a console session has no end time, it is closed when nobody watches it.</summary>
     ValueTask<int> PruneAsync(CancellationToken ct = default);
 }
 
