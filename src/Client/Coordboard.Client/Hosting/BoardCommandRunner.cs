@@ -74,7 +74,8 @@ public interface IBoardCommandActions
 
     Task<BoardCommandOutcome> RestartAsync(string handle, CancellationToken ct);
 
-    Task<BoardCommandOutcome> OpenWindowAsync(string handle, CancellationToken ct);
+    /// <summary>Opens the agent's window. <paramref name="progress"/> gets what the window waits for, for the page (CB-3636).</summary>
+    Task<BoardCommandOutcome> OpenWindowAsync(string handle, Func<string, Task>? progress, CancellationToken ct);
 
     string Fresh(string handle);
 
@@ -389,7 +390,7 @@ public sealed class BoardCommandRunner(
                 return await actions.RestartAsync(h!, ct).ConfigureAwait(false);
             case "agent.open_window":
                 await Working($"opening a window for @{h}").ConfigureAwait(false);
-                return await actions.OpenWindowAsync(h!, ct).ConfigureAwait(false);
+                return await actions.OpenWindowAsync(h!, Working, ct).ConfigureAwait(false);
             case "agent.fresh":
                 return new("done", actions.Fresh(h!));
             // CB-2493: the command list and what the agents can do with it. The board names a list, it never sends a rule.
@@ -499,14 +500,14 @@ public sealed class ClientBoardCommandActions(
         return new("done", $"@{handle} stopped and woken again on its conversation; wake: {w.Outcome}");
     }
 
-    public async Task<BoardCommandOutcome> OpenWindowAsync(string handle, CancellationToken ct)
+    public async Task<BoardCommandOutcome> OpenWindowAsync(string handle, Func<string, Task>? progress, CancellationToken ct)
     {
         if (!IsKilo(handle))
         {
             // CB-1145: Claude Code opens on its conversation, Antigravity on its folder; other apps say why not.
             if (windows is null)
                 return new("refused", $"@{handle} runs in the background without a window of its own; Restart starts its app again on the conversation");
-            var w = await windows.OpenAsync(handle, ct).ConfigureAwait(false);
+            var w = await windows.OpenAsync(handle, progress, ct).ConfigureAwait(false);
             return new(w.Status, w.Detail);
         }
 

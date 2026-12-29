@@ -38,7 +38,7 @@ public sealed class AgentWindowOpener(
 
     private readonly Func<string, string?> _find = find ?? CommandResolver.TryFind;
     private readonly IAgentAppCatalog _apps = apps ?? AgentAppCatalog.Default;
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly AgentLanes _lanes = new();
 
     /// <summary>How long a running headless turn gets to end after the stop.</summary>
     public TimeSpan EndRunWait { get; init; } = TimeSpan.FromSeconds(30);
@@ -48,23 +48,43 @@ public sealed class AgentWindowOpener(
 
     public TimeSpan VerifyDelay { get; init; } = TimeSpan.FromSeconds(2);
 
-    public async Task<AgentWindowResult> OpenAsync(string handle, CancellationToken ct = default)
+    /// <param name="handle">The agent whose window opens.</param>
+    /// <param name="progress">CB-3636: told once when a Claude Code window is open and the client waits for it to join the board.</param>
+    /// <param name="ct">Ends the wait.</param>
+    public Task<AgentWindowResult> OpenAsync(string handle, Func<string, Task>? progress = null, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        return _lanes.RunAsync(handle, async () =>
         {
-            var result = await OpenCoreAsync(handle, ct).ConfigureAwait(false);
+            var result = await OpenCoreAsync(handle, progress, ct).ConfigureAwait(false);
             log.Write(result.Status == Done ? LogKinds.Info : LogKinds.Error, handle, $"open window: {result.Status}: {result.Detail}");
             return result;
-        }
-        finally
+        }, ct);
+    }
+
+    /// <summary>
+    /// What the board shows while the window is open and not on the board yet. Headless runs never ask these questions, so an
+    /// agent can work for weeks before a person meets the first one. Trust is the person's to give: the client answers nothing.
+    /// </summary>
+    internal static string Waiting(string handle) =>
+        $"the window for @{handle} is open on its computer and has not joined the board yet. When Claude Code asks something in it (to trust " +
+        "the folder, or to sign in), a person has to answer there: the client never answers for you. The answer that is marked there at first is No";
+
+    private async Task WaitsAsync(string handle, Func<string, Task>? progress)
+    {
+        if (progress is null) return;
+        try
         {
-            _gate.Release();
+            await progress(Waiting(handle)).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // Only a note for the page: the window goes on without it.
+            log.Write(LogKinds.Error, handle, $"open window: the board could not be told that the window waits: {e.Message}");
         }
     }
 
-    private async Task<AgentWindowResult> OpenCoreAsync(string handle, CancellationToken ct)
+    private async Task<AgentWindowResult> OpenCoreAsync(string handle, Func<string, Task>? progress, CancellationToken ct)
     {
         if (host.Find(handle) is null)
         {
@@ -85,13 +105,13 @@ public sealed class AgentWindowOpener(
 
         return profile.Window switch
         {
-            AgentWindowKind.ClaudeConversation => await ClaudeAsync(handle, workDir, ct).ConfigureAwait(false),
+            AgentWindowKind.ClaudeConversation => await ClaudeAsync(handle, workDir, progress, ct).ConfigureAwait(false),
             AgentWindowKind.Folder => Antigravity(handle, workDir),
             _ => new(Refused, $"@{handle} runs {app}, which has no window to open; Restart starts it again on its conversation"),
         };
     }
 
-    private async Task<AgentWindowResult> ClaudeAsync(string handle, string? workDir, CancellationToken ct)
+    private async Task<AgentWindowResult> ClaudeAsync(string handle, string? workDir, Func<string, Task>? progress, CancellationToken ct)
     {
         if (host.AttachedFor(handle) is { } open)
         {
@@ -199,6 +219,8 @@ public sealed class AgentWindowOpener(
                             : $"opened a window for @{handle} on its conversation {conversation} in {folder} (pid {pid}); it is attached to the board",
                         conversation, folder, pid);
                 }
+
+                if (read == 0) await WaitsAsync(handle, progress).ConfigureAwait(false);
             }
 
             var why = await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, pid, before, ct).ConfigureAwait(false);

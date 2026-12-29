@@ -1111,7 +1111,7 @@ public sealed class ConsoleSessionTests
         public Task<string> StartAsync(string handle, CancellationToken ct) => Task.FromResult("started");
         public string Stop(string handle) => "stopped";
         public Task<BoardCommandOutcome> RestartAsync(string handle, CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "restarted"));
-        public Task<BoardCommandOutcome> OpenWindowAsync(string handle, CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "window open"));
+        public Task<BoardCommandOutcome> OpenWindowAsync(string handle, Func<string, Task>? progress, CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "window open"));
         public string Fresh(string handle) => "fresh next wake";
         public Task<BoardCommandOutcome> FixAsync(CancellationToken ct) => Task.FromResult(new BoardCommandOutcome("done", "healthy now"));
         public void RestartClient() { }

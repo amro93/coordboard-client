@@ -12,6 +12,9 @@ namespace Coordboard.Client.Agents;
 /// </summary>
 public static class FolderOwner
 {
+    // CB-3636: windows of different agents open side by side, and two of them may take over the same folder.
+    private static readonly Lock Linking = new();
+
     /// <summary>The other agent of this project that <paramref name="folder"/> is linked for; null when it is not, or not linked at all.</summary>
     public static string? Other(string handle, string? app, string folder, string? project, string? configPath = null, IAgentAppCatalog? apps = null)
     {
@@ -60,6 +63,15 @@ public static class FolderOwner
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(atHome);
+        lock (Linking)
+        {
+            return SettleCore(handle, app, folder, config, clientExe, configPath, atHome, log, apps);
+        }
+    }
+
+    private static string? SettleCore(string handle, string app, string folder, ConfigStore config, string? clientExe, string? configPath,
+        Func<string, bool> atHome, ActivityLog? log, IAgentAppCatalog? apps)
+    {
         var cfg = config.Current;
         if (Other(handle, app, folder, cfg.Project, config.FilePath, apps) is not { } other)
         {

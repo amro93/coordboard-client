@@ -284,7 +284,7 @@ public sealed class AppRestarter(
     private static readonly HashSet<string> ScriptRuntimes = new(StringComparer.OrdinalIgnoreCase) { "node", "bun", "deno" };
 
     private readonly Func<string, string?> _find = find ?? CommandResolver.TryFind;
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly AgentLanes _lanes = new(); // CB-3636: an app that is waited for holds up only its own agent
 
     /// <summary>How often, and how far apart, the new app's attach is looked for (default: 30 × 2 s = 1 min).</summary>
     public int VerifyReads { get; init; } = 30;
@@ -320,21 +320,16 @@ public sealed class AppRestarter(
     /// <param name="confirmed">The person said yes (<c>--yes</c>, or the console's button).</param>
     /// <param name="pid">The app process to restart, when the agent has more than one.</param>
     /// <param name="ct">Cancels the wait for the attach (a stop already done is not undone).</param>
-    public async Task<AppRestartResult> RestartAsync(string handle, bool confirmed, int? pid = null, CancellationToken ct = default)
+    public Task<AppRestartResult> RestartAsync(string handle, bool confirmed, int? pid = null, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(handle);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        return _lanes.RunAsync(handle, async () =>
         {
             var result = await RestartCoreAsync(handle, confirmed, pid, ct).ConfigureAwait(false);
             log.Write(result.Outcome is RestartOutcomes.Restarted or RestartOutcomes.NeedsConfirm ? LogKinds.Info : LogKinds.Error, handle,
                 $"doctor restart: {result.Outcome}: {result.Detail}");
             return result;
-        }
-        finally
-        {
-            _gate.Release();
-        }
+        }, ct);
     }
 
     private async Task<AppRestartResult> RestartCoreAsync(string handle, bool confirmed, int? pid, CancellationToken ct)
