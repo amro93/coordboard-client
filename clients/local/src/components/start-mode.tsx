@@ -43,7 +43,7 @@ export function StartModeDialog({ handle, last, boardUrl, onChecks, onClose }: {
               {t("startMode.bypass")}
             </a>
           )}
-          <Button variant="primary" onClick={onChecks} data-autofocus data-testid="start-mode-checks">{t("startMode.checks")}</Button>
+          <Button hint={t("hint.startChecks")} variant="primary" onClick={onChecks} data-autofocus data-testid="start-mode-checks">{t("startMode.checks")}</Button>
         </div>
       </div>
     </div>

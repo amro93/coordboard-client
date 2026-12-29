@@ -94,7 +94,7 @@ export function BuildUpdate({ version, lastUpdate }: { version: string | null; l
       ) : offered ? (
         <div className="flex flex-wrap items-center gap-2">
           <span>{t("build.updateAvailable", { version: offered.version })}</span>
-          <Button onClick={() => setAsking(true)} data-testid="build-update-button">{t("build.updateButton")}</Button>
+          <Button hint={t("hint.update")} onClick={() => setAsking(true)} data-testid="build-update-button">{t("build.updateButton")}</Button>
         </div>
       ) : justUpdated ? null : data?.latest ? (
         <span className="text-status-ok-text">{t("build.upToDate")}</span>

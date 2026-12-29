@@ -3,6 +3,7 @@ import type { Agent } from "@/api/local";
 import { Card, Empty, StatusBadge, Td, Th } from "@/components/ui";
 import { ago, tokens } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import { HintButton } from "@/components/tooltip";
 
 export function AgentsTable({ agents, selected, onSelect }: { agents: Agent[]; selected: string | null; onSelect: (h: string) => void }) {
   const { t } = useTranslation();
@@ -33,7 +34,8 @@ export function AgentsTable({ agents, selected, onSelect }: { agents: Agent[]; s
                   onClick={() => onSelect(a.handle)}
                 >
                   <Td>
-                    <button
+                    <HintButton
+                      hint={t("hint.openAgent")}
                       type="button"
                       aria-expanded={selected === a.handle}
                       aria-controls={selected === a.handle ? "agent-drawer" : undefined}
@@ -44,7 +46,7 @@ export function AgentsTable({ agents, selected, onSelect }: { agents: Agent[]; s
                       className="rounded-sm text-left font-medium underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                     >
                       {a.handle}
-                    </button>
+                    </HintButton>
                     <div className="text-muted-foreground">{[a.app, a.model].filter(Boolean).join(" · ")}</div>
                   </Td>
                   <Td>

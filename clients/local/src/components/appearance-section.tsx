@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { useTheme, type ThemeMode } from "@/components/theme/theme-provider";
 import { accents, fonts, type DensityMode } from "@/components/theme/appearance-options";
 import { cn } from "@/lib/cn";
+import { HintButton, Tooltip } from "@/components/tooltip";
 
 const MODES: ThemeMode[] = ["light", "system", "dark"];
 const DENSITIES: DensityMode[] = ["comfortable", "compact"];
@@ -23,7 +24,8 @@ export function AppearanceSection() {
           <p className="mb-1.5 text-xs font-semibold">{t("appearance.mode")}</p>
           <div role="group" aria-label={t("appearance.mode")} className="flex flex-wrap gap-1">
             {MODES.map((m) => (
-              <button
+              <HintButton
+                hint={t("hint.theme")}
                 key={m}
                 type="button"
                 aria-pressed={mode === m}
@@ -34,7 +36,7 @@ export function AppearanceSection() {
                 )}
               >
                 {t(`appearance.${m}`)}
-              </button>
+              </HintButton>
             ))}
           </div>
         </div>
@@ -43,10 +45,10 @@ export function AppearanceSection() {
           <p className="mb-1.5 text-xs font-semibold">{t("appearance.accent")}</p>
           <div role="group" aria-label={t("appearance.accent")} className="flex flex-wrap items-center gap-1.5">
             {accents.map((a) => (
-              <button
+              <HintButton
+                hint={a.label}
                 key={a.id}
                 type="button"
-                title={a.label}
                 aria-label={`${a.label} ${t("appearance.accentSuffix")}`}
                 aria-pressed={accent === a.id}
                 onClick={() => setAccent(a.id)}
@@ -64,36 +66,40 @@ export function AppearanceSection() {
           <label htmlFor="appearance-font" className="block text-xs font-semibold">
             {t("appearance.font")}
           </label>
-          <select
-            id="appearance-font"
-            value={font}
-            onChange={(e) => setFont(e.target.value)}
-            className="mt-1.5 block w-full rounded-md border bg-card px-2 py-1 text-xs"
-          >
-            {fonts.map((f) => (
-              <option key={f.id} value={f.id}>
-                {f.label}
-              </option>
-            ))}
-          </select>
+          <Tooltip text={t("hint.font")}>
+            <select
+              id="appearance-font"
+              value={font}
+              onChange={(e) => setFont(e.target.value)}
+              className="mt-1.5 block w-full rounded-md border bg-card px-2 py-1 text-xs"
+            >
+              {fonts.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.label}
+                </option>
+              ))}
+            </select>
+          </Tooltip>
         </div>
 
         <div>
           <label htmlFor="appearance-density" className="block text-xs font-semibold">
             {t("appearance.density")}
           </label>
-          <select
-            id="appearance-density"
-            value={density}
-            onChange={(e) => setDensity(e.target.value as DensityMode)}
-            className="mt-1.5 block w-full rounded-md border bg-card px-2 py-1 text-xs"
-          >
-            {DENSITIES.map((d) => (
-              <option key={d} value={d}>
-                {t(`appearance.${d}`)}
-              </option>
-            ))}
-          </select>
+          <Tooltip text={t("hint.density")}>
+            <select
+              id="appearance-density"
+              value={density}
+              onChange={(e) => setDensity(e.target.value as DensityMode)}
+              className="mt-1.5 block w-full rounded-md border bg-card px-2 py-1 text-xs"
+            >
+              {DENSITIES.map((d) => (
+                <option key={d} value={d}>
+                  {t(`appearance.${d}`)}
+                </option>
+              ))}
+            </select>
+          </Tooltip>
         </div>
 
         <label className="flex items-center gap-2 self-end text-xs font-semibold">

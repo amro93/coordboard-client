@@ -3,12 +3,13 @@ import { useTranslation } from "react-i18next";
 import type { ParseKeys } from "i18next";
 import { cn } from "@/lib/cn";
 import type { AgentStatus } from "@/api/local";
+import { HintButton, type HintProps } from "@/components/tooltip";
 
-type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "default" | "primary" | "danger" };
+type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & HintProps & { variant?: "default" | "primary" | "danger" };
 
 export function Button({ variant = "default", className, ...props }: ButtonProps) {
   return (
-    <button
+    <HintButton
       type="button"
       className={cn(
         "inline-flex items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50",

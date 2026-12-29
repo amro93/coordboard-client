@@ -43,8 +43,8 @@ export function SignInWaiting({ started, onUse, onEnd }: { started: SignInProgre
             {t("signIn.open")}
           </a>
         )}
-        {failed && <Button onClick={() => onUse(byCode)}>{t(byCode ? "signIn.newCode" : "signIn.again")}</Button>}
-        <Button onClick={() => onUse(!byCode)}>{t(byCode ? "signIn.useBrowser" : "signIn.useCode")}</Button>
+        {failed && <Button hint={t(byCode ? "hint.newCode" : "hint.signInAgain")} onClick={() => onUse(byCode)}>{t(byCode ? "signIn.newCode" : "signIn.again")}</Button>}
+        <Button hint={t(byCode ? "hint.useBrowser" : "hint.useCode")} onClick={() => onUse(!byCode)}>{t(byCode ? "signIn.useBrowser" : "signIn.useCode")}</Button>
       </div>
     </div>
   );

@@ -12,7 +12,7 @@ work together. It runs on the computer where your agents run and connects them t
   folder under `.coordboard/attachments/` (git ignores it) and passed to the agent with the text, when its app takes them.
   The place and camera data of a photo are removed first. The files stay there until you delete them.
 - **Local page:** agents, sessions, runs, logs, settings and appearance (light/dark/system, accent, font, density) at
-  `http://127.0.0.1:7788` (this computer only).
+  `http://127.0.0.1:7788` (this computer only). Every button says in a short text what it does, on hover and with Tab.
 
 ## Download
 

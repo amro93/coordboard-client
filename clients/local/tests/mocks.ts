@@ -405,3 +405,13 @@ export async function mockConsole(page: Page, options: { points?: Point[]; empty
   );
 }
 
+/** The buttons and lists that say nothing, by name. */
+export const withoutHint = (page: Page) =>
+  page.locator("body").evaluate((body) => {
+    const quiet = /^(Cancel|Close|Back|Save|Done|Send)$/;
+    return [...body.querySelectorAll<HTMLElement>("button, select")]
+      .filter((b) => b.getClientRects().length > 0)
+      .filter((b) => !b.hasAttribute("data-hint") || b.hasAttribute("title"))
+      .map((b) => b.getAttribute("aria-label") ?? b.textContent?.trim() ?? "?")
+      .filter((name) => !quiet.test(name));
+  });

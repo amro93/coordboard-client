@@ -48,7 +48,7 @@ export function SetupFolder({ value, start, onChange }: { value: FolderChoice; s
               <label htmlFor="setup-folder-path">{t("setup.folder.path")}</label>
               <div className="flex flex-wrap gap-2">
                 <input id="setup-folder-path" className={INPUT} value={value.chosen} onChange={(e) => onChange({ ...value, chosen: e.target.value })} spellCheck={false} />
-                <Button onClick={() => pick.mutate(value.chosen || start)} disabled={pick.isPending}>
+                <Button hint={t("hint.browse")} disabledHint={t("setup.folder.browsing")} onClick={() => pick.mutate(value.chosen || start)} disabled={pick.isPending}>
                   {t("setup.folder.browse")}
                 </Button>
               </div>

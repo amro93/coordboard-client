@@ -39,6 +39,8 @@ export function useDialog<T extends HTMLElement = HTMLDivElement>(onClose: () =>
     const onKeyDown = (event: KeyboardEvent) => {
       if (!container || dialogStack[dialogStack.length - 1] !== container) return;
       if (event.key === "Escape") {
+        // CB-3475: the first Escape closes the text of a button, which the tooltip does itself; the next one the dialog.
+        if (document.querySelector('[data-slot="tooltip"]')) return;
         event.preventDefault();
         event.stopPropagation();
         closeRef.current();

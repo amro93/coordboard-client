@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { mockConsole, stateWith } from "./mocks";
+import { mockConsole, stateWith, withoutHint } from "./mocks";
 
 // CB-3617: Claude's start options are chosen from an explained list, and the finished command stands below.
 type Choice = { options: Record<string, unknown>; extra: Record<string, string | null>; confirmed?: string[]; start?: string };
@@ -142,6 +142,7 @@ test("what the client sets and what skips the checks is named with its reason an
   await expect(dialog(page)).toContainText("Bypass mode is not a start option");
   await expect(page.getByRole("button", { name: /Choose (resume|dangerously)/ })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Choose betas" })).toBeDisabled();
+  expect(await withoutHint(page)).toEqual([]);
   await expect(dialog(page)).toContainText("The installed Claude Code (2.1.358) doesn't have this option.");
 });
 

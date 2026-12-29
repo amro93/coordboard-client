@@ -6,6 +6,7 @@ import {
   type ClaudeOptionInfo, type ClaudeOptionNote, type ClaudeOptionsState, type ClaudePreview, type ClaudeStart,
 } from "@/api/local";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { Tooltip } from "@/components/tooltip";
 import { Button } from "@/components/ui";
 import { choiceOf, draftOf, exampleOf, firstValue, groupOf, isBlank, matches, OPTION_GROUPS, sameCommands, type Draft } from "@/lib/claude-options";
 import { cn } from "@/lib/cn";
@@ -188,9 +189,9 @@ function Editor({ handle, state, onDirty }: { handle: string; state: ClaudeOptio
             {dirty && <p className="text-muted-foreground">{t("claude.old.saveFirst")}</p>}
             <div className="flex flex-wrap gap-2">
               {Object.keys(state.oldArgs.offered).length > 0 && (
-                <Button variant="primary" disabled={busy || dirty} onClick={() => settle.mutate(true)}>{t("claude.old.take")}</Button>
+                <Button hint={t("hint.oldTake")} disabledHint={busy ? undefined : t("hint.saveFirst")} variant="primary" disabled={busy || dirty} onClick={() => settle.mutate(true)}>{t("claude.old.take")}</Button>
               )}
-              <Button disabled={busy || dirty} onClick={() => settle.mutate(false)}>{t("claude.old.drop")}</Button>
+              <Button hint={t("hint.oldDrop")} disabledHint={busy ? undefined : t("hint.saveFirst")} disabled={busy || dirty} onClick={() => settle.mutate(false)}>{t("claude.old.drop")}</Button>
             </div>
           </section>
         )}
@@ -199,7 +200,7 @@ function Editor({ handle, state, onDirty }: { handle: string; state: ClaudeOptio
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 id="claude-chosen" className="font-semibold">{t("claude.chosen")}</h3>
             {names.length + extras.length > 0 && (
-              <Button onClick={() => { change({ options: {}, extra: {} }); setFocus("claude-search"); }}>{t("claude.allDefault")}</Button>
+              <Button hint={t("hint.allDefault")} onClick={() => { change({ options: {}, extra: {} }); setFocus("claude-search"); }}>{t("claude.allDefault")}</Button>
             )}
           </div>
           {names.length + extras.length === 0 && <p className="text-muted-foreground">{t("claude.noneChosen")}</p>}
@@ -268,7 +269,7 @@ function Editor({ handle, state, onDirty }: { handle: string; state: ClaudeOptio
                         <p>{o.what}</p>
                         {o.missing && <p className="text-muted-foreground">{t("claude.missing", { version: state.installed.version ?? "" })}</p>}
                       </div>
-                      <Button aria-label={t("claude.choose", { name: o.name })} disabled={o.missing} onClick={() => add(o)}>{t("claude.chooseShort")}</Button>
+                      <Button hint={t("hint.chooseOption")} disabledHint={t("hint.optionMissing")} aria-label={t("claude.choose", { name: o.name })} disabled={o.missing} onClick={() => add(o)}>{t("claude.chooseShort")}</Button>
                     </li>
                   ))}
                 </ul>
@@ -299,7 +300,7 @@ function Editor({ handle, state, onDirty }: { handle: string; state: ClaudeOptio
         {elsewhere.length === 0 && problems.length > 0 && <p role="alert">{t("claude.wrong")}</p>}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p role="status" className="min-w-0 text-muted-foreground">{message || (dirty ? t("claude.unsaved") : "")}</p>
-          <Button variant="primary" disabled={busy || !dirty} onClick={trySave} data-testid="claude-save">{t("common.save")}</Button>
+          <Button hint={t("hint.saveOptions")} disabledHint={busy ? undefined : t("hint.nothingToSave")} variant="primary" disabled={busy || !dirty} onClick={trySave} data-testid="claude-save">{t("common.save")}</Button>
         </div>
       </footer>
     </>
@@ -315,7 +316,7 @@ function Row({ name, what, notes, problems, onRemove, children }: {
     <div className="space-y-1.5 rounded-md border px-3 py-2" data-testid={`claude-chosen-${name}`}>
       <div className="flex items-start justify-between gap-3">
         <label htmlFor={fieldId(name)} className="min-w-0 font-mono text-xs font-medium [overflow-wrap:anywhere]">--{name}</label>
-        <Button className="shrink-0" aria-label={t("claude.defaultOf", { name })} onClick={onRemove}>{t("claude.default")}</Button>
+        <Button hint={t("hint.oneDefault")} className="shrink-0" aria-label={t("claude.defaultOf", { name })} onClick={onRemove}>{t("claude.default")}</Button>
       </div>
       <p id={`${fieldId(name)}-what`} className="[overflow-wrap:anywhere]">{what}</p>
       {children}
@@ -348,18 +349,22 @@ function ChosenOption({ name, info, value, problems, version, onChange, onRemove
   let field: React.ReactNode;
   if (info?.kind === "flag" || typeof value === "boolean") {
     field = (
-      <select {...common} value={String(value)} onChange={(e) => onChange(e.target.value === "true")}>
-        <option value="true">{t("claude.on")}</option>
-        {(info?.canBeOff || value === false) && <option value="false">{t("claude.off")}</option>}
-      </select>
+      <Tooltip text={t("hint.optionValue")}>
+        <select {...common} value={String(value)} onChange={(e) => onChange(e.target.value === "true")}>
+          <option value="true">{t("claude.on")}</option>
+          {(info?.canBeOff || value === false) && <option value="false">{t("claude.off")}</option>}
+        </select>
+      </Tooltip>
     );
   } else if (info?.kind === "choice") {
     const choices = info.choices ?? [];
     field = (
-      <select {...common} value={value} onChange={(e) => onChange(e.target.value)}>
-        {!choices.includes(value) && <option value={value}>{value}</option>}
-        {choices.map((c) => <option key={c} value={c}>{c}</option>)}
-      </select>
+      <Tooltip text={t("hint.optionValue")}>
+        <select {...common} value={value} onChange={(e) => onChange(e.target.value)}>
+          {!choices.includes(value) && <option value={value}>{value}</option>}
+          {choices.map((c) => <option key={c} value={c}>{c}</option>)}
+        </select>
+      </Tooltip>
     );
   } else if (info?.kind === "list" || name === "append-system-prompt") {
     field = (
@@ -397,7 +402,7 @@ function ChosenOption({ name, info, value, problems, version, onChange, onRemove
       {field}
       {name === "add-dir" && (
         <div className="flex flex-wrap items-center gap-2">
-          <Button disabled={pick.isPending} onClick={() => pick.mutate("")}>{t("setup.folder.browse")}</Button>
+          <Button hint={t("hint.browse")} disabled={pick.isPending} onClick={() => pick.mutate("")}>{t("setup.folder.browse")}</Button>
           <span role="status" className="text-muted-foreground">{pick.isPending ? t("setup.folder.browsing") : picked}</span>
         </div>
       )}
@@ -438,7 +443,7 @@ function UnknownOption({ taken, onAdd }: { taken: (name: string) => boolean; onA
         }}
       >
         <input aria-label={t("claude.unknown.name")} placeholder="--some-option" className={cn(FIELD, "flex-1")} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />
-        <Button type="submit" disabled={!name || taken(name)}>{t("claude.unknown.add")}</Button>
+        <Button hint={t("hint.unknownAdd")} disabledHint={t("hint.unknownName")} type="submit" disabled={!name || taken(name)}>{t("claude.unknown.add")}</Button>
       </form>
     </details>
   );
@@ -461,7 +466,7 @@ function Command({ group }: { group: ClaudePreview[] }) {
     <div className="space-y-1.5 rounded-md border px-3 py-2" data-testid={`claude-command-${first.start}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="font-medium">{title}</h4>
-        {text && <Button aria-label={t("claude.copyOf", { start: title })} onClick={copy}>{t("claude.copy")}</Button>}
+        {text && <Button hint={t("hint.copyCommand")} aria-label={t("claude.copyOf", { start: title })} onClick={copy}>{t("claude.copy")}</Button>}
       </div>
       {text && <pre tabIndex={0} aria-label={title} className="max-h-48 overflow-y-auto whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]">{text}</pre>}
       {!text && first.problems.length === 0 && <p>{t("claude.consoleNone")}</p>}

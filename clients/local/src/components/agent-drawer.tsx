@@ -24,7 +24,7 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
   const toolCalls = useQuery({ queryKey: ["agent-log", agent.handle], queryFn: () => getAgentLog(agent.handle), refetchInterval: 5_000 });
   const actionLog = useQuery({ queryKey: ["actions", agent.handle], queryFn: () => getActions(agent.handle), refetchInterval: 5_000 });
   const settings = useQuery({ queryKey: ["settings"], queryFn: getSettings });
-  const [confirm, setConfirm] = useState<{ label: string; run: () => void } | null>(null);
+  const [confirm, setConfirm] = useState<{ label: string; hint: string; run: () => void } | null>(null);
   // CB-582: interrupt and send-message need the operator's words; both ask first.
   const [messageDialog, setMessageDialog] = useState<"interrupt" | "send-message" | null>(null);
   const [startOptions, setStartOptions] = useState(false);
@@ -53,9 +53,9 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
     },
   });
 
-  const run = (label: string, call: () => Promise<unknown>, disruptive: boolean, starts = false) => {
+  const run = (label: string, hint: string, call: () => Promise<unknown>, disruptive: boolean, starts = false) => {
     if (starts && agent.startMode) setAsking({ label, start: call });
-    else if (disruptive) setConfirm({ label, run: () => action.mutate({ label, call }) });
+    else if (disruptive) setConfirm({ label, hint, run: () => action.mutate({ label, call }) });
     else action.mutate({ label, call });
   };
 
@@ -63,24 +63,25 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
   const running = agent.status === "working" || agent.status === "waiting";
   const isKilo = agent.canManageKilo === true || ["kilo", "kilo-code", "kilo code"].includes((agent.app ?? "").toLowerCase());
   const hasSession = agent.sessionId !== null || running;
-  const buttons: { label: string; disruptive: boolean; enabled?: boolean; starts?: boolean; call: () => Promise<unknown> }[] = [
-    { label: t("drawer.start"), disruptive: false, starts: true, call: () => agentAction(agent.handle, "wake") },
+  const buttons: { label: string; hint: string; disruptive: boolean; enabled?: boolean; starts?: boolean; call: () => Promise<unknown> }[] = [
+    { label: t("drawer.start"), hint: t("hint.start"), disruptive: false, starts: true, call: () => agentAction(agent.handle, "wake") },
     ...(isKilo
       ? [{
           label: hasSession ? t("drawer.restartKilo") : t("drawer.startKilo"),
+          hint: hasSession ? t("hint.restartKilo") : t("hint.startKilo"),
           disruptive: hasSession,
           call: () => startKiloSession(agent.handle, hasSession),
         }]
       : []),
     paused
-      ? { label: t("drawer.resume"), disruptive: false, call: () => agentAction(agent.handle, "resume") }
-      : { label: t("drawer.pause"), disruptive: true, call: () => agentAction(agent.handle, "pause") },
-    { label: t("drawer.fresh"), disruptive: true, starts: true, call: () => agentAction(agent.handle, "fresh") },
-    { label: t("drawer.revoke"), disruptive: true, call: () => agentAction(agent.handle, "revoke-token") },
-    { label: t("drawer.stop"), disruptive: true, enabled: running, call: () => agentAction(agent.handle, "stop") },
-    { label: t("drawer.kill"), disruptive: true, enabled: running, call: () => agentAction(agent.handle, "kill") },
-    { label: t("drawer.openWorktree"), disruptive: false, call: () => openWorktree(agent.handle) },
-    { label: t("drawer.openApp"), disruptive: false, call: () => openApp(agent.handle) },
+      ? { label: t("drawer.resume"), hint: t("hint.resume"), disruptive: false, call: () => agentAction(agent.handle, "resume") }
+      : { label: t("drawer.pause"), hint: t("hint.pause"), disruptive: true, call: () => agentAction(agent.handle, "pause") },
+    { label: t("drawer.fresh"), hint: t("hint.fresh"), disruptive: true, starts: true, call: () => agentAction(agent.handle, "fresh") },
+    { label: t("drawer.revoke"), hint: t("hint.revoke"), disruptive: true, call: () => agentAction(agent.handle, "revoke-token") },
+    { label: t("drawer.stop"), hint: t("hint.stop"), disruptive: true, enabled: running, call: () => agentAction(agent.handle, "stop") },
+    { label: t("drawer.kill"), hint: t("hint.kill"), disruptive: true, enabled: running, call: () => agentAction(agent.handle, "kill") },
+    { label: t("drawer.openWorktree"), hint: t("hint.openWorktree"), disruptive: false, call: () => openWorktree(agent.handle) },
+    { label: t("drawer.openApp"), hint: t("hint.openApp"), disruptive: false, call: () => openApp(agent.handle) },
   ];
 
   const live = sessions.data?.live.filter((l) => l.session.handle === agent.handle) ?? [];
@@ -128,9 +129,9 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
                 {agent.startMode === "bypass" ? (
                   <span className="inline-flex flex-wrap items-center gap-2">
                     <DotText tone="bad">{t("startMode.isBypass")}</DotText>
-                    <Button
+                    <Button hint={t("hint.backToChecks")}
                       disabled={pending != null}
-                      onClick={() => run(t("startMode.back"), () => agentAction(agent.handle, "with-checks"), false)}
+                      onClick={() => run(t("startMode.back"), t("hint.backToChecks"), () => agentAction(agent.handle, "with-checks"), false)}
                       data-testid="start-mode-back"
                     >
                       {t("startMode.back")}
@@ -147,10 +148,12 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
           <div className="flex flex-wrap gap-1.5">
             {buttons.map((b) => (
               <Button
+                hint={b.hint}
+                disabledHint={pending != null ? undefined : t("hint.notRunning")}
                 key={b.label}
                 variant={b.disruptive ? "danger" : "default"}
                 disabled={pending != null || b.enabled === false}
-                onClick={() => run(b.label, b.call, b.disruptive, b.starts)}
+                onClick={() => run(b.label, b.hint, b.call, b.disruptive, b.starts)}
                 data-testid={`action-${b.label.toLowerCase().replace(/\s+/g, "-")}`}
               >
                 {b.label}
@@ -160,15 +163,15 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
           {pending && <p className="mt-1 text-[11.5px] text-muted-foreground">{t("drawer.running", { action: pending })}</p>}
           {!pending && result && <p data-testid="action-result" className="mt-1 text-[11.5px] text-muted-foreground">{result}</p>}
           <div className="mt-1.5 flex flex-wrap gap-1.5">
-            <Button variant="danger" disabled={!running || pending != null} onClick={() => setMessageDialog("interrupt")} data-testid="action-interrupt">
+            <Button hint={t("hint.interrupt")} disabledHint={pending != null ? undefined : t("hint.notRunning")} variant="danger" disabled={!running || pending != null} onClick={() => setMessageDialog("interrupt")} data-testid="action-interrupt">
               {t("drawer.interrupt")}
             </Button>
-            <Button disabled={pending != null} onClick={() => setMessageDialog("send-message")} data-testid="action-send-message">
+            <Button hint={t("hint.sendMessage")} disabled={pending != null} onClick={() => setMessageDialog("send-message")} data-testid="action-send-message">
               {t("drawer.sendMessage")}
             </Button>
             {/* CB-3617: the client has start options for Claude Code only. */}
             {/^claude\b/i.test(agent.app ?? "") && (
-              <Button onClick={() => setStartOptions(true)} data-testid="action-start-options">{t("claude.open")}</Button>
+              <Button hint={t("hint.startOptions")} onClick={() => setStartOptions(true)} data-testid="action-start-options">{t("claude.open")}</Button>
             )}
           </div>
         </section>
@@ -221,7 +224,7 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
       </aside>
 
       {startOptions && <ClaudeOptionsDialog handle={agent.handle} onClose={() => setStartOptions(false)} />}
-      {confirm && <ConfirmDialog action={confirm.label} onConfirm={confirm.run} onCancel={() => setConfirm(null)} />}
+      {confirm && <ConfirmDialog action={confirm.label} body={`${confirm.hint} ${t("drawer.confirmBody")}`} onConfirm={confirm.run} onCancel={() => setConfirm(null)} />}
       {asking && (
         <StartModeDialog
           handle={agent.handle}

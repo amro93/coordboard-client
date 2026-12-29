@@ -32,14 +32,14 @@ export function DevicePanel({ device }: { device: DeviceState }) {
       actions={
         <>
           {device.signedIn ? (
-            <Button onClick={() => signOutMutation.mutate()}>{t("device.signOut")}</Button>
+            <Button hint={t("hint.signOut")} onClick={() => signOutMutation.mutate()}>{t("device.signOut")}</Button>
           ) : (
-            <Button variant="primary" onClick={() => signInMutation.mutate(false)} disabled={!device.server}>
+            <Button hint={t("hint.signIn")} disabledHint={t("hint.noServer")} variant="primary" onClick={() => signInMutation.mutate(false)} disabled={!device.server}>
               {t("device.signIn")}
             </Button>
           )}
           {device.status === "not enrolled" && device.signedIn && (
-            <Button variant="primary" onClick={() => enrollMutation.mutate()}>
+            <Button hint={t("hint.enroll")} variant="primary" onClick={() => enrollMutation.mutate()}>
               {t("device.enroll")}
             </Button>
           )}
@@ -49,9 +49,9 @@ export function DevicePanel({ device }: { device: DeviceState }) {
             </a>
           )}
           {device.status === "approved" && (
-            <Button onClick={() => setRotating(true)}>{t("device.rotate")}</Button>
+            <Button hint={t("hint.rotate")} onClick={() => setRotating(true)}>{t("device.rotate")}</Button>
           )}
-          <Button onClick={() => setEditing((e) => !e)}>{t("device.settings")}</Button>
+          <Button hint={t("hint.settings")} onClick={() => setEditing((e) => !e)}>{t("device.settings")}</Button>
         </>
       }
     >

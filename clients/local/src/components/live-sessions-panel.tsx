@@ -4,6 +4,7 @@ import { SESSIONS_STREAM, type LiveSessionRow, type SessionsSnapshot } from "@/a
 import { Card, Empty, Td, Th } from "@/components/ui";
 import { ago, duration, shortId } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import { HintButton } from "@/components/tooltip";
 
 /** An age (seconds) for the heartbeat colour: fresh, late, or looks dead (CB-417). */
 function ageColor(seconds: number | null): string {
@@ -152,7 +153,8 @@ function SessionRows({
     <Fragment>
       <tr className={cn("border-b hover:bg-muted/40", stale && "bg-status-stuck/10")} data-testid={`session-${s.handle}`}>
         <Td className="font-medium">
-          <button
+          <HintButton
+            hint={t("hint.sessionDetails")}
             type="button"
             aria-expanded={open}
             aria-controls={`session-details-${s.runId}`}
@@ -160,7 +162,7 @@ function SessionRows({
             className="rounded-sm text-left font-medium underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
           >
             {s.handle}
-          </button>
+          </HintButton>
           {s.app && <span className="ml-1 text-muted-foreground">({s.app})</span>}
           {stale && (
             <p className="mt-0.5 font-normal text-status-stuck-text" data-testid="session-stale">

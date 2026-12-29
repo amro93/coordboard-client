@@ -1,15 +1,19 @@
 // CB-420: the filter controls of the Logs and Audit pages: a labelled group of toggle chips (one value) and a search box.
 
+import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/cn";
+import { HintButton } from "@/components/tooltip";
 
 export type ChipOption = { value: string; label: string };
 
 export function Chips({ label, options, value, onChange }: { label: string; options: ChipOption[]; value: string; onChange: (value: string) => void }) {
+  const { t } = useTranslation();
   return (
     <div role="group" aria-label={label} className="flex flex-wrap items-center gap-1">
       <span className="mr-1 text-xs text-muted-foreground">{label}</span>
       {options.map((o) => (
-        <button
+        <HintButton
+          hint={t("hint.filter", { filter: label, option: o.label })}
           key={o.value}
           type="button"
           aria-pressed={value === o.value}
@@ -20,7 +24,7 @@ export function Chips({ label, options, value, onChange }: { label: string; opti
           )}
         >
           {o.label}
-        </button>
+        </HintButton>
       ))}
     </div>
   );
