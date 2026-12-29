@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { getSettings, saveSettings, type Settings } from "@/api/local";
+import { HttpAddressSetting } from "@/components/http-address-setting";
 import { Button } from "@/components/ui";
 import { projectKeyValid } from "@/lib/project-key";
 
@@ -19,7 +20,12 @@ export function SettingsForm({ onDone }: { onDone: () => void }) {
   const queryClient = useQueryClient();
   const { data } = useQuery({ queryKey: ["settings"], queryFn: getSettings });
   if (!data) return <p className="text-sm text-muted-foreground">{t("common.loading")}</p>;
-  return <SettingsFields initial={data} onDone={onDone} onSaved={() => queryClient.invalidateQueries()} />;
+  return (
+    <>
+      <SettingsFields initial={data} onDone={onDone} onSaved={() => queryClient.invalidateQueries()} />
+      <HttpAddressSetting />
+    </>
+  );
 }
 
 function SettingsFields({ initial, onDone, onSaved }: { initial: Settings; onDone: () => void; onSaved: () => void }) {

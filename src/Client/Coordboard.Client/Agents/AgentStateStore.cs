@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Coordboard.Client.Config;
+using Coordboard.Client.Server;
 using Microsoft.Data.Sqlite;
 
 namespace Coordboard.Client.Agents;
@@ -276,6 +277,44 @@ public sealed class AgentStateStore : IDisposable
         });
     }
 
+    /// <summary>CB-3350: who called the old HTTP address, per agent.</summary>
+    public Dictionary<string, HttpAddressUse> LoadHttpAddressUses(string? project)
+    {
+        var uses = new Dictionary<string, HttpAddressUse>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(project)) return uses;
+        WithDb(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT handle, first_seen, last_seen, calls FROM http_address WHERE project = $p";
+            cmd.Parameters.AddWithValue("$p", project);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (Time(r.GetString(1)) is { } first && Time(r.GetString(2)) is { } last) uses[r.GetString(0)] = new HttpAddressUse(first, last, r.GetInt64(3));
+            }
+        });
+        return uses;
+
+        static DateTimeOffset? Time(string text) =>
+            DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var at) ? at : null;
+    }
+
+    public void SaveHttpAddressUses(string project, IReadOnlyDictionary<string, HttpAddressUse> uses)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(project);
+        ArgumentNullException.ThrowIfNull(uses);
+        WithDb(db =>
+        {
+            foreach (var (handle, use) in uses)
+            {
+                Exec(db, null, """
+                    INSERT INTO http_address(project, handle, first_seen, last_seen, calls) VALUES ($p, $h, $f, $l, $c)
+                    ON CONFLICT(project, handle) DO UPDATE SET last_seen = excluded.last_seen, calls = excluded.calls
+                    """, ("$p", project), ("$h", handle), ("$f", use.FirstSeen.UtcDateTime.ToString("O")), ("$l", use.LastSeen.UtcDateTime.ToString("O")), ("$c", use.Calls));
+            }
+        });
+    }
+
     /// <summary>CB-722: remembers a hand-attached run so it can be restarted after a client restart or crash.</summary>
     public void SaveRememberedRun(RememberedRunRow row)
     {
@@ -548,7 +587,7 @@ public sealed class AgentStateStore : IDisposable
         lock (_gate) _memoryLastSeq.Remove(project);
         WithDb(db =>
         {
-            foreach (var table in new[] { "agents", "runs", "queue", "attached_runs", "app_conversations", "actions", "push_state" })
+            foreach (var table in new[] { "agents", "runs", "queue", "attached_runs", "app_conversations", "actions", "push_state", "http_address" })
             {
                 Exec(db, null, $"DELETE FROM {table} WHERE project = $p", ("$p", project));
             }
@@ -699,6 +738,8 @@ public sealed class AgentStateStore : IDisposable
             CREATE INDEX IF NOT EXISTS actions_agent ON actions(project, handle, id);
             CREATE INDEX IF NOT EXISTS actions_project ON actions(project, id);
             CREATE TABLE IF NOT EXISTS push_state(project TEXT PRIMARY KEY, last_seq INTEGER NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS http_address(project TEXT NOT NULL, handle TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+                calls INTEGER NOT NULL, PRIMARY KEY(project, handle));
             CREATE TABLE IF NOT EXISTS remembered_runs(project TEXT NOT NULL, handle TEXT NOT NULL, file_name TEXT NOT NULL,
                 args TEXT NOT NULL, work_dir TEXT NOT NULL, saved_at TEXT NOT NULL, PRIMARY KEY(project, handle));
             """);

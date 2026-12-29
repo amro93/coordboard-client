@@ -332,6 +332,7 @@ public static class ClientApp
         s.AddSingleton<Setup.SignInAgentApp>(); // CB-2364
         // CB-3501: answers the requests of commands that only read, once a person said yes to a list with that switch.
         s.AddSingleton(sp => new ReadingCommands(config, new GitCli(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<AgentHost>().ClaudeWork.RunFolder));
+        s.AddSingleton<AgentHttpAddress>(); // CB-3350
         s.AddSingleton<McpProxy>();
         s.AddSingleton<DeviceService>();
         // CB-725: a second project's services have no restarter (one per client); its Restart client is refused.

@@ -216,7 +216,8 @@ public sealed record ClientActionDto(
 
 public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents, IReadOnlyList<Agents.CliStatus>? Clis = null,
     WorkRulesReport? WorkRules = null, // CB-2493
-    bool StartModes = true); // CB-3615: this client asks the board before every Claude Code start, so the board may offer bypass mode
+    bool StartModes = true, // CB-3615: this client asks the board before every Claude Code start, so the board may offer bypass mode
+    HttpAddressState? HttpAddress = null); // CB-3350
 
 /// <summary>CB-2493: the command list of the Claude agents here, for the page that asks for the yes. The fingerprint names the exact list.</summary>
 public sealed record WorkRulesReport(int Version, string Fingerprint, IReadOnlyList<WorkRuleGroup> Groups, IReadOnlyList<string> Agents,
@@ -264,7 +265,14 @@ public sealed record AgentReport(
     ReadinessReport? Readiness = null, // CB-2493
     RulesNotice? RulesNotice = null, // CB-2919: only for a client-run Claude Code agent with something to say
     bool StartModeByHand = false, // CB-3615: somebody set bypass mode for a Claude Code agent in a file on this computer
-    StartOptionsReport? StartOptions = null); // CB-3617: only for a Claude Code agent
+    StartOptionsReport? StartOptions = null, // CB-3617: only for a Claude Code agent
+    HttpAddressUse? HttpAddress = null); // CB-3350: null when it never called the old address
+
+/// <summary>CB-3350: how often an agent called its old HTTP address, and when first and last.</summary>
+public sealed record HttpAddressUse(DateTimeOffset FirstSeen, DateTimeOffset LastSeen, long Calls);
+
+/// <summary>CB-3350: whether the old HTTP address works on this computer, and whether a person set it (else it is the default).</summary>
+public sealed record HttpAddressState(bool On, bool Set);
 
 /// <summary>
 /// CB-3617: the start options a person chose for the agent on this computer, for the board to show. The board can't change them.
@@ -430,4 +438,5 @@ public sealed class ServerApiException(int status, string message, string? error
 /// <summary>CB-493: supervisor register / heartbeat body and response.</summary>
 public sealed record SupervisorInstanceBody(Guid Instance);
 
-public sealed record SupervisorStateDto(Guid? Instance, bool Draining, DateTimeOffset? LastSeenAt);
+public sealed record SupervisorStateDto(Guid? Instance, bool Draining, DateTimeOffset? LastSeenAt,
+    bool? HttpAgentAddressAllowed = null); // CB-3350: the workspace's switch; null from an older board
