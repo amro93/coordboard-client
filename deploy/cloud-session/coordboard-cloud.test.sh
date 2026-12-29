@@ -43,7 +43,7 @@ forbid
 
 # --- a release: a zip with a stand-in client of that version, the script, and the checksums
 case "$(uname -m)" in x86_64|amd64) rid=linux-x64;; *) rid=linux-arm64;; esac
-release() { # release <version> <answers|hangs>
+release() { # release <version> <answers|hangs|stops>
   local dir="$www/releases/download/v$1" client="$work/client-$1"
   mkdir -p "$dir" "$client"
   cat > "$client/coordboard-client" <<CLIENT
@@ -54,6 +54,7 @@ if [ "\${1:-}" = --version ]; then echo "$1+abcdef0"; exit 0; fi
 [ "\${1:-}" = serve ] || exit 2
 if curl -s -o /dev/null "http://127.0.0.1:$port/"; then echo "Open the local UI: http://127.0.0.1:$port/auth?t=stand-in"; exit 0; fi
 echo "start $1" >> "$work/starts"
+[ "$2" != stops ] || exit 1
 [ "$2" = answers ] || { sleep 600 & trap 'kill %1; exit' TERM; wait; }
 python3 "$work/page.py" "$1" & trap 'kill %1; exit' TERM; wait
 CLIENT
@@ -144,8 +145,8 @@ for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$releases_port/" &
 cloud() { # cloud <script> <arguments>: like a person's shell in the cloud session
   : > "$work/downloads"; : > "$work/starts"
   local script="$1"; shift
-  env -i HOME="$home" PATH="$tools:/usr/local/bin:/usr/bin:/bin" no_proxy=127.0.0.1 COORDBOARD_CLIENT_REPO="http://127.0.0.1:$releases_port" \
-    COORDBOARD_RETRY_SECONDS=0 COORDBOARD_START_SECONDS=5 COORDBOARD_WAIT_SECONDS="${waits:-3}" bash "$script" "$@" > "$work/out" 2>&1 < /dev/null
+  env -i HOME="$home" PATH="$tools:/usr/local/bin:/usr/bin:/bin" ${net:+http_proxy="$net" no_proxy=127.0.0.1} COORDBOARD_CLIENT_REPO="http://127.0.0.1:$releases_port" \
+    COORDBOARD_KEEPALIVE_SECONDS=0.2 COORDBOARD_RETRY_SECONDS=0 COORDBOARD_START_SECONDS=5 COORDBOARD_WAIT_SECONDS="${waits:-3}" bash "$script" "$@" > "$work/out" 2>&1 < /dev/null
 }
 # The same at a terminal, as a person sees it.
 cloud_at_terminal() {
@@ -387,6 +388,69 @@ fresh; : > "$calls"
 expect "--from-source while the files can be had" cloud "$here/coordboard-cloud.sh" up --from-source --server "$board" --project ACME
 expect "takes the published client" test "$(version)" = "1.4.1+abcdef0"
 expect "and builds nothing" test ! -s "$calls"
+
+# --- the network settings: an agent's own run has a proxy that ends with the run. This board is reached through a proxy only.
+cat > "$work/proxy.py" <<'PROXY'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self): self.send_response(200); self.end_headers()
+http.server.ThreadingHTTPServer.allow_reuse_address = True
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PROXY
+session=http://127.0.0.1:17792
+run=http://127.0.0.1:17793
+proxy_up() { python3 "$work/proxy.py" "${1##*:}" & for _ in $(seq 50); do curl -s -o /dev/null "$1/" && break; sleep 0.1; done; }
+proxy_down() { pkill -f "$work/proxy.py ${1##*:}" || true; sleep 0.3; }
+client_uses() { tr '\0' '\n' < "/proc/$(pgrep -x coordboard-clie | head -1)/environ" | grep -qx "http_proxy=$1"; }
+connected_with() { # connected_with <proxy> [board]: a client that was started from a shell with that proxy, or without any ("")
+  fresh; release 1.4.1 answers
+  printf '{"port": %s, "server": "%s", "project": "ACME"}' "$port" "${2:-http://board.test}" > "$home/.config/coordboard/client.json"
+  net="$1" cloud "$here/coordboard-cloud.sh" up || bad "set-up with $1"
+}
+proxy_up "$session"; proxy_up "$run"
+connected_with "$session"
+release 1.4.2 answers
+net="$run" expect "an agent's run updates the client" cloud "$kept" update
+expect "the new client is there" test "$(version)" = "1.4.2+abcdef0"
+expect "with the network settings it had, not those of the run" client_uses "$session"
+release 1.4.3 hangs
+net="$run" refute "an agent's run updates to a client that never answers" cloud "$kept" update
+expect "the one that was put back has its network settings too" client_uses "$session"
+
+connected_with "" "http://127.0.0.1:$releases_port" # a board that needs no proxy
+release 1.4.2 stops
+net="$run" refute "an agent's run updates a client without a proxy to one that stops at once" cloud "$kept" update
+expect "the one that was put back runs" test -n "$(pgrep -x coordboard-clie)"
+refute "without the proxy of the run" client_uses "$run"
+
+connected_with "$run"; proxy_down "$run"
+release 1.4.2 answers
+net="$session" expect "a client that is cut off is updated from the session" cloud "$kept" update
+expect "and gets the session's settings" client_uses "$session"
+
+proxy_up "$run"; connected_with "$run"; before="$(pgrep -x coordboard-clie | head -1)"
+net="$session" expect "set-up again with a connected client" cloud "$kept" up
+expect "does not restart it" test "$(pgrep -x coordboard-clie | head -1)" = "$before"
+proxy_down "$run"
+net="$session" expect "set-up again with a client that is cut off" cloud "$kept" up
+expect "says so" grep -q 'no longer lead to the board' "$work/out"
+expect "and starts it again with the session's settings" client_uses "$session"
+
+proxy_up "$run"; connected_with "$run"; before="$(pgrep -x coordboard-clie | head -1)"
+net="$session" expect "keepalive with a connected client" cloud "$kept" keepalive 2
+expect "leaves it alone" test "$(pgrep -x coordboard-clie | head -1)" = "$before"
+expect "and says that it reaches the board" grep -q 'client=up board=reached' "$home/.local/share/coordboard/heartbeat.log"
+proxy_down "$run"; proxy_down "$session"
+net="$session" expect "keepalive while the board is away" cloud "$kept" keepalive 2
+expect "restarts nothing" test "$(pgrep -x coordboard-clie | head -1)" = "$before"
+expect "and says so" grep -q 'client=up board=away' "$home/.local/share/coordboard/heartbeat.log"
+proxy_up "$session"
+net="$session" expect "keepalive with a client that is cut off" cloud "$kept" keepalive 5
+expect "starts it again with the session's settings" client_uses "$session"
+expect "once" test "$(grep -c 'no longer lead to the board' "$home/.local/share/coordboard/heartbeat.log")" = 1
+expect "after three looks" test "$(grep -c 'board=cut-off' "$home/.local/share/coordboard/heartbeat.log")" = 3
+expect "and it is connected again" bash -c "tail -1 '$home/.local/share/coordboard/heartbeat.log' | grep -q board=reached"
 
 # --- link --from (CB-3950): the client may have made the agent's folder already
 fresh
