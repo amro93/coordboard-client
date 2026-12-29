@@ -736,7 +736,10 @@ public sealed class KiloSessionPusherTests
     {
         // CB-767: on 2026-12-04 the Alibaba token plan ran out; the watch kept resuming "continue CB-759" into the same wall.
         var (pusher, kilo, _) = Make([TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10)]);
-        kilo.Event = "data: {\"type\":\"session.error\",\"properties\":{\"error\":{\"message\":\"AI_APICallError: Your token-plan 1-month quota has been exhausted. The quota will reset at 12-24 16:00:00 UTC.\"}}}\n\n";
+        // The pusher runs on the real clock and a reset more than a month away is not believed (CB-3822), so the date moves along.
+        var reset = DateTimeOffset.UtcNow.AddDays(9);
+        kilo.Event = "data: {\"type\":\"session.error\",\"properties\":{\"error\":{\"message\":\"AI_APICallError: Your token-plan 1-month quota has been exhausted. The quota will reset at "
+            + reset.ToString("MM-dd", System.Globalization.CultureInfo.InvariantCulture) + " 16:00:00 UTC.\"}}}\n\n";
         (string? Card, string Error, DateTimeOffset Until)? limited = null;
         var errored = false;
 
@@ -748,7 +751,7 @@ public sealed class KiloSessionPusherTests
         var hit = limited.ShouldNotBeNull();
         hit.Card.ShouldBe("CB-759");
         hit.Error.ShouldContain("quota has been exhausted");
-        (hit.Until.Month, hit.Until.Day, hit.Until.Hour, hit.Until.Offset).ShouldBe((12, 24, 16, TimeSpan.Zero));
+        (hit.Until.Month, hit.Until.Day, hit.Until.Hour, hit.Until.Offset).ShouldBe((reset.Month, reset.Day, 16, TimeSpan.Zero));
         kilo.Prompts.ShouldBeEmpty("no continue prompt into a used-up quota");
         kilo.Created.ShouldBe(0, "no fresh conversation either");
         errored.ShouldBeFalse();
