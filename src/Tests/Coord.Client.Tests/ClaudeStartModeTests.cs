@@ -302,6 +302,46 @@ public sealed class ClaudeStartModeTests : IDisposable
         await manager.CloseAsync(Handle, "test");
     }
 
+    [Theory]
+    [InlineData(true, "refused")]
+    [InlineData(false, "done")]
+    public async Task CB3910_bypass_in_an_open_console_is_refused_for_root_and_the_session_goes_on(bool root, string status)
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = h;
+        manager.RunsAsRoot = root;
+        var session = Guid.NewGuid();
+        (await manager.OpenAsync(Handle, session)).Status.ShouldBe("done");
+
+        var answer = await manager.SetModeAsync(Handle, session, "bypassPermissions", "alice");
+
+        answer.Status.ShouldBe(status, answer.Detail);
+        if (root)
+        {
+            answer.Detail.ShouldContain("runs as root");
+            acp.Session!.ModeAsks.ShouldBeEmpty();
+            (await manager.SetModeAsync(Handle, session, "plan", "alice")).Status.ShouldBe("done", "a stricter mode still works");
+        }
+
+        (await manager.OpenAsync(Handle, session)).Detail.ShouldContain("already open");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB3910_an_open_that_fails_says_why_and_the_next_one_works()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = h;
+        acp.FailOpens.Enqueue(AcpFailure.NotInstalled);
+
+        var failed = await manager.OpenAsync(Handle, Guid.NewGuid());
+
+        failed.Status.ShouldBe("failed");
+        failed.Detail.ShouldContain("open failed: NotInstalled");
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await manager.CloseAsync(Handle, "test");
+    }
+
     private (HostHarness H, ConsoleSessionManager Manager, ConsoleSessionTests.FakeAcp Acp) Console(StartModeAnswer answer, string current, string? refuse = null)
     {
         var h = Harness(answer, acp: "claude-agent-acp");

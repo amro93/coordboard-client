@@ -642,6 +642,132 @@ public sealed class ReadingCommandsTests : IDisposable
         }
     }
 
+    private static string AcpCall(string command, string name = "Bash", string kind = "execute", string? extra = null) => JsonSerializer.Serialize(new
+    {
+        toolCallId = "t1", name, status = "pending", title = "ls", kind,
+        rawInput = extra is null ? new Dictionary<string, object> { ["command"] = command, ["description"] = "Look" }
+            : new Dictionary<string, object> { ["command"] = command, [extra] = true },
+    });
+
+    /// <summary>CB-3949: a request as claude-agent-acp 0.118.1 sends it.</summary>
+    [Fact]
+    public void Over_acp_a_command_that_only_reads_asks_nobody_and_everything_else_asks()
+    {
+        var client = Make();
+        bool Asks(string? json) => !client.Allows(Handle, new Coordboard.Client.Agents.Acp.AcpPermissionRequest("Bash", "ls", json), _work);
+
+        Asks(AcpCall("cat docs/a.md; ls docs")).ShouldBeFalse();
+
+        Asks(AcpCall("cat docs/a.md | tee b.txt")).ShouldBeTrue("it writes; the harmless title does not count");
+        Asks(AcpCall("cat secret/creds.txt")).ShouldBeTrue("a refused file");
+        Asks(AcpCall("ls docs", name: "PowerShell")).ShouldBeTrue();
+        Asks(AcpCall("ls docs", kind: "edit")).ShouldBeTrue();
+        Asks(AcpCall("ls docs", extra: "dangerouslyDisableSandbox")).ShouldBeTrue("an input this client doesn't know");
+        Asks("""{"kind":"execute","title":"ls docs"}""").ShouldBeTrue("no raw input");
+        Asks("no json").ShouldBeTrue();
+        Asks(null).ShouldBeTrue();
+
+        _cfg.Agents[Handle].App = "kilo-code";
+        Asks(AcpCall("ls docs")).ShouldBeTrue("only Claude Code asks after its own refusals");
+        _cfg.Agents[Handle].App = "claude-code";
+        _cfg.WorkRulesFingerprint = "another list";
+        Asks(AcpCall("ls docs")).ShouldBeTrue("nobody said yes to this list");
+    }
+
+    /// <summary>CB-3958: "ask" in a settings file is a person's wish to be asked; the client's yes doesn't go over it.</summary>
+    [Theory]
+    [InlineData("Bash(git log:*)", "git log --oneline", "git status")]
+    [InlineData("Bash(git log:*)", "cat docs/a.md; git log --oneline", "cat docs/a.md; git status")]
+    [InlineData("Bash(git log:*)", "git -C {work} log --oneline", "git -C {work} status")]
+    [InlineData("Bash(git log:*)", "git --no-pager log --oneline", "git --no-pager status")]
+    [InlineData("Bash(wc *)", "cat docs/a.md | wc -l", "cat docs/a.md | sort")]
+    [InlineData("Bash(echo *)", "echo 'a\nb'", "pwd")]
+    [InlineData("Read(docs/a.md)", "cat docs/a.md", "cat docs/b.md")]
+    [InlineData("Read(docs/**)", "grep -rn a docs", "grep -rn a src")]
+    public void A_persons_ask_rule_asks_and_the_rest_still_asks_nobody(string rule, string named, string other)
+    {
+        Allowed(named).ShouldBeTrue("without the rule");
+        Put(_work, ".claude/settings.local.json", JsonSerializer.Serialize(new { permissions = new { ask = new[] { rule } } }));
+        Allowed(named).ShouldBeFalse(named);
+        Allowed(other).ShouldBeTrue(other);
+    }
+
+    [Theory]
+    [InlineData("Bash")]
+    [InlineData("Bash(*)")]
+    [InlineData("*")]
+    public void An_ask_rule_for_every_command_asks_always(string rule)
+    {
+        Put(_work, ".claude/settings.local.json", JsonSerializer.Serialize(new { permissions = new { ask = new[] { rule } } }));
+        foreach (var c in new[] { "ls docs", "cat docs/a.md; ls docs", "cat docs/a.md\nls docs" }) Allowed(c).ShouldBeFalse(c);
+    }
+
+    /// <summary>CB-3958: its rules are not known, so nobody can say that none of them wants a person.</summary>
+    [Fact]
+    public void A_settings_file_that_cannot_be_read_asks()
+    {
+        Allowed("cat docs/a.md").ShouldBeTrue();
+        Put(_work, ".claude/settings.local.json", "{ \"permissions\": ");
+        Allowed("cat docs/a.md").ShouldBeFalse();
+    }
+
+    /// <summary>CB-3958: the agent's last run was in a card's own work copy; the console stands in the work folder.</summary>
+    [Fact]
+    public void Over_acp_the_sessions_own_folder_counts_and_not_the_one_of_the_last_run()
+    {
+        var client = new ReadingCommands(new ConfigStore(null, _cfg), new Worktrees(this), _log, _ => _own, Path.Combine(_base, "home"));
+        bool Asks(string command, string? folder) =>
+            !client.Allows(Handle, new Coordboard.Client.Agents.Acp.AcpPermissionRequest("Bash", command, AcpCall(command)), folder);
+        Asks("cat docs/a.md", _work).ShouldBeFalse();
+
+        Put(_work, ".claude/settings.local.json", """{"permissions":{"ask":["Bash(cat *)"]}}""");
+        client.Allows(Handle, "cat docs/a.md").ShouldBeTrue("a run in the other work copy, which has no such rule");
+        Asks("cat docs/a.md", _work).ShouldBeTrue();
+        Asks("ls docs", _work).ShouldBeFalse();
+        Asks("ls docs", null).ShouldBeTrue("a session without a folder");
+        Asks("ls docs", _work + "-gone").ShouldBeTrue();
+    }
+
+    /// <summary>CB-3949: both ways over ACP ask it before the board.</summary>
+    [Fact]
+    public async Task Over_acp_the_console_and_a_wake_turn_answer_reading_commands_themselves()
+    {
+        using var h = new HostHarness(cfg =>
+        {
+            cfg.WorkRulesCommands = _cfg.WorkRulesCommands;
+            cfg.WorkRulesFingerprint = _cfg.WorkRulesFingerprint;
+            cfg.Agents[Handle] = new AgentLocalConfig { App = "claude-code", WorkDir = _work, Acp = "claude-agent-acp" };
+        });
+        h.AddAgent(Handle);
+        // CB-3958: the last run was somewhere else, with a rule of its own; neither way over ACP may be judged there.
+        Put(_other, ".claude/settings.local.json", """{"permissions":{"ask":["Bash"]}}""");
+        var reading = new ReadingCommands(h.Config, new GitCli(), h.Log, _ => _other, Path.Combine(_base, "home"));
+        h.Api.ToolAnswer = (tool, _) => tool == "acp_permission_request" ? """{"behavior":"deny"}""" : $"{tool}: ok";
+        int Asked() { lock (h.Api.ToolCalls) return h.Api.ToolCalls.Count(c => c.Tool == "acp_permission_request"); }
+        Task<bool> Ask(ConsoleSessionTests.FakeAcp of, string command) =>
+            of.Permissions!(new Coordboard.Client.Agents.Acp.AcpPermissionRequest("Bash", command, AcpCall(command)), CancellationToken.None);
+
+        var wakes = new ConsoleSessionTests.FakeAcp();
+        h.Host.AcpClient = wakes;
+        h.Host.Reading = reading;
+        await (await h.Host.WakeAsync(Handle, "test")).Run!;
+        (await Ask(wakes, "cat docs/a.md")).ShouldBeTrue();
+        Asked().ShouldBe(0);
+        (await Ask(wakes, "touch x")).ShouldBeFalse();
+        Asked().ShouldBe(1);
+
+        var acp = new ConsoleSessionTests.FakeAcp();
+        var manager = new Coordboard.Client.Agents.AgentConsole.ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, reading: reading);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        bool Shown() { lock (h.Api.ConsoleUploads) return h.Api.ConsoleUploads.SelectMany(u => u.Request.Events).Any(e => e.Kind == "permission.requested"); }
+        (await Ask(acp, "cat docs/a.md")).ShouldBeTrue();
+        Shown().ShouldBeFalse();
+        var writes = Ask(acp, "touch x");
+        await HostHarness.Eventually(Shown);
+        await manager.CloseAsync(Handle, "test");
+        (await writes).ShouldBeFalse();
+    }
+
     [Theory]
     [InlineData("//{own}/**")]
     [InlineData("/{own}/**")]

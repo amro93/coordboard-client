@@ -553,7 +553,8 @@ public sealed class WorkRulesService : IDisposable
             : null;
         // The client asks the server itself, and only with --dry-run: the check's branch is never sent. Without the
         // repository's own pre-push hook, which can take minutes and says nothing about the server.
-        return new(open.File, committed, ownPush, ownPush && _git.Run(folder, "push", "--dry-run", "--no-verify", "origin", open.Name) is not null, instructions, script, timedOut);
+        return new(open.File, committed, ownPush, ownPush && _git.Run(folder, "push", "--dry-run", "--no-verify", "origin", open.Name) is not null, instructions, script, timedOut,
+            HasRemote: !string.IsNullOrWhiteSpace(_git.Run(folder, "remote", "get-url", "origin")));
     }
 
     /// <summary>

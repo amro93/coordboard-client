@@ -84,8 +84,12 @@ public sealed class ConsoleSessionManager(
     ActivityLog log,
     TimeProvider clock,
     ConsoleSessionMemory? memory = null,
-    IKiloServeAttach? kilo = null) : IHostedService, IAsyncDisposable
+    IKiloServeAttach? kilo = null,
+    ReadingCommands? reading = null) : IHostedService, IAsyncDisposable
 {
+    /// <summary>CB-3910: whether Claude Code would run as root here (a test says it itself).</summary>
+    internal bool RunsAsRoot { get; set; } = Claude.ClaudeStartArgs.RunsAsRoot;
+
     /// <summary>
     /// A console adopted after a restart numbers its events this far past the last one it remembers sending: a batch (at most
     /// 100 events) sent just before the restart but not yet remembered must not be numbered again, or the board would drop the
@@ -167,6 +171,9 @@ public sealed class ConsoleSessionManager(
 
         /// <summary>Why the last session was lost (null: none was); the reopen reports it.</summary>
         public string? LostReason { get; set; }
+
+        /// <summary>CB-3910: why the session could not be opened, for the answer to the board's command.</summary>
+        public string? OpenError { get; set; }
         public string? LocalToken { get; set; }
 
         /// <summary>CB-3489: the refusal shown as "lost the board", so it is not shown at every call; null once the board answers again.</summary>
@@ -276,7 +283,7 @@ public sealed class ConsoleSessionManager(
                 // The same console whose ACP session was lost: reopen it (resuming the agent's conversation), keep the transcript.
                 return await EnsureSessionAsync(handle, existing, ct).ConfigureAwait(false)
                     ? new ConsoleOutcome("done", "console session reopened")
-                    : new ConsoleOutcome("failed", "the ACP session could not be reopened; see the console error");
+                    : NotOpened(existing, "reopened");
             }
 
             await CloseAsync(handle, "replaced by a new session", ct).ConfigureAwait(false);
@@ -289,11 +296,15 @@ public sealed class ConsoleSessionManager(
         if (!await EnsureSessionAsync(handle, open, ct).ConfigureAwait(false))
         {
             await RemoveAndCloseAsync(handle, open, "could not open", ct).ConfigureAwait(false);
-            return new ConsoleOutcome("failed", "the ACP session could not be opened; see the console error");
+            return NotOpened(open, "opened");
         }
 
         return new ConsoleOutcome("done", "console session opened");
     }
+
+    /// <summary>CB-3910: the page shows this answer, so it says the reason itself.</summary>
+    private static ConsoleOutcome NotOpened(OpenConsole open, string what) =>
+        new("failed", $"the ACP session could not be {what}: {open.OpenError ?? "see the console error"}");
 
     /// <summary>CB-2080: attaches the console to the agent's live hand-started session (see the overload with boardSequence).</summary>
     public Task<ConsoleOutcome> AttachAsync(string handle, Guid sessionId, CancellationToken ct = default) =>
@@ -1090,7 +1101,13 @@ public sealed class ConsoleSessionManager(
     private async Task<bool> EnsureSessionAsync(string handle, OpenConsole open, CancellationToken ct)
     {
         if (open.Session is not null) return true;
-        if (!ResolveCommand(handle, out var command, out var why)) return false;
+        open.OpenError = null;
+        if (!ResolveCommand(handle, out var command, out var why))
+        {
+            open.OpenError = Short(why);
+            return false;
+        }
+
         var cfg = _config.Current;
         var local = cfg.Agents.GetValueOrDefault(handle);
         var workDir = local?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir) ? dir : null;
@@ -1126,6 +1143,7 @@ public sealed class ConsoleSessionManager(
             catch (InvalidOperationException e)
             {
                 _log.Write(LogKinds.Error, handle, $"console session not opened: {e.Message}");
+                open.OpenError = Short(e.Message);
                 open.Uploader.Enqueue("session.open_failed", new { failure = "StartOption", message = Short(e.Message), after = (string?)null });
                 return false;
             }
@@ -1146,7 +1164,7 @@ public sealed class ConsoleSessionManager(
         for (var attempt = 1; attempt <= OpenAttempts; attempt++)
         {
             opened = await acp.OpenAsync(command!, folder, ct, [mcp],
-                (request, tokenCt) => DecidePermissionAsync(handle, open, request, tokenCt), mode: mode, resumeSessionId: resume).ConfigureAwait(false);
+                (request, tokenCt) => DecidePermissionAsync(handle, open, workDir, request, tokenCt), mode: mode, resumeSessionId: resume).ConfigureAwait(false);
             if (opened.Ok || attempt == OpenAttempts || !IsTransient(opened.Failure?.Failure)) break;
             // A slow cold start (npx, a first run) or an agent that died during the handshake: one more try after a pause.
             _log.Write(LogKinds.Info, handle, $"console session not opened ({opened.Failure?.Failure}); trying again");
@@ -1165,6 +1183,7 @@ public sealed class ConsoleSessionManager(
         {
             localTokens.Revoke(token);
             var detail = opened.Failure?.Detail ?? why ?? "the ACP session could not be opened";
+            open.OpenError = Short(detail);
             if (ReportAuthRequired(open, opened.Failure)) _log.Write(LogKinds.Error, handle, "console session refused: the agent app is signed out");
             // Its own kind, so the page shows a failed open (and what sending a prompt does next), not a generic error.
             open.Uploader.Enqueue("session.open_failed", new { failure = opened.Failure?.Failure?.ToString(), message = Short(detail), after = lostReason });
@@ -1487,6 +1506,9 @@ public sealed class ConsoleSessionManager(
 
         if (early is null && wanted is ("acceptEdits" or "auto") && DefaultAdapters.NormalizeApp(AppFor(handle)) == Claude.ClaudeOptions.App)
             early = "a Claude Code agent asks as usual or runs in bypass mode; there is nothing in between"; // CB-3615
+        // CB-3910: the open session might take it, but no later one could be opened: the console would be lost.
+        if (early is null && RunsAsRoot && wanted == Claude.ClaudeStartArgs.BypassMode && DefaultAdapters.NormalizeApp(AppFor(handle)) == Claude.ClaudeOptions.App)
+            early = Claude.ClaudeStartArgs.BypassAsRoot;
         if (early is null && session is null) early = "the ACP session is not open";
         if (early is null && session!.Modes is null) early = "this agent offers no session modes over ACP";
         if (early is not null) return RefuseMode(open, session, wanted, early, by);
@@ -1649,7 +1671,7 @@ public sealed class ConsoleSessionManager(
     /// Waiting for you and push) and waits up to <see cref="PermissionTimeout"/> (then it is denied). The board answers it
     /// from the console page or the approval popup through the same console.permission command.
     /// </summary>
-    private async Task<bool> DecidePermissionAsync(string handle, OpenConsole open, AcpPermissionRequest request, CancellationToken ct)
+    private async Task<bool> DecidePermissionAsync(string handle, OpenConsole open, string? workDir, AcpPermissionRequest request, CancellationToken ct)
     {
         var (kind, toolCallId) = ToolCallFacts(request.InputJson);
         var key = $"{kind ?? "other"}|{request.ToolName ?? request.Title ?? "tool"}"; // stays here, so not masked: two commands stay two
@@ -1662,6 +1684,12 @@ public sealed class ConsoleSessionManager(
         {
             open.Uploader.Enqueue("permission.auto", new { tool, kind, title, toolCallId, scope = "session" });
             return true;
+        }
+
+        // CB-3949: the same answer as in a headless run; the client's log has the line. Asks git, so not on the session's own thread.
+        if (reading is not null && await Task.Run(() => reading.Allows(handle, request, workDir), ct).ConfigureAwait(false))
+        {
+            lock (open.Gate) return !open.Closed;
         }
 
         var id = Guid.NewGuid();

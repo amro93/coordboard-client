@@ -223,6 +223,11 @@ public sealed partial record ClaudeStartArgs(
     private const string ModeOption = "--permission-mode";
     public const string BypassMode = "bypassPermissions";
 
+    /// <summary>CB-3910: why bypass mode can't be used here, the same words before a start and in an open console.</summary>
+    public const string BypassAsRoot = "bypass mode was chosen, but the client runs as root here and Claude Code refuses bypass mode for root. Run the client as a normal user, or choose \"with permission checks\".";
+
+    public static bool RunsAsRoot => !OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess;
+
     /// <summary>
     /// CB-3615: the one place that says how a start asks. Always said, for a run, a window and the console: a mode in a settings
     /// file, or the last mode of a continued conversation, would win otherwise. With checks a mode the person chose on this
@@ -234,8 +239,8 @@ public sealed partial record ClaudeStartArgs(
         if (Problems.Count > 0) return this;
         var chosen = Mode ?? Args.FirstOrDefault(a => Named(a) == ModeOption)?[(ModeOption.Length + 1)..];
         var wrong = !bypass ? null
-            : root ?? (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess)
-                ? "bypass mode was chosen, but the client runs as root here and Claude Code refuses bypass mode for root. Run the client as a normal user, or choose \"with permission checks\"."
+            : root ?? RunsAsRoot
+                ? BypassAsRoot
             : chosen is not null
                 ? $"bypass mode was chosen on the board, but this agent's own start options say permission-mode {(chosen == "default" ? "manual" : chosen)}. Take that option out, or choose \"with permission checks\"."
             : null;

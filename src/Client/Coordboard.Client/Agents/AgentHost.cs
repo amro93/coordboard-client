@@ -1917,6 +1917,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     public void AttachConsole(ConsoleSessionManager console) => Console = console;
 
+    /// <summary>CB-3949: answers a wake turn's requests for commands that only read; null: the board is always asked.</summary>
+    public ReadingCommands? Reading { get; set; }
+
     public string? AppOf(string handle) => _agents.TryGetValue(handle, out var a) ? a.App : null;
 
     public bool IsWakeRunning(string handle) => _agents.TryGetValue(handle, out var a) && (a.Running || a.Waking);
@@ -2925,7 +2928,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var board = new global::Coordboard.Client.Agents.Acp.AcpMcpServer("coordboard", mcpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
         var mode = chosenMode ?? local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         var opened = await acp.OpenAsync(command, workDir, CancellationToken.None, [board],
-            (request, ct) => AskBoardPermissionAsync(a.Handle, request, ct), mode, resumeSessionId).ConfigureAwait(false);
+            (request, ct) => AskBoardPermissionAsync(a.Handle, workDir, request, ct), mode, resumeSessionId).ConfigureAwait(false);
         if (opened.Session is not { } session)
         {
             var failure = opened.Failure!;
@@ -2955,8 +2958,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// Waiting for you, risk, expiry, audit, five-minute wait and default deny). It sends only the masked preview the
     /// console page would show, never the raw tool input; anything but an explicit allow is a rejection.
     /// </summary>
-    private async Task<bool> AskBoardPermissionAsync(string handle, global::Coordboard.Client.Agents.Acp.AcpPermissionRequest request, CancellationToken ct)
+    private async Task<bool> AskBoardPermissionAsync(string handle, string folder, global::Coordboard.Client.Agents.Acp.AcpPermissionRequest request, CancellationToken ct)
     {
+        if (Reading is { } reading && await Task.Run(() => reading.Allows(handle, request, folder), ct).ConfigureAwait(false)) return true;
         string? toolKind = null;
         if (request.InputJson is { } json)
         {
