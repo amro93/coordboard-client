@@ -71,7 +71,7 @@ class Board(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0]
         raw = self.body().decode("utf-8", "replace")
-        self.note("POST " + path + ((" " + raw[:3000]) if path.endswith("/report") else ""))
+        self.note("POST " + path + ((" " + raw[:3000]) if path.endswith(("/report", "/actions")) else ""))
         if path == "/connect/device":
             return self.answer({"device_code": "d", "user_code": "TEST", "verification_uri": base + "/device", "expires_in": 600, "interval": 1})
         if path == "/connect/token":

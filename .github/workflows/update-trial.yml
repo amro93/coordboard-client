@@ -1,67 +1,53 @@
 name: Update trial on Windows
-
-# Before the board offers a new client: the update from the version people have, on an empty Windows computer, against a
-# stand-in for the board (no account, key or agent app). Start it by hand with two released versions (CB-3586).
+# Trial of CB-3753, never merged: from the published 1.3.0 to the not yet published build of client main (a Build run's files).
 on:
   workflow_dispatch:
     inputs:
-      from:
-        description: The version people have, for example 1.2.0
-        required: true
-      to:
-        description: The new version, for example 1.2.1
-        required: true
-  pull_request:
-    paths: ["deploy/update-trial/**", ".github/workflows/update-trial.yml"]
-
+      from: { required: true }
+      to: { required: true, description: "only the name of the file; the build comes from build_run" }
+      build_run: { required: true }
 permissions:
   contents: read
-
+  actions: read
 env:
-  # A pull request that changes the trial runs it with these.
-  FROM: ${{ inputs.from || '1.2.0' }}
-  TO: ${{ inputs.to || '1.2.1' }}
-
+  FROM: ${{ inputs.from }}
+  TO: ${{ inputs.to }}
+  BUILD_RUN: ${{ inputs.build_run }}
 jobs:
   trial:
-    name: ${{ matrix.install }}, ${{ matrix.case }}
-    runs-on: windows-latest
+    name: ${{ matrix.os }}, ${{ matrix.install }}, ${{ matrix.case }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
-    # CB-3446: up to 1.2.1 a .NET tool did not come back by itself after a failed update. Its two cases show that and do not
-    # fail the run. The new version does the rollback, so take this line out when the default of TO is a version with the repair.
-    continue-on-error: ${{ matrix.install == 'tool' && matrix.case != 'good' }}
     strategy:
       fail-fast: false
       matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
         install: [folder, tool]
         case: [good, cant-serve, hangs]
     steps:
       - uses: actions/checkout@v4
-
-      - name: Both versions as published
+      - name: The published old version and the new build
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for v in "$FROM" "$TO"; do
-            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a released version: $v"; exit 1; }
-            gh release download "v$v" --repo "$GITHUB_REPOSITORY" --dir "zips/$v" --pattern "*-win-x64.zip" --pattern SHA256SUMS.txt
-            (cd "zips/$v" && grep -- "-win-x64.zip" SHA256SUMS.txt | sha256sum -c)
-            echo "v$v is commit $(gh api "repos/$GITHUB_REPOSITORY/commits/v$v" --jq .sha)" | tee -a "$GITHUB_STEP_SUMMARY"
-          done
-
+          case "$RUNNER_OS" in Windows) rid=win-x64;; macOS) rid=osx-arm64;; *) rid=linux-x64;; esac
+          gh release download "v$FROM" --repo "$GITHUB_REPOSITORY" --dir "zips/$FROM" --pattern "*-$rid.zip" --pattern SHA256SUMS.txt
+          (cd "zips/$FROM" && grep -- "-$rid.zip" SHA256SUMS.txt > one.txt && if command -v sha256sum > /dev/null; then sha256sum -c one.txt; else shasum -a 256 -c one.txt; fi)
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name "coordboard-client-$rid" --dir built
+          (cd built && if command -v sha256sum > /dev/null; then sha256sum -c ./*.sha256; else shasum -a 256 -c ./*.sha256; fi)
+          mkdir -p "zips/$TO"; cp built/*.zip "zips/$TO/coordboard-client-$TO-$rid.zip"
+          echo "RID=$rid" >> "$GITHUB_ENV"
+          echo "old: v$FROM is $(gh api "repos/$GITHUB_REPOSITORY/commits/v$FROM" --jq .sha); new: build run $BUILD_RUN of $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" --jq .head_sha)" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
+        with: { node-version: 22 }
       - name: What presses the button
         working-directory: clients/local
         run: npm ci --no-audit --no-fund
 
-      # Installed as a program folder: the published zip, where the installer puts it, on a computer without .NET.
-      - name: Install the old version (program folder)
-        if: matrix.install == 'folder'
+      - name: Install the old version (program folder, Windows)
+        if: matrix.install == 'folder' && runner.os == 'Windows'
         shell: pwsh
         run: |
           $dir = "$env:LOCALAPPDATA\Programs\coordboard-client"
@@ -69,30 +55,49 @@ jobs:
           "OLD_EXE=$dir\coordboard-client.exe" >> $env:GITHUB_ENV
           Rename-Item 'C:\Program Files\dotnet' 'dotnet-away'
           if (Test-Path "$env:USERPROFILE\.dotnet") { Rename-Item "$env:USERPROFILE\.dotnet" '.dotnet-away' }
+      - name: Install the old version (program folder, Linux and macOS)
+        if: matrix.install == 'folder' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.local/share/coordboard-client-old"; mkdir -p "$dir"
+          unzip -q "zips/$FROM/coordboard-client-$FROM-$RID.zip" -d "$dir"
+          echo "OLD_EXE=$dir/coordboard-client" >> "$GITHUB_ENV"
 
-      # Installed as a .NET tool: no package is published, so it is packed from the version's tag, as the README says.
       - uses: actions/checkout@v4
         if: matrix.install == 'tool'
-        with:
-          ref: v${{ env.FROM }}
-          path: old-source
+        with: { ref: "v${{ inputs.from }}", path: old-source }
       - uses: actions/setup-dotnet@v4
         if: matrix.install == 'tool'
-        with:
-          global-json-file: old-source/global.json
+        with: { global-json-file: old-source/global.json }
       - name: Install the old version (.NET tool)
         if: matrix.install == 'tool'
-        shell: pwsh
+        shell: bash
         working-directory: old-source
         run: |
-          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
-          Push-Location clients/local; npm ci --no-audit --no-fund; npm run build; Pop-Location
-          dotnet pack src/Client/Coordboard.Client -c Release -o artifacts "-p:Version=$env:FROM" "-p:SourceRevisionId=$(git rev-parse HEAD)"
-          dotnet tool install -g coordboard-client --version $env:FROM --add-source artifacts
-          "OLD_EXE=$env:USERPROFILE\.dotnet\tools\coordboard-client.exe" >> $env:GITHUB_ENV
+          set -euo pipefail
+          (cd clients/local && npm ci --no-audit --no-fund && npm run build)
+          dotnet pack src/Client/Coordboard.Client -c Release -o artifacts "-p:Version=$FROM" "-p:SourceRevisionId=$(git rev-parse HEAD)"
+          dotnet tool install -g coordboard-client --version "$FROM" --add-source artifacts
+      - name: Where the tool is (Windows)
+        if: matrix.install == 'tool' && runner.os == 'Windows'
+        shell: pwsh
+        run: '"OLD_EXE=$env:USERPROFILE\.dotnet\tools\coordboard-client.exe" >> $env:GITHUB_ENV'
 
-      - name: Update
+      - name: Update (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           ./deploy/update-trial/trial.ps1 -Case ${{ matrix.case }} -Install ${{ matrix.install }} -OldExe $env:OLD_EXE `
             -NewZip "zips\$env:TO\coordboard-client-$env:TO-win-x64.zip"
+      - name: Update (Linux and macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export NEW_ZIP="$PWD/zips/$TO/coordboard-client-$TO-$RID.zip"
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libsecret-tools gnome-keyring dbus-x11 > /dev/null
+            dbus-run-session -- bash -c 'printf "x\n" | gnome-keyring-daemon --unlock --components=secrets > /dev/null; bash deploy/update-trial/trial.sh "${{ matrix.case }}"'
+          else
+            bash deploy/update-trial/trial.sh "${{ matrix.case }}"
+          fi
