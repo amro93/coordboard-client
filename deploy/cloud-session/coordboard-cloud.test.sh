@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CB-3682, CB-3676: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
+# CB-3682, CB-3676, CB-3844: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
 # The script finds "its" client by process name, so the test runs in a process space of its own (unshare, as root): it can
 # never see or stop a real client of this machine. Where that isn't possible it refuses to run.
 set -euo pipefail
@@ -37,7 +37,8 @@ tool claude-agent-acp 'exit 0'
 tool claude 'exit 0'
 tool node 'echo 22'
 tool npm "echo npm \"\$@\" >> '$calls'"
-for forbidden in git dotnet apt-get; do tool "$forbidden" "echo $forbidden \"\$@\" >> '$calls'; exit 1"; done
+forbid() { for forbidden in git dotnet apt-get; do tool "$forbidden" "echo $forbidden \"\$@\" >> '$calls'; exit 1"; done; }
+forbid
 
 # --- a release: a zip with a stand-in client of that version, the script, and the checksums
 case "$(uname -m)" in x86_64|amd64) rid=linux-x64;; *) rid=linux-arm64;; esac
@@ -117,15 +118,24 @@ cat > "$work/releases.py" <<RELEASES
 import http.server, os
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
+    # $work/refuse holds what the server refuses with 403, as a cloud session does for a repository it doesn't have: a pattern.
     def latest(self):
-        if self.path != "/releases/latest": return False
-        self.send_response(302); self.send_header("Location", "http://127.0.0.1:$releases_port/releases/tag/v" + open("$www/latest").read().strip()); self.end_headers(); return True
+        import re
+        refuse = open("$work/refuse").read().strip()
+        if refuse and re.search(refuse, self.path):
+            self.send_response(403); self.end_headers(); self.wfile.write(b'{"message":"GitHub access to this repository is not enabled for this session."}'); return True
+        version = "v" + open("$www/latest").read().strip()
+        if self.path == "/releases/latest": to = "tag/" + version
+        elif self.path.startswith("/releases/latest/download/"): to = "download/" + version + "/" + self.path.rsplit("/", 1)[1]
+        else: return False
+        self.send_response(302); self.send_header("Location", "http://127.0.0.1:$releases_port/releases/" + to); self.end_headers(); return True
     def do_HEAD(self): self.latest() or super().do_HEAD()
     def do_GET(self):
         open("$work/downloads", "a").write(self.path + "\n"); self.latest() or super().do_GET()
 os.chdir("$www")
 http.server.ThreadingHTTPServer(("127.0.0.1", $releases_port), H).serve_forever()
 RELEASES
+: > "$work/refuse"
 python3 "$work/releases.py" &
 for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$releases_port/" && break; sleep 0.1; done
 
@@ -133,7 +143,7 @@ cloud() { # cloud <script> <arguments>: like a person's shell in the cloud sessi
   : > "$work/downloads"; : > "$work/starts"
   local script="$1"; shift
   env -i HOME="$home" PATH="$tools:/usr/local/bin:/usr/bin:/bin" no_proxy=127.0.0.1 COORDBOARD_CLIENT_REPO="http://127.0.0.1:$releases_port" \
-    COORDBOARD_START_SECONDS=5 COORDBOARD_WAIT_SECONDS="${waits:-3}" bash "$script" "$@" > "$work/out" 2>&1 < /dev/null
+    COORDBOARD_RETRY_SECONDS=0 COORDBOARD_START_SECONDS=5 COORDBOARD_WAIT_SECONDS="${waits:-3}" bash "$script" "$@" > "$work/out" 2>&1 < /dev/null
 }
 # The same at a terminal, as a person sees it.
 cloud_at_terminal() {
@@ -306,5 +316,74 @@ mkdir -p "$installed"; echo mine > "$installed/notes.txt"
 refute "a folder with something else is left alone" cloud "$here/coordboard-cloud.sh" up --server "$board" --project ACME
 expect "with its files" test "$(cat "$installed/notes.txt")" = mine
 expect "still no git, dotnet or apt-get in any run" test ! -s "$calls"
+
+# --- CB-3844: a cloud session without the client's repository: only the page that names the newest version is refused
+fresh
+release 1.4.1 answers
+echo '^/releases/latest$' > "$work/refuse"
+expect "the page of the newest version is refused: up still ends well" cloud "$here/coordboard-cloud.sh" up --server "$board" --project ACME
+expect "with the published client" test "$(version)" = "1.4.1+abcdef0"
+expect "its checksum checked" said "checksum ok"
+printf 'x' >> "$www/releases/download/v1.4.1/coordboard-client-1.4.1-$rid.zip"
+fresh
+refute "a damaged download stops there too" cloud "$here/coordboard-cloud.sh" up --server "$board" --project ACME
+refute "and offers no build" said "--from-source"
+refute "a damaged download stops --from-source as well" cloud "$here/coordboard-cloud.sh" up --from-source --server "$board" --project ACME
+expect "it says why" said "is damaged or was changed on the way"
+expect "nothing is installed" test ! -e "$installed"
+expect "and nothing was cloned or built" test ! -s "$calls"
+
+# --- every file of the release is refused
+release 1.4.1 answers
+echo '^/releases/' > "$work/refuse"
+fresh
+refute "all files refused: up stops" cloud "$here/coordboard-cloud.sh" up --server "$board" --project ACME
+expect "it says that nothing was changed" said "Nothing was changed."
+expect "and what the server answered" said "HTTP 403 {\"message\":\"GitHub access to this repository is not enabled"
+expect "it asked twice" test "$(grep -c SHA256SUMS "$work/downloads")" = 2
+expect "it says how to repair it" said "to the session's repositories"
+expect "and names one command, with the options given" said "up --from-source --server $board --project ACME"
+expect "nothing is installed" test ! -e "$installed"
+expect "and nothing was cloned or built" test ! -s "$calls"
+echo '\.zip$' > "$work/refuse"
+refute "only the client itself refused: up stops too" cloud "$here/coordboard-cloud.sh" up --server "$board" --project ACME
+expect "with the same way out" said "up --from-source"
+rm "$www/releases/download/v1.4.1/coordboard-client-1.4.1-$rid.zip"; : > "$work/refuse"
+refute "a release without the file is not a refusal" cloud "$here/coordboard-cloud.sh" up --server "$board" --project ACME
+expect "it says to wait" said "wait a moment and run this again"
+refute "and offers no build" said "--from-source"
+
+# --- built from source: the stand-ins for git, npm and dotnet write down what they are asked
+release 1.4.1 answers
+echo '^/releases/' > "$work/refuse"
+tool git "echo git \"\$@\" >> '$calls'
+case \"\$1\" in
+  ls-remote) printf 'a\\trefs/tags/%s\\n' v1.4.1 v1.10.0-rc.1 v1.3.0 v1.4.0;;
+  *) for last; do :; done; mkdir -p \"\$last/clients/local\"; echo '{ \"sdk\": { \"version\": \"11.0.100\" } }' > \"\$last/global.json\";;
+esac"
+tool dotnet "[ \"\$1\" != --list-sdks ] || { echo '11.0.101 [/sdk]'; exit 0; }
+echo dotnet \"\$@\" >> '$calls'
+while [ \"\$1\" != -o ]; do shift; done
+mkdir -p \"\$2\"; sed 's/+abcdef0/+source/' '$work/client-1.4.1/coordboard-client' > \"\$2/coordboard-client\"; chmod +x \"\$2/coordboard-client\""
+expect "up --from-source ends well" cloud "$here/coordboard-cloud.sh" up --from-source --server "$board" --project ACME
+expect "the client says that it was built from source" test "$(version)" = "1.4.1+source"
+expect "and so does the script" said "built from source (v1.4.1), not the published client"
+expect "it runs" running
+expect "it is the newest release tag, never main or a trial" grep -q 'clone .*--branch v1.4.1 ' "$calls"
+expect "the version is the release's" grep -q -- '-p:Version=1.4.1 -p:SourceRevisionId=source' "$calls"
+expect "status says it too" cloud "$kept" status
+expect "in words" said "built here from source"
+: > "$calls"
+expect "again: nothing is built a second time" cloud "$kept" up --from-source --server "$board" --project ACME
+refute "not even cloned" grep -qE 'clone|publish' "$calls"
+refute "still refused: update stops" cloud "$kept" update
+expect "and the client stays" test "$(version)" = "1.4.1+source"
+: > "$work/refuse"
+expect "the files can be had again: update ends well" cloud "$kept" update
+expect "and takes the published client of the same version" test "$(version)" = "1.4.1+abcdef0"
+fresh; : > "$calls"
+expect "--from-source while the files can be had" cloud "$here/coordboard-cloud.sh" up --from-source --server "$board" --project ACME
+expect "takes the published client" test "$(version)" = "1.4.1+abcdef0"
+expect "and builds nothing" test ! -s "$calls"
 
 [ "$failed" = 0 ] && echo "all checks passed" || { echo "some checks FAILED"; exit 1; }

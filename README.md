@@ -252,8 +252,8 @@ wakes over ACP. A console opens with checks or in bypass mode; choose *plan* in 
 
 [`coordboard-cloud.sh`](deploy/cloud-session/coordboard-cloud.sh) does everything a Claude Code cloud session (or any
 Linux container without systemd) needs: it downloads the published client, checks it, starts it, connects it and keeps
-it running. It needs no copy of this repository and no .NET SDK, and it builds nothing. Every step checks what is already
-done, so it is safe to run again.
+it running. It needs no copy of this repository and no .NET SDK, and it builds nothing unless you tell it to
+(see `--from-source`). Every step checks what is already done, so it is safe to run again.
 
 ```bash
 curl -fsSLO https://github.com/amro93/coordboard-client/releases/latest/download/coordboard-cloud.sh
@@ -277,6 +277,14 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
   its password once as `COORDBOARD_KEYRING_PASSWORD`. `--server URL` picks another board (default
   `https://api.coordboard.com`), whose host the session's network must allow; the downloads come from `github.com` and
   `*.githubusercontent.com`.
+- **When the published client can't be downloaded** (refused or not reachable, asked twice), `up` changes nothing, shows
+  the answer it got and how to repair it: add this repository to the cloud session's repositories, or allow the hosts.
+  Only when neither is possible, run the command it names, `up --from-source`. It asks for the published client once more
+  and otherwise builds the newest release tag, never `main`, into the same folder. That takes some minutes and about
+  2 GB, installs the .NET SDK in `~/.dotnet` when it is missing, and needs `dot.net`, `builds.dotnet.microsoft.com`,
+  `api.nuget.org` and `registry.npmjs.org`. Such a client calls itself `1.4.1+source` in `--version`, in `status` and on the
+  board, and the next `update` takes the published one as soon as it can be downloaded. A download with a wrong checksum is
+  something else: the script stops and offers no build.
 - **Sign-in** is a short code: open the printed link in any browser, on any device, compare the code and approve it. The
   board then makes this computer's agent, and the client gives it a work folder in `~/projects`; nothing has to be copied
   back. Only approve a code you asked for yourself.
