@@ -488,12 +488,24 @@ print("Push:", (push[-1]["at"][:19]+" "+push[-1]["message"]) if push else "no co
   curl -s -o /dev/null --max-time 10 "${SERVER_CHECK:-$DEFAULT_SERVER}/health" || say "Note: ${SERVER_CHECK:-$DEFAULT_SERVER} is not reachable: allow its host in the session's network settings."
 }
 
+# Besides the heartbeat: a client whose network settings no longer lead to the board, while this shell's do, is started again
+# with this shell's, after three such looks in a row. When the board itself is away, both fail and nothing is restarted.
 cmd_keepalive() {
-  local end=$(( $(date +%s) + ${1:-7080} ))
+  local end=$(( $(date +%s) + ${1:-7080} )) cut_off=0 board
   while [ "$(date +%s)" -lt "$end" ]; do
     "$BIN/start-coordboard-client-daemon.sh" >/dev/null 2>&1 || true
-    echo "$(date -u +%FT%TZ) up=$(cut -d' ' -f1 /proc/uptime)s client=$([ -n "$(client_pid)" ] && echo up || echo down)" >> "$DATA/heartbeat.log"
-    sleep 60
+    board=-
+    if [ -n "$(client_pid)" ]; then
+      if reaches_board "$(network_of "$(client_pid)")"; then board=reached; cut_off=0
+      elif reaches_board "$(network_of self)"; then board=cut-off; cut_off=$((cut_off + 1))
+      else board=away; cut_off=0; fi
+    fi
+    echo "$(date -u +%FT%TZ) up=$(cut -d' ' -f1 /proc/uptime)s client=$([ -n "$(client_pid)" ] && echo up || echo down) board=$board" >> "$DATA/heartbeat.log"
+    if [ "$cut_off" -ge 3 ]; then
+      echo "$(date -u +%FT%TZ) the client's network settings no longer lead to the board: restarting it with this shell's" >> "$DATA/heartbeat.log"
+      NETWORK=""; restart_daemon; cut_off=0
+    fi
+    sleep "${COORDBOARD_KEEPALIVE_SECONDS:-60}"
   done
 }
 
@@ -501,10 +513,38 @@ restart_client() { local pid; pid="$(client_pid)"; [ -n "$pid" ] && kill "$pid" 
 
 # A daemon started from an older script keeps its old settings: replace it (the client restarts with the new one).
 restart_daemon() {
+  choose_network
   pkill -f keep-coordboard-client.sh 2>/dev/null || true
   restart_client
   for _ in $(seq 1 20); do [ -z "$(client_pid)" ] && break; sleep 0.5; done
-  "$BIN/start-coordboard-client-daemon.sh"
+  (use_network "$NETWORK"; "$BIN/start-coordboard-client-daemon.sh")
+}
+
+# The proxy variables a process was started with ("self": this shell), one NAME=value per line. They may hold a password:
+# never printed.
+PROXY_NAMES='HTTPS_PROXY|https_proxy|HTTP_PROXY|http_proxy|ALL_PROXY|all_proxy|NO_PROXY|no_proxy'
+network_of() {
+  if [ "$1" = self ]; then env; else { tr '\0' '\n' < "/proc/$1/environ"; } 2>/dev/null || true; fi | grep -E "^($PROXY_NAMES)=" || true
+}
+use_network() {
+  local line
+  unset ${PROXY_NAMES//|/ }
+  while IFS= read -r line; do [ -z "$line" ] || export "${line?}"; done <<< "$1"
+}
+reaches_board() {
+  local server; server="$(conf_value server)"
+  (use_network "$1"; curl -s -o /dev/null --max-time 10 "${server:-$DEFAULT_SERVER}/health")
+}
+
+# The network settings the client starts with. An agent's own run can have a proxy that ends with the run, and an agent may
+# run "update": so the running client's settings are kept while they lead to the board, and this shell's are taken only when
+# they don't. When neither does (the board is away), the running client's stay. Chosen once, before the client is stopped.
+NETWORK=""
+choose_network() {
+  local pid; [ -z "$NETWORK" ] || return 0
+  NETWORK="$(network_of self)"; pid="$(client_pid)"
+  [ -n "$pid" ] || return 0
+  if reaches_board "$(network_of "$pid")" || ! reaches_board "$NETWORK"; then NETWORK="$(network_of "$pid")"; fi
 }
 
 # Saves the board and the project in the running client; refuses another project than the one it has.
