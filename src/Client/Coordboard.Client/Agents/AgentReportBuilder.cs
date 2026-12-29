@@ -140,7 +140,7 @@ public sealed partial class AgentReportBuilder
         var cfg = _config.Current;
         var agents = _host.Agents.OrderBy(a => a.Handle, StringComparer.Ordinal).Select(Build).ToList();
         var dirs = cfg.Agents.Values.Select(v => v.WorkDir).Where(d => !string.IsNullOrWhiteSpace(d)).Select(d => d!).ToList();
-        return new ClientReport(ClientVersion, _config.LocalPort, CommonRoot(dirs), agents, _clis?.AllStatuses, _rules?.Report());
+        return new ClientReport(ClientVersion, _config.LocalPort, CommonRoot(dirs), agents, _clis?.AllStatuses, _rules?.Report(), TestQueue: _gates?.Load());
     }
 
     public AgentReport Build(AgentState a)
