@@ -37,9 +37,9 @@ public sealed class AcpStartException(AcpFailure failure, string message, Except
 }
 
 /// <summary>CB-1207: starts agents as child processes speaking ACP over stdio.</summary>
-public sealed class StdioAcpTransportFactory(AcpOptions options, ILogger<StdioAcpTransport> logger) : IAcpTransportFactory
+public sealed class StdioAcpTransportFactory(AcpOptions options, ILogger<StdioAcpTransport> logger, AcpProcessLedger? ledger = null) : IAcpTransportFactory
 {
-    public IAcpProcessTransport Create(AcpAgentCommand agent, string folder) => new StdioAcpTransport(agent, folder, options, logger);
+    public IAcpProcessTransport Create(AcpAgentCommand agent, string folder) => new StdioAcpTransport(agent, folder, options, logger, ledger);
 }
 
 /// <summary>
@@ -58,11 +58,13 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private Process? _proc;
     private AgentTree? _tree;
+    private readonly AcpProcessLedger? _ledger;
+    private AcpProcessRow? _row;
     private volatile bool _treeEnded;
     private int _stderrLines;
     private int _disposed;
 
-    public StdioAcpTransport(AcpAgentCommand agent, string folder, AcpOptions options, ILogger logger)
+    public StdioAcpTransport(AcpAgentCommand agent, string folder, AcpOptions options, ILogger logger, AcpProcessLedger? ledger = null)
     {
         ArgumentNullException.ThrowIfNull(agent);
         ArgumentNullException.ThrowIfNull(options);
@@ -71,6 +73,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         _folder = folder;
         _options = options;
         _logger = logger;
+        _ledger = ledger;
     }
 
     public event EventHandler<AcpTransportMessageReceivedEventArgs>? MessageReceived;
@@ -92,7 +95,10 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
             ?? throw new AcpStartException(AcpFailure.NotInstalled, $"'{_agent.Executable}' is not installed on this computer (not found on PATH)");
         var shim = OperatingSystem.IsWindows()
             && (resolved.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || resolved.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
-        var psi = new ProcessStartInfo(shim ? "cmd.exe" : resolved)
+        // CB-1971: as the leader of its own process group, so that whatever it starts can be found and ended with it. A file that
+        // can't be run is started as it is: the system then says why, where setsid would only fail.
+        var setsid = CanRun(resolved) ? GracefulStop.SetSid() : null;
+        var psi = new ProcessStartInfo(shim ? "cmd.exe" : setsid ?? resolved)
         {
             WorkingDirectory = _folder,
             UseShellExecute = false,
@@ -105,6 +111,10 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         if (shim)
         {
             psi.ArgumentList.Add("/c");
+            psi.ArgumentList.Add(resolved);
+        }
+        else if (setsid is not null)
+        {
             psi.ArgumentList.Add(resolved);
         }
 
@@ -120,7 +130,9 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
             throw new AcpStartException(AcpFailure.StartFailed, $"'{_agent}' did not start: {ex.Message}", ex);
         }
 
+        ChildProcessJob.Add(_proc); // CB-1971: Windows ends it, and all it starts, when this client ends in any way
         _tree = new AgentTree(_proc.Id);
+        _row = _ledger?.Add(_proc.Id, _agent.Owner);
         var token = _readCts.Token;
         var proc = _proc;
         _ = Task.Run(() => ReadOutputAsync(proc, token), CancellationToken.None);
@@ -178,7 +190,28 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
 
         if (!_treeEnded) _treeEnded = await tree.GoneAsync(KillLimit, kill: true).ConfigureAwait(false);
         if (!_treeEnded) _logger.LogWarning("ACP agent {Agent}: {Count} of its processes still run after they were killed", _agent.Executable, tree.Running().Count);
+        if (_treeEnded) Forget();
         return _treeEnded;
+    }
+
+    /// <summary>CB-1971: nothing of it runs any more, so the next client has nothing to look for.</summary>
+    private void Forget()
+    {
+        if (Interlocked.Exchange(ref _row, null) is { } row) _ledger!.Remove(row);
+    }
+
+    /// <summary>Not Windows: whether anybody may run the file.</summary>
+    private static bool CanRun(string file)
+    {
+        if (OperatingSystem.IsWindows()) return false;
+        try
+        {
+            return (File.GetUnixFileMode(file) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false; // the start itself says what is wrong with it
+        }
     }
 
     /// <summary>The end of its input tells an agent to go. Its output is still read, so it can finish what it writes.</summary>
@@ -207,10 +240,19 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
 
     private async Task ReadOutputAsync(Process proc, CancellationToken token)
     {
+        var first = true;
         try
         {
             while (!token.IsCancellationRequested && await proc.StandardOutput.ReadLineAsync(token).ConfigureAwait(false) is { } line)
             {
+                if (first && !OperatingSystem.IsWindows() && Volatile.Read(ref _row) is { } row)
+                {
+                    // Only if it is still the one that runs: a row taken off meanwhile stays off.
+                    var now = _ledger!.Refresh(row);
+                    if (Interlocked.CompareExchange(ref _row, now, row) != row) _ledger.Remove(row);
+                }
+
+                first = false;
                 if (!string.IsNullOrWhiteSpace(line)) MessageReceived?.Invoke(this, new AcpTransportMessageReceivedEventArgs(line));
             }
         }
@@ -270,10 +312,15 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         {
             if (_proc is not null && !_treeEnded)
             {
+                _tree?.KillRunning(); // CB-1971: also those whose own parent has ended
                 _proc.Kill(entireProcessTree: true);
                 if (!_proc.TryWaitForExitStatus(TimeSpan.FromSeconds(2), out _))
                 {
                     // the agent tree did not confirm exit in 2 s; disposal continues
+                }
+                else if (_tree?.Running().Count == 0)
+                {
+                    Forget();
                 }
             }
         }

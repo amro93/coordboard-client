@@ -227,6 +227,10 @@ internal static class ChildProcessJob
     /// <summary>Puts <paramref name="process"/> in <paramref name="job"/>; false when Windows refused it.</summary>
     internal static bool Assign(IntPtr job, Process process) => AssignProcessToJobObject(job, process.Handle);
 
+    /// <summary>CB-1971: whether the client's job holds the process, so that it ends with the client.</summary>
+    internal static bool Holds(Process process) =>
+        OperatingSystem.IsWindows() && Job.Value != IntPtr.Zero && IsProcessInJob(process.Handle, Job.Value, out var held) && held;
+
     /// <summary>Closes a job handle (tests: the same as the holding process ending).</summary>
     internal static void Close(IntPtr job)
     {
@@ -268,6 +272,10 @@ internal static class ChildProcessJob
 
         return job; // held open for the client's lifetime; the OS closes it (and kills the agents) when the client ends
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsProcessInJob(IntPtr process, IntPtr job, [MarshalAs(UnmanagedType.Bool)] out bool result);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateJobObject(IntPtr attributes, string? name);

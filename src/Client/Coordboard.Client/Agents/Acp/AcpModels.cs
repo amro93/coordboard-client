@@ -9,6 +9,9 @@ public sealed record AcpAgentCommand(string Executable, IReadOnlyList<string> Ar
     /// <summary>CB-3616: the <c>_meta</c> that goes with session/new and session/load (the Claude adapter's options); never logged.</summary>
     public System.Text.Json.Nodes.JsonObject? SessionMeta { get; init; }
 
+    /// <summary>CB-1971: for whom it runs, kept with its process number; null for a check nobody owns.</summary>
+    public AcpProcessOwner? Owner { get; init; }
+
     /// <summary>CB-3615: the command with what a Claude Code start adds: the session's options and the git lock's environment.</summary>
     public AcpAgentCommand For(Claude.ClaudeStartArgs claude)
     {

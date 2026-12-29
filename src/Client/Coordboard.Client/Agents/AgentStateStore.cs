@@ -230,6 +230,38 @@ public sealed class AgentStateStore : IDisposable
             ("$t", row.TokenHash), ("$o", row.OwnerPid is { } pid ? pid : DBNull.Value), ("$at", row.StartedAt.UtcDateTime.ToString("O"))));
     }
 
+    /// <summary>CB-1971: keeps an agent process this client started, or what it has become.</summary>
+    public void SaveAcpProcess(Acp.AcpProcessRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        WithDb(db => Exec(db, null, """
+            INSERT INTO acp_processes(pid, start_time, exe, project, handle, run_id, client_instance) VALUES ($pid, $st, $e, $p, $h, $r, $c)
+            ON CONFLICT(pid, start_time) DO UPDATE SET exe = excluded.exe
+            """, ("$pid", row.Pid), ("$st", row.Started), ("$e", row.Program), ("$p", row.Project), ("$h", row.Handle),
+            ("$r", row.RunId is { } run ? run.ToString() : DBNull.Value), ("$c", row.Client)));
+    }
+
+    /// <summary>CB-1971: the agent processes of every project whose end was not written.</summary>
+    public List<Acp.AcpProcessRow> LoadAcpProcesses()
+    {
+        var rows = new List<Acp.AcpProcessRow>();
+        WithDb(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT pid, start_time, exe, project, handle, run_id, client_instance FROM acp_processes";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                rows.Add(new Acp.AcpProcessRow(r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4),
+                    !r.IsDBNull(5) && Guid.TryParse(r.GetString(5), out var run) ? run : null, r.GetString(6)));
+            }
+        });
+        return rows;
+    }
+
+    public void DeleteAcpProcess(int pid, string started) =>
+        WithDb(db => Exec(db, null, "DELETE FROM acp_processes WHERE pid = $pid AND start_time = $st", ("$pid", pid), ("$st", started)));
+
     /// <summary>The hand-started runs saved for a project.</summary>
     public List<AttachedRunRow> LoadAttached(string? project)
     {
@@ -742,6 +774,8 @@ public sealed class AgentStateStore : IDisposable
                 calls INTEGER NOT NULL, PRIMARY KEY(project, handle));
             CREATE TABLE IF NOT EXISTS remembered_runs(project TEXT NOT NULL, handle TEXT NOT NULL, file_name TEXT NOT NULL,
                 args TEXT NOT NULL, work_dir TEXT NOT NULL, saved_at TEXT NOT NULL, PRIMARY KEY(project, handle));
+            CREATE TABLE IF NOT EXISTS acp_processes(pid INTEGER NOT NULL, start_time TEXT NOT NULL, exe TEXT NOT NULL, project TEXT NOT NULL,
+                handle TEXT NOT NULL, run_id TEXT NULL, client_instance TEXT NOT NULL, PRIMARY KEY(pid, start_time));
             """);
         // CB-420: a database made before the who column gets it (SQLite has no ADD COLUMN IF NOT EXISTS).
         using (var cols = _db.CreateCommand())
