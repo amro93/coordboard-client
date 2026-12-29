@@ -294,6 +294,9 @@ public sealed class AgentState(string handle)
 
     public DateTimeOffset? LimitUntil { get; set; }
 
+    /// <summary>CB-3822: the limit the board had for the agent at the last sync, to see that it was cleared or shortened there.</summary>
+    public DateTimeOffset? LimitOnBoard { get; set; }
+
     // run
     public bool Waking { get; set; }
 

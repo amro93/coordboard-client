@@ -50,6 +50,60 @@ public sealed class ProviderLimitTests
         ProviderLimits.Window("You've hit your limit · resets 3pm").ShouldBe("5h");
     }
 
+    // CB-3822: what Claude Code answered on 28 Dec 2026 at 20:41 UTC, when the weekly limit was reached.
+    private const string ClaudeRefused =
+        """{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798524000,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false}}""";
+
+    private const string ClaudeWords = "You've hit your weekly limit · resets 9am (Asia/Riyadh) · out of usage credits";
+
+    private static readonly DateTimeOffset Evening = new(2026, 12, 28, 20, 41, 0, TimeSpan.Zero);
+
+    private static readonly DateTimeOffset Morning = new(2026, 12, 29, 6, 0, 0, TimeSpan.Zero);
+
+    private static RunUsage ClaudeRun(params string[] lines)
+    {
+        var usage = new RunUsage();
+        var adapter = new TemplateAdapter("claude-code", DefaultAdapters.All["claude-code"]);
+        foreach (var line in lines) adapter.ParseLine(line, usage, Evening);
+        return usage;
+    }
+
+    private static string ClaudeResult(string words, string more = "") =>
+        "{\"type\":\"result\",\"is_error\":true,\"result\":\"" + words + "\"" + more + "}";
+
+    [Fact]
+    public void A_claude_run_is_limited_until_the_reset_of_the_window_that_refused()
+    {
+        var usage = ClaudeRun(ClaudeRefused, ClaudeResult(ClaudeWords));
+        (usage.LimitHit, usage.LimitUntil, usage.LimitWindow).ShouldBe((true, Morning, "weekly"));
+
+        // The window's own reset, not that of another one, and not a date that stands elsewhere in the answer.
+        var both = ClaudeRefused.Replace("\"isUsingOverage\":false", "\"unifiedWindows\":{\"five_hour\":{\"resetsAt\":1798500000},\"seven_day\":{\"resetsAt\":1798524000}}", StringComparison.Ordinal);
+        ClaudeRun(both, ClaudeResult("You've hit your weekly limit", ",\"other\":\"2027-01-19T01:32:01Z\"")).LimitUntil.ShouldBe(Morning);
+    }
+
+    [Fact]
+    public void Without_that_answer_the_words_are_read_and_a_date_beside_them_is_not()
+    {
+        ProviderLimits.ResetAt(ClaudeWords, Evening).ShouldBe(Morning);
+        ProviderLimits.ResetAt("You've hit your weekly limit · resets Dec 29, 9:30am (Asia/Riyadh)", Evening).ShouldBe(Morning.AddMinutes(30));
+        ProviderLimits.ResetAt("You've hit your limit · resets 9pm (UTC)", Evening).ShouldBe(new DateTimeOffset(2026, 12, 28, 21, 0, 0, TimeSpan.Zero));
+        ProviderLimits.ResetAt("You've hit your limit · resets 12am (UTC)", Evening).ShouldBe(new DateTimeOffset(2026, 12, 29, 0, 0, 0, TimeSpan.Zero));
+        ClaudeRun(ClaudeResult("You've hit your weekly limit", ",\"other\":\"2026-12-30T01:32:01Z\"")).LimitUntil.ShouldBe(Evening.AddHours(1));
+    }
+
+    [Fact]
+    public void A_reset_further_away_than_the_window_is_not_believed()
+    {
+        ClaudeRun(ClaudeRefused.Replace("1798524000", "1800322321", StringComparison.Ordinal), ClaudeResult(ClaudeWords)).LimitUntil.ShouldBe(Evening.AddHours(1));
+        ProviderLimits.ResetAt("weekly limit reached, resets 2027-01-19T01:32:01Z", Evening).ShouldBeNull();
+        ProviderLimits.ResetAt("session limit reached, resets 2026-12-29T06:00:00Z", Evening).ShouldBeNull();
+        ProviderLimits.ResetAt("monthly quota exhausted, resets 2027-01-19T01:32:01Z", Evening).ShouldNotBeNull();
+        // A limit that names no window and lasts longer than 5 hours is reported as a weekly one.
+        ProviderLimits.Window("usage limit reached", Morning, Evening).ShouldBe("weekly");
+        ProviderLimits.Window("You've hit your session limit · out of usage credits").ShouldBe("5h");
+    }
+
     [Fact]
     public void A_429_that_says_the_quota_is_used_up_is_a_usage_limit_not_a_two_minute_rate_limit()
     {

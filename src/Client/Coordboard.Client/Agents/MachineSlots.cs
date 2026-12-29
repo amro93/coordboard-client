@@ -106,6 +106,28 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
         }
     }
 
+    /// <summary>
+    /// CB-3822: the board ended or shortened a usage limit, so the pause it caused here ends then too (null = now). It never
+    /// makes a pause longer.
+    /// </summary>
+    public void Shorten(string app, DateTimeOffset? until)
+    {
+        var key = DefaultAdapters.NormalizeApp(app);
+        lock (_gate)
+        {
+            if (!_paused.TryGetValue(key, out var have) || until >= have) return;
+            if (until is { } end && end > clock.GetUtcNow())
+            {
+                _paused[key] = end;
+                return;
+            }
+
+            _paused.Remove(key);
+            _pausedSince.Remove(key);
+            _metrics.ProviderPaused(key, false);
+        }
+    }
+
     /// <summary>The app's pause end on this machine, if it is paused now.</summary>
     public DateTimeOffset? PausedUntil(string app)
     {
