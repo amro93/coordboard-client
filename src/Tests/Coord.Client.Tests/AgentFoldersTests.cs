@@ -585,11 +585,39 @@ public sealed class AgentFoldersTests : IDisposable
 
         var problem = (await folders.EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull();
         problem.ShouldContain("settings.local.json is not valid JSON");
-        problem.ShouldContain($"press Start on @{Agent}'s page");
+        problem.ShouldContain($"Repair that, then press Start on @{Agent}'s page");
         File.ReadAllText(settings).ShouldBe("{ not json");
+        folders.HealthFindings().ShouldHaveSingleItem().Evidence.ShouldBe(problem);
+        folders.HealthFindings().ShouldHaveSingleItem("the doctor looks every minute: the notice stays").Evidence.ShouldBe(problem);
+        folders.Refusal(Agent).ShouldBe(problem);
 
         File.Delete(settings);
         (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB3635_a_folder_linked_by_hand_after_a_failed_link_needs_no_start()
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        SayYes(config);
+        var settings = Path.Combine(own, ".claude", "settings.local.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+        File.WriteAllText(settings, "{ not json");
+        var folders = Folders(config);
+        var woken = new List<string>();
+        folders.Repaired = woken.Add;
+        (await folders.EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull();
+        folders.HealthFindings();
+        woken.ShouldBeEmpty();
+
+        File.Delete(settings);
+        AgentLink.Link("claude-code", Agent, own, Exe, null, headlessRules: HeadlessPermissions.RulesIfApproved(config.Current));
+
+        folders.HealthFindings().ShouldBeEmpty();
+        folders.HealthFindings().ShouldBeEmpty();
+        woken.ShouldBe([Agent], "once, not every minute");
     }
 
     [Fact]
