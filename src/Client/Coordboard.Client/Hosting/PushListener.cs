@@ -117,8 +117,14 @@ public sealed class PushListener(
     /// <summary>CB-30: "stream" (SSE) or "long-poll" (after the stream kept being cut).</summary>
     public string Mode => _pollUntil is { } until && clock.GetUtcNow() < until ? "long-poll" : "stream";
 
-    public async Task RunAsync(CancellationToken ct)
+    /// <summary>
+    /// Reads the board's events until <paramref name="ct"/> ends it. CB-3862: <paramref name="work"/> (default: the same) is for
+    /// what an event starts here. A stop ends the stream first; a wake that has claimed its messages goes on until its run or
+    /// the note for the next start has them.
+    /// </summary>
+    public async Task RunAsync(CancellationToken ct, CancellationToken work = default)
     {
+        if (!work.CanBeCanceled) work = ct;
         lock (_cursorGate)
         {
             // CB-2871: a run starts from the saved positions; a wake of an earlier run keeps the positions it started with.
@@ -136,7 +142,7 @@ public sealed class PushListener(
                 var project = config.Current.Project!;
                 if (Mode == "long-poll")
                 {
-                    await PollOnceAsync(project, ct);
+                    await PollOnceAsync(project, ct, work);
                     attempt = 0;
                     continue;
                 }
@@ -154,13 +160,13 @@ public sealed class PushListener(
                             // No position to resume from, so the board cannot replay what was missed while the stream was
                             // down: wake every agent once to catch up. With a position the board replays (CB-352), and
                             // only the agents those events concern are woken (CB-30).
-                            CatchUp(ct);
+                            CatchUp(work);
                         }
                     }
 
                     attempt = 0;
                     metrics?.Record(MetricSeries.HubEvents); // CB-414
-                    if (!await ApplyAsync(e, project, saved, ct))
+                    if (!await ApplyAsync(e, project, saved, work))
                     {
                         gap = true;
                         break;
@@ -272,7 +278,7 @@ public sealed class PushListener(
     }
 
     /// <summary>CB-30: one long-poll on the same cursor as the stream; the events go through the same checks.</summary>
-    private async Task PollOnceAsync(string project, CancellationToken ct)
+    private async Task PollOnceAsync(string project, CancellationToken ct, CancellationToken work)
     {
         var saved = Position(project); // CB-2871: from the position in memory: a poll during a wake does not ask for applied events
         var asked = clock.GetUtcNow();
@@ -293,14 +299,14 @@ public sealed class PushListener(
 
         if (r.Resync)
         {
-            await ApplyAsync(new PushEvent("resync", default, r.Head), project, saved, ct);
+            await ApplyAsync(new PushEvent("resync", default, r.Head), project, saved, work);
             return;
         }
 
-        if (r.Digest is { } digest) await ApplyAsync(new PushEvent("digest", digest), project, saved, ct);
+        if (r.Digest is { } digest) await ApplyAsync(new PushEvent("digest", digest), project, saved, work);
         foreach (var e in r.Events)
         {
-            if (!await ApplyAsync(e, project, saved, ct)) break; // a gap: the next poll replays from the last applied
+            if (!await ApplyAsync(e, project, saved, work)) break; // a gap: the next poll replays from the last applied
         }
     }
 

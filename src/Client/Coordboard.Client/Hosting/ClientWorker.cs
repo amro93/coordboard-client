@@ -48,9 +48,20 @@ public sealed class ClientWorker(
     /// <summary>CB-2361: a shorter beat for tests.</summary>
     internal TimeSpan BeatInterval { get; init; } = BeatEvery;
 
+    /// <summary>CB-3862: how often a window that ended is looked at again, also while the main loop waits for the board.</summary>
+    private static readonly TimeSpan WindowsEvery = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// CB-3862: how long a stop waits for the main loop. Its calls are cancelled by then; the few that can't be (the report of a
+    /// lost run) must not use up the time the client has left to give its device back.
+    /// </summary>
+    private static readonly TimeSpan LoopWait = TimeSpan.FromSeconds(3);
+
+    private readonly CancellationTokenSource _loopStop = new(); // CB-3862: ends the client's own calls when a stop is asked
     private readonly SemaphoreSlim _kick = new(0, 1);
     private readonly Agents.OpenWorkCheck _openWork = new(api, log, TimeProvider.System); // CB-894
     private CancellationTokenSource? _pushCts;
+    private CancellationTokenSource? _pushWorkCts; // CB-3862: what the stream's events started here
     private Task? _pushTask;
     // CB-1294: read by StopAsync on the stopping thread.
     private volatile bool _registered;
@@ -98,16 +109,25 @@ public sealed class ClientWorker(
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         log.Write(LogKinds.Info, null, "client stopping: saving the agents' state");
+        // CB-3862: from here on the board hears only what the stop itself reports: no wake, sign of life, health or ACP report
+        // and no new push stream. A board that does not answer must not keep the client here.
+        host.BeginStop();
+        await _loopStop.CancelAsync();
         if (handAttached is not null)
         {
-            await handAttached.StopChildrenAsync();
+            await handAttached.StopChildrenAsync(cancellationToken);
         }
         // CB-498: room for the graceful stop (5 s polite, 10 s SIGTERM) inside the host's 20 s shutdown.
         await host.ShutdownAsync(TimeSpan.FromSeconds(17), cancellationToken);
         // CB-1294: the loop is stopped first, so no register or heartbeat can land after the unregister and the flags are
         // final. Before, a stop during the first register (sent, answer not yet back) skipped the unregister and the device
         // stayed held for the board's live window (~75 s), refusing a restarted client.
-        await base.StopAsync(cancellationToken);
+        using (var loop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            loop.CancelAfter(LoopWait);
+            await base.StopAsync(loop.Token);
+        }
+
         // A register that was sent may have reached the board even when its answer never came back (cancelled by this
         // stop), so a started one is deregistered too: the board's unregister is idempotent for this instance.
         if ((_registered || _registerStarted) && supervisor is not null && config.Current is { Project: { } proj, DeviceId: { } did })
@@ -132,6 +152,8 @@ public sealed class ClientWorker(
     {
         _kick.Dispose();
         _pushCts?.Dispose();
+        _pushWorkCts?.Dispose();
+        _loopStop.Dispose();
         base.Dispose();
     }
 
@@ -143,12 +165,14 @@ public sealed class ClientWorker(
             Kick();
         };
         config.Changed += _ => Kick();
+        using var loop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, _loopStop.Token);
+        var ct = loop.Token; // CB-3862: ends when a stop is asked; stoppingToken a little later, after the runs have ended
         // CB-557: the CLI self-check runs once per machine in the background: the first sync never waits for it (a CLI
         // that hangs on --version would otherwise hold claims and wakes back).
         if (clis is not null)
         {
-            _ = clis.EnsureCheckedAsync(stoppingToken);
-            _ = clis.EnsureRecipesCheckedAsync(stoppingToken); // CB-2205: adapterless recipes (Claude ACP adapter)
+            _ = clis.EnsureCheckedAsync(ct);
+            _ = clis.EnsureRecipesCheckedAsync(ct); // CB-2205: adapterless recipes (Claude ACP adapter)
         }
 
         // CB-371: the doctor every minute and on triggers; its findings and fixes go to the board (agent.health).
@@ -157,16 +181,17 @@ public sealed class ClientWorker(
             handAttached.HealthAlert += msg => watchdog.Trigger(msg);
         }
 
-        var beatTask = BeatAsync(stoppingToken);
-        var doctorTask = watchdog is null ? Task.CompletedTask : Task.Run(() => watchdog.RunAsync(stoppingToken), stoppingToken);
+        var beatTask = BeatAsync(ct);
+        var windowsTask = ReopenWindowsAsync(ct);
+        var doctorTask = watchdog is null ? Task.CompletedTask : Task.Run(() => watchdog.RunAsync(ct), ct);
 
-        while (!stoppingToken.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)
         {
             try
             {
-                await TickAsync(stoppingToken);
+                await TickAsync(ct, stoppingToken);
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
             }
@@ -175,9 +200,11 @@ public sealed class ClientWorker(
                 log.Write(LogKinds.Error, null, $"client: {e.Message}");
             }
 
+            if (ct.IsCancellationRequested) break; // CB-3862: after a stop that ran out of time nothing here may be used any more
+
             try
             {
-                await _kick.WaitAsync(Interval, stoppingToken);
+                await _kick.WaitAsync(Interval, ct);
             }
             catch (OperationCanceledException)
             {
@@ -186,6 +213,7 @@ public sealed class ClientWorker(
         }
 
         await beatTask; // CB-1294: no heartbeat may land after StopAsync's unregister
+        await windowsTask;
         await StopPushAsync();
         try
         {
@@ -235,7 +263,37 @@ public sealed class ClientWorker(
         }
     }
 
-    private async Task TickAsync(CancellationToken ct)
+    /// <summary>
+    /// CB-3862: a window that ended is opened again after its own wait, apart from the main loop, which waits for the board's
+    /// answers before it comes to the windows.
+    /// </summary>
+    private async Task ReopenWindowsAsync(CancellationToken ct)
+    {
+        if (handAttached is null) return;
+        using var timer = new PeriodicTimer(WindowsEvery);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try
+                {
+                    await handAttached.RestartDueAsync(ct);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    log.Write(LogKinds.Error, null, $"opening a window again failed: {e.Message}");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // stopping
+        }
+    }
+
+    /// <param name="ct">Ends the client's own calls as soon as a stop is asked.</param>
+    /// <param name="work">CB-3862: for the wakes started here: a stop lets one that has claimed its messages keep them.</param>
+    private async Task TickAsync(CancellationToken ct, CancellationToken work)
     {
         var status = await device.RefreshStatusAsync(ct);
         if (status == DeviceStatuses.Revoked)
@@ -332,7 +390,7 @@ public sealed class ClientWorker(
         foreach (var handle in added)
         {
             log.Write(LogKinds.Info, handle, "agent homed on this device");
-            _ = HomedAsync(handle, ct);
+            _ = HomedAsync(handle, work);
         }
 
         // CB-2493: a new agent's first check, here because every project has its own worker (the status pulse is the first project's).
@@ -379,8 +437,11 @@ public sealed class ClientWorker(
         if (_pushTask is null || _pushTask.IsCompleted)
         {
             _pushCts?.Dispose();
+            _pushWorkCts?.Dispose();
             _pushCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            _pushTask = Task.Run(() => push.RunAsync(_pushCts.Token), ct);
+            _pushWorkCts = CancellationTokenSource.CreateLinkedTokenSource(work);
+            var (stream, started) = (_pushCts.Token, _pushWorkCts.Token);
+            _pushTask = Task.Run(() => push.RunAsync(stream, started), ct);
         }
     }
 
@@ -404,12 +465,21 @@ public sealed class ClientWorker(
 
     private async Task StopPushAsync()
     {
-        if (_pushCts is null || _pushTask is null)
+        if (_pushCts is null || _pushWorkCts is null || _pushTask is null)
         {
             return;
         }
 
-        await _pushCts.CancelAsync();
+        try
+        {
+            await _pushCts.CancelAsync();
+            await _pushWorkCts.CancelAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            // CB-3862: the stop ran out of time and the client is being taken apart; both were cancelled with their parents.
+        }
+
         try
         {
             await _pushTask;

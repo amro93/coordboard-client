@@ -3935,8 +3935,12 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// inferred from <paramref name="exitCode"/> (CB-86: a revoked run is killed with the reason, not a bare error).
     /// CB-1927: <paramref name="beforeFree"/> runs before the agent counts as free, so whoever restarts runs knows how this
     /// one ended before it can look; the report to the board, which can take long, comes after both.
+    /// CB-3862: with <paramref name="waitForReport"/> false the call comes back once the end is saved: a board that does not
+    /// answer holds a call for a minute. The report goes on by itself; a stop waits <see cref="ReportWait"/> for it, and what
+    /// is not accepted by then is sent again after the next start.
     /// </summary>
-    public async Task<bool> DetachAsync(Guid runId, int exitCode, string? result = null, string? error = null, Action? beforeFree = null)
+    public async Task<bool> DetachAsync(Guid runId, int exitCode, string? result = null, string? error = null, Action? beforeFree = null,
+        bool waitForReport = true)
     {
         if (!_attached.TryRemove(runId, out var entry))
         {
@@ -3990,7 +3994,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
-        await SaveAndReportAsync(run);
+        var report = SaveAndReportAsync(run); // saved when this comes back, whether or not the report is waited for
+        if (waitForReport) await report;
         // CB-841: a run that ends on its own (not taken over, not revoked) hands the agent back to the newest session it
         // displaced whose process is still open, so the app's session stays attached and `wait` keeps working.
         if (exitCode != TakenOverExitCode && exitCode != RevokedExitCode && !_stopping && entry.Displaced.Count > 0)
@@ -4109,6 +4114,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// time the client has left to give its device back. Tests shorten it.
     /// </summary>
     public TimeSpan ReportWait { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>CB-3862: a stop was asked: from now on nothing that ends here starts a wake (<see cref="ShutdownAsync"/> does the rest).</summary>
+    public void BeginStop() => _stopping = true;
 
     /// <summary>
     /// The client is stopping: no new wakes, running runs are stopped and recorded as interrupted (resumed in the same

@@ -217,6 +217,77 @@ public sealed class HandAttachedRestartTests : IDisposable
     }
 
     [Fact]
+    public async Task A_board_that_never_answers_does_not_hold_the_stop_of_two_windows_and_gets_their_runs_after_the_next_start()
+    {
+        // CB-3862: each window's end waited for its report, a minute per window.
+        const string Second = "claude-qa";
+        var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (var store = new AgentStateStore(DbPath))
+        using (var h = new HostHarness(store: store))
+        {
+            h.Host.ReportWait = TimeSpan.FromMilliseconds(200);
+            h.AddAgent(Handle);
+            h.AddAgent(Second);
+            h.Api.OnRunReport = _ => never.Task;
+            var launcher = new FakeLauncher();
+            await using var restarter = new HandAttachedRestarter(h.Host, store, h.Config, h.Clock, h.Log, launcher);
+            restarter.Remember(Handle, "python", ["bridge.py", "7805"], @"D:\work\cb");
+            restarter.Remember(Second, "python", ["bridge.py", "7806"], @"D:\work\qa");
+            await restarter.ReconcileAsync(TestContext.Current.CancellationToken);
+            launcher.Started.Count.ShouldBe(2);
+
+            h.Host.BeginStop();
+            await restarter.StopChildrenAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await h.Host.ShutdownAsync(TimeSpan.FromMinutes(5), TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+            launcher.Started.ShouldAllBe(s => s.Proc.Killed);
+            h.Api.Runs.ShouldBeEmpty("the board has answered nothing");
+            await restarter.ReconcileAsync(TestContext.Current.CancellationToken);
+            launcher.Started.Count.ShouldBe(2, "no window is opened once the client stops");
+            store.LoadRememberedRuns("BIM").Count.ShouldBe(2, "both are opened again at the next start");
+        }
+
+        using var store2 = new AgentStateStore(DbPath);
+        using var after = new HostHarness(store: store2);
+        after.AddAgent(Handle);
+        after.AddAgent(Second);
+        await HostHarness.Eventually(() =>
+        {
+            lock (after.Api.Runs) return after.Api.Runs.Select(r => r.Handle).Distinct().Count() == 2;
+        }, timeoutMs: 60_000);
+        never.SetResult();
+    }
+
+    [Fact]
+    public async Task A_window_that_ended_is_opened_again_after_its_wait_while_the_board_is_silent()
+    {
+        // CB-3862: the main loop comes to the windows only after the board's answers, so a silent board held them back.
+        using var store = new AgentStateStore(DbPath);
+        using var h = new HostHarness(store: store);
+        h.AddAgent(Handle);
+        var launcher = new FakeLauncher();
+        await using var restarter = new HandAttachedRestarter(h.Host, store, h.Config, h.Clock, h.Log, launcher);
+        restarter.Remember(Handle, "python", ["bridge.py", "7805"], @"D:\work\cb");
+        await restarter.RestartDueAsync(TestContext.Current.CancellationToken);
+        launcher.Started.ShouldBeEmpty("the first start waits until the board has said which agents are here");
+        await restarter.ReconcileAsync(TestContext.Current.CancellationToken);
+
+        var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.OnRunReport = _ => never.Task;
+        launcher.Started[0].Proc.Exit(2);
+        await Ended(h);
+
+        h.Clock.Advance(TimeSpan.FromSeconds(4));
+        await restarter.RestartDueAsync(TestContext.Current.CancellationToken);
+        launcher.Started.Count.ShouldBe(1);
+
+        h.Clock.Advance(TimeSpan.FromSeconds(1));
+        await restarter.RestartDueAsync(TestContext.Current.CancellationToken);
+        launcher.Started.Count.ShouldBe(2);
+        never.SetResult();
+    }
+
+    [Fact]
     public async Task Setting_RestartHandAttached_false_opts_agent_out()
     {
         using var store = new AgentStateStore(DbPath);

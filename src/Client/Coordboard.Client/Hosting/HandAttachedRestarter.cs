@@ -105,6 +105,7 @@ public sealed class HandAttachedRestarter(
     private readonly ConcurrentDictionary<string, RetryState> _states = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ActiveChild> _children = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
+    private volatile bool _stopping; // CB-3862: the client stops: nothing is opened any more
 
     public int MaxFailures { get; init; } = DefaultMaxFailures;
 
@@ -219,8 +220,21 @@ public sealed class HandAttachedRestarter(
         }
     }
 
+    /// <summary>
+    /// CB-3862: opens the windows again that ended by themselves and whose wait is over. It needs no answer of the board, so a
+    /// board that is silent does not hold a window back. It forgets nothing: that is for <see cref="ReconcileAsync"/>, which
+    /// runs once the board has said which agents are here.
+    /// </summary>
+    public Task RestartDueAsync(CancellationToken ct = default) =>
+        _states.Values.Any(IsDueAgain) ? PassAsync(dueAgainOnly: true, ct) : Task.CompletedTask;
+
+    private bool IsDueAgain(RetryState state) =>
+        state is { Failures: > 0, GaveUp: false, Starting: false } && clock.GetUtcNow() >= state.NextAttemptAt;
+
     /// <summary>Reconciles remembered runs against current agents and launches any that are offline and due.</summary>
-    public async Task ReconcileAsync(CancellationToken ct = default)
+    public Task ReconcileAsync(CancellationToken ct = default) => PassAsync(dueAgainOnly: false, ct);
+
+    private async Task PassAsync(bool dueAgainOnly, CancellationToken ct)
     {
         var project = config.Current.Project;
         if (string.IsNullOrEmpty(project))
@@ -234,10 +248,20 @@ public sealed class HandAttachedRestarter(
             var remembered = store.LoadRememberedRuns(project);
             foreach (var row in remembered)
             {
+                if (_stopping)
+                {
+                    return;
+                }
+
+                if (dueAgainOnly && !(_states.TryGetValue(row.Handle, out var known) && IsDueAgain(known)))
+                {
+                    continue;
+                }
+
                 var agent = host.Find(row.Handle);
                 if (agent is null || agent.Retired || agent.ServerPaused || !IsEnabled(row.Handle))
                 {
-                    Forget(row.Handle);
+                    if (!dueAgainOnly) Forget(row.Handle);
                     continue;
                 }
 
@@ -257,7 +281,7 @@ public sealed class HandAttachedRestarter(
                     continue;
                 }
 
-                await LaunchOneAsync(row, state, ct).ConfigureAwait(false);
+                await LaunchOneAsync(row, state).ConfigureAwait(false);
             }
         }
         finally
@@ -302,30 +326,50 @@ public sealed class HandAttachedRestarter(
         return BackoffSchedule[idx];
     }
 
-    /// <summary>Stops any child processes started by this restarter on client shutdown (without forgetting them).</summary>
-    public async Task StopChildrenAsync()
+    /// <summary>
+    /// Stops any child processes started by this restarter on client shutdown (without forgetting them), all at the same time.
+    /// CB-3862: it comes back when their ends are saved, not when the board has taken the reports.
+    /// </summary>
+    public async Task StopChildrenAsync(CancellationToken ct = default)
     {
-        foreach (var (handle, child) in _children.ToArray())
+        _stopping = true;
+        List<Task> ends = [];
+        foreach (var handle in _children.Keys.ToArray())
         {
-            if (_children.TryRemove(handle, out _))
+            if (_children.TryRemove(handle, out var child))
             {
-                await child.Cts.CancelAsync().ConfigureAwait(false);
-                child.Process.Kill();
-                try
-                {
-                    if (child.Monitor is { } m)
-                    {
-                        await m.ConfigureAwait(false);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    // shutting down
-                }
-                child.Process.Dispose();
-                child.Cts.Dispose();
+                ends.Add(Task.Run(() => StopChildAsync(child), CancellationToken.None));
             }
         }
+
+        try
+        {
+            await Task.WhenAll(ends).WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The stop has run out of time; the windows are being killed already.
+        }
+    }
+
+    private static async Task StopChildAsync(ActiveChild child)
+    {
+        await child.Cts.CancelAsync().ConfigureAwait(false);
+        child.Process.Kill();
+        try
+        {
+            if (child.Monitor is { } m)
+            {
+                await m.ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // shutting down
+        }
+
+        child.Process.Dispose();
+        child.Cts.Dispose();
     }
 
     public async ValueTask DisposeAsync()
@@ -334,7 +378,7 @@ public sealed class HandAttachedRestarter(
         _reconcileGate.Dispose();
     }
 
-    private async Task LaunchOneAsync(RememberedRunRow row, RetryState state, CancellationToken ct)
+    private async Task LaunchOneAsync(RememberedRunRow row, RetryState state)
     {
         state.Starting = true;
         Guid? runId = null;
@@ -354,18 +398,23 @@ public sealed class HandAttachedRestarter(
             runId = id;
 
             var child = _launcher.Start(row, token, host.McpUrl, sessionId);
-            var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            // CB-3862: only StopChildrenAsync ends the watch, never the client's loop: it kills the window too.
+            var cts = new CancellationTokenSource();
             var entry = new ActiveChild(id, child, cts);
             // Store before starting the monitor so a fast-exiting child can never leave a dead entry behind.
             _children[row.Handle] = entry;
             entry.Monitor = MonitorChildAsync(row.Handle, id, child, cts.Token);
             log.Write(LogKinds.Wake, row.Handle, $"restarted hand-attached run ({reason}, pid {child.Pid})");
+            if (_stopping && _children.TryRemove(row.Handle, out var late))
+            {
+                await StopChildAsync(late).ConfigureAwait(false); // the stop came while the window was opening
+            }
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             if (runId is { } id)
             {
-                await host.DetachAsync(id, 1).ConfigureAwait(false);
+                await host.DetachAsync(id, 1, waitForReport: false).ConfigureAwait(false);
             }
 
             RecordFailure(row.Handle, e.Message, 1);
@@ -385,7 +434,7 @@ public sealed class HandAttachedRestarter(
         }
         catch (OperationCanceledException)
         {
-            await host.DetachAsync(runId, AgentHost.TakenOverExitCode).ConfigureAwait(false);
+            await host.DetachAsync(runId, AgentHost.TakenOverExitCode, waitForReport: false).ConfigureAwait(false);
             return;
         }
         finally
