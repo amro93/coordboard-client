@@ -53,7 +53,7 @@ try {
     Need ($old -ne $new) 'the two versions differ'
 
     # Connect once, then run the way it runs on every other day: an update must not need the sign-in again.
-    Start-Process $OldExe -ArgumentList 'connect --server http://127.0.0.1:5099 --project TST' -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden
+    Start-Process $OldExe -ArgumentList 'connect --server http://127.0.0.1:5099 --project TST --code' -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden
     Need ([bool](WaitFor { (Text $out) -match 'Signed in to project TST' } 90)) 'the old client signed in and enrolled this computer'
     $null = (Text $out) -match 'listening on http://127\.0\.0\.1:(\d+)'; $port = [int]$Matches[1]
     Stop-Process -Id (OwnerOf $port).Id -Force

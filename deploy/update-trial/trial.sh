@@ -37,7 +37,7 @@ json.dump({"version": v, "builds": [{"os": rid, "file": "new.zip", "size": os.pa
 P
 python3 "$HERE/board.py" 5099 "$T/offered" "$LOG" & sleep 1
 say "case '$CASE' on $(uname -s): $OLDV -> $NEW"
-nohup "$OLD" connect --server http://127.0.0.1:5099 --project TST > "$OUT" 2>&1 &
+nohup "$OLD" connect --server http://127.0.0.1:5099 --project TST --code > "$OUT" 2>&1 &
 waitfor 90 grep -q 'Signed in to project TST' "$OUT"; need $? 'the old client signed in and enrolled this computer'
 PORT=$(sed -nE 's/.*listening on http:\/\/127\.0\.0\.1:([0-9]+).*/\1/p' "$OUT" | head -1)
 SET=""; for d in "$HOME/Library/Application Support/coordboard" "$HOME/.config/coordboard"; do [ -f "$d/client.json" ] && SET=$d; done
