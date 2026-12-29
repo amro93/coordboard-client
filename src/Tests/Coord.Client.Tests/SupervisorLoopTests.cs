@@ -233,8 +233,10 @@ public sealed class SupervisorLoopTests
         next.Spec.StdIn!.ShouldNotContain("## Nudge");
     }
 
-    [Fact]
-    public async Task Two_failed_heartbeats_self_fence_the_client_and_stop_the_run()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // CB-3068: a board that doesn't answer in time ends the call as cancelled; the lease loop goes on
+    public async Task Two_failed_heartbeats_self_fence_the_client_and_stop_the_run(bool noAnswer)
     {
         // C8 (sop-v2/13): the board is down longer than two beats. The supervisor kills the agent before the lease can
         // run out, so no second supervisor can claim a card this run still works on.
@@ -243,7 +245,7 @@ public sealed class SupervisorLoopTests
         h.Api.ClaimFactory = _ => Claim(h, "running", fence: 4);
         var (wake, process) = await h.StartRunAsync();
 
-        h.Api.LeaseFailure = () => new HttpRequestException("board unreachable");
+        h.Api.LeaseFailure = () => noAnswer ? new TaskCanceledException("no answer in 60 s") : new HttpRequestException("board unreachable");
         await HostHarness.Eventually(() => h.Host.Driver.LeaseLoopsStarted >= 1); // CB-594: the timer is registered first
         h.Clock.Advance(SupervisedDriver.DefaultHeartbeatEvery);
         await HostHarness.Eventually(() => h.Log.Snapshot(_ => true, 100).Any(e => e.Message.Contains("failed (1 of 2)", StringComparison.Ordinal)));

@@ -1258,11 +1258,35 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             usage.ToolCalls ?? 0);
     }
 
+    /// <summary>
+    /// CB-3068: one run, which always ends here. A step before, during or after its turn that fails is only logged: without
+    /// <see cref="FinishRunAsync"/> the agent stays running, keeps its slot and gets no other run until the client restarts.
+    /// </summary>
     private async Task<RunRecord> RunAsync(AgentState a, RunRecord run, string app, string? workDir, string prompt, string project, DrivenCard? driven = null)
     {
         await Task.Yield();
-        var cfg = _config.Current;
         var usage = new RunUsage();
+        try
+        {
+            await RunTurnAsync(a, run, app, workDir, prompt, project, driven, usage);
+        }
+#pragma warning disable CA1031 // whatever failed, the run has to end
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            // The program's own end says how the run went; a run that never came that far failed with this error.
+            if (run.ExitCode is null) run.Error ??= e.Message;
+            _log.Write(LogKinds.Error, a.Handle, $"a step of the run failed, the run ends anyway: {e.Message}");
+        }
+
+        await FinishRunAsync(a, run, app, usage);
+        return run;
+    }
+
+    /// <summary>The turn itself and, for a supervised card, the steps after it.</summary>
+    private async Task RunTurnAsync(AgentState a, RunRecord run, string app, string? workDir, string prompt, string project, DrivenCard? driven, RunUsage usage)
+    {
+        var cfg = _config.Current;
         // CB-670: the run's denied tools, read once from its work folder, let the Kilo parser read "I have no Bash tool"
         // as a permission denial (7.8.40 removes a denied tool instead of failing the call).
         usage.DeniedTools = string.IsNullOrWhiteSpace(workDir) ? null
@@ -1469,8 +1493,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
         finally
         {
             await _sessions.EndAsync(run.RunId, "run ended");
+            await leaseCts.CancelAsync(); // before anything that can fail: a card without a run must not be kept
             process?.Dispose();
-            await leaseCts.CancelAsync();
             if (lease is not null) await lease;
         }
 
@@ -1599,9 +1623,6 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 }
             }
         }
-
-        await FinishRunAsync(a, run, app, usage);
-        return run;
     }
 
     /// <summary>CB-680: the meter's block reason from the board note ("max_nudges: ..." -> "max_nudges").</summary>

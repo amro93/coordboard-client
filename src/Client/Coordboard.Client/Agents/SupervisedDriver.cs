@@ -254,7 +254,7 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor at its check; dropped ({e.Message})");
             return new CheckResult(CheckOutcome.Fenced);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (!Cancelled(e, ct))
         {
             // CB-496 review: never let the check end the run early; the card stays at checking and the next wake checks it again.
             log.Write(LogKinds.Error, handle, $"could not check {card.Key} (fence {card.Fence}): {e.Message}; it stays at checking for the next wake");
@@ -355,7 +355,7 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
         {
             run = await api.GetCardRunAsync(BoardBearer.Device, project, handle, card.Key, ct).ConfigureAwait(false);
         }
-        catch (Exception e) when (e is not OperationCanceledException && e is not ServerApiException { Status: 409 })
+        catch (Exception e) when (!Cancelled(e, ct) && e is not ServerApiException { Status: 409 })
         {
             // The board can't be read now. The turn goes on: this early look only saves an agent run. The check that counts
             // is made before any command starts, and without a start held here the allowed list alone decides there.
@@ -441,7 +441,7 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
                     fenced($"fenced: {card.Key} is no longer this supervisor's (fence {card.Fence})");
                     return;
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
+                catch (Exception e) when (!Cancelled(e, ct))
                 {
                     failures++;
                     if (failures >= maxFailures)
@@ -482,7 +482,7 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor during the run; dropped ({e.Message})");
             return AfterTurn.Fenced;
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (!Cancelled(e, ct))
         {
             // The step stays running: the next wake sees an interrupted turn and continues it, or the lease runs out.
             log.Write(LogKinds.Error, handle, $"could not move {card.Key} to checking: {e.Message}");
@@ -509,7 +509,7 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
             log.Write(LogKinds.Wake, handle, $"fenced: {card.Key} (fence {card.Fence}) left this supervisor before release ({e.Message})");
             return false;
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (!Cancelled(e, ct))
         {
             log.Write(LogKinds.Error, handle, $"could not release {card.Key} ({kind}): {e.Message}");
             return false;
@@ -524,11 +524,14 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
             await api.TripProviderBreakerAsync(BoardBearer.Device, project, handle, provider, kind, pausedUntil, reason, ct).ConfigureAwait(false);
             log.Write(LogKinds.Wake, handle, $"provider breaker tripped: {provider} ({kind}) until {pausedUntil:u}");
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (!Cancelled(e, ct))
         {
             log.Write(LogKinds.Error, handle, $"could not trip provider breaker for {provider}: {e.Message}");
         }
     }
+
+    /// <summary>CB-3068: the caller cancelled. A board call that gets no answer in time also ends as cancelled, but it is a failed call.</summary>
+    private static bool Cancelled(Exception e, CancellationToken ct) => e is OperationCanceledException && ct.IsCancellationRequested;
 
     private async Task AdvanceAsync(string project, string handle, DrivenCard card, string from, string to, CancellationToken ct)
     {
