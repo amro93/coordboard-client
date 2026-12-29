@@ -469,6 +469,7 @@ function Command({ group }: { group: ClaudePreview[] }) {
         {text && <Button hint={t("hint.copyCommand")} aria-label={t("claude.copyOf", { start: title })} onClick={copy}>{t("claude.copy")}</Button>}
       </div>
       {text && <pre tabIndex={0} aria-label={title} className="max-h-48 overflow-y-auto whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]">{text}</pre>}
+      {first.line && first.shell && <p className="text-muted-foreground">{t(`claude.shell.${first.shell}`)}</p>}
       {!text && first.problems.length === 0 && <p>{t("claude.consoleNone")}</p>}
       {why.length > 0 && <Notes notes={why} />}
       {first.problems.length > why.length && <p>{t("claude.noCommand")}</p>}

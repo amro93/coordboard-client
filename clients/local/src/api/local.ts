@@ -559,6 +559,8 @@ export type ClaudePreview = {
   start: ClaudeStart;
   /** The whole command with secrets hidden; null for the console, or while something is wrong. */
   line: string | null;
+  /** The shell the line can be pasted into. */
+  shell: "sh" | "powershell" | null;
   /** What the console's session gets instead of arguments. */
   console: unknown;
   mode: string | null;
