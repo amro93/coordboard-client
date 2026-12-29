@@ -178,6 +178,7 @@ public static class ClientApp
         s.AddSingleton<IOutputParser, TextOutputParser>();
         s.AddSingleton<IOutputParserRegistry>(sp => new OutputParserRegistry(sp.GetServices<IOutputParser>()));
         // CB-1207: ACP v1 sessions with local agents (SalmonEgg.Acp); used by the nudge bridge (CB-1204), MCP stays the fallback.
+        s.AddSingleton<Agents.Acp.AcpProcessLedger>(); // CB-1971
         s.AddSingleton<Agents.Acp.AcpOptions>();
         s.AddSingleton<Agents.Acp.IAcpTransportFactory, Agents.Acp.StdioAcpTransportFactory>();
         s.AddSingleton<Agents.Acp.IAcpSessionClient, Agents.Acp.AcpSessionClient>();
@@ -216,6 +217,7 @@ public static class ClientApp
         s.Configure<HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(20));
         if (o.RunWorker)
         {
+            s.AddHostedService<Agents.Acp.AcpLeftovers>(); // CB-1971: before the worker, so before any agent starts
             s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
             s.AddHostedService<AttachedLimitWatch>(); // CB-794: a usage limit in an attached Claude Code / Antigravity session
             s.AddHostedService<ClientStatusPulse>(); // CB-724: a closed agent window shows on the board's Devices page within seconds

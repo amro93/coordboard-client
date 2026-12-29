@@ -1351,6 +1351,7 @@ public sealed class ConsoleSessionManager(
         }
 
         if (lostReason is not null) open.Uploader.Enqueue("session.reopening", new { after = lostReason });
+        command = command with { Owner = new AcpProcessOwner(lease.Entry.Project, handle, lease.Entry.RunId) };
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Ending);
         AcpOpenResult opened = default!;
         for (var attempt = 1; attempt <= OpenAttempts; attempt++)

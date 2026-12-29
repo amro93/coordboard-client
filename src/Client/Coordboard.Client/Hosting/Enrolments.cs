@@ -141,6 +141,7 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         Share<IOutputParserRegistry>(s);
         Share<IAgentAppCatalog>(s);
         Share<AgentStateStore>(s);
+        Share<Agents.Acp.AcpProcessLedger>(s); // CB-1971: one list of agent processes per client
         Share<ClientActionQueue>(s); // CB-583: one board-reporting queue for every project; CB-1959: each action goes to its own project's board
         Share<IWorkspaceProbe>(s);
         Share<Setup.IAppLocator>(s);
