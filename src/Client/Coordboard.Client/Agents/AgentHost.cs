@@ -4138,7 +4138,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// </summary>
     public string? AppPaused(AgentState a) =>
         _slots.PausedUntil(ProviderOf(a)) is { } until && AttachedFor(a.Handle) is null && !IsAttachedOnly(a.Handle) && KiloSession(a.Handle) is null
-            ? $"{ProviderOf(a)} is paused on this computer until {until:u} (usage limit)"
+            ? $"{ProviderOf(a)} is paused on this computer until {until:u} (a usage limit or a failed sign-in)"
             : null;
 
     public AgentView View(AgentState a)

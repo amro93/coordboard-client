@@ -328,7 +328,8 @@ public sealed class AgentState(string handle)
             LimitFound = LimitTakenAt = null;
         }
 
-        var eased = LimitOnBoard is { } had && had > now && (limit is null || limit < had);
+        // The board keeps a little less of the time than this clock gives, so its copy of a limit can be a tick earlier.
+        var eased = LimitOnBoard is { } had && had > now && (limit is null || limit < had.AddSeconds(-1));
         LimitOnBoard = limit;
         return eased;
     }

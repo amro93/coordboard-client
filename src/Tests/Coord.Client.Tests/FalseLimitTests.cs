@@ -127,6 +127,19 @@ public sealed class FalseLimitTests
     }
 
     [Fact]
+    public void The_boards_own_copy_of_the_limit_is_not_a_shorter_one()
+    {
+        var now = new DateTimeOffset(2026, 12, 29, 13, 0, 0, TimeSpan.Zero);
+        var found = now.AddHours(2).AddTicks(1234567);
+        var a = new AgentState(Agent);
+        a.FoundLimit(found);
+        a.LimitTakenAt = now;
+
+        a.TakeBoardLimit(found.AddTicks(-7), now.AddSeconds(5), now.AddSeconds(5)).ShouldBeFalse(); // whole microseconds
+        a.TakeBoardLimit(now.AddHours(1), now.AddSeconds(9), now.AddSeconds(9)).ShouldBeTrue();
+    }
+
+    [Fact]
     public async Task Another_agent_of_the_app_says_that_the_app_is_paused_on_this_computer()
     {
         using var h = TextApp();
