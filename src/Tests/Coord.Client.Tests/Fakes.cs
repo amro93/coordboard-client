@@ -1031,7 +1031,7 @@ public sealed class HostHarness : IDisposable
 {
     public static readonly DateTimeOffset Start = new(2026, 11, 26, 8, 0, 0, TimeSpan.Zero);
 
-    public HostHarness(Action<ClientConfig>? configure = null, AgentStateStore? store = null, MachineSlots? slots = null, ClientMetrics? metrics = null, string? claudeHome = null)
+    public HostHarness(Action<ClientConfig>? configure = null, AgentStateStore? store = null, MachineSlots? slots = null, ClientMetrics? metrics = null, string? claudeHome = null, bool worktrees = false)
     {
         var cfg = new ClientConfig
         {
@@ -1058,6 +1058,7 @@ public sealed class HostHarness : IDisposable
         Loops = new LoopDetector(null, Sessions);
         McpSessions = new McpSessionStore(Sessions);
         Host = new AgentHost(Api, DeviceTokens, AgentTokens, new AdapterFactory(Config), Runner, LocalTokens, Loops, Config, Clock, Log, store, mcpSessions: McpSessions, slots: Slots, metrics: metrics, sessions: Sessions,
+            worktrees: worktrees ? new WorktreeManager(Config, Clock, Log) : null,
             claudeWork: new ClaudeWorkCheck(claudeHome ?? Path.Combine(Path.GetTempPath(), "no-claude-home"))); // CB-2497: never this machine's own Claude settings
         // CB-2304: these fake folders hold no command rules; the rule (no work run without rules) is tested on its own (HeadlessPermissionsTests).
         Host.CommandRulesCheck = (_, _, _) => true;
