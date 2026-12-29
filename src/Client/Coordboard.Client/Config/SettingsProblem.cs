@@ -8,10 +8,21 @@ namespace Coordboard.Client.Config;
 /// </summary>
 public static class SettingsProblem
 {
-    /// <summary>The commands that save settings or start the client: their settings folder must take a file.</summary>
-    private static readonly string[] WritingCommands = ["setup", "serve", "connect", "enroll"];
+    /// <summary>
+    /// The commands that save settings or start the client: their settings folder must take a file. CB-2687: checked first, so
+    /// a command that also changes stored keys (remove, merge-key) has not done half of its work when the saving fails.
+    /// </summary>
+    private static bool Saves(string command, string action) => command switch
+    {
+        "setup" or "serve" or "connect" or "enroll" or "remove" => true,
+        "cli" => action is "clear-path", // set-path answers for itself
+        "merge-key" => action is "generate" or "set-handle" or "enable" or "disable" or "set-workdir",
+        "headless-rules" => action is "approve" or "approve-project" or "revoke" or "read-folder",
+        _ => false,
+    };
 
-    public static string? Find(string configPath, string command)
+    /// <summary>The problem, or null. <paramref name="action"/>: the word after the command (<c>clear-path</c> of <c>cli clear-path</c>).</summary>
+    public static string? Find(string configPath, string command, string? action = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(configPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
@@ -33,7 +44,7 @@ public static class SettingsProblem
             existing = parent;
         }
 
-        if (Directory.Exists(existing) && WritingCommands.Contains(command))
+        if (Directory.Exists(existing) && Saves(command, (action ?? "").Trim().ToLowerInvariant()))
         {
             // One file of its own name, created and removed again: the folder is left as it was.
             var probe = Path.Combine(existing, $".write-check-{Guid.NewGuid():N}");

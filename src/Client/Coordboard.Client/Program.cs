@@ -53,7 +53,7 @@ if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wai
 if (command is not ("help" or "--help" or "-h" or "skills" or "aliases" or "board-ack" or "board-context"
         or Coordboard.Client.Agents.GracefulStop.HelperCommand or Coordboard.Client.Update.UpdateApplier.HelperCommand
         or Coordboard.Client.Update.ClientRestarter.HelperCommand or AgentWindowCommand.HelperCommand)
-    && SettingsProblem.Find(configPath, command) is { } settingsProblem)
+    && SettingsProblem.Find(configPath, command, rest.FirstOrDefault()) is { } settingsProblem)
 {
     Console.Error.WriteLine(settingsProblem);
     return 2;
