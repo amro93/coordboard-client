@@ -42,7 +42,13 @@ function CardCommandsCard() {
             ))}
           </ul>
           <p className="mt-2 text-sm">
-            {t("policies.commandsType")} <code className="break-all font-mono">{w.approve}</code>
+            {w.commands.some((c) => !c.allowed && c.cannotAllow) ? (
+              t("policies.commandsChange")
+            ) : (
+              <>
+                {t("policies.commandsType")} <code className="break-all font-mono">{w.approve}</code>
+              </>
+            )}
           </p>
         </div>
       ))}

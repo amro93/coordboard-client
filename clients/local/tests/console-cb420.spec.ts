@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
-import { mockConsole } from "./mocks";
+import { cardCommands, mockConsole } from "./mocks";
 
 // CB-420: the console's Logs (filters, search, export), Audit and Policies pages.
 
@@ -81,6 +81,18 @@ test.describe("console logs, audit and policies (CB-420)", () => {
     await expect(failed).toHaveCSS("color", "rgb(255, 255, 255)");
     await expect(page.getByText("No console actions yet.")).toBeVisible();
     await expectAccessible(page);
+  });
+
+  test("CB-3814: a command that can't be allowed is to be changed on the board, no approve line for its card", async ({ page }) => {
+    await open(page, "Policies");
+    const never = { gate: "smoke", text: "dotnet test", allowed: false, cannotAllow: "it has a line break" };
+    await page.route(/\/api\/local\/card-commands(\?.*)?$/, (route) =>
+      route.fulfill({ json: { ...cardCommands, waiting: cardCommands.waiting.map((w) => ({ ...w, commands: [...w.commands, never] })) } }));
+    await page.reload();
+    const waiting = page.getByTestId("commands-waiting");
+    await expect(waiting).toContainText("smoke: can't be allowed: it has a line break");
+    await expect(waiting).toContainText("Change that command on the board");
+    await expect(waiting).not.toContainText("card-commands approve");
   });
 
   test("Policies: the limits, each agent's app, model, roles and switches, and the CLI self-check", async ({ page }) => {
