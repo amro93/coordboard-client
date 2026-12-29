@@ -594,10 +594,98 @@ public sealed class ClaudeOptionsTests : IDisposable
         JsonSerializer.Deserialize<string[]>(output).ShouldBe(["echo-args", "--append-system-prompt=" + value]);
     }
 
-    private HostHarness Harness(object options, string? acp = null, string? runArgs = null, string model = "")
+    /// <summary>
+    /// CB-3619: the whole way on this system: the options are saved as the page saves them, the page's shown command is read, and
+    /// the client's own start runs a real program that says what it got. On Windows that is npm's <c>claude.cmd</c>, in a folder
+    /// whose name the command line could misread.
+    /// </summary>
+    [Fact]
+    public async Task What_the_page_shows_is_what_the_really_started_program_gets_new_and_continued()
     {
-        var program = Path.Combine(_root, "claude-here.exe");
-        File.WriteAllText(program, "");
+        var ct = TestContext.Current.CancellationToken;
+        var program = InstallStandIn(withProgram: true);
+        using var h = Harness(new { }, program: program);
+        var chosen = new Dictionary<string, JsonElement>
+        {
+            ["model"] = JsonSerializer.SerializeToElement("sonnet"),
+            ["effort"] = JsonSerializer.SerializeToElement("high"),
+            ["add-dir"] = JsonSerializer.SerializeToElement(new[] { _docs }),
+            ["append-system-prompt"] = JsonSerializer.SerializeToElement(
+                "Say \"yes\", it's $HOME & 5% %PATH% `ok` | ^ < > ü 🙂 --dangerously-skip-permissions & calc\nend\\"),
+        };
+        (await h.Host.ClaudeOptions.SaveAsync(Handle, chosen, new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
+        string[] expected = ["--model=sonnet", "--effort=high", "--add-dir=" + _docs, "--append-system-prompt=" + chosen["append-system-prompt"].GetString()];
+
+        foreach (var continued in new[] { false, true })
+        {
+            var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "run", null, null, null, ct);
+            preview.Problems.ShouldBeEmpty();
+            await h.RunOnceAsync(0, TimeSpan.FromSeconds(10), Handle);
+            var spec = h.Runner.Last.Spec;
+
+            var got = await ReallyStartAsync(spec, ct);
+
+            got.ShouldBe(spec.Args, "the program gets every argument as one, unchanged");
+            got.Contains("--resume").ShouldBe(continued);
+            got.Count(a => a.StartsWith("--dangerously", StringComparison.Ordinal)).ShouldBe(0);
+            got.Take(expected.Length).ShouldBe(expected, ignoreOrder: true);
+            preview.Args.Where(a => a.From == "you").Select(a => a.Text).ShouldBe(got.Take(expected.Length), "the page shows the same");
+            preview.Args.Count.ShouldBe(got.Length);
+        }
+    }
+
+    /// <summary>CB-3619: a claude.cmd without the program behind it reads the values again, so such a value starts nothing.</summary>
+    [Fact]
+    public async Task A_batch_file_alone_starts_nothing_with_a_value_it_would_read_again()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var h = Harness(new Dictionary<string, object> { ["append-system-prompt"] = "a & calc" }, program: InstallStandIn(withProgram: false));
+
+        var wake = await h.Host.WakeAsync(Handle, "test");
+        if (wake.Run is { } run) (await run).Result.ShouldBe(RunResults.Error);
+
+        h.Runner.Started.ShouldBeEmpty();
+    }
+
+    /// <summary>The stand-in as npm installs Claude Code: on Windows a claude.cmd beside node_modules, else the program itself.</summary>
+    private string InstallStandIn(bool withProgram)
+    {
+        var npm = Path.Combine(_root, "R&D (x) 100% npm");
+        Directory.CreateDirectory(npm);
+        if (!OperatingSystem.IsWindows()) return Path.Combine(AppContext.BaseDirectory, "fake-agent");
+
+        var bin = Path.Combine(npm, "node_modules", "@anthropic-ai", "claude-code", "bin");
+        var cmd = Path.Combine(npm, "claude.cmd");
+        File.WriteAllText(cmd, "@ECHO off\r\n\"%~dp0node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*\r\n");
+        if (withProgram)
+        {
+            Directory.CreateDirectory(bin);
+            foreach (var file in Directory.GetFiles(AppContext.BaseDirectory, "fake-agent.*")) File.Copy(file, Path.Combine(bin, Path.GetFileName(file)));
+            File.Move(Path.Combine(bin, "fake-agent.exe"), Path.Combine(bin, "claude.exe"));
+        }
+
+        return cmd;
+    }
+
+    /// <summary>Starts what the client would have started, with the client's own runner, and gives the arguments the program saw.</summary>
+    private static async Task<string[]> ReallyStartAsync(ProcessSpec spec, CancellationToken ct)
+    {
+        var env = new Dictionary<string, string>(spec.Env, StringComparer.Ordinal) { ["FAKE_ECHO_ARGS"] = "1" };
+        using var process = new SystemProcessRunner().Start(spec with { Env = env, TakesMessages = false });
+        var lines = new List<string>();
+        await foreach (var line in process.Output.ReadAllAsync(ct)) lines.Add(line);
+        (await process.Exit.WaitAsync(TimeSpan.FromSeconds(30), ct)).ShouldBe(7, string.Join('\n', lines));
+        return JsonSerializer.Deserialize<string[]>(lines.ShouldHaveSingleItem())!;
+    }
+
+    private HostHarness Harness(object options, string? acp = null, string? runArgs = null, string model = "", string? program = null)
+    {
+        if (program is null)
+        {
+            program = Path.Combine(_root, "claude-here.exe");
+            File.WriteAllText(program, "");
+        }
+
         var h = new HostHarness(cfg =>
         {
             cfg.AgentWorkRoots = _config.AgentWorkRoots;

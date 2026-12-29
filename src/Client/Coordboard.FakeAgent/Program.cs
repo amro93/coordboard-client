@@ -30,6 +30,7 @@ namespace Coordboard.FakeAgent;
 /// The mode is <c>FAKE_MODE</c>, or the first line of the file <c>FAKE_MODE_FILE</c> names when that file exists (CB-513).
 /// <c>fake-agent verify</c> is a test command for the verify gate: exit 1 when the folder holds the FAKE_TESTS_FAIL marker.
 /// <c>fake-agent echo-args ...</c> prints its arguments as a JSON array and exits 7 (CB-2635).
+/// With <c>FAKE_ECHO_ARGS=1</c> it does the same for any arguments, so a start can be compared with what the page showed (CB-3619).
 /// Arguments like a real CLI are accepted and ignored except <c>--resume &lt;id&gt;</c>, which keeps the session id.
 /// </summary>
 public static class Program
@@ -48,7 +49,7 @@ public static class Program
             return failing ? 1 : 0;
         }
 
-        if (args.Length > 0 && args[0] == "echo-args")
+        if ((args.Length > 0 && args[0] == "echo-args") || Environment.GetEnvironmentVariable("FAKE_ECHO_ARGS") == "1")
         {
             Console.WriteLine(JsonSerializer.Serialize(args));
             return 7;
