@@ -383,8 +383,9 @@ public sealed class ClientWorker(
         }
 
         host.SettingsChanged ??= Kick; // CB-727: a run-settings change on the board is applied at once
+        var askedAt = host.Now; // CB-3925: the list knows nothing of a limit reported from here on
         var agents = await api.GetAgentsAsync(token, cfg.Project!, cfg.DeviceId!.Value, ct);
-        var added = host.SyncAgents(agents);
+        var added = host.SyncAgents(agents, askedAt);
         if (signInApp is not null) await signInApp.EnsureAsync(agents, ct); // CB-2364: an agent app installed after the sign-in
         host.SubscribeKiloSessions(); // CB-693: re-subscribe after a client restart, before any new push
         foreach (var handle in added)

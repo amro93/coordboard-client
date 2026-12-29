@@ -260,9 +260,16 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
     // ───────────────────────── agents list (§5) ─────────────────────────
 
-    /// <summary>Upserts the agents homed on this device. Returns the handles that are new.</summary>
-    public IReadOnlyList<string> SyncAgents(IReadOnlyList<AgentInfo> agents)
+    /// <summary>The time by this host's clock.</summary>
+    public DateTimeOffset Now => _clock.GetUtcNow();
+
+    /// <summary>
+    /// Upserts the agents homed on this device. Returns the handles that are new. <paramref name="askedAt"/>: when the board was
+    /// asked for the list (null: now); a limit reported since then is not in it (CB-3925).
+    /// </summary>
+    public IReadOnlyList<string> SyncAgents(IReadOnlyList<AgentInfo> agents, DateTimeOffset? askedAt = null)
     {
+        var asked = askedAt ?? _clock.GetUtcNow();
         SwitchProjectIfChanged();
         var added = new List<string>();
         var unreported = new List<RunRecord>();
@@ -296,9 +303,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 a.Retired = info.Retired;
                 // CB-434: the board is the source of truth for limits: a limit the board cleared (wrongly reported, or
                 // lifted by a project admin) is cleared here too, so the agent is woken again.
-                a.LimitUntil = info.LimitUntil;
-                limitEased = a.LimitOnBoard is { } had && had > _clock.GetUtcNow() && (info.LimitUntil is null || info.LimitUntil < had);
-                a.LimitOnBoard = info.LimitUntil;
+                limitEased = a.TakeBoardLimit(info.LimitUntil, asked, _clock.GetUtcNow());
                 a.RunCommand = info.RunCommand;
                 a.RunArgs = info.RunArgs;
                 a.AutoCompact = info.AutoCompact ?? true;
@@ -1798,7 +1803,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
             if (usage.LimitHit)
             {
-                a.LimitUntil = usage.LimitUntil;
+                a.FoundLimit(usage.LimitUntil);
             }
 
             // CB-498: a run the client stopped resumes in its session only when the app is verified to resume after a stop
@@ -2825,7 +2830,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         lock (a.Gate)
         {
-            a.LimitUntil = until;
+            a.FoundLimit(until);
         }
 
         // A timer far out is capped (a monthly quota): the wake at the cap sees the limit and schedules the next one.
@@ -4127,9 +4132,19 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     // ───────────────────────── views ─────────────────────────
 
+    /// <summary>
+    /// CB-3925: why the client starts no run for this agent although it has no limit of its own: its app is paused on this
+    /// computer. Null when it isn't, or when the agent works in a session of its own, which the pause doesn't hold.
+    /// </summary>
+    public string? AppPaused(AgentState a) =>
+        _slots.PausedUntil(ProviderOf(a)) is { } until && AttachedFor(a.Handle) is null && !IsAttachedOnly(a.Handle) && KiloSession(a.Handle) is null
+            ? $"{ProviderOf(a)} is paused on this computer until {until:u} (a usage limit or a failed sign-in)"
+            : null;
+
     public AgentView View(AgentState a)
     {
         var now = _clock.GetUtcNow();
+        var appPaused = AppPaused(a);
         lock (a.Gate)
         {
             var (status, detail) = a switch
@@ -4142,6 +4157,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 _ when a.BackoffUntil > now => ("waiting", $"back-off until {a.BackoffUntil:HH:mm:ss}"),
                 { Retired: true } => ("idle", "retired"),
                 { WaitingForSessionSince: { } since } => ("no session", $"messages waiting since {since:HH:mm:ss}: attach a session"),
+                _ when appPaused is not null => ("waiting", appPaused),
                 _ => ("idle", null),
             };
             var today = now.UtcDateTime.Date;
@@ -4459,6 +4475,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
     {
         var token = await _deviceTokens.GetAsync(CancellationToken.None);
         await _api.ReportLimitAsync(token, _config.Current.Project!, handle, report, CancellationToken.None);
+        if (Find(handle) is not { } a) return;
+        lock (a.Gate)
+        {
+            if (a.LimitFound == report.Until) a.LimitTakenAt = _clock.GetUtcNow();
+        }
     }
 
     private async Task<bool> TrySendAsync(string handle, string what, Func<Task> send)

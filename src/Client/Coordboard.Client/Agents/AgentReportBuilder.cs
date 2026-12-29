@@ -109,6 +109,7 @@ public sealed partial class AgentReportBuilder
                 status = Status(a, now).Status + (a.SignedOutReason is null ? "" : ":signed out");
             }
 
+            if (_host.AppPaused(a) is not null) status += ":app paused"; // CB-3925
             status += $":v{AppliedSettings(a)}"; // CB-3608: whoever changed the settings waits for this
             if (FolderRefusal(a.Handle) is { } refusal) status += ":" + refusal; // CB-3608: a refusal, or its end, is heard of at once
 
@@ -215,6 +216,12 @@ public sealed partial class AgentReportBuilder
         {
             status = "waiting";
             reason = $"waiting for approval: {pendingPermission} — approve or deny it on the board";
+        }
+
+        // CB-3925: an agent without a limit of its own that the client starts for nothing, because its app hit one here.
+        if (status == "idle" && reason is null && _host.AppPaused(a) is { } appPaused)
+        {
+            (status, reason) = ("waiting", appPaused);
         }
 
         var since = Since(a.Handle, status, reason, now);
