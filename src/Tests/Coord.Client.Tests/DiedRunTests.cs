@@ -150,6 +150,27 @@ public sealed class DiedRunTests : IDisposable
     }
 
     [Fact]
+    public async Task A_program_that_never_started_did_not_die_but_a_retry_that_cannot_start_keeps_the_message()
+    {
+        using (var never = Harness(messages: 7))
+        {
+            never.Runner.FailStart = true;
+            await (await never.Host.WakeAsync(Agent, "push")).Run!;
+            never.Host.Find(Agent)!.DiedRuns.ShouldBe(0);
+            never.Host.Find(Agent)!.ResumeInterrupted.ShouldBeFalse();
+        }
+
+        using var h = Harness(messages: 7);
+        await h.StartRunAsync();
+        await DieAsync(h, Work);
+        h.Runner.FailStart = true;
+        await (await h.Host.WakeAsync(Agent, "retry")).Run!;
+        h.Host.Find(Agent)!.DiedRuns.ShouldBe(2);
+        h.Host.Find(Agent)!.ResumeInterrupted.ShouldBeTrue();
+        h.Host.Find(Agent)!.InterruptedMessages.ShouldBe([7L]);
+    }
+
+    [Fact]
     public async Task A_client_that_restarts_during_the_pause_still_resumes_the_run_and_keeps_the_count()
     {
         var path = Path.Combine(_dir, "state.db");

@@ -1754,13 +1754,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
             // CB-3801: the program ended by itself with an error, in the middle of its work. The board gives a claimed message
             // out only once, so without this nothing would go on until the next message comes. A supervised card has its own
-            // check after each turn; a usage limit, a missing sign-in and a refused tool are not solved by another try.
+            // check after each turn; a usage limit, a missing sign-in and a refused tool are not solved by another try. A program
+            // that never started did not die (CB-3424), unless it was to go on with a run that did: that work must not be lost.
             if (run.Result == RunResults.Ok)
             {
                 a.DiedRuns = 0;
             }
             else if (stopResult is null && run.Result == RunResults.Error && !usage.LimitHit && a.SignedOutReason is null
-                     && !usage.PermissionDenied && !Driver.IsSupervised(a.Handle) && (a.RunMessages.Count > 0 || run.Card is not null))
+                     && !usage.PermissionDenied && !Driver.IsSupervised(a.Handle)
+                     && (a.Process is not null || a.DiedRuns > 0) && (a.RunMessages.Count > 0 || run.Card is not null))
             {
                 if (++a.DiedRuns <= MaxDiedRetries)
                 {
