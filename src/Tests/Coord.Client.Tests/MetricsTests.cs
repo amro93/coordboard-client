@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -119,15 +118,18 @@ public sealed class MetricsTests : IDisposable
     }
 
     [Fact]
-    public async Task A_new_point_reaches_the_live_stream_within_2_seconds()
+    public void A_new_point_reaches_the_live_stream_within_2_seconds()
     {
-        using var metrics = new ClientMetrics(_config, _store, TimeProvider.System); // real time: the acceptance is wall-clock
-        var got = new TaskCompletionSource<MetricPoint>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var sub = R3.ObservableSubscribeExtensions.Subscribe(metrics.Points, p => got.TrySetResult(p));
-        var watch = Stopwatch.StartNew();
+        // CB-3662: on the test clock. In real time a busy machine alone could make it late (more than 5 s, once, on Windows).
+        // The pipeline's only delay is a timer on this clock, so a point held back longer than the promise is still missing here.
+        using var metrics = new ClientMetrics(_config, _store, _clock);
+        var got = new List<MetricPoint>();
+        using var sub = R3.ObservableSubscribeExtensions.Subscribe(metrics.Points, got.Add);
         metrics.Record(MetricSeries.Runs, "claude-web-1", 42);
-        var point = await got.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        watch.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(2));
+
+        _clock.Advance(TimeSpan.FromSeconds(2));
+
+        var point = got.ShouldHaveSingleItem();
         point.Series.ShouldBe(MetricSeries.Runs);
         point.Sum.ShouldBe(42);
     }
