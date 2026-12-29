@@ -321,7 +321,8 @@ client_answers() {
 # Starts what was installed. A new client that does not answer is taken out again and the one from before runs on.
 start_client() {
   if [ "$INSTALLED" = 0 ] && [ "$DAEMON_CHANGED" = 0 ] && pgrep -f keep-coordboard-client.sh >/dev/null && client_answers 3; then
-    say "The client runs already: it was not restarted"; return
+    if ! cut_off; then say "The client runs already: it was not restarted"; return; fi
+    say "The client runs, but its network settings no longer lead to the board: it starts again with this shell's"
   fi
   say "Starting the client"
   restart_daemon
@@ -538,6 +539,12 @@ use_network() {
 reaches_board() {
   local server; server="$(conf_value server)"
   (use_network "$1"; curl -s -o /dev/null --max-time 10 "${server:-$DEFAULT_SERVER}/health")
+}
+
+# The client runs with settings that don't lead to the board while this shell's do.
+cut_off() {
+  local pid; pid="$(client_pid)"
+  [ -n "$pid" ] && ! reaches_board "$(network_of "$pid")" && reaches_board "$(network_of self)"
 }
 
 # The network settings the client starts with. An agent's own run can have a proxy that ends with the run, and an agent may

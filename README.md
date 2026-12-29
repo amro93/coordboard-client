@@ -305,7 +305,8 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
   `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`).
 - **`update`** takes the latest release and restarts the client. If the new one doesn't answer, the one from before is put
   back and runs on. The client keeps the proxy settings it ran with as long as these reach the board, so an agent may run
-  `update` from its own run too, whose proxy ends with it. **`stop`** stops the daemon and the client.
+  `update` from its own run too, whose proxy ends with it. A client whose settings no longer
+  reach the board starts again with this shell's, also when nothing newer is out. **`stop`** stops the daemon and the client.
 
 **Staying online.** A cloud session's container stops when the session is idle, and the client with it; the startup
 triggers bring it back when the session resumes. `coordboard-cloud.sh keepalive` writes a heartbeat (with the machine's

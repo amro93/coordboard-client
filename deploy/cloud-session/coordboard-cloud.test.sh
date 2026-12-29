@@ -423,6 +423,14 @@ net="$session" expect "a client that is cut off is updated from the session" clo
 expect "and gets the session's settings" client_uses "$session"
 
 proxy_up "$run"; connected_with "$run"; before="$(pgrep -x coordboard-clie | head -1)"
+net="$session" expect "set-up again with a connected client" cloud "$kept" up
+expect "does not restart it" test "$(pgrep -x coordboard-clie | head -1)" = "$before"
+proxy_down "$run"
+net="$session" expect "set-up again with a client that is cut off" cloud "$kept" up
+expect "says so" grep -q 'no longer lead to the board' "$work/out"
+expect "and starts it again with the session's settings" client_uses "$session"
+
+proxy_up "$run"; connected_with "$run"; before="$(pgrep -x coordboard-clie | head -1)"
 net="$session" expect "keepalive with a connected client" cloud "$kept" keepalive 2
 expect "leaves it alone" test "$(pgrep -x coordboard-clie | head -1)" = "$before"
 expect "and says that it reaches the board" grep -q 'client=up board=reached' "$home/.local/share/coordboard/heartbeat.log"
