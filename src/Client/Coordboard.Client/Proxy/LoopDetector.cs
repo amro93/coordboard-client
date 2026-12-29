@@ -17,6 +17,8 @@ namespace Coordboard.Client.Proxy;
 /// job id (CB-406), and the job itself ends within its time limit.</para>
 /// <para><c>board_wait</c> is never counted: it is the bounded long-poll (CB-403) an app that can't be woken calls again
 /// and again, and each call sleeps on the board until new work or its timeout.</para>
+/// <para>CB-3995: a call the board gave no answer to (an update restarts it) is taken back with <see cref="TakeBack"/>: an
+/// agent that tries again then is working, not looping. A call the board answered counts, also with a refusal.</para>
 /// </summary>
 public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? sessions = null)
 {
@@ -58,15 +60,22 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
         return new Registration(this, runId);
     }
 
+    /// <summary>One counted call, to take back when the board gives no answer to it (CB-3995).</summary>
+    public sealed record CountedCall(string Key, DateTimeOffset At);
+
     /// <summary>Records one call; true when this call makes (or continues) a loop.</summary>
-    public bool Observe(Guid runId, string toolName, JsonElement? arguments)
+    public bool Observe(Guid runId, string toolName, JsonElement? arguments) => Observe(runId, toolName, arguments, out _);
+
+    /// <summary>Records one call; <paramref name="counted"/> is null when a call of this tool or run is not counted.</summary>
+    public bool Observe(Guid runId, string toolName, JsonElement? arguments, out CountedCall? counted)
     {
+        counted = null;
         if (sessions?.HasEnded(runId) == true)
         {
             return false; // CB-1969: a call that was under way when its run ended leaves no counters behind
         }
 
-        var looping = Count(runId, toolName, arguments);
+        var looping = Count(runId, toolName, arguments, out counted);
         if (sessions?.HasEnded(runId) != true)
         {
             return looping;
@@ -75,11 +84,34 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
         // It ended between the question and the count: the end found nothing to drop, so it is dropped here.
         _runs.TryRemove(runId, out _);
         _lastCall.TryRemove(runId, out _);
+        counted = null;
         return false;
     }
 
-    private bool Count(Guid runId, string toolName, JsonElement? arguments)
+    /// <summary>CB-3995: the board gave no answer to this call: it no longer counts. The other calls keep their count.</summary>
+    public void TakeBack(Guid runId, CountedCall call)
     {
+        ArgumentNullException.ThrowIfNull(call);
+        if (!_runs.TryGetValue(runId, out var counters))
+        {
+            return; // the run ended meanwhile
+        }
+
+        lock (counters)
+        {
+            // By its own time: after a long wait it may have left the window, and a later call's count must stay.
+            if (counters.Calls.TryGetValue(call.Key, out var times))
+            {
+                times.Remove(call.At);
+            }
+
+            Prune(counters, _clock.GetUtcNow());
+        }
+    }
+
+    private bool Count(Guid runId, string toolName, JsonElement? arguments, out CountedCall? counted)
+    {
+        counted = null;
         // CB-397: every board call counts as activity (board_wait too), so the doctor can say how long a session is idle.
         _lastCall[runId] = _clock.GetUtcNow();
         if (NotCounted.Contains(toolName))
@@ -98,10 +130,11 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
             Prune(counters, now);
             if (!counters.Calls.TryGetValue(key, out var times))
             {
-                counters.Calls[key] = times = new Queue<DateTimeOffset>();
+                counters.Calls[key] = times = [];
             }
 
-            times.Enqueue(now);
+            times.Add(now);
+            counted = new CountedCall(key, now);
             looping = times.Count >= threshold;
             fire = looping && !counters.Fired;
             if (fire)
@@ -123,10 +156,7 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
     {
         foreach (var (key, times) in counters.Calls.ToList())
         {
-            while (times.Count > 0 && now - times.Peek() > Window)
-            {
-                times.Dequeue();
-            }
+            times.RemoveAll(at => now - at > Window);
 
             if (times.Count == 0)
             {
@@ -227,7 +257,7 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
 
     private sealed class RunCounters(Action<string>? onLoop)
     {
-        public Dictionary<string, Queue<DateTimeOffset>> Calls { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<DateTimeOffset>> Calls { get; } = new(StringComparer.Ordinal);
 
         public bool Fired { get; set; }
 

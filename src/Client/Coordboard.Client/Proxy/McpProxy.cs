@@ -437,7 +437,7 @@ public sealed class McpProxy(
         }
         finally
         {
-            RecordToolCalls(binding, body, started, failed || ctx.Response.StatusCode >= 400);
+            RecordToolCalls(binding, body, started, failed || Failed(ctx));
         }
     }
 
@@ -453,7 +453,70 @@ public sealed class McpProxy(
         }
         finally
         {
-            RecordToolCalls(binding, body, started, failed || ctx.Response.StatusCode >= 400);
+            RecordToolCalls(binding, body, started, failed || Failed(ctx));
+        }
+    }
+
+    /// <summary>CB-3995: marks a request answered here with <see cref="NoAnswer"/>: a failed call in the metrics, though its status is 200.</summary>
+    private static readonly object NoAnswerKey = new();
+
+    private static bool Failed(HttpContext ctx) => ctx.Response.StatusCode >= 400 || ctx.Items.ContainsKey(NoAnswerKey);
+
+    /// <summary>
+    /// CB-3995: the answers that mean "the board did not get to it": its web server speaks for it while an update restarts it.
+    /// Any other status is the board's own answer.
+    /// </summary>
+    private static bool IsAway(int status) => status is StatusCodes.Status502BadGateway
+        or StatusCodes.Status503ServiceUnavailable or StatusCodes.Status504GatewayTimeout;
+
+    private const string AwayText =
+        "The board can't be reached for a moment, most likely because it is being updated, so this call got no answer. It may or may not have been done. "
+        + "Wait about 30 seconds, then look whether the change is there (task_get, board_inbox), and only send the call again if it is not. "
+        + "This does not count as repeating yourself.";
+
+    /// <summary>
+    /// CB-3995: a tools/call the board gave no answer to. The agent reads what to do instead of a web server's error page, as a
+    /// JSON-RPC error with status 200: with a 502 the stdio bridge would send the same call three times more, and the board may
+    /// have done it already. False: no request in the body can be answered (no tools/call, or no id).
+    /// </summary>
+    private static async Task<bool> WriteNoAnswerAsync(HttpContext ctx, byte[] body, string? sessionId)
+    {
+        if (ctx.Response.HasStarted || NoAnswer(body) is not { } answer)
+        {
+            return false;
+        }
+
+        ctx.Items[NoAnswerKey] = true;
+        foreach (var name in (string[])["Content-Length", "Content-Encoding"])
+        {
+            ctx.Response.Headers.Remove(name); // left by an answer that broke off before its first byte
+        }
+
+        await WriteCachedResponseAsync(ctx, new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], answer), sessionId, ctx.RequestAborted);
+        return true;
+    }
+
+    internal static byte[]? NoAnswer(byte[] body)
+    {
+        if (ToolNames(body).Count == 0)
+        {
+            return null;
+        }
+
+        using var doc = JsonDocument.Parse(body);
+        var batch = doc.RootElement.ValueKind == JsonValueKind.Array;
+        var errors = (batch ? doc.RootElement.EnumerateArray().ToList() : [doc.RootElement])
+            .Where(c => c.ValueKind == JsonValueKind.Object && c.TryGetProperty("id", out var id) && id.ValueKind is not JsonValueKind.Null)
+            .Select(c => new { jsonrpc = "2.0", id = c.GetProperty("id"), error = new { code = -32000, message = AwayText } })
+            .ToList();
+        return errors.Count == 0 ? null : batch ? JsonSerializer.SerializeToUtf8Bytes(errors) : JsonSerializer.SerializeToUtf8Bytes(errors[0]);
+    }
+
+    private void TakeBack(AgentBinding binding, List<LoopDetector.CountedCall> counted)
+    {
+        foreach (var call in counted)
+        {
+            loops.TakeBack(binding.RunId, call);
         }
     }
 
@@ -588,7 +651,7 @@ public sealed class McpProxy(
         string? idempotencyKey,
         CancellationToken ct)
     {
-        var loopCall = Observe(binding, body);
+        var loopCall = Observe(binding, body, out var counted);
         if (loopCall is not null)
         {
             var loopBytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
@@ -653,11 +716,25 @@ public sealed class McpProxy(
         var upstreamCt = upstreamCts.Token;
 
         HttpResponseMessage? response = null;
+        var answered = false; // CB-3995: a call without an answer from the board is taken back from the loop count
         try
         {
             var toolCall = ToolNames(body).Count > 0;
             response = await SendUpstreamAsync(ctx.Request, target, body, traceparent: null, idempotencyKey,
                 binding.Handle, binding.SessionId, toolCall, upstreamCt);
+            if (IsAway((int)response.StatusCode))
+            {
+                log.Write(LogKinds.Error, binding.Handle, $"proxy: the board is away ({(int)response.StatusCode})");
+                if (await WriteNoAnswerAsync(ctx, body, session.SessionId))
+                {
+                    host?.UpdateMcpSession(binding.RunId, session.SessionId);
+                    return null;
+                }
+            }
+            else
+            {
+                answered = true;
+            }
 
             string? serverSessionId = null;
             if (response!.Headers.TryGetValues("Mcp-Session-Id", out var ids))
@@ -776,18 +853,33 @@ public sealed class McpProxy(
         }
         catch (Server.ServerApiException e)
         {
+            answered = !IsAway(e.Status);
             log.Write(LogKinds.Error, binding.Handle, $"proxy: agent token refused: {e.Message}");
-            if (!ct.IsCancellationRequested)
+            if (!ct.IsCancellationRequested && (answered || !await WriteNoAnswerAsync(ctx, body, session.SessionId)))
             {
                 await WriteProblem(ctx, e.Status is 401 or 403 ? StatusCodes.Status403Forbidden : StatusCodes.Status502BadGateway, e.Message);
             }
 
             return null;
         }
-        catch (HttpRequestException e)
+        catch (Exception e) when (e is HttpRequestException
+            || (!ct.IsCancellationRequested && (e is IOException
+                || (e is OperationCanceledException && upstreamCts.IsCancellationRequested && !session.Lifetime.IsCancellationRequested))))
         {
+            // CB-3995: also a connection that broke within the answer, and a call past BoardCallLimits.Proxy.
+            answered = false;
             log.Write(LogKinds.Error, binding.Handle, $"proxy: server unreachable: {e.Message}");
-            if (!ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            if (ctx.Response.HasStarted)
+            {
+                throw;
+            }
+
+            if (!await WriteNoAnswerAsync(ctx, body, session.SessionId))
             {
                 await WriteProblem(ctx, StatusCodes.Status502BadGateway, "The coordboard server is unreachable.");
             }
@@ -797,6 +889,10 @@ public sealed class McpProxy(
         finally
         {
             response?.Dispose();
+            if (!answered)
+            {
+                TakeBack(binding, counted);
+            }
         }
     }
 
@@ -811,7 +907,7 @@ public sealed class McpProxy(
         log.Write(LogKinds.Proxy, session.Handle, "tool list changed: notifications/tools/list_changed sent");
     }
 
-    private static async Task WriteCachedResponseAsync(HttpContext ctx, CachedMcpResponse cached, string sessionId, CancellationToken ct)
+    private static async Task WriteCachedResponseAsync(HttpContext ctx, CachedMcpResponse cached, string? sessionId, CancellationToken ct)
     {
         if (ct.IsCancellationRequested)
         {
@@ -829,7 +925,11 @@ public sealed class McpProxy(
             ctx.Response.ContentType = cached.ContentType;
         }
 
-        ctx.Response.Headers["Mcp-Session-Id"] = sessionId;
+        if (sessionId is not null)
+        {
+            ctx.Response.Headers["Mcp-Session-Id"] = sessionId;
+        }
+
         await ctx.Response.Body.WriteAsync(cached.Body, ct);
         await ctx.Response.Body.FlushAsync(ct);
     }
@@ -893,7 +993,7 @@ public sealed class McpProxy(
     private async Task<string?> ForwardToBoardCoreAsync(HttpContext ctx, AgentBinding binding, string project, byte[] body, CancellationToken ct)
     {
         // Observe only; the bytes we forward are `body`, untouched.
-        var loopCall = Observe(binding, body);
+        var loopCall = Observe(binding, body, out var counted);
         if (loopCall is not null)
         {
             ctx.Response.StatusCode = StatusCodes.Status200OK;
@@ -958,6 +1058,7 @@ public sealed class McpProxy(
 
         var target = new Uri(server, $"/mcp?project={Uri.EscapeDataString(project)}");
         HttpResponseMessage? response = null;
+        var answered = false; // CB-3995: a call without an answer from the board is taken back from the loop count
         try
         {
             var clientKey = ctx.Request.Headers[IdempotencyHeader].ToString();
@@ -965,6 +1066,18 @@ public sealed class McpProxy(
             var toolCall = ToolNames(body).Count > 0;
             response = await SendUpstreamAsync(ctx.Request, target, tracedBody, traceparent, clientKey,
                 binding.Handle, binding.SessionId, toolCall, ct);
+            if (IsAway((int)response.StatusCode))
+            {
+                log.Write(LogKinds.Error, binding.Handle, $"proxy: the board is away ({(int)response.StatusCode})");
+                if (await WriteNoAnswerAsync(ctx, body, sessionId: null))
+                {
+                    return null;
+                }
+            }
+            else
+            {
+                answered = true;
+            }
 
             string? responseSessionId = null;
             if (response!.Headers.TryGetValues("Mcp-Session-Id", out var ids))
@@ -977,19 +1090,38 @@ public sealed class McpProxy(
         }
         catch (Server.ServerApiException e)
         {
+            answered = !IsAway(e.Status);
             log.Write(LogKinds.Error, binding.Handle, $"proxy: agent token refused: {e.Message}");
-            await WriteProblem(ctx, e.Status is 401 or 403 ? StatusCodes.Status403Forbidden : StatusCodes.Status502BadGateway, e.Message);
+            if (answered || !await WriteNoAnswerAsync(ctx, body, sessionId: null))
+            {
+                await WriteProblem(ctx, e.Status is 401 or 403 ? StatusCodes.Status403Forbidden : StatusCodes.Status502BadGateway, e.Message);
+            }
+
             return null;
         }
-        catch (HttpRequestException e)
+        catch (Exception e) when (e is HttpRequestException || (e is IOException && !ct.IsCancellationRequested))
         {
+            answered = false; // CB-3995: also a connection that broke within the answer
             log.Write(LogKinds.Error, binding.Handle, $"proxy: server unreachable: {e.Message}");
-            await WriteProblem(ctx, StatusCodes.Status502BadGateway, "The coordboard server is unreachable.");
+            if (ctx.Response.HasStarted)
+            {
+                throw;
+            }
+
+            if (!await WriteNoAnswerAsync(ctx, body, sessionId: null))
+            {
+                await WriteProblem(ctx, StatusCodes.Status502BadGateway, "The coordboard server is unreachable.");
+            }
+
             return null;
         }
         finally
         {
             response?.Dispose();
+            if (!answered)
+            {
+                TakeBack(binding, counted);
+            }
         }
     }
 
@@ -1065,8 +1197,9 @@ public sealed class McpProxy(
         }
     }
 
-    private (JsonElement? Id, string Tool)? Observe(AgentBinding binding, byte[] body)
+    private (JsonElement? Id, string Tool)? Observe(AgentBinding binding, byte[] body, out List<LoopDetector.CountedCall> counted)
     {
+        counted = [];
         JsonDocument doc;
         try
         {
@@ -1094,7 +1227,13 @@ public sealed class McpProxy(
                 JsonElement? args = p.TryGetProperty("arguments", out var a) ? a : null;
                 log.Write(LogKinds.Proxy, binding.Handle, $"tools/call {tool}");
                 ToolCalled?.Invoke(binding, tool);
-                if (loops.Observe(binding.RunId, tool, args))
+                var looping = loops.Observe(binding.RunId, tool, args, out var one);
+                if (one is not null)
+                {
+                    counted.Add(one);
+                }
+
+                if (looping)
                 {
                     log.Write(LogKinds.Loop, binding.Handle, $"loop: {tool} called {LoopDetector.ThresholdFor(tool)}× with the same arguments within {LoopDetector.Window.TotalMinutes:0} min");
                     JsonElement? id = call.TryGetProperty("id", out var idEl) ? idEl.Clone() : null;

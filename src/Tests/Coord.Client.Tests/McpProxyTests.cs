@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using Coordboard.Client;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Proxy;
@@ -333,15 +334,14 @@ public sealed class McpProxyTests
     }
 
     [Fact]
-    public async Task Connect_timeouts_past_the_retries_answer_502_instead_of_escaping()
+    public async Task Connect_timeouts_past_the_retries_are_answered_instead_of_escaping()
     {
         var rig = new Rig((_, _) => throw ConnectTimedOut());
         rig.Proxy.RetryDelays = [TimeSpan.Zero, TimeSpan.Zero];
 
         var ctx = await rig.SendAsync(Call("task_get", """{"key":"BIM-1"}"""), bearer: rig.Token);
 
-        ctx.Response.StatusCode.ShouldBe(502);
-        ResponseText(ctx).ShouldContain("unreachable");
+        ShouldSayTheBoardIsAway(ctx);
         rig.Handler.Calls.Count.ShouldBe(3);
     }
 
@@ -354,8 +354,152 @@ public sealed class McpProxyTests
 
         var ctx = await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}"""), bearer: rig.Token);
 
-        ctx.Response.StatusCode.ShouldBe(502);
+        ShouldSayTheBoardIsAway(ctx);
         rig.Handler.Calls.Count.ShouldBe(1);
+    }
+
+    // CB-3995: a JSON-RPC error the agent can act on, not a web server's error page.
+    private static void ShouldSayTheBoardIsAway(DefaultHttpContext ctx, int id = 1)
+    {
+        ctx.Response.StatusCode.ShouldBe(200);
+        using var doc = System.Text.Json.JsonDocument.Parse(ResponseText(ctx));
+        doc.RootElement.GetProperty("id").GetInt32().ShouldBe(id);
+        var text = doc.RootElement.GetProperty("error").GetProperty("message").GetString()!;
+        text.ShouldContain("Wait about 30 seconds");
+        text.ShouldContain("task_get, board_inbox");
+        text.ShouldNotContain("<html>");
+    }
+
+    private static HttpResponseMessage GatewayPage(HttpStatusCode status = HttpStatusCode.BadGateway) =>
+        new(status) { Content = new StringContent("<html>Bad Gateway</html>", Encoding.UTF8, "text/html") };
+
+    [Theory]
+    [InlineData("502")]
+    [InlineData("503")]
+    [InlineData("504")]
+    [InlineData("no connection")]
+    [InlineData("time limit")]
+    [InlineData("broken off")]
+    [InlineData("no token")]
+    public async Task CB3995_calls_without_an_answer_from_the_board_are_not_a_loop(string outage)
+    {
+        var away = true;
+        var rig = new Rig((_, _) => !away ? Json200("""{"jsonrpc":"2.0","id":1,"result":{}}""") : outage switch
+        {
+            "no connection" => throw new HttpRequestException("connection refused"),
+            "time limit" => throw ConnectTimedOut(),
+            "broken off" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new BrokenStream()) { Headers = { ContentLength = 7 } } },
+            "no token" => throw new Coordboard.Client.Server.ServerApiException(502, "POST /token → 502: <html>Bad Gateway</html>"),
+            _ => GatewayPage((HttpStatusCode)int.Parse(outage, System.Globalization.CultureInfo.InvariantCulture)),
+        });
+        rig.Proxy.RetryDelays = [];
+        var loops = new List<string>();
+        using var reg = rig.Loops.Register(rig.Binding.RunId, loops.Add);
+
+        for (var i = 1; i <= 7; i++)
+        {
+            var answer = await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}""", i), bearer: rig.Token);
+            ShouldSayTheBoardIsAway(answer, i);
+            answer.Response.ContentLength.ShouldBeNull();
+        }
+
+        away = false;
+        var back = await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}"""), bearer: rig.Token);
+
+        ResponseText(back).ShouldContain("result");
+        rig.Handler.Calls.Count.ShouldBe(8, "each call was sent once");
+        loops.ShouldBeEmpty();
+        rig.Loops.IsLooping(rig.Binding.RunId).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // a run started by hand has no loop handler
+    public async Task CB3995_an_outage_between_answered_calls_keeps_their_count(bool registered)
+    {
+        var away = false;
+        var rig = new Rig((_, _) => away ? GatewayPage() : Json200("""{"jsonrpc":"2.0","id":1,"result":{}}"""));
+        var loops = new List<string>();
+        using var reg = registered ? rig.Loops.Register(rig.Binding.RunId, loops.Add) : null;
+        Task<DefaultHttpContext> Send() => rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}"""), bearer: rig.Token);
+
+        ResponseText(await Send()).ShouldContain("result");
+        ResponseText(await Send()).ShouldContain("result");
+        away = true;
+        ShouldSayTheBoardIsAway(await Send());
+        ShouldSayTheBoardIsAway(await Send());
+        away = false;
+        ResponseText(await Send()).ShouldContain("result");
+        ResponseText(await Send()).ShouldContain("result");
+        ResponseText(await Send()).ShouldContain("Loop detected", Case.Sensitive, "the fifth call after four answered ones");
+
+        rig.Handler.Calls.Count.ShouldBe(6);
+        loops.ShouldBe(registered ? ["task_update"] : []);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task CB3995_calls_the_board_refuses_still_count(HttpStatusCode status)
+    {
+        var rig = new Rig((_, _) => new HttpResponseMessage(status) { Content = new StringContent("no") });
+        for (var i = 1; i <= 4; i++)
+        {
+            (await rig.SendAsync(Call("task_update", "{}", i), bearer: rig.Token)).Response.StatusCode.ShouldBe((int)status);
+        }
+
+        ResponseText(await rig.SendAsync(Call("task_update", "{}", 5), bearer: rig.Token)).ShouldContain("Loop detected");
+    }
+
+    [Fact]
+    public async Task CB3995_over_stdio_a_call_in_an_outage_is_sent_once_and_never_a_loop()
+    {
+        // The bridge sends a 502 again up to three times: two calls of the agent were eight here, and the fifth ended the run.
+        var away = true;
+        var rig = new Rig((_, _) => away ? GatewayPage() : Json200("""{"jsonrpc":"2.0","id":9,"result":{"done":true}}"""));
+        var loops = new List<string>();
+        using var reg = rig.Loops.Register(rig.Binding.RunId, loops.Add);
+        using var http = new HttpClient(new ProxyHandler(rig));
+        async Task<string[]> Pump(int from, int count)
+        {
+            var output = new StringWriter();
+            var input = string.Join('\n', Enumerable.Range(from, count).Select(i => Encoding.UTF8.GetString(Call("task_update", """{"key":"BIM-1","note":"x"}""", i))));
+            await McpStdioCommand.PumpAsync(http, "http://127.0.0.1:7788/mcp?project=BIM", rig.Token, new StringReader(input), output, TextWriter.Null);
+            return output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        }
+
+        var lines = await Pump(1, 5);
+        rig.Handler.Calls.Count.ShouldBe(5, "a write the board may have done is not sent again by itself");
+        away = false;
+        var back = await Pump(6, 1);
+
+        lines.Length.ShouldBe(5);
+        lines.ShouldAllBe(l => l.Contains("Wait about 30 seconds") && !l.Contains("html"));
+        back.ShouldHaveSingleItem().ShouldContain("\"done\":true");
+        loops.ShouldBeEmpty();
+    }
+
+    /// <summary>The bridge's HTTP client, straight into the proxy.</summary>
+    private sealed class ProxyHandler(Rig rig) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var ctx = await rig.SendAsync(await request.Content!.ReadAsByteArrayAsync(cancellationToken), request.Headers.Authorization!.Parameter);
+            return new HttpResponseMessage((HttpStatusCode)ctx.Response.StatusCode)
+            {
+                Content = new StringContent(ResponseText(ctx), Encoding.UTF8, "application/json"),
+            };
+        }
+    }
+
+    /// <summary>An answer whose connection breaks before its first byte.</summary>
+    private sealed class BrokenStream : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            throw new IOException("The response ended prematurely.");
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            throw new IOException("The response ended prematurely.");
     }
 
     [Theory]
@@ -369,7 +513,7 @@ public sealed class McpProxyTests
 
         var ctx = await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}"""), bearer: rig.Token, idempotencyKey: "call-1");
 
-        ctx.Response.StatusCode.ShouldBe((int)status);
+        ShouldSayTheBoardIsAway(ctx);
         rig.Handler.Calls.Count.ShouldBe(1);
     }
 
