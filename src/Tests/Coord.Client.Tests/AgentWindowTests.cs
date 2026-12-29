@@ -263,12 +263,20 @@ public sealed class AgentWindowTests : IDisposable
         note.ShouldContain("a person has to answer there: the client never answers for you");
         waits.Status.ShouldBe("failed");
         waits.Detail.ShouldContain("trust the folder"); // and the reason still names it at the end
+    }
 
-        // A window that joins at once has nothing to say, and a board that doesn't take the note doesn't end the window.
+    [Fact]
+    public async Task A_window_that_joins_at_once_has_nothing_to_say()
+    {
+        using var h = Harness();
         var windows = new FakeWindows();
         Attaches(h, windows);
-        (await Opener(h, windows).OpenAsync(Agent, t => { told.Add(t); return Task.CompletedTask; })).Status.ShouldBe("done");
-        told.Count.ShouldBe(1);
+        var told = new List<string>();
+
+        var r = await Opener(h, windows).OpenAsync(Agent, t => { told.Add(t); return Task.CompletedTask; });
+
+        r.Status.ShouldBe("done", r.Detail);
+        told.ShouldBeEmpty();
     }
 
     [Fact]
