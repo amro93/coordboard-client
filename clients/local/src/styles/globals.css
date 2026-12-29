@@ -450,6 +450,12 @@
     color-scheme: var(--color-scheme);
   }
 
+  /* CB-3840: a grid cell is never wider than the page. Without this a wide table widens the whole page on a phone, and the
+     scrolling box it sits in never scrolls. */
+  .grid > * {
+    min-width: 0;
+  }
+
   /* Anything clickable shows the pointer cursor. */
   button:not(:disabled):not([aria-disabled="true"]),
   [role="button"]:not([aria-disabled="true"]),

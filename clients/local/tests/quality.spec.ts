@@ -126,6 +126,24 @@ test.describe("the console fits a 1280 px screen and a laptop", () => {
   }
 });
 
+test.describe("the console fits a phone (CB-3840)", () => {
+  for (const route of NAV) {
+    test(`${route} is not wider than 360 px`, async ({ page }) => {
+      await page.setViewportSize({ width: 360, height: 740 });
+      await mockConsole(page);
+      await page.goto(`/#/${route}`);
+      await expect(page.locator("main h2").first()).toBeVisible();
+      // A page with a table is only wide once its data is there.
+      if (["overview", "agents", "policies"].includes(route)) await expect(page.locator("main").getByText("dev-agent").first()).toBeAttached();
+      if (route === "alerts") await expect(page.getByTestId("alerts-table")).toBeAttached();
+      if (route === "audit") await expect(page.locator("main table")).toBeAttached();
+
+      const wider = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      expect(wider, "scrollWidth - clientWidth").toBeLessThanOrEqual(0);
+    });
+  }
+});
+
 test("every literal t() key exists in the en-US catalog", () => {
   const root = join(process.cwd(), "src");
   const catalog = JSON.parse(readFileSync(join(root, "locales/en-US/local.json"), "utf8")) as Record<string, string>;

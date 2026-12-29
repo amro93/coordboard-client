@@ -101,27 +101,29 @@ export function LiveSessionsPanel() {
         {ended.length > 0 && (
           <div className="mt-4" data-testid="ended-sessions">
             <h3 className="mb-1.5 text-xs font-semibold text-muted-foreground">{t("sessions.ended")}</h3>
-            <table className="w-full">
-              <caption className="sr-only">{t("sessions.ended")}</caption>
-              <thead>
-                <tr className="border-b">
-                  <Th>{t("sessions.agent")}</Th>
-                  <Th>{t("sessions.kind")}</Th>
-                  <Th>{t("sessions.endedAt")}</Th>
-                  <Th>{t("sessions.reason")}</Th>
-                </tr>
-              </thead>
-              <tbody>
-                {ended.map((e) => (
-                  <tr key={e.runId} className="border-t">
-                    <Td className="font-medium">{e.handle}</Td>
-                    <Td>{t(`sessions.kinds.${e.kind}` as "sessions.kinds.run", { defaultValue: e.kind })}</Td>
-                    <Td>{ago(t, e.endedAt, serverNow)}</Td>
-                    <Td className="text-muted-foreground">{e.reason}</Td>
+            <div className="overflow-x-auto">
+              <table className="w-full">
+                <caption className="sr-only">{t("sessions.ended")}</caption>
+                <thead>
+                  <tr className="border-b">
+                    <Th>{t("sessions.agent")}</Th>
+                    <Th>{t("sessions.kind")}</Th>
+                    <Th>{t("sessions.endedAt")}</Th>
+                    <Th>{t("sessions.reason")}</Th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {ended.map((e) => (
+                    <tr key={e.runId} className="border-t">
+                      <Td className="font-medium">{e.handle}</Td>
+                      <Td>{t(`sessions.kinds.${e.kind}` as "sessions.kinds.run", { defaultValue: e.kind })}</Td>
+                      <Td>{ago(t, e.endedAt, serverNow)}</Td>
+                      <Td className="text-muted-foreground">{e.reason}</Td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>
