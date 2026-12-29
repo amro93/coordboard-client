@@ -529,6 +529,122 @@ public sealed class AgentFoldersTests : IDisposable
         h.Api.ClientReports[^1].Report.Agents.Single(x => x.Handle == Agent).Status.ShouldBe("no work folder", "the last word on the board");
     }
 
+    /// <summary>A worktree of the project's repository the board can give the agent.</summary>
+    private string GoodFolder(string own, string name = "good")
+    {
+        var good = Path.Combine(_projects, name);
+        Directory.CreateDirectory(good);
+        _git.AddRepo(_repo, _builder, own, good);
+        return good;
+    }
+
+    private static void SayYes(ConfigStore config) => config.Update(c => c.WorkRulesFingerprint = WorkRules.Fingerprint([]));
+
+    [Fact]
+    public async Task CB3635_in_a_new_folder_the_agent_works_on_what_waited_without_a_start()
+    {
+        var (h, own, _) = TwoFolders();
+        using var harness = h;
+        SayYes(h.Config);
+        var good = GoodFolder(own);
+        h.Api.Claims.Enqueue(FakeServerApi.Batch("f1", "CB-1", 1));
+
+        GiveFolder(h, good, 1);
+
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Started.ShouldHaveSingleItem().Spec.WorkDir.ShouldBe(good);
+        AgentLink.FolderLinksBoard(good).ShouldBeTrue();
+        HeadlessPermissions.HasNoneOf(good, HeadlessPermissions.RulesIfApproved(h.Config.Current)!, Path.Combine(_root, "home", ".claude")).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CB3635_a_folder_linked_before_without_rules_gets_them_only_when_the_list_has_its_yes(bool yes)
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        AgentLink.Link("claude-code", Agent, own, Exe, null);
+        if (yes) SayYes(config);
+
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+
+        File.ReadAllText(Path.Combine(own, ".claude", "settings.local.json")).Contains("Bash(git commit", StringComparison.Ordinal).ShouldBe(yes);
+    }
+
+    [Fact]
+    public async Task CB3635_the_rules_come_into_a_linked_folder_of_a_further_project_and_its_link_stays()
+    {
+        _git.AddRepo(_repo, _builder);
+        var own = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(own);
+        _git.AddRepo(_repo, _builder, own);
+        var first = new ConfigStore(null, new ClientConfig
+        {
+            Server = "https://board.test", Project = "ONE",
+            Projects = [new EnrolmentConfig { Server = "https://board.test", Project = "TWO" }],
+        });
+        var further = first.ForEnrolment(first.Current.Projects[0].Key);
+        further.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        SayYes(further);
+        AgentLink.Link("claude-code", $"TWO/{Agent}", own, Exe, null);
+        var link = File.ReadAllText(Path.Combine(own, ".mcp.json"));
+        link.ShouldContain($"TWO/{Agent}");
+
+        (await Folders(further).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+
+        File.ReadAllText(Path.Combine(own, ".claude", "settings.local.json")).ShouldContain("Bash(git commit");
+        File.ReadAllText(Path.Combine(own, ".mcp.json")).ShouldBe(link, "a link without the project would join the first project");
+    }
+
+    [Fact]
+    public async Task CB3635_a_folder_with_a_broken_settings_file_is_refused_with_the_reason_and_names_start()
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        SayYes(config);
+        var settings = Path.Combine(own, ".claude", "settings.local.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+        File.WriteAllText(settings, "{ not json");
+        var folders = Folders(config);
+
+        var problem = (await folders.EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull();
+        problem.ShouldContain("settings.local.json is not valid JSON");
+        problem.ShouldContain($"Repair that, then press Start on @{Agent}'s page");
+        File.ReadAllText(settings).ShouldBe("{ not json");
+        folders.HealthFindings().ShouldHaveSingleItem().Evidence.ShouldBe(problem);
+        folders.HealthFindings().ShouldHaveSingleItem("the doctor looks every minute: the notice stays").Evidence.ShouldBe(problem);
+        folders.Refusal(Agent).ShouldBe(problem);
+
+        File.Delete(settings);
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB3635_a_folder_linked_by_hand_after_a_failed_link_needs_no_start()
+    {
+        var (config, own) = Recorded();
+        _git.AddRepo(_repo, _builder, own);
+        SayYes(config);
+        var settings = Path.Combine(own, ".claude", "settings.local.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+        File.WriteAllText(settings, "{ not json");
+        var folders = Folders(config);
+        var woken = new List<string>();
+        folders.Repaired = woken.Add;
+        (await folders.EnsureAsync(Agent, "claude-code")).Problem.ShouldNotBeNull();
+        folders.HealthFindings();
+        woken.ShouldBeEmpty();
+
+        File.Delete(settings);
+        AgentLink.Link("claude-code", Agent, own, Exe, null, headlessRules: HeadlessPermissions.RulesIfApproved(config.Current));
+
+        folders.HealthFindings().ShouldBeEmpty();
+        folders.HealthFindings().ShouldBeEmpty();
+        woken.ShouldBe([Agent], "once, not every minute");
+    }
+
     [Fact]
     public async Task CB3762_a_second_folder_is_not_applied_when_the_check_of_the_first_one_ends()
     {

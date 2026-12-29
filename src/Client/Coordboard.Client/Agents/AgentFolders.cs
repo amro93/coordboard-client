@@ -70,8 +70,8 @@ public sealed class AgentFolders(
 
     /// <summary>
     /// CB-3386: a folder refused before is good now (seen by the doctor's run, once a minute): the host wakes the agent, as
-    /// nothing else does for the work that waited. Not after a failed link: only the next wake itself can tell whether that is
-    /// repaired, so it would wake the agent every minute.
+    /// nothing else does for the work that waited. After a failed link only once the folder needs no new try (CB-3635): else it
+    /// would wake the agent every minute.
     /// </summary>
     public Action<string>? Repaired { get; set; }
 
@@ -217,11 +217,12 @@ public sealed class AgentFolders(
         foreach (var handle in _problems.Keys.Where(h => agents.GetValueOrDefault(h)?.WorkDir is { Length: > 0 } w && Directory.Exists(w)
                      && FolderProblem(h, w, config.Current) is null
                      && !(StillNoWorktree(h, w) && WorkFolderCheck.CanBecomeAWorktree(git, w)) // CB-3608: only the next try can tell
+                     && !StillNotLinked(h, w)
                      && WorkFolderCheck.BoardLink(AppOf(h), w, config.Current.Project, configPath).OtherProject is null
                      && !(FolderOwner.Other(h, AppOf(h), w, config.Current.Project, configPath, _apps) is { } other && AtHome(other))).ToList())
         {
             // given a folder by hand (link, the local page), or its folder repaired: the finding goes
-            if (_problems.TryRemove(handle, out var was) && !was.Problem.StartsWith(LinkFailed, StringComparison.Ordinal))
+            if (_problems.TryRemove(handle, out _))
             {
                 Repaired?.Invoke(handle);
             }
@@ -348,6 +349,24 @@ public sealed class AgentFolders(
     /// <summary>CB-3608: why no run starts for the agent on this computer now (its folder is refused or could not be set up); null: nothing known.</summary>
     public string? Refusal(string handle) => _problems.TryGetValue(handle, out var p) ? p.Problem : null;
 
+    /// <summary>
+    /// CB-3635: the last try to link this folder failed, and the next one would have to try again (<see cref="LinkProblem"/>): the
+    /// finding stays until then. A folder linked by hand meanwhile needs no try, so its finding goes and the agent is woken.
+    /// </summary>
+    private bool StillNotLinked(string handle, string folder)
+    {
+        if (!_problems.TryGetValue(handle, out var p) || !p.Problem.StartsWith($"{LinkFailed}{folder} to the board ", StringComparison.Ordinal)) return false;
+        var cfg = config.Current;
+        var app = cfg.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } recorded ? recorded : p.App;
+        return !WorkFolderCheck.BoardLink(app, folder, cfg.Project, configPath).Linked || LacksRules(app, folder, cfg)
+            || FolderOwner.Other(handle, app, folder, cfg.Project, configPath, _apps) is not null;
+    }
+
+    /// <summary>CB-3635: the list has its yes, but a Claude agent's folder has none of its rules: the agent could not work there.</summary>
+    private bool LacksRules(string app, string folder, ClientConfig cfg) =>
+        _apps.For(app).Key == "claude-code" && Setup.HeadlessPermissions.RulesIfApproved(cfg) is { } rules
+        && Setup.HeadlessPermissions.HasNoneOf(folder, rules, userHome is null ? null : Path.Combine(userHome, ".claude"));
+
     private static string SetUpFailed(string folder) => $"setting up {folder} failed: ";
 
     /// <summary>CB-3608: when the client last tried to make an agent's folder a worktree.</summary>
@@ -473,22 +492,31 @@ public sealed class AgentFolders(
             return others;
         }
 
-        if (link.Linked || !_apps.For(app).Linkable)
+        if (!_apps.For(app).Linkable || (link.Linked && !LacksRules(app, folder, cfg)))
         {
             return null;
         }
 
         try
         {
+            var rules = Setup.HeadlessPermissions.RulesIfApproved(config.Current);
+            if (link.Linked)
+            {
+                // Only the rules: the link stays as it is, it may name the agent with its project (CB-342).
+                if (rules is null) return null; // the yes was taken back a moment ago
+                Setup.HeadlessPermissions.Apply(folder, rules, sponsorApproved: true, handle, Setup.WorkRules.WrittenBefore(config.Current));
+                log?.Write(LogKinds.Info, handle, $"wrote the approved rules into @{handle}'s work folder {folder} on {Device} (it had none)");
+                return null;
+            }
+
             AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
-                headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current), replacedRules: Setup.WorkRules.WrittenBefore(config.Current));
-            var text =$"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)";
-            log?.Write(LogKinds.Info, handle, text);
+                headlessRules: rules, replacedRules: Setup.WorkRules.WrittenBefore(config.Current));
+            log?.Write(LogKinds.Info, handle, $"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)");
             return null;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {
-            return $"{LinkFailed}{folder} to the board failed: {e.Message}";
+            return $"{LinkFailed}{folder} to the board failed: {e.Message.TrimEnd('.')}. Repair that, then press Start on @{handle}'s page: the client tries again";
         }
     }
 

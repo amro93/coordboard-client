@@ -327,8 +327,10 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
             if (RunSettingsApplier.Pending(info, appliedHere))
             {
+                var oldFolder = _config.Current.Agents.GetValueOrDefault(info.Handle)?.WorkDir;
                 if (_runSettings.Apply(info, SessionPusher).Any(c => c.StartsWith("folder ", StringComparison.Ordinal)))
                 {
+                    MoveConversation(a, oldFolder, info.WorkDir!);
                     _ = CheckNewFolderAsync(info.Handle);
                 }
 
@@ -584,13 +586,36 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         return await folders.EnsureAsync(handle, app, ct).ConfigureAwait(false);
     }
 
-    /// <summary>CB-3608: a folder the board just gave the agent is judged now, not at its next wake: whoever set it hears at once that it is refused.</summary>
+    /// <summary>
+    /// CB-3635: after a move the agent's runs go on with their conversation in the new folder, so Open window has to look for it
+    /// there. A conversation of a card's own worktree stays where it is.
+    /// </summary>
+    private void MoveConversation(AgentState a, string? from, string to)
+    {
+        if (string.IsNullOrWhiteSpace(from)) return;
+        lock (a.Gate)
+        {
+            if (a.CliSessionDir is { } dir && GitCheckout.SamePath(dir, from)) a.CliSessionDir = to;
+            if (a.Running && a.RunDir is { } ran && GitCheckout.SamePath(ran, from)) a.MovedFrom = from;
+        }
+
+        if (_project is { } project && _store.LoadConversation(project, a.Handle) is { } recorded && GitCheckout.SamePath(recorded.WorkDir, from))
+        {
+            _store.SaveConversation(project, a.Handle, recorded with { WorkDir = to });
+        }
+    }
+
+    /// <summary>
+    /// CB-3608: a folder the board just gave the agent is judged now, not at its next wake: whoever set it hears at once that it is
+    /// refused. CB-3635: a good one is ready for work here, so the agent is woken for what waited; nobody has to press Start.
+    /// </summary>
     private async Task CheckNewFolderAsync(string handle)
     {
         _checkingFolder.AddOrUpdate(handle, 1, (_, n) => n + 1);
+        var ready = false;
         try
         {
-            await EnsureWorkFolderAsync(handle).ConfigureAwait(false);
+            ready = (await EnsureWorkFolderAsync(handle).ConfigureAwait(false)).Folder is not null;
         }
 #pragma warning disable CA1031 // nobody awaits it: the next wake checks the folder again
         catch (Exception e)
@@ -602,6 +627,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         {
             _checkingFolder.AddOrUpdate(handle, 0, (_, n) => n - 1);
         }
+
+        if (ready) _ = WakeAsync(handle, "its new work folder is ready");
     }
 
     /// <summary>CB-3762: how many checks run or wait per agent: with two saves shortly after each other, the end of the first is not the end of the second.</summary>
@@ -1157,6 +1184,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             a.Activity = RunActivity.None;
             a.ToldFingerprint = claim.UnreadFingerprint;
             a.RunDir = workDir;
+            a.MovedFrom = null;
             a.Runs.Add(run);
             if (a.Runs.Count > 200)
             {
@@ -1718,7 +1746,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (!string.IsNullOrWhiteSpace(usage.ExternalSessionId))
             {
                 a.CliSessionId = usage.ExternalSessionId;
-                a.CliSessionDir = a.RunDir;
+                a.CliSessionDir = a.MovedFrom is { } left && a.RunDir is { } ran && GitCheckout.SamePath(left, ran)
+                    ? _config.Current.Agents.GetValueOrDefault(a.Handle)?.WorkDir ?? ran
+                    : a.RunDir;
             }
 
             if (usage.ContextTokens is not null)
@@ -2111,10 +2141,19 @@ var readOnly = a.Card?.PlanRequired ?? false;
             return true;
         }
 
-        Guid? own;
-        lock (a.Gate)
+        var reads = Math.Max(1, (int)(wait.TotalMilliseconds / 100));
+        Guid? own = null;
+        for (var i = 0; ; i++)
         {
-            own = a.Running && a.RunId is { } id && !_attached.ContainsKey(id) ? id : null;
+            lock (a.Gate)
+            {
+                own = a.Running && a.RunId is { } id && !_attached.ContainsKey(id) ? id : null;
+                // CB-3635: a wake that is still starting has no run yet, but no session can attach meanwhile (AttachAsync).
+                if (a.Running || !a.Waking) break;
+            }
+
+            if (i >= reads) return false;
+            await Task.Delay(100, ct).ConfigureAwait(false);
         }
 
         if (own is not { } stop)
@@ -2123,7 +2162,6 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         StopRun(a, stop, RunResults.TakenOver, reason);
-        var reads = Math.Max(1, (int)(wait.TotalMilliseconds / 100));
         for (var i = 0; i < reads && IsRunGoing(a, stop); i++)
         {
             await Task.Delay(100, ct).ConfigureAwait(false);
