@@ -112,6 +112,11 @@ public sealed class RunUsage
     public string? TranscriptPath { get; set; }
     /// <summary>CB-503: external CLI session ID captured from the output stream (e.g. Kilo's <c>sessionID</c>).</summary>
     public string? ExternalSessionId { get; set; }
+    /// <summary>
+    /// CB-3635: the conversation Claude Code says it works in. From its start line only: a run that could not resume names one in
+    /// its result line too. Apart from <see cref="ExternalSessionId"/>, which also tells a run that began from one that did not (CB-32).
+    /// </summary>
+    internal string? ClaudeConversation { get; set; }
     /// <summary>Goose streams assistant text in fragments of one message; the parser appends fragments with the same id.</summary>
     internal string? LastStreamMessageId { get; set; }
     /// <summary>An ACP turn's streamed agent text chunks (joined for <see cref="LastText"/>).</summary>
@@ -433,6 +438,7 @@ public static partial class OutputParsers
         usage.ToolCalls ??= 0; // CB-496: Claude Code's stream shows every tool call
         if (type == "system" && Str(root, "subtype") == "init")
         {
+            usage.ClaudeConversation = Str(root, "session_id") ?? usage.ClaudeConversation;
             usage.BoardToolsMissing = ClaudeBoardToolsMissing(root);
             usage.AppSaysPaidByUse = RunPayer.OfClaudeStart(root); // CB-3760
             usage.Activity = usage.Activity with { TurnEnded = false };
