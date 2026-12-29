@@ -116,7 +116,8 @@ test.describe("local port setting", () => {
     test(`no note with ${name} (CB-3462)`, async ({ page }) => {
       await withSavedPort(page, saved);
       await page.goto("/#/devices");
-      await expect(page.getByText("Local port")).toBeVisible();
+      // In the list, where the note would stand; the form below it has a field of the same name once the settings arrive.
+      await expect(page.getByRole("term").filter({ hasText: "Local port" })).toBeVisible();
       await expect(page.getByTestId("port-pending")).toHaveCount(0);
     });
   }
