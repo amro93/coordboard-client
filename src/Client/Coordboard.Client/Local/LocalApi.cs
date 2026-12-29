@@ -12,6 +12,13 @@ namespace Coordboard.Client.Local;
 public sealed record SettingsDto(string? Server, string? Tenant, string? Project, string? DeviceName, int? ContextLimitTokens, int? MaxRunMinutes, string? BoardWebUrl, int? KiloAutoStartMinutes = null, int? Port = null,
     bool? AutoInstallClaudeAcp = null, int? ListeningPort = null);
 
+/// <summary>CB-3350: the settings page's switch for the old per-agent HTTP address, and who called it.</summary>
+public sealed record HttpAddressDto(bool On, bool Set, bool Allowed, IReadOnlyList<HttpAddressAgentDto> Agents);
+
+public sealed record HttpAddressAgentDto(string Handle, DateTimeOffset FirstSeen, DateTimeOffset LastSeen, long Calls);
+
+public sealed record HttpAddressChanged(bool From, bool To);
+
 /// <summary>CB-418: one homed agent's board receipts for the console's Inboxes page.</summary>
 public sealed record InboxAgentDto(string Handle, IReadOnlyList<ReceiptStateDto> Receipts, string? Error);
 
@@ -875,6 +882,30 @@ public static class LocalApi
             });
             return Results.NoContent();
         }).Audited("settings");
+
+        // CB-3350: the old per-agent HTTP address: a switch of its own, so that the log keeps the old and the new value.
+        api.MapGet("/settings/http-address", async (Proxy.AgentHttpAddress address, AgentHost host, CancellationToken ct) =>
+        {
+            var agents = host.Agents.Select(a => a.Handle).ToList();
+            var state = await address.StateAsync(agents, ct);
+            return Results.Json(new HttpAddressDto(state.On, state.Set, address.Allowed,
+                [.. agents.Select(h => (Handle: h, Use: address.Use(h))).Where(x => x.Use is not null)
+                    .Select(x => new HttpAddressAgentDto(x.Handle, x.Use!.FirstSeen, x.Use.LastSeen, x.Use.Calls))]), Json);
+        });
+        api.MapPut("/settings/http-address", async (JsonElement body, Proxy.AgentHttpAddress address, AgentHost host, ConfigStore config, CancellationToken ct) =>
+        {
+            if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("on", out var on) || on.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                return Results.Problem(detail: "The HTTP address is switched with \"on\": true or false; the setting stays as it was.", statusCode: 400);
+            }
+
+            var before = await address.StateAsync(host.Agents.Select(a => a.Handle), ct);
+            var now = on.GetBoolean();
+            config.Update(c => c.HttpAgentAddress = now);
+            return Results.Json(new HttpAddressChanged(before.On, now), Json);
+        }).Audited("http-address", outcome: answer => answer is IValueHttpResult { Value: HttpAddressChanged c }
+            ? new AuditOutcome(true, $"HTTP address of agents: {(c.From ? "on" : "off")} -> {(c.To ? "on" : "off")}")
+            : null);
 
         // CB-3462: the settings page's "Restart now" after a port change: the same restart as the board's Restart client.
         // A --port of the first start is left out, or it would put the old number back into client.json.

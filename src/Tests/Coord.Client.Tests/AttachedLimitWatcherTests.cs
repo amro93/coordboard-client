@@ -1,5 +1,6 @@
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
 using Shouldly;
 using Xunit;
 
@@ -164,6 +165,38 @@ public sealed class AttachedLimitWatcherTests : IDisposable
         (await watcher.TickAsync(default)).ShouldBeEmpty();
         File.AppendAllText(fresh, ClaudeLimit[40..] + "\n");
         (await watcher.TickAsync(default)).ShouldBe([handle]);
+    }
+
+    [Fact]
+    public async Task CB3069_a_pass_that_got_no_answer_leaves_the_watch_running()
+    {
+        const string handle = "claude-web-1";
+        var work = Path.Combine(_root, "wt4");
+        Directory.CreateDirectory(work);
+        using var h = new HostHarness(c => c.Agents[handle] = new AgentLocalConfig { App = "claude-code", WorkDir = work });
+        h.AddAgent(handle, app: "claude-code");
+        h.Host.IsOwnerAlive = (_, _) => true;
+        await h.Host.AttachAsync(handle, 4242, via: AttachVia.Mcp);
+        var home = Path.Combine(_root, "home4");
+        var folder = Path.Combine(home, ".claude", "projects", AgentReportBuilder.ProjectSlug(work));
+        Directory.CreateDirectory(folder);
+        var looks = 0;
+        var watcher = new AttachedLimitWatcher(h.Host, h.Config, h.Clock, h.Log, home: home, appData: Path.Combine(_root, "appdata4"),
+            createdUtc: _ => Interlocked.Increment(ref looks) == 1 ? throw new TaskCanceledException("no answer") : DateTime.UtcNow);
+        File.WriteAllText(Path.Combine(folder, "new-session.jsonl"), ClaudeLimit + "\n");
+        using var watch = new AttachedLimitWatch(h.Host, h.Config, h.Clock, h.Log, own: watcher);
+
+        await watch.StartAsync(CancellationToken.None);
+        for (var i = 0; i < 200 && h.Api.Limits.Count == 0; i++)
+        {
+            h.Clock.Advance(AttachedLimitWatch.Interval);
+            await Task.Delay(20);
+        }
+
+        h.Api.Limits.ShouldHaveSingleItem().Handle.ShouldBe(handle);
+        looks.ShouldBeGreaterThan(1);
+        watch.ExecuteTask!.IsCompleted.ShouldBeFalse();
+        await watch.StopAsync(CancellationToken.None);
     }
 
     [Fact]

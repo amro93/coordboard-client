@@ -38,7 +38,7 @@ public sealed class SupervisorLoop(
             {
                 await PassAsync(stoppingToken).ConfigureAwait(false);
             }
-            catch (Exception e) when (e is not OperationCanceledException)
+            catch (Exception e) when (e is not OperationCanceledException || !stoppingToken.IsCancellationRequested) // CB-3069: a call that got no answer is "cancelled" too
             {
                 log.Write(LogKinds.Error, null, $"supervisor pass failed: {e.Message}");
             }

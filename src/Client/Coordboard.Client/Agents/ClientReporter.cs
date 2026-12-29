@@ -11,7 +11,8 @@ namespace Coordboard.Client.Agents;
 /// CB-357: sends the client report (<see cref="AgentReportBuilder"/>) on every sync: only when it changed, or every
 /// <see cref="Refresh"/> so the board can tell the report is current. The board replaces the stored report each time.
 /// </summary>
-public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentReportBuilder builder, TimeProvider clock, ActivityLog log)
+public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentReportBuilder builder, TimeProvider clock, ActivityLog log,
+    Proxy.AgentHttpAddress? address = null)
 {
     public static readonly TimeSpan Refresh = TimeSpan.FromMinutes(10);
 
@@ -26,6 +27,12 @@ public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentRepo
     private readonly SemaphoreSlim _one = new(1, 1);
     private (string Body, DateTimeOffset At)? _sent;
 
+    /// <summary>CB-3350: the first call to the HTTP address is news; each later one only raises the count, which goes with the next report.</summary>
+    private static ClientReport Compared(ClientReport report) => report with
+    {
+        Agents = [.. report.Agents.Select(a => a.HttpAddress is { } use ? a with { HttpAddress = new HttpAddressUse(use.FirstSeen, use.FirstSeen, 0) } : a)],
+    };
+
     public async Task ReportAsync(CancellationToken ct)
     {
         var cfg = config.Current;
@@ -38,7 +45,8 @@ public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentRepo
         try
         {
             var report = builder.BuildClient();
-            var body = JsonSerializer.Serialize(report, Json);
+            if (address is not null) report = await address.AddToAsync(report, ct);
+            var body = JsonSerializer.Serialize(Compared(report), Json);
             var now = clock.GetUtcNow();
             var refresh = report.Agents.Any(a => a.Gate is not null) ? GateRefresh : Refresh;
             if (_sent is { } last && last.Body == body && now - last.At < refresh)
@@ -50,7 +58,7 @@ public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentRepo
             await api.ReportClientAsync(BoardBearer.Device, cfg.Project, deviceId, report, ct);
             _sent = (body, now);
         }
-        catch (Exception e) when (e is ServerApiException or HttpRequestException)
+        catch (Exception e) when (e is ServerApiException or HttpRequestException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
         {
             log.Write(LogKinds.Error, null, $"client report failed: {e.Message}");
         }

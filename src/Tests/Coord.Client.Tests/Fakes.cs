@@ -778,8 +778,15 @@ public sealed class FakeServerApi : IServerApi
         return Task.FromResult(new ConsoleUploadAnswer(request.Events.Count, 0, ConsoleWatchers));
     }
 
+    /// <summary>CB-3069: the nth question for a console's watchers (1-based) fails with this; null goes through.</summary>
+    public Func<int, Exception?>? ConsoleWatchersFailure { get; set; }
+
+    private int _watcherCalls;
+
     public Task<ConsoleWatchersAnswer> GetConsoleWatchersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
-        Task.FromResult(new ConsoleWatchersAnswer(ConsoleWatchers));
+        ConsoleWatchersFailure?.Invoke(Interlocked.Increment(ref _watcherCalls)) is { } e
+            ? Task.FromException<ConsoleWatchersAnswer>(e)
+            : Task.FromResult(new ConsoleWatchersAnswer(ConsoleWatchers));
 
     /// <summary>What GET merge-commits answers (CB-97).</summary>
     public MergeCommits MergeCommitsResult { get; set; } = new(null, []);

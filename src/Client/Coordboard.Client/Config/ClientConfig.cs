@@ -78,6 +78,12 @@ public sealed class ClientConfig
     public bool AutoInstallClaudeAcp { get; set; } = true;
 
     /// <summary>
+    /// CB-3350: the old per-agent HTTP address (<c>httpAgentAddress</c>), being retired: true or false for the whole computer.
+    /// Not set: it works only for an agent that already has its secret (linked before 2026-12-07). Machine-level.
+    /// </summary>
+    public bool? HttpAgentAddress { get; set; }
+
+    /// <summary>
     /// CB-342: the machine's run slots per agent app (<c>claude-code</c>: 3), shared by every project this client serves.
     /// An app not listed has no cap. Belongs to the machine, so it is read from the top level of client.json.
     /// </summary>

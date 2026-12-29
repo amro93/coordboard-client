@@ -6,6 +6,7 @@ using Coordboard.Client;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Local;
+using Coordboard.Client.Proxy;
 using Coordboard.Client.Security;
 using Coordboard.Client.Server;
 using Microsoft.AspNetCore.Builder;
@@ -290,5 +291,119 @@ public sealed class AgentHttpMcpTests : IAsyncLifetime
         await h.StartRunAsync(Handle);
         var refused = await Should.ThrowAsync<InvalidOperationException>(() => h.Host.EnsureMcpSessionAsync(Handle, null, isInitialize: true));
         refused.Message.ShouldContain("client started it itself");
+    }
+
+    // CB-3350: the address is being retired: who calls it is counted, and it can be switched off.
+    private async Task<(HttpStatusCode Code, string Text)> CallAsync(string? secret)
+    {
+        using var answer = await _client.SendAsync(PostMcp(Handle, ToolsList, secret: secret));
+        return (answer.StatusCode, await answer.Content.ReadAsStringAsync());
+    }
+
+    private async Task<HttpResponseMessage> SwitchAsync(string body)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Put, "/api/local/settings/http-address") { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        req.Headers.Add("Cookie", $"{LocalAdmin.CookieName}=admin-secret");
+        req.Headers.Add("Origin", "http://127.0.0.1:7788");
+        return await _client.SendAsync(req);
+    }
+
+    [Fact]
+    public async Task Switched_off_it_refuses_at_once_with_the_supported_command_and_back_on_it_answers()
+    {
+        var address = _app.Services.GetRequiredService<AgentHttpAddress>();
+        (await CallAsync(_secret)).Code.ShouldBe(HttpStatusCode.OK, "an agent that has its secret goes on by default");
+
+        (await SwitchAsync("""{"on":false}""")).StatusCode.ShouldBe(HttpStatusCode.OK);
+        var off = await CallAsync(_secret);
+        off.Code.ShouldBe(HttpStatusCode.Forbidden);
+        off.Text.ShouldContain("switched off on this computer");
+        off.Text.ShouldContain($"coordboard-client link {Handle}");
+
+        (await SwitchAsync("""{"on":true}""")).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await CallAsync(_secret)).Code.ShouldBe(HttpStatusCode.OK);
+        (await CallAsync("wrong")).Code.ShouldBe(HttpStatusCode.Unauthorized, "on, it still never works without the secret");
+
+        address.Take(new SupervisorStateDto(null, false, null, HttpAgentAddressAllowed: false));
+        (await CallAsync(_secret)).Text.ShouldContain("switched off for this workspace");
+        address.Take(new SupervisorStateDto(null, false, null)); // an older board says nothing
+        (await CallAsync(_secret)).Code.ShouldBe(HttpStatusCode.OK);
+        address.Use(Handle)!.Calls.ShouldBe(6, "refused calls count too: they show an app that was not moved");
+    }
+
+    [Fact]
+    public async Task An_agent_without_its_secret_finds_the_address_off_by_default()
+    {
+        await _store.DeleteAsync(CredentialKeys.AgentMcpSecret(Handle));
+        (await CallAsync("anything")).Code.ShouldBe(HttpStatusCode.Forbidden);
+        (await _app.Services.GetRequiredService<AgentHttpAddress>().StateAsync([Handle], default)).ShouldBe(new HttpAddressState(false, false));
+    }
+
+    [Theory]
+    [InlineData("""{"on":"maybe"}""")]
+    [InlineData("""{}""")]
+    [InlineData("""{"on":null}""")]
+    public async Task A_wrong_value_is_refused_and_the_setting_stays(string body)
+    {
+        (await SwitchAsync("""{"on":true}""")).EnsureSuccessStatusCode();
+        using var refused = await SwitchAsync(body);
+        refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        (await refused.Content.ReadAsStringAsync()).ShouldContain("true or false");
+        _app.Services.GetRequiredService<ConfigStore>().Current.HttpAgentAddress.ShouldBe(true);
+    }
+
+    [Fact]
+    public async Task The_log_keeps_the_old_and_the_new_value()
+    {
+        (await SwitchAsync("""{"on":false}""")).EnsureSuccessStatusCode();
+        _app.Services.GetRequiredService<AgentStateStore>().Actions("BIM").ShouldContain(a =>
+            a.Action == "http-address" && a.Result == "HTTP address of agents: on -> off" && a.Ok && a.Who != null);
+    }
+
+    [Fact]
+    public void Calls_are_kept_across_a_restart()
+    {
+        var dir = Directory.CreateTempSubdirectory("cb3350-").FullName;
+        try
+        {
+            var config = new ConfigStore(null, new ClientConfig { Project = "BIM" });
+            using (var store = new AgentStateStore(Path.Combine(dir, AgentStateStore.FileName)))
+            using (var before = new AgentHttpAddress(config, store, _store, _clock))
+            {
+                before.Count(Handle);
+                _clock.Advance(TimeSpan.FromHours(1));
+                before.Count(Handle);
+            }
+
+            using var again = new AgentStateStore(Path.Combine(dir, AgentStateStore.FileName));
+            using var after = new AgentHttpAddress(config, again, _store, _clock);
+            var use = after.Use(Handle)!;
+            use.Calls.ShouldBe(2);
+            (use.LastSeen - use.FirstSeen).ShouldBe(TimeSpan.FromHours(1));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public async Task The_first_call_is_reported_at_once_and_the_count_goes_with_the_next_report()
+    {
+        var reporter = _app.Services.GetRequiredService<ClientReporter>();
+        await reporter.ReportAsync(default);
+        var start = _api.ClientReports.Count;
+        _api.ClientReports[^1].Report.HttpAddress.ShouldBe(new HttpAddressState(true, false));
+
+        var address = _app.Services.GetRequiredService<AgentHttpAddress>();
+        address.Count(Handle);
+        await reporter.ReportAsync(default);
+        address.Count(Handle);
+        await reporter.ReportAsync(default);
+        _api.ClientReports.Count.ShouldBe(start + 1);
+
+        _clock.Advance(ClientReporter.Refresh);
+        await reporter.ReportAsync(default);
+        _api.ClientReports[^1].Report.Agents.Single(a => a.Handle == Handle).HttpAddress!.Calls.ShouldBe(2);
     }
 }

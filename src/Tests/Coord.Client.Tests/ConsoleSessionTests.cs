@@ -515,6 +515,36 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB3069_the_sweep_goes_on_after_a_question_without_an_answer_and_after_a_session_that_fails_to_close()
+    {
+        const string other = "claude-web-9";
+        var (h, manager, acp) = Make();
+        using var host = h;
+        h.Config.Current.Agents[other] = new AgentLocalConfig { WorkDir = Directory.CreateTempSubdirectory("cb3069-").FullName, Acp = "fake-acp" };
+        h.AddAgent(other);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session is not null);
+        var first = acp.Session!;
+        first.DisposeFailure = new TaskCanceledException("the app did not answer");
+        (await manager.OpenAsync(other, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session != first);
+        var second = acp.Session!;
+        h.Api.ConsoleWatchersFailure = n => n <= 2 ? new TaskCanceledException("no answer") : null; // the first sweep, both sessions
+
+        await manager.StartAsync(CancellationToken.None);
+        h.Clock.Advance(TimeSpan.FromMinutes(31));
+        for (var i = 0; i < 200 && !(first.Disposed && second.Disposed); i++)
+        {
+            await Task.Delay(20);
+            h.Clock.Advance(TimeSpan.FromSeconds(30));
+        }
+
+        first.Disposed.ShouldBeTrue();
+        second.Disposed.ShouldBeTrue("the sweep goes on with the others");
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
     public async Task A_wake_shares_the_open_console_session_instead_of_starting_another_process()
     {
         var (h, manager, acp) = Make();
@@ -2033,6 +2063,34 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
+    public async Task CB3801_a_program_that_dies_during_a_board_message_in_the_live_session_gets_the_message_again()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true);
+        using var host = h;
+        h.Api.Claims.Enqueue(FakeServerApi.Batch("fp-1", null, 7));
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-1", null);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        var wake = await h.Host.WakeAsync(Handle, "push");
+        wake.Outcome.ShouldBe(WakeOutcome.Started);
+        await acp.Session!.PromptSeen.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        h.Clock.Advance(TimeSpan.FromMinutes(2));
+
+        acp.Session.DieInTurn("the agent exited");
+
+        var run = await wake.Run!;
+        run.Result.ShouldBe(RunResults.Error, "it was recorded as a good run before");
+        run.Error!.ShouldContain("the agent exited");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.lost"));
+        h.Clock.Advance(AgentHost.DiedRetryPause);
+
+        // The dead session takes no wake, so the run goes on by itself, with the message.
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Last.Spec.StdIn!.ShouldContain("#7");
+        h.Runner.Last.ExitWith(0);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
     public async Task A_dead_session_takes_no_wake()
     {
         var (h, manager, acp) = Make();
@@ -2389,6 +2447,13 @@ public sealed class ConsoleSessionTests
         /// <summary>The agent process ends on its own (crash, exit) with this reason.</summary>
         public void Die(string why) => _ended.TrySetResult(why);
 
+        /// <summary>CB-3801: the same in the middle of a turn, which then fails too, like the real session's.</summary>
+        public void DieInTurn(string why)
+        {
+            _cancelled.TrySetResult(AcpDelivery.Failed(AcpFailure.Eof, why));
+            Die(why);
+        }
+
         private readonly TaskCompletionSource _promptSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<AcpDelivery> _cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -2402,6 +2467,9 @@ public sealed class ConsoleSessionTests
         public bool IgnoreCancel { get; set; }
 
         public bool Disposed { get; private set; }
+
+        /// <summary>CB-3069: when set, closing the session ends with it.</summary>
+        public Exception? DisposeFailure { get; set; }
 
         public string SessionId => id;
 
@@ -2491,7 +2559,7 @@ public sealed class ConsoleSessionTests
         {
             Disposed = true;
             _ended.TrySetResult("the session was closed");
-            return ValueTask.CompletedTask;
+            return DisposeFailure is { } e ? ValueTask.FromException(e) : ValueTask.CompletedTask;
         }
     }
 }

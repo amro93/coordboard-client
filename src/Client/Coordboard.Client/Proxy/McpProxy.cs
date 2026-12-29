@@ -32,7 +32,8 @@ public sealed class McpProxy(
     TimeProvider? clock = null,
     Hosting.ClientMetrics? metrics = null,
     Agents.HandoverPreflight? handover = null,
-    Agents.ReadingCommands? reading = null)
+    Agents.ReadingCommands? reading = null,
+    AgentHttpAddress? address = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
 
@@ -843,9 +844,21 @@ public sealed class McpProxy(
 
         var provided = ReadLocalToken(ctx.Request);
         var expected = await credentials.GetStringAsync(Security.CredentialKeys.AgentMcpSecret(handle, config.Current.EnrolmentKey), ct);
+        // CB-3350: the address is being retired: count who still calls it, and refuse where it is switched off. 403, not 401:
+        // an app must not answer it with a sign-in.
+        if (address is not null)
+        {
+            if (host?.Find(handle) is { } known) address.Count(known.Handle);
+            if (address.Refusal(handle, !string.IsNullOrEmpty(expected)) is { } off)
+            {
+                await WriteProblem(ctx, StatusCodes.Status403Forbidden, off);
+                return false;
+            }
+        }
+
         if (string.IsNullOrEmpty(expected) || !Local.LocalAdmin.Equal(provided, expected))
         {
-            await WriteProblem(ctx, StatusCodes.Status401Unauthorized, $"Unknown or invalid local secret for agent '{handle}'.");
+            await WriteProblem(ctx, StatusCodes.Status401Unauthorized, $"Unknown or invalid local secret for agent '{handle}': {AgentHttpAddress.Supported(handle)}.");
             return false;
         }
 

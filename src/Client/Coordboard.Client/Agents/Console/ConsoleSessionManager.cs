@@ -799,7 +799,7 @@ public sealed class ConsoleSessionManager(
                     continue;
                 }
             }
-            catch (Exception e) when (e is not OperationCanceledException)
+            catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 continue;
             }
@@ -810,8 +810,15 @@ public sealed class ConsoleSessionManager(
                 if (_clock.GetUtcNow() - open.LastActivityAt < IdleClose) continue;
             }
 
-            await CloseAsync(handle, "idle timeout", ct).ConfigureAwait(false);
-            closed++;
+            try
+            {
+                await CloseAsync(handle, "idle timeout", ct).ConfigureAwait(false);
+                closed++;
+            }
+            catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                _log.Write(LogKinds.Error, handle, $"console: the idle session was not closed cleanly: {e.Message}"); // CB-3069: the others are still swept
+            }
         }
 
         return closed;
@@ -860,9 +867,13 @@ public sealed class ConsoleSessionManager(
                 await Task.Delay(TimeSpan.FromSeconds(30), _clock, _loopCts.Token).ConfigureAwait(false);
                 await SweepIdleAsync(_loopCts.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (Exception) when (_loopCts.IsCancellationRequested)
             {
                 break;
+            }
+            catch (Exception e)
+            {
+                _log.Write(LogKinds.Error, null, $"console: the sweep of idle sessions failed: {e.Message}"); // CB-3069: the next round goes on
             }
         }
     }
@@ -1836,7 +1847,7 @@ public sealed class ConsoleSessionManager(
             if (session is not null)
             {
                 try { await session.CancelAsync(ct).ConfigureAwait(false); }
-                catch (Exception e) when (e is not OperationCanceledException) { _log.Write(LogKinds.Info, null, $"console close cancel failed: {e.Message}"); }
+                catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { _log.Write(LogKinds.Info, null, $"console close cancel failed: {e.Message}"); }
             }
         }
 
@@ -1848,7 +1859,7 @@ public sealed class ConsoleSessionManager(
         if (session is not null)
         {
             try { await session.DisposeAsync().ConfigureAwait(false); }
-            catch (Exception e) when (e is not OperationCanceledException) { _log.Write(LogKinds.Info, null, $"console session dispose failed: {e.Message}"); }
+            catch (Exception e) { _log.Write(LogKinds.Info, null, $"console session dispose failed: {e.Message}"); }
         }
 
         if (open.LocalToken is { } token)
@@ -1932,8 +1943,13 @@ public sealed class ConsoleSessionManager(
             {
                 try
                 {
-                    _delivery = await owner.RunTurnAsync(open, prompt, "wake", timeout, isWake: true, _cts.Token).ConfigureAwait(false);
-                    return 0;
+                    var delivery = await owner.RunTurnAsync(open, prompt, "wake", timeout, isWake: true, _cts.Token).ConfigureAwait(false);
+                    _delivery = delivery;
+                    if (delivery.Ok || delivery.Failure == AcpFailure.Cancelled) return 0;
+                    // CB-3801: a turn whose program died is no good run. The same neutral line as AcpTurnProcess writes, so
+                    // that a usage limit and a missing sign-in are seen here too.
+                    _output.Writer.TryWrite(JsonSerializer.Serialize(new { acp = new { error = $"{delivery.Failure}: {delivery.Detail}" } }));
+                    return 1;
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
@@ -1963,8 +1979,12 @@ public sealed class ConsoleSessionManager(
 
         public Task<int> Exit => _exit;
 
-        public string? ResultOverride =>
-            _delivery?.Failure == AcpFailure.Cancelled ? RunResults.Cancelled : null;
+        public string? ResultOverride => _delivery?.Failure switch
+        {
+            AcpFailure.Cancelled => RunResults.Cancelled,
+            AcpFailure.Timeout => RunResults.Timeout,
+            _ => null,
+        };
 
         public string? ErrorOverride =>
             _delivery?.Failure == AcpFailure.Cancelled ? _delivery.Detail ?? "cancelled" : null;

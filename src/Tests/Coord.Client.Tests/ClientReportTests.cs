@@ -977,6 +977,42 @@ public sealed class ClientReportTests : IDisposable
     }
 
     [Fact]
+    public async Task CB3069_a_report_the_board_did_not_answer_leaves_the_pulse_running()
+    {
+        using var h = Harness((Ba, @"D:\Repos\coordboard-worktrees\cb3069-no-such-folder", true));
+        Add(h, Ba, "claude-code");
+        var alive = true;
+        h.Host.IsOwnerAlive = (_, _) => alive;
+        await h.Host.AttachAsync(Ba, 4242, via: AttachVia.Run, command: "claude");
+        var builder = Reports(h);
+        var calls = 0;
+        h.Api.OnClientReport = _ => Interlocked.Increment(ref calls) == 1 ? throw new TaskCanceledException("no answer") : Task.CompletedTask;
+        using var pulse = new ClientStatusPulse(h.Host, builder, new ClientReporter(h.Api, h.Config, builder, h.Clock, h.Log), h.Clock, h.Log);
+        (await pulse.TickAsync(default)).ShouldBeFalse(); // the first pulse only remembers the state
+        await pulse.StartAsync(CancellationToken.None);
+        async Task Until(Func<bool> done)
+        {
+            for (var i = 0; i < 200 && !done(); i++)
+            {
+                h.Clock.Advance(ClientStatusPulse.Interval);
+                await Task.Delay(20);
+            }
+
+            done().ShouldBeTrue();
+        }
+
+        alive = false; // the window was closed
+        await Until(() => Volatile.Read(ref calls) == 1);
+        h.Api.ClientReports.ShouldBeEmpty();
+
+        alive = true;
+        await h.Host.AttachAsync(Ba, 4243, via: AttachVia.Run, command: "claude"); // the next change
+        await Until(() => h.Api.ClientReports.Count == 1);
+        pulse.ExecuteTask!.IsCompleted.ShouldBeFalse();
+        await pulse.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
     public async Task CB1739_the_status_pulse_sends_a_stopped_kilo_session_on_its_second_failed_probe_and_listening_on_the_first_good_one()
     {
         using var h = Harness(("kilo-dev", Folder, false));

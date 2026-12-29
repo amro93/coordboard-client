@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # coordboard-client in a Claude Code cloud session (or any Linux container without systemd): download the published client,
-# run it, connect it and keep it running. No repository, no SDK, nothing is built here. Safe to run again.
+# run it, connect it and keep it running. No repository, no SDK, nothing is built here, unless the published client can't be
+# downloaded and you ask for --from-source. Safe to run again.
 #
 #   coordboard-cloud.sh up [--server URL] [--project KEY]   install + start the client and its restart daemon,
 #                                                            add the startup triggers; with --project, sign in
+#   coordboard-cloud.sh up --from-source [...]              only when "up" says that the published client can't be
+#                                                            downloaded: build the newest release here instead
 #   coordboard-cloud.sh signin [--wait]                     show a short code to approve on the board in any browser; the
 #                                                            board then makes this computer's agent. --wait waits for it
 #   coordboard-cloud.sh link <handle> [--folder DIR | --from REPO_DIR]
@@ -24,6 +27,7 @@ RELEASES="${RELEASES%.git}"
 # The folder and marker of https://coordboard.com/install.sh: either one updates the other's install.
 INSTALL_DIR="${COORDBOARD_INSTALL_DIR:-$HOME/.local/share/coordboard-client}"
 MARKER=".coordboard-client-install"
+FROM_SOURCE=0
 DEFAULT_SERVER="https://api.coordboard.com"
 BIN="$HOME/.local/bin"
 DATA="$HOME/.local/share/coordboard"
@@ -65,55 +69,161 @@ install_deps() {
 }
 
 # The version in a folder ("1.2.1" of "1.2.1+f547586"); nothing when no client starts from there.
-version_in() { "$1/coordboard-client" --version 2>/dev/null | head -1 | cut -d+ -f1 || true; }
+version_in() { full_version_in "$1" | cut -d+ -f1; }
+# With what comes after the "+": "source" for a client that was built here (CB-3844).
+full_version_in() { "$1/coordboard-client" --version 2>/dev/null | head -1 || true; }
+built_here() { [[ "$(full_version_in "$1")" == *+source ]]; }
 
-# Finds the latest release and reads its checksums into $WORK. Sets TAG and VERSION.
+work_folder() { [ -n "${WORK:-}" ] || { WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT; }; }
+
+# ask URL FILE [curl options]: downloads, a second time after a moment when it did not work. ANSWER then says why not, and
+# HTTP is the server's status (000 without one).
+ask() {
+  local url="$1" file="$2" try rc; shift 2
+  for try in 1 2; do
+    [ "$try" = 1 ] || sleep "${COORDBOARD_RETRY_SECONDS:-3}"
+    rc=0; HTTP="$(curl -sS -o "$file" -w '%{http_code}' "$@" "$url" 2> "$WORK/curl")" || rc=$?
+    if [ "$rc" = 0 ] && [[ "$HTTP" =~ ^[23] ]]; then return 0; fi
+    [ "$rc" != 23 ] || die "could not save $url: is the disk full? Nothing was changed."
+  done
+  if [ "$rc" != 0 ]; then ANSWER="$(tail -1 "$WORK/curl")"
+  else ANSWER="HTTP $HTTP $(head -c 400 "$file" 2>/dev/null | tr -cd '[:print:]' || true)"; fi
+  return 1
+}
+
+# The published files can't be had: with --from-source the caller goes on and builds, otherwise this is the end. A file that is
+# not there (404) and a wrong checksum are something else: they never lead to a build.
+refused() {
+  if [ "$FROM_SOURCE" = 1 ]; then say "The published client can't be downloaded: $ANSWER"; REFUSED=1; return; fi
+  cat >&2 <<MSG
+error: the published client can't be downloaded. Nothing was changed.
+  Asked twice: $1
+  Answer: $ANSWER
+To repair it, do one of these and run the same command again:
+  - HTTP 403 from GitHub in a cloud session: add the repository ${RELEASES#https://github.com/} to the session's repositories.
+  - Not reachable: allow github.com and *.githubusercontent.com in the session's network settings.
+If neither is possible, build the newest release here instead (some minutes, and it needs more hosts: see the README):
+  bash $SELF up --from-source${UP_OPTIONS:-}
+MSG
+  exit 1
+}
+
+# Finds the latest release and reads its checksums into $WORK. Sets TAG and VERSION, or REFUSED=1.
 latest_release() {
-  local url
-  url="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "$RELEASES/releases/latest")" || die "could not reach $RELEASES/releases/latest: allow its host in the session's network settings, then run this again. Nothing was changed."
-  case "$url" in */releases/tag/v*) TAG="${url##*/}"; VERSION="${TAG#v}";; *) die "no published client found at $RELEASES/releases (got '$url'). Nothing was changed.";; esac
-  WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
-  curl -fsSL -o "$WORK/SHA256SUMS.txt" "$RELEASES/releases/download/$TAG/SHA256SUMS.txt" || die "could not download the checksums of $TAG. Nothing was changed."
+  local url="$RELEASES/releases/latest/download/SHA256SUMS.txt" to; REFUSED=0
+  work_folder
+  # Where the newest release's file is says which release that is. Not from /releases/latest: a cloud session whose
+  # repositories don't include the client's gets 403 there, and only there (CB-3844).
+  if ! ask "$url" "$WORK/latest" -D "$WORK/headers"; then
+    [ "$HTTP" != 404 ] || die "no published client found at $RELEASES/releases. Nothing was changed."
+    refused "$url"; return
+  fi
+  to="$(tr -d '\r' < "$WORK/headers" | sed -n 's/^[Ll]ocation: *//p' | tail -1)"
+  [[ "$to" =~ /releases/download/(v[0-9][^/]*)/ ]] || die "no published client found at $RELEASES/releases (got '$to'). Nothing was changed."
+  TAG="${BASH_REMATCH[1]}"; VERSION="${TAG#v}"
+  release_file SHA256SUMS.txt
+}
+
+# Downloads one file of the release into $WORK, or sets REFUSED=1.
+release_file() {
+  local url="$RELEASES/releases/download/$TAG/$1"
+  ask "$url" "$WORK/$1" -L && return
+  [ "$HTTP" != 404 ] || die "release $TAG has no file $1: if it is only minutes old, wait a moment and run this again. Nothing was changed."
+  refused "$url"
 }
 
 checksum_of() { awk -v f="$1" '{ n = $2; sub(/^\*/, "", n); if (n == f) { print tolower($1); exit } }' "$WORK/SHA256SUMS.txt"; }
 
-# Downloads one file of the release into $WORK and stops unless its checksum is the published one.
+# Downloads one file of the release into $WORK and stops unless its checksum is the published one. REFUSED=1: not downloaded.
 fetch_checked() {
   local file="$1" wanted got; wanted="$(checksum_of "$file")"
   [[ "$wanted" =~ ^[0-9a-f]{64}$ ]] || die "release $TAG has no checksum for $file. Nothing was changed."
-  curl -fsSL -o "$WORK/$file" "$RELEASES/releases/download/$TAG/$file" || die "could not download $file of $TAG. Nothing was changed."
+  release_file "$file"
+  [ "$REFUSED" = 0 ] || return 0
   got="$(sha256sum "$WORK/$file" | cut -d' ' -f1)"
   [ "$got" = "$wanted" ] || die "$file is damaged or was changed on the way (checksum $got, expected $wanted): it was not used. Nothing was changed; run this again."
 }
 
-# Puts the latest published client into $INSTALL_DIR; the one from before stays in $INSTALL_DIR.previous until the new one runs.
-# Sets INSTALLED=1 when it changed something.
+# The newest release's tag, asked of git: the source is there also where the release's files are refused.
+newest_tag() {
+  command -v git >/dev/null || die "building from source needs git. Nothing was changed."
+  TAG="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs "$RELEASES.git" 'v*' 2> "$WORK/git" | sed -n 's|.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -1)" || true
+  [ -n "$TAG" ] || die "could not read the release tags of $RELEASES.git: $(tail -1 "$WORK/git"). Nothing was changed."
+  VERSION="${TAG#v}"
+}
+
+# Builds the release $TAG into the folder $1, as the release's own workflow does (.github/workflows/build.yml).
+build_from_source() {
+  local new="$1" src="$WORK/source" sdk dotnet=dotnet log="$DATA/build-from-source.log"
+  mkdir -p "$DATA"
+  say "Building coordboard-client $VERSION from source ($TAG, $rid): some minutes"
+  GIT_TERMINAL_PROMPT=0 git -c advice.detachedHead=false clone -q --depth 1 --branch "$TAG" "$RELEASES.git" "$src" > "$log" 2>&1 || die "could not clone $TAG: $(tail -1 "$log"). Nothing was changed."
+  sdk="$(sed -n 's/.*"version": *"\([0-9]*\.[0-9]*\).*/\1/p' "$src/global.json" | head -1)"
+  [ -n "$sdk" ] || die "$TAG doesn't say which .NET SDK it needs (global.json). Nothing was changed."
+  if ! dotnet --list-sdks 2>/dev/null | grep -q "^$sdk\."; then
+    dotnet="$HOME/.dotnet/dotnet"
+    if ! "$dotnet" --list-sdks 2>/dev/null | grep -q "^$sdk\."; then
+      say "Installing the .NET $sdk SDK in ~/.dotnet"
+      ask https://dot.net/v1/dotnet-install.sh "$WORK/dotnet-install.sh" -L || die "could not download the .NET SDK's installer ($ANSWER): allow dot.net and builds.dotnet.microsoft.com in the session's network settings. The client was not changed."
+      bash "$WORK/dotnet-install.sh" --channel "$sdk" --install-dir "$HOME/.dotnet" >> "$log" 2>&1 || die "could not install the .NET $sdk SDK: allow builds.dotnet.microsoft.com in the session's network settings; see $log. The client was not changed."
+    fi
+  fi
+  (cd "$src/clients/local" && npm ci --no-audit --no-fund && npm run build) >> "$log" 2>&1 || die "could not build the local page (it needs registry.npmjs.org): see $log. The client was not changed."
+  # Git settings that some sandboxes put in the environment break the build's own git calls.
+  (cd "$src" && env -u GIT_CONFIG_COUNT DOTNET_CLI_TELEMETRY_OPTOUT=1 "$dotnet" publish src/Client/Coordboard.Client/Coordboard.Client.csproj -c Release -r "$rid" \
+    --self-contained true -p:Version="$VERSION" -p:SourceRevisionId=source -o "$new" --nologo --disable-build-servers) >> "$log" 2>&1 || die "could not build the client (it needs api.nuget.org): see $log. The client was not changed."
+}
+
+# Puts the latest published client into $INSTALL_DIR, or with --from-source, when that can't be downloaded, the same release
+# built here; the one from before stays in $INSTALL_DIR.previous until the new one runs. Sets INSTALLED=1 when it changed something.
 install_client() {
-  local arch rid file now started; INSTALLED=0; started="$(date +%s)"
+  local arch rid file now what started; INSTALLED=0; started="$(date +%s)"
   case "$(uname -m)" in x86_64|amd64) arch=x64;; arm64|aarch64) arch=arm64;; *) die "no published client for the CPU $(uname -m): there are builds for x64 and arm64";; esac
-  rid="linux-$arch"; file="coordboard-client-$VERSION-$rid.zip"
+  rid="linux-$arch"
   if [ -e "$INSTALL_DIR" ] && [ ! -f "$INSTALL_DIR/$MARKER" ] && [ ! -f "$INSTALL_DIR/coordboard-client" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
     die "$INSTALL_DIR holds something else than a coordboard-client: move it, or set COORDBOARD_INSTALL_DIR to another folder"
   fi
-  now="$(version_in "$INSTALL_DIR")"
-  if [ "$now" = "$VERSION" ]; then say "coordboard-client $VERSION is installed already"; return; fi
-  # The board may have updated this client to a build after the release: never go back behind it.
-  if [ -n "$now" ] && [ "$(printf '%s\n%s\n' "$now" "$VERSION" | sort -V | tail -1)" = "$now" ]; then say "coordboard-client $now is installed; the published release is $VERSION: kept"; return; fi
-  say "Downloading coordboard-client $VERSION ($rid)"
-  fetch_checked "$file"
+  [ "$REFUSED" = 0 ] || newest_tag
+  ! up_to_date || return 0
   local new="$INSTALL_DIR.new"
-  rm -rf "$new"; mkdir -p "$new"
-  python3 -m zipfile -e "$WORK/$file" "$new" || die "could not unpack $file (disk full?). Nothing was changed."
-  chmod +x "$new/coordboard-client" "$new/coordboard" "$new/cb" 2>/dev/null || true # python's unzip drops the file modes
-  if [ "$(version_in "$new")" != "$VERSION" ]; then rm -rf "$new"; die "the downloaded client $VERSION does not start on this machine. Nothing was changed."; fi
+  if [ "$REFUSED" = 0 ]; then
+    file="coordboard-client-$VERSION-$rid.zip"
+    say "Downloading coordboard-client $VERSION ($rid)"
+    fetch_checked "$file"
+    if [ "$REFUSED" = 1 ]; then newest_tag; ! up_to_date || return 0; fi
+  fi
+  if [ "$REFUSED" = 0 ]; then
+    rm -rf "$new"; mkdir -p "$new"
+    python3 -m zipfile -e "$WORK/$file" "$new" || die "could not unpack $file (disk full?). Nothing was changed."
+    chmod +x "$new/coordboard-client" "$new/coordboard" "$new/cb" 2>/dev/null || true # python's unzip drops the file modes
+    what="$(( $(stat -c %s "$WORK/$file") / 1000000 )) MB, checksum ok"
+  else
+    build_from_source "$WORK/client"
+    rm -rf "$new"; mkdir -p "$(dirname "$new")"; mv "$WORK/client" "$new"
+    what="built from source ($TAG), not the published client"
+  fi
+  if [ "$(version_in "$new")" != "$VERSION" ]; then rm -rf "$new"; die "the new client $VERSION does not start on this machine. Nothing was changed."; fi
   : > "$new/$MARKER"
   if [ -n "$now" ]; then rm -rf "$INSTALL_DIR.previous"; mv "$INSTALL_DIR" "$INSTALL_DIR.previous"; else rm -rf "$INSTALL_DIR"; fi
   mv "$new" "$INSTALL_DIR"
   mkdir -p "$BIN"; ln -sfn "$INSTALL_DIR/coordboard-client" "$BIN/coordboard-client"
   INSTALLED=1
-  say "Installed coordboard-client $VERSION${now:+ (before: $now)}: $(( $(stat -c %s "$WORK/$file") / 1000000 )) MB, checksum ok, $(( $(date +%s) - started )) s"
+  say "Installed coordboard-client $VERSION${now:+ (before: $now)}: $what, $(( $(date +%s) - started )) s"
+  [ "$REFUSED" = 0 ] || say "The next '$SELF update' takes the published client as soon as it can be downloaded."
   [ ! -e "$HOME/.dotnet/tools/coordboard-client" ] || say "The client built here earlier (~/.dotnet/tools) is no longer used. To remove it: dotnet tool uninstall -g coordboard-client"
+}
+
+# Nothing to install: this version is here, or a newer one. A client built here gives way to the published one of its version.
+up_to_date() {
+  now="$(version_in "$INSTALL_DIR")"
+  [ -n "$now" ] || return 1
+  if [ "$now" = "$VERSION" ]; then
+    if [ "$REFUSED" = 0 ] && built_here "$INSTALL_DIR"; then return 1; fi
+    say "coordboard-client $(full_version_in "$INSTALL_DIR") is installed already"; return 0
+  fi
+  # The board may have updated this client to a build after the release: never go back behind it.
+  [ "$(printf '%s\n%s\n' "$now" "$VERSION" | sort -V | tail -1)" = "$now" ] || return 1
+  say "coordboard-client $now is installed; the newest release is $VERSION: kept"
 }
 
 # This script beside the client, so that the later commands need no download: ~/.local/bin/coordboard-cloud.sh.
@@ -367,6 +477,7 @@ cmd_status() {
   if pgrep -f keep-coordboard-client.sh >/dev/null; then say "Restart daemon: running"; else say "Restart daemon: not running ($SELF up)"; fi
   [ -n "$(client_pid)" ] || { say "Client: not running"; return 0; }
   local_page
+  ! built_here "$INSTALL_DIR" || say "This client was built here from source; '$SELF update' takes the published one as soon as it can be downloaded."
   API_PATH=state api | python3 -c 'import json,sys;d=json.load(sys.stdin);print("Client:", d.get("version"), "on port", d.get("port"));[print("  agent", a.get("handle"), "-", a.get("status","")) for a in d.get("agents",[])]' 2>/dev/null || true
   API_PATH=setup api | python3 -c 'import json,sys;d=json.load(sys.stdin);print("Board:", d.get("server") or "-", "| project:", d.get("project") or "-", "| device:", d.get("deviceStatus") or "not enrolled")' 2>/dev/null || true
   API_PATH=logs api | python3 -c '
@@ -412,7 +523,8 @@ d.update(server=server,project=project); print(json.dumps(d))' "$1" "$2")" || ex
 
 cmd_up() {
   local server="" project=""
-  while [ $# -gt 0 ]; do case "$1" in --server) server="$2"; shift 2;; --project) project="$2"; shift 2;; *) die "unknown option $1";; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --server) server="$2"; shift 2;; --project) project="$2"; shift 2;; --from-source) FROM_SOURCE=1; shift;; *) die "unknown option $1";; esac; done
+  UP_OPTIONS="${server:+ --server $server}${project:+ --project $project}"
   install_deps
   keyring_password
   latest_release
@@ -428,7 +540,7 @@ cmd_up() {
     set_project "${server:-$DEFAULT_SERVER}" "$project"
     cmd_signin # a computer that has its agent already gets no code: the client says so
   else
-    say "Client running. Next: $SELF up --project KEY (or $SELF signin if already set)."
+    say "Client running. Next: $SELF up$([ "$REFUSED" = 0 ] || echo " --from-source") --project KEY (or $SELF signin if already set)."
   fi
 }
 
@@ -443,7 +555,7 @@ cmd_update() {
     rm -rf "$WORK"
     exec "$BIN/coordboard-cloud.sh" up
   fi
-  rm -rf "$WORK"
+  rm -rf "$WORK"; WORK=""
   cmd_up
 }
 
@@ -456,5 +568,5 @@ case "${1:-}" in
   keepalive) shift; cmd_keepalive "$@";;
   update) cmd_update;;
   stop) pkill -f keep-coordboard-client.sh || true; restart_client; say "Stopped";;
-  *) sed -n '2,19p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 1;;
+  *) sed -n '2,22p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 1;;
 esac
