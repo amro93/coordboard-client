@@ -55,4 +55,21 @@ public sealed class FalseLimitTests
 
         h.Host.Find(Agent)!.LimitUntil.ShouldBeNull();
     }
+
+    [Fact]
+    public async Task A_limit_the_board_cleared_no_longer_holds_the_app_on_this_computer()
+    {
+        using var h = TextApp();
+        var id = h.AddAgent(Agent);
+        await h.RunOnceAsync(1, TimeSpan.FromSeconds(5), Agent, "Error: usage limit reached, try again in 2 hours");
+        var until = h.Host.Find(Agent)!.LimitUntil;
+        AgentInfo Info(DateTimeOffset? limit) => new(id, Agent, Agent, "fake", "opus", ["web"], false, false, limit);
+        h.Host.SyncAgents([Info(until)]);
+        (await h.Host.WakeAsync(Agent, "push")).Outcome.ShouldBe(WakeOutcome.AtLimit);
+
+        h.Host.SyncAgents([Info(null)]);
+
+        await HostHarness.Eventually(() => h.Host.Find(Agent)!.Waking is false);
+        (await h.Host.WakeAsync(Agent, "push")).Outcome.ShouldNotBe(WakeOutcome.SlotsBusy);
+    }
 }

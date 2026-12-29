@@ -284,6 +284,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
                 return state;
             });
+            var limitEased = false;
             lock (a.Gate)
             {
                 a.ParticipantId = info.ParticipantId;
@@ -296,10 +297,21 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 // CB-434: the board is the source of truth for limits: a limit the board cleared (wrongly reported, or
                 // lifted by a project admin) is cleared here too, so the agent is woken again.
                 a.LimitUntil = info.LimitUntil;
+                limitEased = a.LimitOnBoard is { } had && had > _clock.GetUtcNow() && (info.LimitUntil is null || info.LimitUntil < had);
+                a.LimitOnBoard = info.LimitUntil;
                 a.RunCommand = info.RunCommand;
                 a.RunArgs = info.RunArgs;
                 a.AutoCompact = info.AutoCompact ?? true;
                 a.StartMode = info.StartMode;
+            }
+
+            if (limitEased)
+            {
+                // CB-3822: the pause of the app on this computer came from that limit. Left alone it held every agent of the app
+                // until the old time, or until the client was started again.
+                _slots.Shorten(ProviderOf(a), info.LimitUntil);
+                _log.Write(LogKinds.Limit, info.Handle, info.LimitUntil is { } end ? $"the board shortened the usage limit: until {end:u}" : "the board cleared the usage limit");
+                _ = WakeAsync(info.Handle, "usage limit cleared on the board");
             }
 
             // CB-754: compact (one conversation, compacted when long) or fresh (one per card), as the board says.
@@ -2759,7 +2771,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         ScheduleWake(a, wakeAt, "usage limit reset");
         Save();
 
-        var window = ProviderLimits.Window(error);
+        var window = ProviderLimits.Window(error, until, _clock.GetUtcNow());
         var wip = GitWorkspaceProbe.WipSummary(workDir);
         var said = error.Length > 300 ? error[..300] + "…" : error;
         var note = $"{(card is null ? "No card in progress" : card)}: the provider's usage limit stopped the agent's session ({said}); back after {until:yyyy-MM-dd HH:mm} UTC."

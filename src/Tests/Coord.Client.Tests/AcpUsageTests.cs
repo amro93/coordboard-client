@@ -140,7 +140,7 @@ public sealed class AcpUsageTests
     {
         var errorSession = new ScriptedSession(raise =>
         {
-            raise(new AcpErrorEvent("You have hit your limit · resets 3pm (UTC)"));
+            raise(new AcpErrorEvent("You have hit your limit · resets 4am (UTC)"));
             return Task.FromResult(AcpDelivery.Delivered("end_turn", "goose/1.64.0"));
         });
         var errorProcess = new AcpTurnProcess(errorSession, "prompt", TimeSpan.FromMinutes(1));
@@ -152,7 +152,7 @@ public sealed class AcpUsageTests
         var adapter = new TemplateAdapter("goose", DefaultAdapters.All["goose"]);
         foreach (var line in errorLines) adapter.ParseLine(line, errorUsage, Now);
         errorUsage.LimitHit.ShouldBeTrue();
-        errorUsage.LimitUntil.ShouldNotBeNull();
+        errorUsage.LimitUntil.ShouldBe(Now.AddHours(3).AddMinutes(-Now.Minute).AddSeconds(-Now.Second)); // CB-3822: 4am is read
         errorUsage.LimitWindow.ShouldBe("5h");
 
         var failedSession = new ScriptedSession(_ => Task.FromResult(AcpDelivery.Failed(AcpFailure.Refused, "usage limit reached", "goose/1.64.0")));

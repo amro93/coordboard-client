@@ -49,6 +49,9 @@ public sealed class RunUsage
 
     public string LimitWindow { get; set; } = "5h";
 
+    /// <summary>CB-3822: Claude Code's own word on the window that refused last; it names the exact reset.</summary>
+    public System.Text.Json.JsonElement? RefusedWindow { get; set; }
+
     /// <summary>The agent's last message text (used as its progress note in the next hand-over).</summary>
     public string? LastText { get; set; }
 
@@ -437,6 +440,11 @@ public static partial class OutputParsers
         else if (type == "rate_limit_event")
         {
             if (RunPayer.ClaudeBeyondPlan(root)) usage.PlanExceeded = true; // CB-3760
+            if (root.TryGetProperty("rate_limit_info", out var info) && info.ValueKind == JsonValueKind.Object)
+            {
+                if (ProviderLimits.IsRejected(info)) usage.RefusedWindow = info;
+                else if (usage.RefusedWindow is { } before && Str(before, "rateLimitType") == Str(info, "rateLimitType")) usage.RefusedWindow = null;
+            }
         }
         else if (type == "system" && Str(root, "subtype") == "background_tasks_changed"
                  && root.TryGetProperty("tasks", out var tasks) && tasks.ValueKind == JsonValueKind.Array)
@@ -1490,10 +1498,20 @@ public static partial class OutputParsers
             return;
         }
 
-        // CB-767: the reset and the window come from the shared provider-limit reader (a plan quota is "quota").
         usage.LimitHit = true;
-        usage.LimitWindow = ProviderLimits.Window(line);
-        usage.LimitUntil = ProviderLimits.ResetAt(line, now) ?? now.AddHours(1);
+        // CB-3822: the time the app names for the window that refused, before anything read from words.
+        if (usage.RefusedWindow is { } refused && ProviderLimits.Rejected(refused, now) is { } named)
+        {
+            (usage.LimitUntil, usage.LimitWindow) = named;
+            return;
+        }
+
+        // CB-767: the reset and the window come from the shared provider-limit reader (a plan quota is "quota"). Of a JSON line
+        // only the message: a date in another field is not the reset (CB-3822).
+        var said = TryParse(line, out var root) ? MessageOf(root) ?? line : line;
+        var until = ProviderLimits.ResetAt(said, now) ?? now.AddHours(1);
+        usage.LimitUntil = until;
+        usage.LimitWindow = ProviderLimits.Window(said, until, now);
     }
 
     /// <summary>CB-435: compiles configured limit patterns (case-insensitive, 100 ms match timeout); invalid ones are returned in <paramref name="invalid"/>.</summary>
@@ -1541,15 +1559,20 @@ public static partial class OutputParsers
         ArgumentNullException.ThrowIfNull(usage);
         if (!SignInFailure.Is(line) || !IsErrorOrPlainLine(line)) return false;
         if (!TryParse(line, out var root)) return (usage.ToolCalls ?? 0) == 0;
-        // The message itself, not the rest of the event. Claude Code: result; Codex: message or error.message; Kilo: error.data.message.
+        // An app says this in a sentence; a long text is the agent's own last answer.
+        return MessageOf(root) is { Length: <= 500 } message && SignInFailure.Is(message);
+    }
+
+    /// <summary>The message itself, not the rest of the event. Claude Code: result; Codex: message or error.message; Kilo: error.data.message.</summary>
+    private static string? MessageOf(JsonElement root)
+    {
         var message = Str(root, "result") ?? Str(root, "message") ?? Str(root, "error");
         if (message is null && root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
         {
             message = Str(error, "message") ?? (error.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object ? Str(data, "message") : null);
         }
 
-        // An app says this in a sentence; a long text is the agent's own last answer.
-        return message is { Length: <= 500 } && SignInFailure.Is(message);
+        return message;
     }
 
     public static bool IsErrorOrPlainLine(string line)

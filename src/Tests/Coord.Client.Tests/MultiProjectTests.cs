@@ -440,6 +440,14 @@ public sealed class MultiProjectConfigTests : IDisposable
         retry.ShouldBe(HostHarness.Start.AddHours(1));
         clock.Advance(TimeSpan.FromHours(1));
         slots.TryAcquire("kilo", out _, out _).ShouldBeTrue();
+
+        // CB-3822: the board may end or shorten the pause, never make it longer.
+        slots.Pause("kilo-code", clock.GetUtcNow().AddDays(21));
+        slots.Shorten("kilo", clock.GetUtcNow().AddHours(2));
+        slots.Shorten("kilo", clock.GetUtcNow().AddHours(9));
+        slots.PausedUntil("kilo").ShouldBe(clock.GetUtcNow().AddHours(2));
+        slots.Shorten("kilo", null);
+        slots.TryAcquire("kilo", out _, out _).ShouldBeTrue();
     }
 
     [Fact]

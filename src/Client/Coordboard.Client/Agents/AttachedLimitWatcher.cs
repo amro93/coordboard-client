@@ -248,14 +248,11 @@ public sealed partial class AttachedLimitWatcher
             }
 
             var text = Text(root) ?? "";
-            if (root.TryGetProperty("quotaLimits", out var q) && q.ValueKind == JsonValueKind.Object
-                && q.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.String && st.GetString() == "rejected"
-                && q.TryGetProperty("resetsAt", out var r) && r.TryGetInt64(out var secs))
+            if (root.TryGetProperty("quotaLimits", out var q) && ProviderLimits.IsRejected(q) && q.TryGetProperty("resetsAt", out _))
             {
-                var until = DateTimeOffset.FromUnixTimeSeconds(secs);
-                var type = q.TryGetProperty("rateLimitType", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
-                var window = type is not null && type.Contains("seven_day", StringComparison.Ordinal) ? " (weekly limit)" : "";
-                return until > now ? new AttachedLimitHit(text + window, until) : null;
+                return ProviderLimits.Rejected(q, now) is { } named
+                    ? new AttachedLimitHit(text + (named.Window == "weekly" ? " (weekly limit)" : ""), named.Until)
+                    : null;
             }
 
             return Matches(text, patterns) ? new AttachedLimitHit(text, ProviderLimits.ResetAt(text, now) ?? now.AddHours(1)) : null;
