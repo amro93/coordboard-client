@@ -350,9 +350,13 @@ public sealed class AgentState(string handle)
 
     /// <summary>
     /// CB-1145: the folder <see cref="CliSessionId"/> was made in (the card's worktree or the work folder): Claude Code resumes
-    /// a conversation only from its own folder, so Open window starts there.
+    /// a conversation only from its own folder, so Open window starts there. CB-3635: a new work folder takes the place of the
+    /// old one here, as the runs go on with the conversation there.
     /// </summary>
     public string? CliSessionDir { get; set; }
+
+    /// <summary>CB-3635: the work folder the agent was moved out of while a run was going in it; that run's end reads it.</summary>
+    public string? MovedFrom { get; set; }
 
     /// <summary>CB-1145: the folder the current or last headless run works in.</summary>
     public string? RunDir { get; set; }

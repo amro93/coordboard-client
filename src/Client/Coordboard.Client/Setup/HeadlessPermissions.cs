@@ -143,6 +143,14 @@ public static class HeadlessPermissions
     /// </summary>
     public static IReadOnlyList<string>? RulesIfApproved(Config.ClientConfig config) => WorkRules.IfApproved(config);
 
+    /// <summary>CB-3635: true when no settings file a run in <paramref name="folder"/> reads has any of <paramref name="rules"/>.</summary>
+    public static bool HasNoneOf(string folder, IReadOnlyList<string> rules, string? claudeHome = null)
+    {
+        ArgumentNullException.ThrowIfNull(rules);
+        var allowed = ClaudeWorkCheck.Evaluate(folder, claudeHome ?? DefaultClaudeHome, [], acpMode: null).Allow;
+        return !rules.Any(r => allowed.Contains(r, StringComparer.Ordinal));
+    }
+
     /// <summary>Every refusal written for an agent folder: the fixed ones and the gate lock's run in each spelling.</summary>
     public static IReadOnlyList<string> AllDenies() => [.. DenyRules, .. GateLockDenies(Environment.UserName)];
 

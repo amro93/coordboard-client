@@ -473,7 +473,10 @@ public sealed class AgentFolders(
             return others;
         }
 
-        if (link.Linked || !_apps.For(app).Linkable)
+        // CB-3635: a folder linked before may lack the rules of the list that has its yes: its agent could not work there.
+        var lacksRules = _apps.For(app).Key == "claude-code" && Setup.HeadlessPermissions.RulesIfApproved(cfg) is { } rules
+            && Setup.HeadlessPermissions.HasNoneOf(folder, rules, userHome is null ? null : Path.Combine(userHome, ".claude"));
+        if (!_apps.For(app).Linkable || (link.Linked && !lacksRules))
         {
             return null;
         }
@@ -482,13 +485,14 @@ public sealed class AgentFolders(
         {
             AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
                 headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current), replacedRules: Setup.WorkRules.WrittenBefore(config.Current));
-            var text =$"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)";
-            log?.Write(LogKinds.Info, handle, text);
+            log?.Write(LogKinds.Info, handle, link.Linked
+                ? $"wrote the approved rules into @{handle}'s work folder {folder} on {Device} (it had none)"
+                : $"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)");
             return null;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {
-            return $"{LinkFailed}{folder} to the board failed: {e.Message}";
+            return $"{LinkFailed}{folder} to the board failed: {e.Message.TrimEnd('.')}. Then press Start on @{handle}'s page: the client tries again";
         }
     }
 

@@ -2,6 +2,7 @@ using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 using Coordboard.Client.Doctor;
 using Coordboard.Client.Hosting;
+using Coordboard.Client.Server;
 using Shouldly;
 using Xunit;
 
@@ -20,6 +21,7 @@ public sealed class AgentWindowTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), "cb1145-" + Guid.NewGuid().ToString("N"));
     private readonly string _workDir;
     private readonly string _cardDir;
+    private readonly string _movedDir;
     private readonly AgentStateStore _store;
 
     public AgentWindowTests()
@@ -28,6 +30,7 @@ public sealed class AgentWindowTests : IDisposable
         _cardDir = Path.Combine(_root, "wt", "CB-7-f1");
         Directory.CreateDirectory(_workDir);
         Directory.CreateDirectory(_cardDir);
+        Directory.CreateDirectory(_movedDir = Path.Combine(_root, "repo-moved"));
         _store = new AgentStateStore(Path.Combine(_root, "coordboard.db"));
     }
 
@@ -169,6 +172,41 @@ public sealed class AgentWindowTests : IDisposable
 
         return args;
     }
+
+    [Theory]
+    [InlineData(true)] // the conversation of the client's own runs
+    [InlineData(false)] // only the one recorded at the last window
+    public async Task CB3635_after_a_move_the_window_opens_the_same_conversation_in_the_new_folder(bool ofRuns)
+    {
+        using var h = ofRuns ? Harness(cliSession: "sess-7", cliDir: _workDir) : Harness();
+        if (!ofRuns) _store.SaveConversation("BIM", Agent, new AppConversation("claude-code", "sess-7", _workDir, h.Clock.GetUtcNow()));
+        var windows = new FakeWindows();
+        Attaches(h, windows);
+
+        MoveTo(h, _movedDir);
+        var r = await Opener(h, windows).OpenAsync(Agent);
+
+        r.Status.ShouldBe("done", r.Detail);
+        var (_, args, dir) = windows.Started.ShouldHaveSingleItem();
+        dir.ShouldBe(_movedDir);
+        args.Take(3).ShouldBe(["--permission-mode=manual", "--resume", "sess-7"]);
+    }
+
+    [Fact]
+    public async Task CB3635_a_conversation_of_a_cards_own_worktree_stays_there_after_a_move()
+    {
+        using var h = Harness(cliSession: "sess-7", cliDir: _cardDir);
+        var windows = new FakeWindows();
+        Attaches(h, windows);
+
+        MoveTo(h, _movedDir);
+        (await Opener(h, windows).OpenAsync(Agent)).Status.ShouldBe("done");
+
+        windows.Started.ShouldHaveSingleItem().WorkDir.ShouldBe(_cardDir);
+    }
+
+    private static void MoveTo(HostHarness h, string folder) =>
+        h.Host.SyncAgents([new AgentInfo(h.Host.Find(Agent)!.ParticipantId, Agent, Agent, "claude-code", null, ["builder"], false, false, null) { WorkDir = folder, SettingsVersion = 1 }]);
 
     [Fact]
     public async Task A_running_headless_turn_ends_as_taken_over_before_the_window_opens()
