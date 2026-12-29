@@ -1,5 +1,6 @@
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
 using Shouldly;
 using Xunit;
 
