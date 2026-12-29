@@ -36,7 +36,7 @@ jobs:
           (cd old && grep -- "-$rid.zip" SHA256SUMS.txt > one.txt && sha256sum -c one.txt)
           gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name "coordboard-client-$rid" --dir built
           (cd built && sha256sum -c ./*.sha256)
-          unzip -q old/*.zip -d installed; mv built/*.zip new-build.zip
+          $([ "$RUNNER_OS" = Windows ] && echo python || echo python3) -m zipfile -e old/*.zip installed; chmod +x installed/coordboard-client* ; mv built/*.zip new-build.zip
           echo "RID=$rid" >> "$GITHUB_ENV"
       - name: Try it
         shell: bash
