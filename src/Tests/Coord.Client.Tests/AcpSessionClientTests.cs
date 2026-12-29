@@ -303,6 +303,49 @@ public sealed class AcpSessionClientTests
     }
 
     [Fact]
+    public async Task CB1938_the_agents_commands_reach_the_console_once_per_change_and_an_empty_list_clears_them()
+    {
+        const string Two = """{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact the\n conversation","input":{"hint":"[focus]"}},{"name":"/status","description":"Show status"},{"name":"STATUS","description":"again"},{"name":" "}]}""";
+        const string None = """{"sessionUpdate":"available_commands_update","availableCommands":[]}""";
+
+        var events = await ConsoleEventsAsync(Two, Two, None);
+
+        events.ShouldBe([
+            ("commands", """{"commands":[{"name":"compact","description":"Compact the conversation","hint":"[focus]"},{"name":"status","description":"Show status","hint":null}]}"""),
+            ("commands", """{"commands":[]}"""),
+        ]);
+    }
+
+    [Fact]
+    public async Task CB1938_commands_sent_before_anybody_listens_are_kept_on_the_session()
+    {
+        var (client, agent) = Make(FakeAgentTransport.Mode.UpdatesOnPrompt);
+        agent.PromptUpdates = ["""{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact"}]}"""];
+        var opened = await client.OpenAsync(Agent, "/work");
+        await using var session = opened.Session!;
+        session.Commands.ShouldBeNull();
+
+        (await session.PromptAsync("work")).Ok.ShouldBeTrue();
+
+        session.Commands.ShouldBe([new AcpCommand("compact")]);
+    }
+
+    [Theory]
+    [InlineData(40, 2000)]
+    [InlineData(300, 2000)]
+    [InlineData(2000, 0)]
+    public void CB1938_a_long_list_fits_one_board_event_and_keeps_whole_names(int count, int description)
+    {
+        var offered = Enumerable.Range(0, count).Select(i => new AcpCommand($"skill-{i}", new string('é', description), null)).ToList();
+
+        var shown = AcpCommands.Shown(offered);
+
+        JsonSerializer.SerializeToUtf8Bytes(AcpCommands.Data(shown)).Length.ShouldBeLessThanOrEqualTo(AcpCommands.MaxBytes);
+        shown.Select(c => c.Name).ShouldBe(offered.Take(shown.Count).Select(c => c.Name));
+        if (count <= 300) shown.Count.ShouldBe(count);
+    }
+
+    [Fact]
     public async Task A_requested_mode_is_sent_after_session_new()
     {
         var (client, agent) = Make(FakeAgentTransport.Mode.Normal);

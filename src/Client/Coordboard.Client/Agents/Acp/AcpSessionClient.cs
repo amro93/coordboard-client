@@ -259,6 +259,9 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
 
         public event Action<AcpSessionUpdateEvent>? UpdateReceived;
 
+        /// <inheritdoc />
+        public IReadOnlyList<AcpCommand>? Commands { get; private set; }
+
         private readonly TaskCompletionSource _disposedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Task<string> _ended;
 
@@ -297,6 +300,15 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 Modes = Modes is { } modes ? modes with { Current = modeChange.ModeId } : new AcpModes(modeChange.ModeId, []);
             }
 
+            // CB-1938: kept as well, because many agents send their commands right after session/new, before anybody listens.
+            var newCommands = false;
+            if (e.Update is AvailableCommandsUpdate offered)
+            {
+                var commands = AcpCommands.Shown((offered.AvailableCommands ?? []).Select(c => new AcpCommand(c.Name, c.Description, c.Input?.Hint)));
+                newCommands = Commands is not { } before || !before.SequenceEqual(commands); // agents repeat the same list
+                Commands = commands;
+            }
+
             if (UpdateReceived is not { } sink) return;
             AcpSessionUpdateEvent? mapped = e.Update switch
             {
@@ -319,6 +331,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                     available = Modes?.Available.Select(m => new { id = m.Id, name = m.Name, description = m.Description }).ToList() ?? [],
                 }),
                 UsageUpdate u => UsageEvent(u),
+                AvailableCommandsUpdate when newCommands => new("commands", AcpCommands.Data(Commands)),
                 SessionInfoUpdate { Title: { } title } when !string.IsNullOrWhiteSpace(title) => new("session_info", new { title = title.Trim() }),
                 _ => null,
             };
