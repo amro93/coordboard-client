@@ -1546,6 +1546,76 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
+    private static string ClaudeCall(string command, string? title = null, string kind = "execute") =>
+        JsonSerializer.Serialize(new { toolCallId = "t1", kind, title = title ?? command, rawInput = new { command, description = "what it does" } });
+
+    [Theory]
+    [InlineData("export MY_PASSWORD=quokka-7 && echo done", false)]
+    [InlineData("export MY_PASSWORD=quokka-7 && echo done", true)]
+    [InlineData("MY_PASSWORD=quokka-7 echo done", true)]
+    [InlineData("echo start\nMY_PASSWORD=quokka-7\necho done", false)]
+    [InlineData("MY_PASSWORD=\"two quokka-7\" echo done", false)]
+    public async Task CB3631_a_secret_in_the_command_leaves_the_device_neither_in_the_title_nor_in_the_input(string command, bool backticks)
+    {
+        var (h, manager, acp, session) = await OpenWatchedAsync();
+        using var host = h;
+        var title = backticks ? $"`{command}`" : command;
+
+        // Without a tool name the title is the tool too.
+        var first = acp.Permissions!(new AcpPermissionRequest(null, title, ClaudeCall(command, title, "edit")), CancellationToken.None);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "permission.requested"));
+        var asked = Uploaded(h.Api).Single(e => e.Kind == "permission.requested");
+        asked.Data.GetProperty("title").GetString()!.ShouldContain("MY_PASSWORD=[REDACTED]");
+        asked.Data.GetProperty("title").GetString()!.ShouldContain("echo done");
+        asked.Data.GetProperty("input").GetString()!.ShouldContain("MY_PASSWORD=[REDACTED]");
+        asked.Data.GetProperty("input").GetString()!.ShouldContain("echo done");
+        manager.PendingPermissionSummary(Handle)!.ShouldNotContain("quokka");
+
+        (await manager.AnswerPermissionAsync(Handle, session, RequestId(asked), "allow_session", "alice")).Status.ShouldBe("done");
+        (await first).ShouldBeTrue();
+        (await acp.Permissions!(new AcpPermissionRequest(null, title, ClaudeCall(command, title, "edit")), CancellationToken.None)).ShouldBeTrue();
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "permission.auto") && Uploaded(h.Api).Any(e => e.Kind == "permission.answered"));
+
+        Uploaded(h.Api).Where(e => e.Kind.StartsWith("permission.", StringComparison.Ordinal)).ShouldAllBe(e => !e.Data.GetRawText().Contains("quokka"));
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Theory]
+    [InlineData("deploy --use-key\n./wipe.sh")]
+    [InlineData("export TOKEN=\n./wipe.sh")]
+    [InlineData("echo token\r\n./wipe.sh")]
+    [InlineData("echo password:\n./wipe.sh")]
+    public void CB3631_the_line_after_the_name_of_a_secret_is_a_command_and_stays_readable(string command)
+    {
+        ConsoleSessionManager.PermissionPreview(ClaudeCall(command)).Text!.ShouldContain("./wipe.sh");
+        ConsoleSessionManager.PermissionText(command).ShouldBe(command);
+    }
+
+    [Fact]
+    public void CB3631_a_secret_in_a_list_of_arguments_is_masked_to_its_end()
+    {
+        var text = ConsoleSessionManager.PermissionPreview("""{"kind":"execute","rawInput":{"command":"deploy","args":["--password=two quokka-7","--to=the server","-v"]}}""").Text.ShouldNotBeNull();
+        text.ShouldNotContain("quokka");
+        text.ShouldContain("--password=[REDACTED]");
+        text.ShouldContain("--to=the server");
+
+        // A command as a text: what comes after the value stays readable.
+        ConsoleSessionManager.PermissionText("--password=quokka-7 rm -rf /srv").ShouldBe("--password=[REDACTED] rm -rf /srv");
+    }
+
+    [Fact]
+    public void CB3631_a_command_that_is_also_the_title_counts_once_and_a_title_that_says_more_stays()
+    {
+        var command = string.Concat(Enumerable.Repeat("echo ok; ", 3_400)); // 30,600 characters: twice would be over the limit
+        var (text, length) = ConsoleSessionManager.PermissionPreview(ClaudeCall(command));
+        length.ShouldBe(text!.Length);
+        text.ShouldContain(command);
+        text.ShouldNotContain("\"title\"");
+
+        ConsoleSessionManager.PermissionPreview(ClaudeCall("ls", "Lists the files")).Text!.ShouldContain("\"title\": \"Lists the files\"");
+        ConsoleSessionManager.PermissionPreview("""{"title":"Edit README.md","kind":"edit"}""").Text!.ShouldContain("Edit README.md");
+    }
+
     #endregion
 
     #region Restart: a remembered console continues
