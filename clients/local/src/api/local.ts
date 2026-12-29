@@ -310,6 +310,15 @@ export const getSignIn = (id: string) => apiFetch<SignInProgress>(`${BASE}/conne
 export const signOut = () => apiFetch<void>(`${BASE}/signout`, { method: "POST" });
 export const getSettings = () => apiFetch<Settings>(`${BASE}/settings`);
 export const saveSettings = (s: Settings) => apiFetch<void>(`${BASE}/settings`, { method: "PUT", body: JSON.stringify(s) });
+/** CB-3350: the old per-agent HTTP address: on here, set by a person, allowed by the workspace, and who called it. */
+export type HttpAddress = {
+  on: boolean;
+  set: boolean;
+  allowed: boolean;
+  agents: { handle: string; firstSeen: string; lastSeen: string; calls: number }[];
+};
+export const getHttpAddress = () => apiFetch<HttpAddress>(`${BASE}/settings/http-address`);
+export const saveHttpAddress = (on: boolean) => apiFetch<void>(`${BASE}/settings/http-address`, { method: "PUT", body: JSON.stringify({ on }) });
 export const getSetup = () => apiFetch<SetupInfo>(`${BASE}/setup`);
 export type FolderSource = "create" | "choose" | "clone";
 export type AgentSetupRequest = { app: string; folder: string; handle?: string; source: FolderSource; cloneUrl?: string };

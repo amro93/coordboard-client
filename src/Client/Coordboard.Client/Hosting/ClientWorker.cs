@@ -34,7 +34,8 @@ public sealed class ClientWorker(
     ClaudeAcpAutoInstall? claudeAcp = null,
     Setup.SignInAgentApp? signInApp = null,
     ISessionRegistry? sessions = null,
-    WorkRulesService? rules = null) : BackgroundService
+    WorkRulesService? rules = null,
+    Proxy.AgentHttpAddress? address = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
 
@@ -215,7 +216,7 @@ public sealed class ClientWorker(
                 try
                 {
                     var token = await deviceTokens.GetAsync(limit.Token);
-                    await api.HeartbeatSupervisorAsync(token, project, deviceId, supervisor.InstanceId, limit.Token);
+                    address?.Take(await api.HeartbeatSupervisorAsync(token, project, deviceId, supervisor.InstanceId, limit.Token)); // CB-3350
                 }
                 catch (Server.ServerApiException ex) when (ex.IsConflict)
                 {
@@ -285,6 +286,7 @@ public sealed class ClientWorker(
                     _conflictShown = false;
                 }
                 supervisor.SetProjectDraining(cfg.Project!, supState.Draining);
+                address?.Take(supState); // CB-3350
             }
             catch (Server.ServerApiException ex) when (ex.IsConflict)
             {
