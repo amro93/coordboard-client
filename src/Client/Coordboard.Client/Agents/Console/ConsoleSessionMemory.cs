@@ -6,10 +6,11 @@ namespace Coordboard.Client.Agents.AgentConsole;
 /// <summary>
 /// What the client remembers of an agent's console across a restart: its id, the last event number used, the ACP session.
 /// CB-2525: also whether a turn is open (<paramref name="TurnOpen"/>) and the end events the board has not accepted yet
-/// (<paramref name="Unsent"/>), so the board always hears that a turn ended.
+/// (<paramref name="Unsent"/>), so the board always hears that a turn ended. CB-1974: <paramref name="Closed"/> is why the client
+/// closed the console by itself.
 /// </summary>
 public sealed record RememberedConsole(Guid ConsoleSessionId, long LastSequence, string? AcpSessionId, DateTimeOffset SavedAt = default,
-    bool TurnOpen = false, IReadOnlyList<ConsoleEventUpload>? Unsent = null);
+    bool TurnOpen = false, IReadOnlyList<ConsoleEventUpload>? Unsent = null, string? Closed = null);
 
 /// <summary>
 /// Keeps each agent's console session (<see cref="RememberedConsole"/>) in <c>console-sessions.json</c> beside client.json, so

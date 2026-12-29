@@ -22,6 +22,9 @@ public interface IAcpProcessTransport : IAcpTransport, IDisposable
         Dispose();
         return Task.FromResult(true);
     }
+
+    /// <summary>CB-1974: what the agent's process tree uses now; null when nobody can tell.</summary>
+    TreeUse? Memory() => null;
 }
 
 /// <summary>CB-1207: makes the transport for an agent command in a folder (the seam tests replace).</summary>
@@ -58,6 +61,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private Process? _proc;
     private AgentTree? _tree;
+    private int _root;
     private readonly AcpProcessLedger? _ledger;
     private AcpProcessRow? _row;
     private volatile bool _treeEnded;
@@ -131,8 +135,9 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         }
 
         ChildProcessJob.Add(_proc); // CB-1971: Windows ends it, and all it starts, when this client ends in any way
-        _tree = new AgentTree(_proc.Id);
-        _row = _ledger?.Add(_proc.Id, _agent.Owner);
+        _root = _proc.Id;
+        _tree = new AgentTree(_root);
+        _row = _ledger?.Add(_root, _agent.Owner);
         var token = _readCts.Token;
         var proc = _proc;
         _ = Task.Run(() => ReadOutputAsync(proc, token), CancellationToken.None);
@@ -193,6 +198,8 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         if (_treeEnded) Forget();
         return _treeEnded;
     }
+
+    public TreeUse? Memory() => _tree is { } tree && !_treeEnded ? TreeUse.Read(_root, tree.Running()) : null;
 
     /// <summary>CB-1971: nothing of it runs any more, so the next client has nothing to look for.</summary>
     private void Forget()

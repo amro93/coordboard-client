@@ -131,6 +131,7 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
         s.AddSingleton<Connection.IBoardConnection>(sp => sp.GetRequiredService<Connection.BoardConnection>());
         s.AddSingleton(sp => sp.GetRequiredService<Connection.BoardConnection>().Http);
         Share<MachineSlots>(s);
+        Share<Agents.AgentConsole.ConsoleBudget>(s); // CB-1974: one budget per computer
         Share<SupervisorState>(s);
         Share<SupervisorAlertEvents>(s);
         Share<SupervisorMetrics>(s);

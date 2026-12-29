@@ -146,6 +146,8 @@ public static class ClientApp
         // CB-342: the machine's run slots and provider pauses, and the local database (keyed by project), are shared by
         // every project this client serves; the rest is per project (see AddProjectServices).
         s.AddSingleton(sp => new MachineSlots(config, sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<Hosting.SupervisorMetrics>()));
+        // CB-1974: one budget for the console sessions of all projects on this computer.
+        s.AddSingleton(sp => new Agents.AgentConsole.ConsoleBudget(config, sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ActivityLog>()));
         s.AddSingleton<SupervisorState>();
         s.AddSingleton<WorktreeManager>();
         s.AddSingleton(_ => o.StateStore ?? AgentStateStore.For(config)); // a factory, so the host disposes it (after the agent host)
@@ -294,7 +296,7 @@ public static class ClientApp
                 config, sp.GetRequiredService<LocalTokenRegistry>(), sp.GetRequiredService<IAgentTokenSource>(), sp.GetRequiredService<IServerApi>(),
                 sp.GetRequiredService<IDeviceTokenSource>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>(),
                 kilo: sp.GetService<IKiloServeAttach>(), reading: sp.GetRequiredService<ReadingCommands>(),
-                supervisor: sp.GetRequiredService<IAcpSessionSupervisor>());
+                supervisor: sp.GetRequiredService<IAcpSessionSupervisor>(), budget: sp.GetRequiredService<Agents.AgentConsole.ConsoleBudget>());
             sp.GetRequiredService<AgentHost>().AttachConsole(manager);
             sp.GetRequiredService<AgentHost>().Reading = sp.GetRequiredService<ReadingCommands>(); // CB-3949
             return manager;
