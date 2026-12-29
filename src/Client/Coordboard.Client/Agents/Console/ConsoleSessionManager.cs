@@ -2122,7 +2122,9 @@ public sealed class ConsoleSessionManager(
             if (session is not null)
             {
                 try { await session.CancelAsync(ct).WaitAsync(CancelLimit, ct).ConfigureAwait(false); }
-                catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { _log.Write(LogKinds.Info, null, $"console close cancel failed: {e.Message}"); }
+#pragma warning disable CA1031 // CB-1970: also when the caller gives up: the console is closed by now, so its agent has to end
+                catch (Exception e) { _log.Write(LogKinds.Info, null, $"console close cancel failed: {e.Message}"); }
+#pragma warning restore CA1031
             }
         }
 
