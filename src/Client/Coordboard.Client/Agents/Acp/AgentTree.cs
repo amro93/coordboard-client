@@ -7,9 +7,9 @@ namespace Coordboard.Client.Agents.Acp;
 
 /// <summary>
 /// CB-1970: an agent's process and everything it started, so that its end can be proven. Each process is known by its id and its
-/// start, so an id the system gave to another process is never waited for or killed. A child is found through its parent: one
-/// whose parent ended before anybody looked is not seen (CB-1971 keeps those together), and macOS, which has no /proc, shows
-/// only the agent itself.
+/// start, so an id the system gave to another process is never waited for or killed. A child is found through its parent, and on
+/// Linux also through the process group the agent leads (CB-1971), so one whose parent has ended counts too. On Windows such a one
+/// is not seen here; the client's job ends it with the client. macOS, which has no /proc, shows only the agent itself.
 /// </summary>
 internal sealed class AgentTree
 {
@@ -17,9 +17,11 @@ internal sealed class AgentTree
 
     private readonly Lock _gate = new();
     private readonly Dictionary<int, long> _members = [];
+    private readonly int _root;
 
     public AgentTree(int root)
     {
+        _root = root;
         _members[root] = Started(root) ?? 0;
         Look();
     }
@@ -52,12 +54,28 @@ internal sealed class AgentTree
         return true;
     }
 
+    /// <summary>Ends what runs now, without waiting.</summary>
+    public void KillRunning()
+    {
+        foreach (var pid in Running()) Kill(pid);
+    }
+
     /// <summary>Adds the children that came since the last look, and theirs.</summary>
     private void Look()
     {
         lock (_gate)
         {
-            var parents = Parents();
+            var parents = Parents(out var groups);
+            // The system gives no new process the number of a group that still has members. So while the agent runs, or nothing has
+            // its number, the group is the agent's; a process that has the number and is not the agent leads a group of its own.
+            if (!parents.ContainsKey(_root) || Started(_root) == _members[_root])
+            {
+                foreach (var (pid, group) in groups)
+                {
+                    if (group == _root && !_members.ContainsKey(pid) && Started(pid) is { } started && started >= _members[_root]) _members[pid] = started;
+                }
+            }
+
             for (var found = true; found;)
             {
                 found = false;
@@ -90,13 +108,13 @@ internal sealed class AgentTree
     }
 
     /// <summary>When the process started, in the system's own count; null when it doesn't run (or isn't ours to see).</summary>
-    private static long? Started(int pid)
+    internal static long? Started(int pid)
     {
         if (Directory.Exists("/proc")) return Stat(pid) is { } stat ? stat.Started : null;
         try
         {
             using var process = Process.GetProcessById(pid);
-            return process.HasExited ? null : process.StartTime.Ticks;
+            return process.HasExited ? null : process.StartTime.ToUniversalTime().Ticks;
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception)
         {
@@ -104,9 +122,10 @@ internal sealed class AgentTree
         }
     }
 
-    /// <summary>Every process with its parent.</summary>
-    private static Dictionary<int, int> Parents()
+    /// <summary>Every process with its parent, and on Linux with its process group.</summary>
+    private static Dictionary<int, int> Parents(out Dictionary<int, int> groups)
     {
+        groups = [];
         var parents = new Dictionary<int, int>();
         if (OperatingSystem.IsWindows())
         {
@@ -132,6 +151,7 @@ internal sealed class AgentTree
                 if (int.TryParse(Path.GetFileName(dir), NumberStyles.None, CultureInfo.InvariantCulture, out var pid) && Stat(pid) is { } stat)
                 {
                     parents[pid] = stat.Parent;
+                    groups[pid] = stat.Group;
                 }
             }
         }
@@ -139,15 +159,15 @@ internal sealed class AgentTree
         return parents;
     }
 
-    /// <summary>Linux: parent and start (in clock ticks since boot). A zombie has ended: it only waits to be collected.</summary>
-    private static (int Parent, long Started)? Stat(int pid)
+    /// <summary>Linux: parent, process group and start (in clock ticks since boot). A zombie has ended: it only waits to be collected.</summary>
+    private static (int Parent, int Group, long Started)? Stat(int pid)
     {
         try
         {
             var stat = File.ReadAllText($"/proc/{pid.ToString(CultureInfo.InvariantCulture)}/stat");
             var fields = stat[(stat.LastIndexOf(')') + 2)..].Split(' ');
             return fields[0] is "Z" or "X" ? null
-                : (int.Parse(fields[1], CultureInfo.InvariantCulture), long.Parse(fields[19], CultureInfo.InvariantCulture));
+                : (int.Parse(fields[1], CultureInfo.InvariantCulture), int.Parse(fields[2], CultureInfo.InvariantCulture), long.Parse(fields[19], CultureInfo.InvariantCulture));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or ArgumentOutOfRangeException or IndexOutOfRangeException)
         {
