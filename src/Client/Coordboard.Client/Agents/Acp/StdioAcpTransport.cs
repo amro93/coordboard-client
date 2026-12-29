@@ -22,6 +22,9 @@ public interface IAcpProcessTransport : IAcpTransport, IDisposable
         Dispose();
         return Task.FromResult(true);
     }
+
+    /// <summary>CB-1974: what the agent's process tree uses now; null when nobody can tell.</summary>
+    TreeUse? Memory() => null;
 }
 
 /// <summary>CB-1207: makes the transport for an agent command in a folder (the seam tests replace).</summary>
@@ -58,6 +61,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private Process? _proc;
     private AgentTree? _tree;
+    private int _root;
     private volatile bool _treeEnded;
     private int _stderrLines;
     private int _disposed;
@@ -120,7 +124,8 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
             throw new AcpStartException(AcpFailure.StartFailed, $"'{_agent}' did not start: {ex.Message}", ex);
         }
 
-        _tree = new AgentTree(_proc.Id);
+        _root = _proc.Id;
+        _tree = new AgentTree(_root);
         var token = _readCts.Token;
         var proc = _proc;
         _ = Task.Run(() => ReadOutputAsync(proc, token), CancellationToken.None);
@@ -180,6 +185,8 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         if (!_treeEnded) _logger.LogWarning("ACP agent {Agent}: {Count} of its processes still run after they were killed", _agent.Executable, tree.Running().Count);
         return _treeEnded;
     }
+
+    public TreeUse? Memory() => _tree is { } tree && !_treeEnded ? TreeUse.Read(_root, tree.Running()) : null;
 
     /// <summary>The end of its input tells an agent to go. Its output is still read, so it can finish what it writes.</summary>
     private async Task CloseInputAsync()

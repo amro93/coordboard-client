@@ -495,23 +495,31 @@ public sealed class ConsoleSessionTests
     }
 
     [Fact]
-    public async Task An_open_session_stays_alive_for_a_watcher_and_closes_after_30_idle_minutes_without_one()
+    public async Task CB1974_an_idle_session_closes_after_10_minutes_and_one_that_somebody_watches_after_30()
     {
         var (h, manager, acp) = Make();
         using var host = h;
         (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
         await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.started"));
 
+        h.Clock.Advance(TimeSpan.FromMinutes(9));
+        (await manager.SweepIdleAsync()).ShouldBe(0, "not idle for long enough");
+
         h.Api.ConsoleWatchers = 1;
-        h.Clock.Advance(TimeSpan.FromMinutes(31));
-        (await manager.SweepIdleAsync()).ShouldBe(0);
-        acp.Session!.Disposed.ShouldBeFalse("a watcher keeps the console open");
+        h.Clock.Advance(TimeSpan.FromMinutes(20));
+        (await manager.SweepIdleAsync()).ShouldBe(0, "somebody watches");
+        acp.Session!.Disposed.ShouldBeFalse();
 
         h.Api.ConsoleWatchers = 0;
-        h.Clock.Advance(TimeSpan.FromMinutes(31));
         (await manager.SweepIdleAsync()).ShouldBe(1);
         acp.Session.Disposed.ShouldBeTrue();
-        Uploaded(h.Api).Select(e => e.Kind).ShouldContain("session.closed");
+        Uploaded(h.Api).Single(e => e.Kind == "session.closed").Data.GetProperty("reason").GetString().ShouldBe("idle for 10 minutes with nobody watching");
+
+        h.Api.ConsoleWatchers = 1;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        h.Clock.Advance(TimeSpan.FromMinutes(30));
+        (await manager.SweepIdleAsync()).ShouldBe(1);
+        Uploaded(h.Api).Last(e => e.Kind == "session.closed").Data.GetProperty("reason").GetString().ShouldBe("idle for 30 minutes");
     }
 
     [Fact]
@@ -2269,7 +2277,6 @@ public sealed class ConsoleSessionTests
     }
 
     [Theory]
-    [InlineData("idle timeout", "idle")]
     [InlineData("replaced by a new session", "replaced")]
     [InlineData("client stopped", "client_stopped")]
     [InlineData("could not open", "open_failed")]
@@ -2578,6 +2585,11 @@ public sealed class ConsoleSessionTests
 
         /// <summary>CB-3069: when set, closing the session ends with it.</summary>
         public Exception? DisposeFailure { get; set; }
+
+        /// <summary>CB-1974: what the agent's processes use; null: the system does not tell.</summary>
+        public TreeUse? Use { get; set; }
+
+        public TreeUse? Memory() => Use;
 
         public string SessionId => id;
 

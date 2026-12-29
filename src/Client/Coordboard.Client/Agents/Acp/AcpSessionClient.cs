@@ -768,6 +768,8 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
 
         public Task<bool> EndAsync(TimeSpan grace) => CloseAsync(grace);
 
+        public TreeUse? Memory() => _transport.Memory();
+
         /// <param name="grace">Null: the agent is killed at once and nobody asks whether all of it is gone.</param>
         private async Task<bool> CloseAsync(TimeSpan? grace)
         {

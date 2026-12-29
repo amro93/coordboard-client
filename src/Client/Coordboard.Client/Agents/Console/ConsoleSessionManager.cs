@@ -71,7 +71,7 @@ public sealed record ConsoleOutcome(string Status, string Detail);
 /// <summary>
 /// CB-1713: one ACP console session per agent, shared with that agent's wake turns. It opens with a local MCP token bound
 /// to the console session id, streams normalized ACP updates in numbered batches to the board, queues prompts while a wake
-/// turn runs, cancels the running turn on Stop, and closes after 30 minutes with no watcher and no prompt.
+/// turn runs, cancels the running turn on Stop, and closes when nobody used it for a while (<see cref="AcpLimits"/>).
 /// </summary>
 public sealed class ConsoleSessionManager(
     IAcpSessionClient acp,
@@ -86,7 +86,8 @@ public sealed class ConsoleSessionManager(
     ConsoleSessionMemory? memory = null,
     IKiloServeAttach? kilo = null,
     ReadingCommands? reading = null,
-    IAcpSessionSupervisor? supervisor = null) : IHostedService, IAsyncDisposable
+    IAcpSessionSupervisor? supervisor = null,
+    ConsoleBudget? budget = null) : IHostedService, IAsyncDisposable, IConsoleOwner
 {
     /// <summary>CB-3910: whether Claude Code would run as root here (a test says it itself).</summary>
     internal bool RunsAsRoot { get; set; } = Claude.ClaudeStartArgs.RunsAsRoot;
@@ -109,8 +110,6 @@ public sealed class ConsoleSessionManager(
 
     /// <summary>CB-2525: the pause before the next try of an upload, by the number of the failed try (from 0).</summary>
     internal Func<int, TimeSpan> UploadRetryDelay { get; set; } = attempt => TimeSpan.FromMilliseconds(Math.Min(250 * (1 << Math.Min(attempt, 6)), 15_000));
-
-    public static readonly TimeSpan IdleClose = TimeSpan.FromMinutes(30);
 
     /// <summary>
     /// CB-3484: a turn must have only waited for this long before a message ends the wait: an agent that starts to wait and
@@ -149,6 +148,9 @@ public sealed class ConsoleSessionManager(
     private readonly IKiloServeAttach _kilo = kilo ?? new NoKiloServeAttach();
     private readonly IAcpSessionSupervisor _supervisor = supervisor ?? new AcpSessionSupervisor(new SessionRegistry(clock, log), clock, log);
 
+    /// <summary>CB-1974: the limits of this computer, shared by all its projects.</summary>
+    private readonly ConsoleBudget _budget = budget ?? new ConsoleBudget(config, clock, log);
+
     /// <summary>CB-1970: one open or attach of an agent's console at a time, so two that come together don't both start an agent.</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _openTurns = new(StringComparer.OrdinalIgnoreCase);
 
@@ -176,6 +178,15 @@ public sealed class ConsoleSessionManager(
 
         /// <summary>CB-1970: the hold on the agent's process, from before its start; null for an attached session.</summary>
         public AcpLease? Lease { get; set; }
+
+        /// <summary>CB-1974: it has a process of its own, or is starting one: it takes a place on this computer.</summary>
+        public bool TakesPlace { get; set; }
+
+        /// <summary>CB-1974: why the client closed it by itself, for the prompt that opens it again.</summary>
+        public string? ClosedReason { get; set; }
+
+        /// <summary>A turn runs or waits. Read it under <see cref="Gate"/>.</summary>
+        public bool Busy => TurnRunning || Pumping || Queue.Count > 0;
 
         /// <summary>CB-1970: a prompt and a reopen that come together open one session.</summary>
         public SemaphoreSlim Opening { get; } = new(1, 1);
@@ -806,7 +817,7 @@ public sealed class ConsoleSessionManager(
         lock (open.Gate)
         {
             // A dead session (the agent exited) never takes a wake: the wake runs on its own path and the watcher drops it.
-            if (open.Closed || open.Session is not { IsAlive: true } || open.TurnRunning || open.Pumping || open.Queue.Count > 0) return null;
+            if (open.Closed || open.ClosedReason is not null || open.Session is not { IsAlive: true } || open.TurnRunning || open.Pumping || open.Queue.Count > 0) return null;
             open.TurnRunning = true;
             open.LastActivityAt = _clock.GetUtcNow();
         }
@@ -829,53 +840,89 @@ public sealed class ConsoleSessionManager(
         }
     }
 
-    /// <summary>CB-1713: closes every open session idle for 30 minutes with no watcher and no prompt.</summary>
+    /// <summary>CB-1713, CB-1974: closes every session without a turn for so long; one that somebody watches gets longer.</summary>
     public async Task<int> SweepIdleAsync(CancellationToken ct = default)
     {
         List<(string Handle, OpenConsole Open)> snapshots;
         lock (_gate) snapshots = [.. _open.Select(kv => (kv.Key, kv.Value))];
-        var now = _clock.GetUtcNow();
+        var limits = _budget.Limits;
         var closed = 0;
         foreach (var (handle, open) in snapshots)
         {
-            lock (open.Gate)
-            {
-                if (open.Closed || open.TurnRunning || open.Pumping || open.Queue.Count > 0) continue;
-                if (now - open.LastActivityAt < IdleClose) continue;
-            }
-
+            if (!Idle(limits.IdleUnwatched < limits.IdleWatched ? limits.IdleUnwatched : limits.IdleWatched)) continue;
+            bool watched;
             try
             {
                 var watching = await _api.GetConsoleWatchersAsync(BoardBearer.Device, _config.Current.Project ?? "", handle, ct).ConfigureAwait(false);
-                if (watching.Count > 0)
-                {
-                    lock (open.Gate) open.LastActivityAt = now;
-                    continue;
-                }
+                watched = watching.Count > 0;
             }
             catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 continue;
             }
 
-            lock (open.Gate)
-            {
-                if (open.Closed || open.TurnRunning || open.Pumping || open.Queue.Count > 0) continue;
-                if (_clock.GetUtcNow() - open.LastActivityAt < IdleClose) continue;
-            }
-
+            var limit = watched ? limits.IdleWatched : limits.IdleUnwatched;
+            if (!Idle(limit)) continue;
             try
             {
-                await CloseAsync(handle, "idle timeout", ct).ConfigureAwait(false);
-                closed++;
+                var reason = $"idle for {(limit == TimeSpan.FromMinutes(1) ? "1 minute" : $"{limit.TotalMinutes:0} minutes")}{(watched ? "" : " with nobody watching")}";
+                if (await CloseItselfAsync(open, "idle_limit", reason, alsoInTurn: false, ct).ConfigureAwait(false)) closed++;
             }
             catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 _log.Write(LogKinds.Error, handle, $"console: the idle session was not closed cleanly: {e.Message}"); // CB-3069: the others are still swept
             }
+
+            bool Idle(TimeSpan atLeast)
+            {
+                lock (open.Gate) return !open.Closed && !open.Busy && _clock.GetUtcNow() - open.LastActivityAt >= atLeast;
+            }
         }
 
         return closed;
+    }
+
+    IReadOnlyList<ConsoleUse> IConsoleOwner.Sessions()
+    {
+        List<OpenConsole> consoles;
+        lock (_gate) consoles = [.. _open.Values];
+        var sessions = new List<ConsoleUse>();
+        foreach (var open in consoles)
+        {
+            lock (open.Gate)
+            {
+                if (open.Closed || !open.TakesPlace) continue;
+                var session = open.Session;
+                sessions.Add(new ConsoleUse(open, open.Handle, open.Busy || session is null, open.LastActivityAt, () => session?.Memory()));
+            }
+        }
+
+        return sessions;
+    }
+
+    Task<bool> IConsoleOwner.CloseAsync(ConsoleUse session, string code, string reason, bool alsoInTurn, CancellationToken ct) =>
+        CloseItselfAsync((OpenConsole)session.Console, code, reason, alsoInTurn, ct);
+
+    /// <summary>
+    /// CB-1974: the client closes the console by itself and says why. It stays remembered, so the next prompt goes on with the
+    /// same conversation. False, and nothing is closed, when a turn began meanwhile (unless <paramref name="alsoInTurn"/>).
+    /// </summary>
+    private async Task<bool> CloseItselfAsync(OpenConsole open, string code, string reason, bool alsoInTurn, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            lock (open.Gate)
+            {
+                if (open.Closed || (open.Busy && !alsoInTurn)) return false;
+                open.ClosedReason = reason;
+                if (open.TurnRunning) open.TurnCancelReason = reason; // the turn's own line says it too
+                if (_open.TryGetValue(open.Handle, out var current) && ReferenceEquals(current, open)) _open.Remove(open.Handle);
+            }
+        }
+
+        _log.Write(LogKinds.Info, open.Handle, $"console session closed: {reason}");
+        await CloseOpenAsync(open, reason, ct, code).ConfigureAwait(false);
+        return true;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -905,12 +952,14 @@ public sealed class ConsoleSessionManager(
         lock (_gate) handles = [.. _open.Keys];
         // CB-1970: together, so that one agent that doesn't react does not use up the time of the others.
         await Task.WhenAll(handles.Select(h => CloseAsync(h, "client stopped", CancellationToken.None))).ConfigureAwait(false);
+        _budget.Leave(this);
     }
 
     public async ValueTask DisposeAsync()
     {
         await _loopCts.CancelAsync().ConfigureAwait(false);
         _loopCts.Dispose();
+        _budget.Leave(this);
     }
 
     private async Task LoopAsync()
@@ -921,6 +970,7 @@ public sealed class ConsoleSessionManager(
             {
                 await Task.Delay(TimeSpan.FromSeconds(30), _clock, _loopCts.Token).ConfigureAwait(false);
                 await SweepIdleAsync(_loopCts.Token).ConfigureAwait(false);
+                await _budget.CheckAsync(_loopCts.Token).ConfigureAwait(false);
             }
             catch (Exception) when (_loopCts.IsCancellationRequested)
             {
@@ -1014,10 +1064,10 @@ public sealed class ConsoleSessionManager(
         lock (open.Gate)
         {
             open.LastAcpSessionId = remembered.AcpSessionId;
-            open.LostReason = RestartedReason;
+            open.LostReason = remembered.Closed ?? RestartedReason;
         }
 
-        _log.Write(LogKinds.Info, handle, "console session continued after the client restarted");
+        _log.Write(LogKinds.Info, handle, $"console session continued after: {remembered.Closed ?? RestartedReason}");
         return open;
     }
 
@@ -1035,7 +1085,7 @@ public sealed class ConsoleSessionManager(
         lock (open.Gate)
         {
             if (open.Forgotten) return;
-            _memory.Save(open.Handle, new RememberedConsole(open.SessionId, sequence, open.LastAcpSessionId, _clock.GetUtcNow()));
+            _memory.Save(open.Handle, new RememberedConsole(open.SessionId, sequence, open.LastAcpSessionId, _clock.GetUtcNow(), Closed: open.ClosedReason));
         }
     }
 
@@ -1156,7 +1206,19 @@ public sealed class ConsoleSessionManager(
         await open.Opening.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            return open.Session is not null || await OpenSessionAsync(handle, open, ct).ConfigureAwait(false);
+            if (open.Session is not null) return true;
+            var opened = false;
+            try
+            {
+                return opened = await OpenSessionAsync(handle, open, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (!opened)
+                {
+                    lock (open.Gate) open.TakesPlace = false;
+                }
+            }
         }
         finally
         {
@@ -1215,6 +1277,14 @@ public sealed class ConsoleSessionManager(
             }
         }
 
+        if (await _budget.TakePlaceAsync(this, handle, TakePlace, ct).ConfigureAwait(false) is { } full)
+        {
+            _log.Write(LogKinds.Error, handle, $"console session not opened: {full}");
+            open.OpenError = Short(full);
+            open.Uploader.Enqueue("session.open_failed", new { failure = "SessionLimit", message = Short(full), after = (string?)null });
+            return false;
+        }
+
         AcpLease? lease;
         try
         {
@@ -1252,6 +1322,11 @@ public sealed class ConsoleSessionManager(
         bool StillOpen()
         {
             lock (open.Gate) return !open.Closed;
+        }
+
+        void TakePlace()
+        {
+            lock (open.Gate) open.TakesPlace = true;
         }
     }
 
@@ -1387,7 +1462,6 @@ public sealed class ConsoleSessionManager(
     /// <summary>A stable code for a close reason, so the page can word it in the reader's language.</summary>
     internal static string CloseCode(string reason) => reason switch
     {
-        "idle timeout" => "idle",
         "replaced by a new session" => "replaced",
         "client stopped" => "client_stopped",
         "could not open" => "open_failed",
@@ -1440,6 +1514,7 @@ public sealed class ConsoleSessionManager(
         {
             if (open.Closed || !ReferenceEquals(open.Session, session)) return;
             open.Session = null;
+            open.TakesPlace = false;
             lease = open.Lease;
             open.Lease = null;
             open.LostReason = why;
@@ -2082,7 +2157,8 @@ public sealed class ConsoleSessionManager(
         catch (ObjectDisposedException) { }
     }
 
-    private async Task CloseOpenAsync(OpenConsole open, string reason, CancellationToken ct)
+    /// <summary>Closes the console; <c>code</c> is the page's code for the reason, and without one <see cref="CloseCode"/> knows it.</summary>
+    private async Task CloseOpenAsync(OpenConsole open, string reason, CancellationToken ct, string? code = null)
     {
         CancellationTokenSource? turn;
         IAcpSession? session;
@@ -2131,7 +2207,7 @@ public sealed class ConsoleSessionManager(
         if (session is not null && open.OnUpdate is not null) session.UpdateReceived -= open.OnUpdate;
         // A stopped client, an idle close or a failed open keep what is remembered: the board may name this console again.
         if (EndsForGood(reason)) Forget(open);
-        open.Uploader.Enqueue("session.closed", new { reason, code = CloseCode(reason) });
+        open.Uploader.Enqueue("session.closed", new { reason, code = code ?? CloseCode(reason) });
         // CB-1970: the agent ends whether or not the board can be told, and neither waits for the other.
         var ended = EndSessionAsync(open.Handle, session, lease, reason);
         await open.Uploader.CloseAsync(ct).ConfigureAwait(false);
