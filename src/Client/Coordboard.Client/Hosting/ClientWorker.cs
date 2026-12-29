@@ -216,7 +216,8 @@ public sealed class ClientWorker(
                 try
                 {
                     var token = await deviceTokens.GetAsync(limit.Token);
-                    address?.Take(await api.HeartbeatSupervisorAsync(token, project, deviceId, supervisor.InstanceId, limit.Token)); // CB-3350
+                    var answer = await api.HeartbeatSupervisorAsync(token, project, deviceId, supervisor.InstanceId, limit.Token);
+                    address?.Take(answer); // CB-3350
                 }
                 catch (Server.ServerApiException ex) when (ex.IsConflict)
                 {

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { getHttpAddress, saveHttpAddress } from "@/api/local";
@@ -8,9 +9,14 @@ export function HttpAddressSetting() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { data } = useQuery({ queryKey: ["http-address"], queryFn: getHttpAddress, retry: false });
+  // What was just chosen, shown at once and until the client's own answer is read again.
+  const [chosen, setChosen] = useState<boolean | null>(null);
   const save = useMutation({
     mutationFn: (on: boolean) => saveHttpAddress(on),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["http-address"] }),
+    onSettled: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["http-address"] });
+      setChosen(null);
+    },
   });
   if (!data || typeof data.on !== "boolean") return null; // an older client
 
@@ -20,9 +26,12 @@ export function HttpAddressSetting() {
         <input
           type="checkbox"
           className="mt-0.5"
-          checked={save.isPending ? save.variables : data.on}
+          checked={chosen ?? data.on}
           disabled={save.isPending}
-          onChange={(e) => save.mutate(e.target.checked)}
+          onChange={(e) => {
+            setChosen(e.target.checked);
+            save.mutate(e.target.checked);
+          }}
         />
         {t("httpAddress.label")}
       </label>
