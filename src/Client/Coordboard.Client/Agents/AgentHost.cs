@@ -2141,10 +2141,19 @@ var readOnly = a.Card?.PlanRequired ?? false;
             return true;
         }
 
-        Guid? own;
-        lock (a.Gate)
+        var reads = Math.Max(1, (int)(wait.TotalMilliseconds / 100));
+        Guid? own = null;
+        for (var i = 0; ; i++)
         {
-            own = a.Running && a.RunId is { } id && !_attached.ContainsKey(id) ? id : null;
+            lock (a.Gate)
+            {
+                own = a.Running && a.RunId is { } id && !_attached.ContainsKey(id) ? id : null;
+                // CB-3635: a wake that is still starting has no run yet, but no session can attach meanwhile (AttachAsync).
+                if (a.Running || !a.Waking) break;
+            }
+
+            if (i >= reads) return false;
+            await Task.Delay(100, ct).ConfigureAwait(false);
         }
 
         if (own is not { } stop)
@@ -2153,7 +2162,6 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         StopRun(a, stop, RunResults.TakenOver, reason);
-        var reads = Math.Max(1, (int)(wait.TotalMilliseconds / 100));
         for (var i = 0; i < reads && IsRunGoing(a, stop); i++)
         {
             await Task.Delay(100, ct).ConfigureAwait(false);

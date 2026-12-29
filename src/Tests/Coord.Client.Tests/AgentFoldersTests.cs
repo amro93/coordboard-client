@@ -573,6 +573,31 @@ public sealed class AgentFoldersTests : IDisposable
     }
 
     [Fact]
+    public async Task CB3635_the_rules_come_into_a_linked_folder_of_a_further_project_and_its_link_stays()
+    {
+        _git.AddRepo(_repo, _builder);
+        var own = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(own);
+        _git.AddRepo(_repo, _builder, own);
+        var first = new ConfigStore(null, new ClientConfig
+        {
+            Server = "https://board.test", Project = "ONE",
+            Projects = [new EnrolmentConfig { Server = "https://board.test", Project = "TWO" }],
+        });
+        var further = first.ForEnrolment(first.Current.Projects[0].Key);
+        further.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        SayYes(further);
+        AgentLink.Link("claude-code", $"TWO/{Agent}", own, Exe, null);
+        var link = File.ReadAllText(Path.Combine(own, ".mcp.json"));
+        link.ShouldContain($"TWO/{Agent}");
+
+        (await Folders(further).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+
+        File.ReadAllText(Path.Combine(own, ".claude", "settings.local.json")).ShouldContain("Bash(git commit");
+        File.ReadAllText(Path.Combine(own, ".mcp.json")).ShouldBe(link, "a link without the project would join the first project");
+    }
+
+    [Fact]
     public async Task CB3635_a_folder_with_a_broken_settings_file_is_refused_with_the_reason_and_names_start()
     {
         var (config, own) = Recorded();

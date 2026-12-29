@@ -202,9 +202,38 @@ public sealed class AgentWindowTests : IDisposable
         Attaches(h, windows);
 
         MoveTo(h, _movedDir);
-        (await Opener(h, windows).OpenAsync(Agent)).Status.ShouldBe("done");
+        var r = await Opener(h, windows).OpenAsync(Agent);
 
+        r.Status.ShouldBe("done", r.Detail);
         windows.Started.ShouldHaveSingleItem().WorkDir.ShouldBe(_cardDir);
+    }
+
+    [Fact]
+    public async Task CB3635_a_window_opened_while_the_agent_is_being_woken_waits_for_the_wake_and_joins()
+    {
+        using var h = Harness();
+        var windows = new FakeWindows();
+        Attaches(h, windows);
+        var claiming = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.AsyncClaimFactory = async _ =>
+        {
+            claiming.TrySetResult();
+            await goOn.Task;
+            return FakeServerApi.Batch("f1", "CB-1", 1);
+        };
+        var wake = h.Host.WakeAsync(Agent, "push");
+        await claiming.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var opening = Opener(h, windows).OpenAsync(Agent);
+        await Task.Delay(300);
+        windows.Started.ShouldBeEmpty("no session can attach while the wake is starting");
+        goOn.SetResult();
+
+        var r = await opening;
+        await wake;
+        r.Status.ShouldBe("done", r.Detail);
+        h.Runner.Started.ShouldBeEmpty();
     }
 
     private static void MoveTo(HostHarness h, string folder) =>

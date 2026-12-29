@@ -499,11 +499,19 @@ public sealed class AgentFolders(
 
         try
         {
+            var rules = Setup.HeadlessPermissions.RulesIfApproved(config.Current);
+            if (link.Linked)
+            {
+                // Only the rules: the link stays as it is, it may name the agent with its project (CB-342).
+                if (rules is null) return null; // the yes was taken back a moment ago
+                Setup.HeadlessPermissions.Apply(folder, rules, sponsorApproved: true, handle, Setup.WorkRules.WrittenBefore(config.Current));
+                log?.Write(LogKinds.Info, handle, $"wrote the approved rules into @{handle}'s work folder {folder} on {Device} (it had none)");
+                return null;
+            }
+
             AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
-                headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current), replacedRules: Setup.WorkRules.WrittenBefore(config.Current));
-            log?.Write(LogKinds.Info, handle, link.Linked
-                ? $"wrote the approved rules into @{handle}'s work folder {folder} on {Device} (it had none)"
-                : $"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)");
+                headlessRules: rules, replacedRules: Setup.WorkRules.WrittenBefore(config.Current));
+            log?.Write(LogKinds.Info, handle, $"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)");
             return null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
