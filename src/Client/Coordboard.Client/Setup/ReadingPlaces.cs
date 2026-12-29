@@ -24,8 +24,9 @@ public sealed class ReadingPlaces
     private static readonly string[] SecretStarts = [".env.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 
     private readonly List<(string Path, string Real)> _roots = [];
-    private readonly List<string[]> _refused;
+    private readonly List<Regex[]> _refused;
     private readonly List<Regex> _refusedPaths;
+    private readonly bool _linkedRoots;
     private readonly Lazy<(List<Asking> Files, List<Asking> FolderLinks)?> _asking;
 
     /// <summary>A file that always asks, or a link to a folder. Path: below its place, with <c>/</c> between the names.</summary>
@@ -43,8 +44,9 @@ public sealed class ReadingPlaces
             if (Real(full) is { } real && !_roots.Any(r => string.Equals(r.Path, full, Same))) _roots.Add((full, real));
         }
 
-        _refused = [.. denies.Where(d => d.StartsWith("Read(", StringComparison.Ordinal) && d.EndsWith(')')).Select(d => Tail(d[5..^1])).Where(p => p.Length > 0)];
+        _refused = [.. denies.Where(d => d.StartsWith("Read(", StringComparison.Ordinal) && d.EndsWith(')')).Select(d => Tail(d[5..^1])).Where(p => p.Length > 0).Select(p => p.Select(RefusedName).ToArray())];
         _refusedPaths = [.. denies.Where(d => d.StartsWith("Read(", StringComparison.Ordinal) && d.EndsWith(')')).Select(d => WholePath(d[5..^1])).OfType<Regex>()];
+        _linkedRoots = _roots.Any(r => r.Path != r.Real);
         _asking = new(FindAsking);
         ReadsNothing = denies.Any(d => d is "Read" or "Read(*)" or "Read(**)" or "Read(/**)" or "Read(./**)");
     }
@@ -154,9 +156,11 @@ public sealed class ReadingPlaces
     public bool IsSecret(string relative)
     {
         ArgumentNullException.ThrowIfNull(relative);
-        var names = relative.Split('/', '\\').Where(n => n.Length > 0 && n != ".").ToArray();
+        var names = NamesOf(relative);
         return names.Any(IsSecretName) || _refused.Any(p => Names(p, names));
     }
+
+    private static string[] NamesOf(string relative) => [.. relative.Split('/', '\\').Where(n => n.Length > 0 && n != ".")];
 
     /// <summary>The files an open word stands for; null when one of them may not be read, or when it can't be said.</summary>
     public IReadOnlyList<string>? Expand(string from, ShellWord word)
@@ -292,15 +296,17 @@ public sealed class ReadingPlaces
             var folders = new Stack<string>([root.Real]);
             while (folders.TryPop(out var folder))
             {
+                var inFolder = Path.GetRelativePath(root.Real, folder) is var relative && relative == "." ? "" : relative;
+                var real = Look(folder, r => r.Real);
+                var written = _linkedRoots ? Look(Path.Combine(root.Path, inFolder), r => r.Path) : null; // the same paths otherwise
                 foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", Readable))
                 {
                     if (++seen > MaxEntriesOfAll) return null;
                     var full = entry.FullName;
-                    var below = Path.GetRelativePath(root.Real, full).Replace(Path.DirectorySeparatorChar, '/');
-                    if (entry.LinkTarget is not null)
+                    if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint) && entry.LinkTarget is not null)
                     {
-                        if (Directory.Exists(full)) links.Add(new(root.Real, below, true));
-                        else if (Real(full) is not { } target || !MayBeRead(target, r => r.Real) || !Plain()) files.Add(new(root.Real, below, true));
+                        if (Directory.Exists(full)) links.Add(new(root.Real, Below(), true));
+                        else if (Real(full) is not { } target || !MayBeRead(target, r => r.Real) || !Plain()) files.Add(new(root.Real, Below(), true));
                     }
                     else if (entry is DirectoryInfo)
                     {
@@ -308,10 +314,11 @@ public sealed class ReadingPlaces
                     }
                     else if (entry.Name != ".git" && !Plain())
                     {
-                        files.Add(new(root.Real, below, false));
+                        files.Add(new(root.Real, Below(), false));
                     }
 
-                    bool Plain() => MayBeRead(full, r => r.Real) && MayBeRead(Path.Combine(root.Path, Path.GetRelativePath(root.Real, full)), r => r.Path);
+                    bool Plain() => MayBeRead(real, entry.Name) && (written is null || MayBeRead(written, entry.Name));
+                    string Below() => Path.Combine(inFolder, entry.Name).Replace(Path.DirectorySeparatorChar, '/');
                 }
             }
         }
@@ -329,6 +336,34 @@ public sealed class ReadingPlaces
     /// <summary>A full path that lies in a place, and that no secret name and no refusal names.</summary>
     private bool MayBeRead(string full, Func<(string Path, string Real), string> side) =>
         Within(full, side) is { } inside && !IsSecret(inside) && !(_refusedPaths.Count > 0 && Slashes(full) is var path && _refusedPaths.Any(r => r.IsMatch(path)));
+
+    /// <summary>
+    /// CB-3663: what a folder says about every file in it, found once for the folder. Path: the folder, with <c>/</c> only;
+    /// Names: its names below the innermost place. Always: no file in it may be read without asking.
+    /// </summary>
+    private sealed record Looked(string Path, string[] Names, bool Always);
+
+    private Looked Look(string folder, Func<(string Path, string Real), string> side) =>
+        Within(folder, side) is { } inside && NamesOf(inside) is var names
+            ? new(Slashes(folder).TrimEnd('/'), names, names.Any(IsSecretName) || _refused.Any(p => Names(p, names)))
+            : new("", [], true);
+
+    /// <summary>The same answer as for the full path of a file in that folder: a file is never a place itself.</summary>
+    private bool MayBeRead(Looked folder, string name)
+    {
+        if (folder.Always) return false;
+        if (name.Contains('\\', StringComparison.Ordinal))
+        {
+            string[] names = [.. folder.Names, .. NamesOf(name)]; // counts as several names, as in every other path
+            if (names.Any(IsSecretName) || _refused.Any(p => Names(p, names))) return false;
+        }
+        else if (IsSecretName(name) || _refused.Any(p => NamesLast(p, folder.Names, name)))
+        {
+            return false;
+        }
+
+        return _refusedPaths.Count == 0 || (folder.Path + "/" + name.Replace('\\', '/') is var path && !_refusedPaths.Any(r => r.IsMatch(path)));
+    }
 
     private static bool IsSecretName(string name) =>
         SecretNames.Contains(name) || SecretEnds.Any(e => name.EndsWith(e, StringComparison.OrdinalIgnoreCase)) || SecretStarts.Any(s => name.StartsWith(s, StringComparison.OrdinalIgnoreCase));
@@ -351,7 +386,7 @@ public sealed class ReadingPlaces
         if (p.EndsWith("/**", StringComparison.Ordinal)) p = p[..^3];
         var regex = Regex.Escape(p).Replace(@"\*\*/", "(?:.*/)?", StringComparison.Ordinal).Replace(@"\*\*", ".*", StringComparison.Ordinal)
             .Replace(@"\*", "[^/]*", StringComparison.Ordinal).Replace(@"\?", "[^/]", StringComparison.Ordinal);
-        return new Regex($"^{regex}(/.*)?$", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        return new Regex($"^{regex}(/.*)?$", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.NonBacktracking); // else it starts again at every / of a path
     }
 
     /// <summary>A path with <c>/</c> only, and a drive as Git Bash writes it: <c>/c/work</c>.</summary>
@@ -373,17 +408,31 @@ public sealed class ReadingPlaces
         return [.. names.Skip(last + 1)];
     }
 
+    /// <summary>One name of a refusal as a pattern. Made once: a work copy has a hundred thousand names to compare with it (CB-3663).</summary>
+    private static Regex RefusedName(string name) =>
+        new("^" + Regex.Escape(name).Replace(@"\*", ".*", StringComparison.Ordinal).Replace(@"\?", ".", StringComparison.Ordinal) + "$", RegexOptions.IgnoreCase);
+
     /// <summary>Whether a refusal names the path, or a folder it is in.</summary>
-    private static bool Names(string[] refused, string[] path)
+    private static bool Names(Regex[] refused, string[] path)
     {
         for (var end = path.Length; end > 0; end--)
         {
-            var n = Math.Min(end, refused.Length);
-            if (Enumerable.Range(1, n).All(k => Regex.IsMatch(path[end - k], "^" + Regex.Escape(refused[^k]).Replace(@"\*", ".*", StringComparison.Ordinal).Replace(@"\?", ".", StringComparison.Ordinal) + "$", RegexOptions.IgnoreCase)))
-                return true;
+            if (NamesLast(refused, path.AsSpan(0, end - 1), path[end - 1])) return true;
         }
 
         return false;
+    }
+
+    /// <summary>Whether a refusal names the path that ends with <paramref name="name"/> in <paramref name="folder"/>; the folders above are not looked at for themselves.</summary>
+    private static bool NamesLast(Regex[] refused, ReadOnlySpan<string> folder, string name)
+    {
+        if (!refused[^1].IsMatch(name)) return false;
+        for (var k = 2; k <= Math.Min(folder.Length + 1, refused.Length); k++)
+        {
+            if (!refused[^k].IsMatch(folder[^(k - 1)])) return false;
+        }
+
+        return true;
     }
 
     private static string Full(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
