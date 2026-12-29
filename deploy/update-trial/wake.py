@@ -105,7 +105,7 @@ with zipfile.ZipFile(offered) as z: z.extractall(unpacked)
 if not WIN: os.chmod(unpacked / exe_name, 0o755)
 version = lambda e: subprocess.run([str(e), "--version"], capture_output=True, text=True).stdout.strip()
 OLD, NEW = version(old_exe), version(unpacked / exe_name)
-server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Board); server.daemon_threads = True
+server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Board); server.daemon_threads = True; server.handle_error = lambda *a: None  # a client that hung up
 threading.Thread(target=server.serve_forever, daemon=True).start()
 say(f"{OLD} -> {NEW} on {sys.platform}")
 
@@ -113,7 +113,9 @@ out = T / "client.out"
 def start(*args):
     f = open(out, "ab"); f.write(b"\n--- start\n"); f.flush()
     kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WIN else {"start_new_session": True}
-    return subprocess.Popen([old_exe, *args], stdout=f, stderr=f, stdin=subprocess.DEVNULL, **kw)
+    q = subprocess.Popen([old_exe, *args], stdout=f, stderr=f, stdin=subprocess.DEVNULL, **kw)
+    threading.Thread(target=q.wait, daemon=True).start()  # as a shell does: else an ended client stays a zombie and the updater waits for it
+    return q
 def owner(port):
     if WIN:
         r = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"], capture_output=True, text=True).stdout.strip()
@@ -206,4 +208,4 @@ finally:
     print("--- agent"); [print(l[:200]) for l in agent_log.read_text(encoding="utf-8").splitlines()]
     o = [owner(port)] if "port" in globals() else []
     [kill(x) for x in o if x]
-print("PASSED" if not failed else f"FAILED: {failed}"); os._exit(1 if failed else 0)
+print("PASSED" if not failed else f"FAILED: {failed}", flush=True); os._exit(1 if failed else 0)
