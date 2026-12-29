@@ -508,7 +508,7 @@ cmd_keepalive() {
     echo "$(date -u +%FT%TZ) up=$(cut -d' ' -f1 /proc/uptime)s client=$([ -n "$(client_pid)" ] && echo up || echo down) board=$board" >> "$DATA/heartbeat.log"
     if [ "$cut_off" -ge 3 ]; then
       echo "$(date -u +%FT%TZ) the client's network settings no longer lead to the board: restarting it with this shell's" >> "$DATA/heartbeat.log"
-      NETWORK=""; restart_daemon; cut_off=0
+      NETWORK_CHOSEN=0; restart_daemon; cut_off=0
     fi
     sleep "${COORDBOARD_KEEPALIVE_SECONDS:-60}"
   done
@@ -549,11 +549,12 @@ cut_off() {
 
 # The network settings the client starts with. An agent's own run can have a proxy that ends with the run, and an agent may
 # run "update": so the running client's settings are kept while they lead to the board, and this shell's are taken only when
-# they don't. When neither does (the board is away), the running client's stay. Chosen once, before the client is stopped.
-NETWORK=""
+# they don't. When neither does (the board is away), the running client's stay. Chosen once, before the client is stopped: when
+# a new client is taken back, the one before it may be gone already. A client without a proxy has an empty NETWORK.
+NETWORK=""; NETWORK_CHOSEN=0
 choose_network() {
-  local pid; [ -z "$NETWORK" ] || return 0
-  NETWORK="$(network_of self)"; pid="$(client_pid)"
+  local pid; [ "$NETWORK_CHOSEN" = 0 ] || return 0
+  NETWORK_CHOSEN=1; NETWORK="$(network_of self)"; pid="$(client_pid)"
   [ -n "$pid" ] || return 0
   if reaches_board "$(network_of "$pid")" || ! reaches_board "$NETWORK"; then NETWORK="$(network_of "$pid")"; fi
 }

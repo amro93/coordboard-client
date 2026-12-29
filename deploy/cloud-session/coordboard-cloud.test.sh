@@ -43,7 +43,7 @@ forbid
 
 # --- a release: a zip with a stand-in client of that version, the script, and the checksums
 case "$(uname -m)" in x86_64|amd64) rid=linux-x64;; *) rid=linux-arm64;; esac
-release() { # release <version> <answers|hangs>
+release() { # release <version> <answers|hangs|stops>
   local dir="$www/releases/download/v$1" client="$work/client-$1"
   mkdir -p "$dir" "$client"
   cat > "$client/coordboard-client" <<CLIENT
@@ -54,6 +54,7 @@ if [ "\${1:-}" = --version ]; then echo "$1+abcdef0"; exit 0; fi
 [ "\${1:-}" = serve ] || exit 2
 if curl -s -o /dev/null "http://127.0.0.1:$port/"; then echo "Open the local UI: http://127.0.0.1:$port/auth?t=stand-in"; exit 0; fi
 echo "start $1" >> "$work/starts"
+[ "$2" != stops ] || exit 1
 [ "$2" = answers ] || { sleep 600 & trap 'kill %1; exit' TERM; wait; }
 python3 "$work/page.py" "$1" & trap 'kill %1; exit' TERM; wait
 CLIENT
@@ -144,7 +145,7 @@ for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$releases_port/" &
 cloud() { # cloud <script> <arguments>: like a person's shell in the cloud session
   : > "$work/downloads"; : > "$work/starts"
   local script="$1"; shift
-  env -i HOME="$home" PATH="$tools:/usr/local/bin:/usr/bin:/bin" no_proxy=127.0.0.1 ${net:+http_proxy="$net"} COORDBOARD_CLIENT_REPO="http://127.0.0.1:$releases_port" \
+  env -i HOME="$home" PATH="$tools:/usr/local/bin:/usr/bin:/bin" ${net:+http_proxy="$net" no_proxy=127.0.0.1} COORDBOARD_CLIENT_REPO="http://127.0.0.1:$releases_port" \
     COORDBOARD_KEEPALIVE_SECONDS=0.2 COORDBOARD_RETRY_SECONDS=0 COORDBOARD_START_SECONDS=5 COORDBOARD_WAIT_SECONDS="${waits:-3}" bash "$script" "$@" > "$work/out" 2>&1 < /dev/null
 }
 # The same at a terminal, as a person sees it.
@@ -402,9 +403,9 @@ run=http://127.0.0.1:17793
 proxy_up() { python3 "$work/proxy.py" "${1##*:}" & for _ in $(seq 50); do curl -s -o /dev/null "$1/" && break; sleep 0.1; done; }
 proxy_down() { pkill -f "$work/proxy.py ${1##*:}" || true; sleep 0.3; }
 client_uses() { tr '\0' '\n' < "/proc/$(pgrep -x coordboard-clie | head -1)/environ" | grep -qx "http_proxy=$1"; }
-connected_with() { # connected_with <proxy>: a client that was started from a shell with that proxy
+connected_with() { # connected_with <proxy> [board]: a client that was started from a shell with that proxy, or without any ("")
   fresh; release 1.4.1 answers
-  printf '{"port": %s, "server": "http://board.test", "project": "ACME"}' "$port" > "$home/.config/coordboard/client.json"
+  printf '{"port": %s, "server": "%s", "project": "ACME"}' "$port" "${2:-http://board.test}" > "$home/.config/coordboard/client.json"
   net="$1" cloud "$here/coordboard-cloud.sh" up || bad "set-up with $1"
 }
 proxy_up "$session"; proxy_up "$run"
@@ -416,6 +417,12 @@ expect "with the network settings it had, not those of the run" client_uses "$se
 release 1.4.3 hangs
 net="$run" refute "an agent's run updates to a client that never answers" cloud "$kept" update
 expect "the one that was put back has its network settings too" client_uses "$session"
+
+connected_with "" "http://127.0.0.1:$releases_port" # a board that needs no proxy
+release 1.4.2 stops
+net="$run" refute "an agent's run updates a client without a proxy to one that stops at once" cloud "$kept" update
+expect "the one that was put back runs" test -n "$(pgrep -x coordboard-clie)"
+refute "without the proxy of the run" client_uses "$run"
 
 connected_with "$run"; proxy_down "$run"
 release 1.4.2 answers
