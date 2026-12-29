@@ -676,6 +676,30 @@ public sealed class ClientUpdateTests : IDisposable
         await reporter.StopAsync(CancellationToken.None);
     }
 
+    [Fact]
+    public async Task CB3069_an_outcome_the_board_did_not_answer_for_is_reported_later()
+    {
+        var api = new FakeServerApi { ClientActionFailure = n => n == 1 ? new TaskCanceledException("no answer") : null };
+        var file = Path.Combine(Path.GetDirectoryName(_pointer)!, "client.json");
+        var config = new ConfigStore(file, new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
+        var launcher = new FakeLauncher { Trial = (_, _, _) => Task.FromResult<string?>("it did not say its version") };
+        await Updater(new FakeFeed(Zip((ClientBuilds.ExeName, "new build"))), launcher).UpdateAsync(TestContext.Current.CancellationToken);
+        var clock = new CountingClock();
+        using var reporter = new ClientUpdateReporter(api, new FakeDeviceTokens(), config, clock);
+
+        await reporter.StartAsync(TestContext.Current.CancellationToken);
+        for (var i = 0; i < 200 && api.ClientActions.Count == 0; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(30));
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+
+        api.ClientActionCalls.Count.ShouldBe(2);
+        api.ClientActions.ShouldHaveSingleItem();
+        reporter.ExecuteTask!.IsCompleted.ShouldBeFalse();
+        await reporter.StopAsync(CancellationToken.None);
+    }
+
     /// <summary>Counts the waits started on it.</summary>
     private sealed class CountingClock : Microsoft.Extensions.Time.Testing.FakeTimeProvider
     {

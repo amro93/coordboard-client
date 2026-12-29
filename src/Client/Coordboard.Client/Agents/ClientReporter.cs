@@ -50,7 +50,7 @@ public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentRepo
             await api.ReportClientAsync(BoardBearer.Device, cfg.Project, deviceId, report, ct);
             _sent = (body, now);
         }
-        catch (Exception e) when (e is ServerApiException or HttpRequestException)
+        catch (Exception e) when (e is ServerApiException or HttpRequestException or TimeoutException || (e is OperationCanceledException && !ct.IsCancellationRequested))
         {
             log.Write(LogKinds.Error, null, $"client report failed: {e.Message}");
         }

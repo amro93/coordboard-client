@@ -548,6 +548,12 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
                 throw new HttpRequestException(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                     $"the board did not answer {req.Method} {req.RequestUri?.AbsolutePath} within {limit.TotalSeconds:0} s"));
             }
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+                // CB-3069: the connection was not made in time (BoardHttp.ConnectTimeout): .NET calls that "cancelled" as well.
+                if (attempt > 0) request.Dispose();
+                throw new HttpRequestException($"no connection to the board for {req.Method} {req.RequestUri?.AbsolutePath}", ex);
+            }
 
             if (resp.IsSuccessStatusCode)
             {

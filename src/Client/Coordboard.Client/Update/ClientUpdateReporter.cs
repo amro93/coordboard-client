@@ -33,7 +33,7 @@ public sealed class ClientUpdateReporter(IServerApi api, IDeviceTokenSource toke
                 if (config.Current is { Project: not null, DeviceId: not null }) logged = last?.At;
                 await ReportOnceAsync(pointerPath, api, tokens, config, known ? null : store, stoppingToken).ConfigureAwait(false);
             }
-            catch (Exception e) when (e is not OperationCanceledException)
+            catch (Exception e) when (e is not OperationCanceledException || !stoppingToken.IsCancellationRequested) // CB-3069: a call that got no answer is "cancelled" too
             {
                 log?.Write(LogKinds.Info, null, $"update outcome not reported yet: {e.Message}");
             }
