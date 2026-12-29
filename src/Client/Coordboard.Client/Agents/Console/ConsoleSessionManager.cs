@@ -129,9 +129,9 @@ public sealed class ConsoleSessionManager(
     public const int LengthNeededFrom = 4096;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    private static readonly JsonSerializerOptions PreviewJson = new()
+    private static readonly JsonWriterOptions PreviewJson = new()
     {
-        WriteIndented = true,
+        Indented = true,
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping, // shown as text on the page, never as HTML
     };
     private readonly IConsoleHost _host = host;
@@ -1652,19 +1652,20 @@ public sealed class ConsoleSessionManager(
     private async Task<bool> DecidePermissionAsync(string handle, OpenConsole open, AcpPermissionRequest request, CancellationToken ct)
     {
         var (kind, toolCallId) = ToolCallFacts(request.InputJson);
-        var tool = request.ToolName ?? request.Title ?? "tool";
+        var key = $"{kind ?? "other"}|{request.ToolName ?? request.Title ?? "tool"}"; // stays here, so not masked: two commands stay two
+        var title = PermissionText(request.Title);
+        var tool = PermissionText(request.ToolName) ?? title ?? "tool";
         var risk = PermissionRisk(kind);
-        var key = $"{kind ?? "other"}|{tool}";
         bool auto;
         lock (open.Gate) auto = open.AllowedForSession.Contains(key);
         if (auto)
         {
-            open.Uploader.Enqueue("permission.auto", new { tool, kind, title = request.Title, toolCallId, scope = "session" });
+            open.Uploader.Enqueue("permission.auto", new { tool, kind, title, toolCallId, scope = "session" });
             return true;
         }
 
         var id = Guid.NewGuid();
-        var pending = new PendingPermission(key, risk, tool, request.Title, kind, new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously));
+        var pending = new PendingPermission(key, risk, tool, title, kind, new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously));
         lock (open.Gate)
         {
             if (open.Closed) return false;
@@ -1677,7 +1678,7 @@ public sealed class ConsoleSessionManager(
             requestId = id,
             tool,
             kind,
-            title = request.Title,
+            title,
             toolCallId,
             input,
             inputLength,
@@ -1716,27 +1717,88 @@ public sealed class ConsoleSessionManager(
 
     /// <summary>CB-1716: the tool input shown on the page: secrets masked on this device, at most
     /// <see cref="PermissionPreviewMax"/> characters. CB-3631: with the length of the whole masked text, so that the board
-    /// knows when it has only a part.</summary>
+    /// knows when it has only a part. A title that only repeats the command is left out: it has its own field, and here the
+    /// command would count twice.</summary>
     public static (string? Text, int? Length) PermissionPreview(string? inputJson)
     {
         if (string.IsNullOrEmpty(inputJson)) return (null, null);
-        // Indented, one value a line: a masked value then ends at its own line, never the rest of a compact JSON.
-        string text;
+        string masked;
         try
         {
-            text = JsonNode.Parse(inputJson)?.ToJsonString(PreviewJson) ?? inputJson;
+            masked = MaskedJson(inputJson);
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonException or InvalidOperationException) // no JSON, or text in it that is none
         {
-            text = inputJson;
+            masked = ReportRedactor.RedactKeepLines(inputJson);
         }
 
-        var masked = ReportRedactor.RedactKeepLines(text);
         if (masked.Length <= PermissionPreviewMax) return (masked, masked.Length);
         // Never half of a character that takes two places.
         var end = char.IsHighSurrogate(masked[PermissionPreviewMax - 1]) ? PermissionPreviewMax - 1 : PermissionPreviewMax;
         return (masked[..end], masked.Length);
     }
+
+    /// <summary>CB-3631: a request's title or tool name, masked like its input. Claude Code's title is the whole command, with some
+    /// versions between backticks, behind which the patterns would not see the name of a secret.</summary>
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(text))]
+    public static string? PermissionText(string? text) => text is null ? null : ReportRedactor.RedactKeepLines(PlainTitle(text));
+
+    /// <summary>The tool call for the page, one value a line. Each value is masked before it is written as JSON: a line break or a
+    /// quote is two characters there, and the patterns then miss a secret on a later line or behind a quote (CB-3631).</summary>
+    private static string MaskedJson(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        using var bytes = new MemoryStream();
+        using (var to = new Utf8JsonWriter(bytes, PreviewJson))
+        {
+            WriteMasked(to, doc.RootElement, name: null, top: true);
+        }
+
+        return System.Text.Encoding.UTF8.GetString(bytes.ToArray());
+    }
+
+    private static void WriteMasked(Utf8JsonWriter to, JsonElement value, string? name, bool top = false)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                to.WriteStartObject();
+                foreach (var p in value.EnumerateObject())
+                {
+                    if (top && p.NameEquals("title") && p.Value.ValueKind == JsonValueKind.String
+                        && value.TryGetProperty("rawInput", out var input) && Says(input, PlainTitle(p.Value.GetString()!))) continue;
+                    to.WritePropertyName(ReportRedactor.RedactKeepLines(p.Name));
+                    WriteMasked(to, p.Value, p.Name);
+                }
+
+                to.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                to.WriteStartArray();
+                foreach (var item in value.EnumerateArray()) WriteMasked(to, item, name: null);
+                to.WriteEndArray();
+                break;
+            case JsonValueKind.String:
+                var text = value.GetString()!;
+                to.WriteStringValue(name is not null && ReportRedactor.NamesSecret(name) ? ReportRedactor.Mask
+                    : name == "title" ? PermissionText(text) : ReportRedactor.RedactKeepLines(text));
+                break;
+            default:
+                value.WriteTo(to);
+                break;
+        }
+    }
+
+    /// <summary>Whether a text in the tool's input says all of the title.</summary>
+    private static bool Says(JsonElement input, string title) => input.ValueKind switch
+    {
+        JsonValueKind.String => input.GetString()!.Contains(title, StringComparison.Ordinal),
+        JsonValueKind.Object => input.EnumerateObject().Any(p => Says(p.Value, title)),
+        JsonValueKind.Array => input.EnumerateArray().Any(v => Says(v, title)),
+        _ => false,
+    };
+
+    private static string PlainTitle(string title) => title.Length > 2 && title[0] == '`' && title[^1] == '`' ? title[1..^1] : title;
 
     private static (string? Kind, string? ToolCallId) ToolCallFacts(string? json)
     {

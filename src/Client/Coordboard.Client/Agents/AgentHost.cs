@@ -2939,13 +2939,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
-        var tool = request.ToolName ?? request.Title ?? "tool";
+        var title = ConsoleSessionManager.PermissionText(request.Title);
+        var tool = ConsoleSessionManager.PermissionText(request.ToolName) ?? title ?? "tool";
         var risk = ConsoleSessionManager.PermissionRisk(toolKind);
         var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
         var (preview, length) = ConsoleSessionManager.PermissionPreview(request.InputJson);
         var args = new Dictionary<string, object?>
         {
-            ["tool_name"] = tool, ["input_preview"] = preview, ["tool_kind"] = toolKind, ["title"] = request.Title, ["risk"] = risk,
+            ["tool_name"] = tool, ["input_preview"] = preview, ["tool_kind"] = toolKind, ["title"] = title, ["risk"] = risk,
         };
         // CB-3631: without a length the board takes a text of this size for one that an older client cut. A shorter one goes
         // without, so that a board from before CB-3631, which refuses an argument it doesn't know, still answers it.

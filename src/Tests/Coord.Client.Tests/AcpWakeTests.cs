@@ -152,6 +152,25 @@ public sealed class AcpWakeTests
     }
 
     [Fact]
+    public async Task CB3631_a_wake_turn_sends_no_secret_in_the_title()
+    {
+        var acp = new FakeAcp();
+        using var h = Make(acp);
+        h.Api.ToolAnswer = (tool, _) => $"{tool}: ok";
+        var wake = await h.Host.WakeAsync(Handle, "test");
+        await wake.Run!;
+        const string command = "export MY_PASSWORD=quokka-7 && echo done";
+
+        await acp.Permissions!(new AcpPermissionRequest(null, command, JsonSerializer.Serialize(new { kind = "execute", title = command, rawInput = new { command } })), CancellationToken.None);
+
+        (string Tool, object Args) call;
+        lock (h.Api.ToolCalls) call = h.Api.ToolCalls.Single(c => c.Tool == "acp_permission_request");
+        var args = JsonSerializer.SerializeToElement(call.Args);
+        args.GetProperty("title").GetString().ShouldBe("export MY_PASSWORD=[REDACTED] && echo done");
+        args.GetRawText().ShouldNotContain("quokka");
+    }
+
+    [Fact]
     public async Task CB3631_a_wake_turn_tells_the_board_the_length_of_a_long_command()
     {
         var acp = new FakeAcp();
