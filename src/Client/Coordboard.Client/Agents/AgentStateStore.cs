@@ -50,6 +50,9 @@ public sealed class SavedAgent
     public string? InterruptedCard { get; set; }
     public List<long> InterruptedMessages { get; set; } = [];
 
+    /// <summary>CB-3801: runs in a row whose program ended by itself with an error.</summary>
+    public int DiedRuns { get; set; }
+
     /// <summary>CB-2351: what ran in the background when the state was saved, and what the last stop ended.</summary>
     public List<string> Background { get; set; } = [];
     public LostBackground? LostBackground { get; set; }
