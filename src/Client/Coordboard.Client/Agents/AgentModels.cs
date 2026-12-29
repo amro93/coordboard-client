@@ -297,6 +297,42 @@ public sealed class AgentState(string handle)
     /// <summary>CB-3822: the limit the board had for the agent at the last sync, to see that it was cleared or shortened there.</summary>
     public DateTimeOffset? LimitOnBoard { get; set; }
 
+    /// <summary>
+    /// CB-3925: a limit this client found, until a list of the agents the board made after it took the report. A list asked for
+    /// before that (<see cref="LimitTakenAt"/>; null: not taken yet) knows nothing of the limit, so it can't say that it was cleared.
+    /// </summary>
+    public DateTimeOffset? LimitFound { get; set; }
+
+    /// <summary>CB-3925: when the board took the report of <see cref="LimitFound"/>.</summary>
+    public DateTimeOffset? LimitTakenAt { get; set; }
+
+    /// <summary>The app hit a usage limit; the board is told next.</summary>
+    public void FoundLimit(DateTimeOffset? until)
+    {
+        LimitUntil = until;
+        LimitFound = until;
+        LimitTakenAt = null;
+    }
+
+    /// <summary>
+    /// CB-3822, CB-3925: takes the limit of a list asked for at <paramref name="askedAt"/>; true when the board cleared or
+    /// shortened the one it had.
+    /// </summary>
+    public bool TakeBoardLimit(DateTimeOffset? limit, DateTimeOffset askedAt, DateTimeOffset now)
+    {
+        LimitUntil = limit;
+        if (LimitFound is { } found)
+        {
+            if (limit != found && !(LimitTakenAt <= askedAt)) return false;
+            LimitOnBoard = found;
+            LimitFound = LimitTakenAt = null;
+        }
+
+        var eased = LimitOnBoard is { } had && had > now && (limit is null || limit < had);
+        LimitOnBoard = limit;
+        return eased;
+    }
+
     // run
     public bool Waking { get; set; }
 
