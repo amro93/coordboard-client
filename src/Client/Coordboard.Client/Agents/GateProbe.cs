@@ -55,7 +55,7 @@ public sealed class GateProbe
 
     /// <summary>CB-1764: one waiter in the machine's gate queue: its place (1 goes next after the running gate), what it
     /// waits to run, its folder, how long it has waited and the estimated time until it gets the lock.</summary>
-    public sealed record GateTicket(int Position, string What, string Dir, DateTimeOffset? Since, TimeSpan Eta)
+    public sealed record GateTicket(int Position, string What, string Dir, DateTimeOffset? Since, TimeSpan Eta, bool Release = false)
     {
         public string Text => $"{What} (#{Position}, eta ~{(int)Math.Ceiling(Math.Max(0, Eta.TotalSeconds) / 60)} min)";
     }
@@ -64,6 +64,9 @@ public sealed class GateProbe
         Environment.GetEnvironmentVariable("GATE_LOCK_DIR") is { Length: > 0 } d
             ? d
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".coordboard", "gate.lock");
+
+    /// <summary>CB-3356: how full the queue is; null on a machine without one.</summary>
+    public TestQueueReport? Load() => GateLoad.Read(_lock, this, _clock.GetUtcNow());
 
     /// <summary>The gate running in place 1 now, or null (no lock, no dir in it, or a beat that stopped).</summary>
     public Gate? Current() => At(_lock);
@@ -136,7 +139,7 @@ public sealed class GateProbe
                 var what = fields.TryGetValue("what", out var w) && w.Length > 0 ? w : "gate";
                 var position = tickets.Count + 1;
                 var eta = TimeSpan.FromSeconds(remaining + (position - 1) * avg);
-                tickets.Add(new GateTicket(position, what, gateDir, ParseSince(fields), eta));
+                tickets.Add(new GateTicket(position, what, gateDir, ParseSince(fields), eta, fields.GetValueOrDefault("kind") == "release"));
             }
             return tickets;
         }

@@ -30,6 +30,8 @@ public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentRepo
     /// <summary>CB-3350: the first call to the HTTP address is news; each later one only raises the count, which goes with the next report.</summary>
     private static ClientReport Compared(ClientReport report) => report with
     {
+        // CB-3356: a minute more of waiting is no news; five are, and the rest goes with the next report.
+        TestQueue = report.TestQueue is { } q ? q with { WaitMinutes = q.WaitMinutes / 5, BusyPercent = 0 } : null,
         Agents = [.. report.Agents.Select(a => a.HttpAddress is { } use ? a with { HttpAddress = new HttpAddressUse(use.FirstSeen, use.FirstSeen, 0) } : a)],
     };
 
@@ -48,7 +50,7 @@ public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentRepo
             if (address is not null) report = await address.AddToAsync(report, ct);
             var body = JsonSerializer.Serialize(Compared(report), Json);
             var now = clock.GetUtcNow();
-            var refresh = report.Agents.Any(a => a.Gate is not null) ? GateRefresh : Refresh;
+            var refresh = report.Agents.Any(a => a.Gate is not null) || report.TestQueue is { Waiting: > 0 } ? GateRefresh : Refresh;
             if (_sent is { } last && last.Body == body && now - last.At < refresh)
             {
                 return;

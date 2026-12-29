@@ -217,7 +217,8 @@ public sealed record ClientActionDto(
 public sealed record ClientReport(string? ClientVersion, int Port, string? WorkRoot, IReadOnlyList<AgentReport> Agents, IReadOnlyList<Agents.CliStatus>? Clis = null,
     WorkRulesReport? WorkRules = null, // CB-2493
     bool StartModes = true, // CB-3615: this client asks the board before every Claude Code start, so the board may offer bypass mode
-    HttpAddressState? HttpAddress = null); // CB-3350
+    HttpAddressState? HttpAddress = null, // CB-3350
+    Agents.TestQueueReport? TestQueue = null); // CB-3356
 
 /// <summary>CB-2493: the command list of the Claude agents here, for the page that asks for the yes. The fingerprint names the exact list.</summary>
 public sealed record WorkRulesReport(int Version, string Fingerprint, IReadOnlyList<WorkRuleGroup> Groups, IReadOnlyList<string> Agents,
