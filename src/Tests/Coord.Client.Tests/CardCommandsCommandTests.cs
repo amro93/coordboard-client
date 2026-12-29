@@ -196,6 +196,25 @@ public sealed class CardCommandsCommandTests
         output.ShouldContain("  to allow: coordboard-client card-commands approve BIM-1");
     }
 
+    [Theory] // CB-3814: the approve line would be refused for these
+    [InlineData("dotnet test\nrm x", "it has a line break")]
+    [InlineData("dotnet test\u202E", "it has a sign that is not shown")]
+    public async Task Show_sends_the_owner_to_the_board_for_a_command_that_can_never_be_allowed(string never, string why)
+    {
+        var store = Store();
+        var ledger = new CardCommandLedger();
+        ledger.Refused("BIM", "BIM-1", [new("build", Build), new("test", never)], DateTimeOffset.UnixEpoch);
+        ledger.Refused("BIM", "BIM-2", [new("build", Build)], DateTimeOffset.UnixEpoch);
+
+        var (code, output, _, _) = await RunAsync(store, _ => CardCommandsLocal.Overview(store.Current, ledger), typed: null, "show");
+
+        code.ShouldBe(0);
+        output.ShouldContain($"  test: (not shown: {why})");
+        output.ShouldContain("  test can't be allowed: change it on the board.");
+        output.ShouldNotContain("card-commands approve BIM-1");
+        output.ShouldContain("  to allow: coordboard-client card-commands approve BIM-2"); // the other card is not touched by it
+    }
+
     [Fact]
     public async Task The_running_client_reads_the_cards_commands_fresh_from_the_board_and_falls_back_to_what_it_refused()
     {

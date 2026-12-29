@@ -71,7 +71,10 @@ public static class CardCommandsCommand
                     var key = CardCommands.Unshowable(w.Card) is null ? w.Card : null;
                     await output.WriteLineAsync($"Waits for your yes: {(w.Card == CardCommandLedger.MergeKey ? "the merge step" : key ?? "(a card whose key is not shown)")}").ConfigureAwait(false);
                     foreach (var c in w.Commands.Where(c => !c.Allowed)) await output.WriteLineAsync($"  {CardCommands.ShownName(c.Gate)}: {Shown(c)}").ConfigureAwait(false);
-                    if (key is not null) await output.WriteLineAsync($"  to allow: {CardCommandsLocal.ApproveFor(key)}{ProjectArg(store, cfg)}").ConfigureAwait(false);
+                    // CB-3814: approve refuses all of them while one can't be allowed, so that line would lead nowhere.
+                    if (w.Commands.FirstOrDefault(c => !c.Allowed && Hidden(c) is not null) is { } never)
+                        await output.WriteLineAsync($"  {CardCommands.ShownName(never.Gate)} can't be allowed: change it on the board.").ConfigureAwait(false);
+                    else if (key is not null) await output.WriteLineAsync($"  to allow: {CardCommandsLocal.ApproveFor(key)}{ProjectArg(store, cfg)}").ConfigureAwait(false);
                 }
 
                 return 0;

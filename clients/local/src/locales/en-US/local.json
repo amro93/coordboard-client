@@ -517,6 +517,7 @@
   "policies.commandsWaiting": "{{card}} waits for your yes",
   "policies.commandsWaitingMerge": "The merge step waits for your yes",
   "policies.commandCannot": "can't be allowed: {{why}}",
+  "policies.commandsChange": "Change that command on the board: until then none of these can be allowed.",
   "policies.commandsType": "To allow, type in a terminal on this computer:",
   "policies.commandsAllowed": "Allowed for this project",
   "policies.commandsNone": "None: no command from the board runs here.",
