@@ -615,6 +615,33 @@ public sealed class ReadingCommandsTests : IDisposable
         Allowed("grep -r a {work}/docs").ShouldBeTrue();
     }
 
+    /// <summary>CB-3663: nothing is kept from one command to the next, so what the last one made is seen by this one.</summary>
+    [Fact]
+    public void A_secret_file_or_a_link_made_right_before_a_command_asks()
+    {
+        var client = Make();
+        Put(_work, "sub/docs/x.md", "x");
+        AllAnswer(true);
+
+        Put(_work, "sub/docs/id_rsa.md", "x");
+        AllAnswer(false);
+        File.Delete(Path.Combine(_work, "sub", "docs", "id_rsa.md"));
+        AllAnswer(true);
+
+        if (OperatingSystem.IsWindows()) return; // links need a right there
+        File.CreateSymbolicLink(Path.Combine(_work, "sub", "docs", "y.md"), Path.Combine(_work, "secret", "creds.txt"));
+        client.Allows(Handle, "cat docs/*.md").ShouldBeFalse(); // a search with -r doesn't follow a link to a file
+        File.Delete(Path.Combine(_work, "sub", "docs", "y.md"));
+        AllAnswer(true);
+        Directory.CreateSymbolicLink(Path.Combine(_work, "src", "docs"), Path.Combine(_work, "secret"));
+        AllAnswer(false);
+
+        void AllAnswer(bool allowed)
+        {
+            foreach (var c in new[] { "cat docs/*.md", "grep -rn x docs" }) client.Allows(Handle, c).ShouldBe(allowed, c);
+        }
+    }
+
     [Theory]
     [InlineData("//{own}/**")]
     [InlineData("/{own}/**")]
