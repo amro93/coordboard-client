@@ -289,8 +289,9 @@ public static class ClientApp
             var manager = new ConsoleSessionManager(sp.GetRequiredService<IAcpSessionClient>(), sp.GetRequiredService<AgentHost>(),
                 config, sp.GetRequiredService<LocalTokenRegistry>(), sp.GetRequiredService<IAgentTokenSource>(), sp.GetRequiredService<IServerApi>(),
                 sp.GetRequiredService<IDeviceTokenSource>(), sp.GetRequiredService<ActivityLog>(), sp.GetRequiredService<TimeProvider>(),
-                kilo: sp.GetService<IKiloServeAttach>());
+                kilo: sp.GetService<IKiloServeAttach>(), reading: sp.GetRequiredService<ReadingCommands>());
             sp.GetRequiredService<AgentHost>().AttachConsole(manager);
+            sp.GetRequiredService<AgentHost>().Reading = sp.GetRequiredService<ReadingCommands>(); // CB-3949
             return manager;
         });
         s.AddHostedService(sp => sp.GetRequiredService<ConsoleSessionManager>());

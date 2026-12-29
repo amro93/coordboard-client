@@ -36,7 +36,9 @@ public sealed class KiloServeAttachTests
 
         public void NotifyConsoleTurnEnded(string handle) { }
 
-        public string? AppOf(string handle) => "kilo-code";
+        public string App { get; set; } = "kilo-code";
+
+        public string? AppOf(string handle) => App;
 
         public void AttachConsole(ConsoleSessionManager console) { }
 
@@ -238,6 +240,21 @@ public sealed class KiloServeAttachTests
         var refused = result.Refused ?? "";
         refused.ShouldContain("no live Kilo session is registered for @kilo-dev");
         refused.ShouldContain("coordboard-client kilo-session kilo-dev --start");
+        serve.Paths.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB3469_an_agent_of_another_app_gets_no_kilo_advice()
+    {
+        var (attach, serve, host, _, _) = Make();
+        host.Target = null;
+        host.App = "claude-code";
+
+        var refused = (await attach.AttachAsync("kilo-dev")).Refused ?? "";
+
+        refused.ShouldContain("in use in a claude-code session");
+        refused.ShouldNotContain("kilo-session");
+        refused.ShouldNotContain("kilo serve");
         serve.Paths.ShouldBeEmpty();
     }
 

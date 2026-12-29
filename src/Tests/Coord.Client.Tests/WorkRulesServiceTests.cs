@@ -87,6 +87,24 @@ public sealed class WorkRulesServiceTests : IDisposable
         FolderIsAsBefore();
     }
 
+    [Theory]
+    [InlineData(false, "not connected to a repository")]
+    [InlineData(true, "check the git sign-in")]
+    public async Task CB3950_a_failed_push_check_names_its_cause(bool remote, string reason)
+    {
+        _service.Approve(_service.Report()!.Fingerprint, "PO");
+        await _service.ChecksAfterYes;
+        // What was fetched stays: the project's command list is read from it.
+        if (remote) Git(_folder, "remote", "set-url", "origin", Path.Combine(_root, "nowhere.git"));
+        else Git(_folder, "config", "--remove-section", "remote.origin");
+
+        await _service.CheckAsync(Agent, CancellationToken.None);
+
+        var line = Line("push_own");
+        line.State.ShouldBe("failed");
+        line.Reason.ShouldNotBeNull().ShouldContain(reason);
+    }
+
     [Fact]
     public async Task The_check_never_sends_its_branch_and_asks_nobody()
     {

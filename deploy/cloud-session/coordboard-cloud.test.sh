@@ -29,6 +29,7 @@ mkdir -p "$tools" "$www"
 : > "$calls"
 
 # --- what the machine has: the keyring tools do nothing here; git, dotnet and apt-get must not be called at all
+real_git="$(command -v git)"
 tool() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$tools/$1"; chmod +x "$tools/$1"; }
 tool secret-tool 'exit 0'
 tool gnome-keyring-daemon 'cat > /dev/null'
@@ -49,6 +50,7 @@ release() { # release <version> <answers|hangs>
 #!/bin/bash
 if [ "\${1:-}" = --version ]; then echo "$1+abcdef0"; exit 0; fi
 [ "\${1:-}" != connect ] || exec bash "$work/connect.sh" "\$@"
+[ "\${1:-}" != link ] || { echo "\$2 in \$PWD" >> "$work/links"; exit 0; }
 [ "\${1:-}" = serve ] || exit 2
 if curl -s -o /dev/null "http://127.0.0.1:$port/"; then echo "Open the local UI: http://127.0.0.1:$port/auth?t=stand-in"; exit 0; fi
 echo "start $1" >> "$work/starts"
@@ -385,5 +387,25 @@ fresh; : > "$calls"
 expect "--from-source while the files can be had" cloud "$here/coordboard-cloud.sh" up --from-source --server "$board" --project ACME
 expect "takes the published client" test "$(version)" = "1.4.1+abcdef0"
 expect "and builds nothing" test ! -s "$calls"
+
+# --- link --from (CB-3950): the client may have made the agent's folder already
+fresh
+expect "a client to link with" cloud "$here/coordboard-cloud.sh" up --server "$board" --project ACME
+tool git "exec '$real_git' \"\$@\""
+repo="$work/repo"; folder="$home/projects/acme-cloud-1"; : > "$work/links"
+"$real_git" init -q -b main "$repo"
+"$real_git" -C "$repo" remote add origin https://git.test/acme.git
+"$real_git" -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m first
+mkdir -p "$folder"
+expect "link --from with an empty folder ends well" cloud "$kept" link cloud-1 --from "$repo"
+expect "the folder is a work copy of the repository" test "$("$real_git" -C "$folder" remote get-url origin 2>/dev/null)" = https://git.test/acme.git
+expect "and the agent is linked there" grep -qx "cloud-1 in $folder" "$work/links"
+expect "again: nothing to do, and it links" cloud "$kept" link cloud-1 --from "$repo"
+mkdir -p "$home/projects/acme-cloud-2"; echo mine > "$home/projects/acme-cloud-2/notes"; : > "$work/links"
+refute "a folder with somebody's files is not used" cloud "$kept" link cloud-2 --from "$repo"
+expect "the message says why" said "has files but no repository"
+expect "the files stay" test "$(cat "$home/projects/acme-cloud-2/notes")" = mine
+expect "and nothing was linked" test ! -s "$work/links"
+forbid
 
 [ "$failed" = 0 ] && echo "all checks passed" || { echo "some checks FAILED"; exit 1; }

@@ -49,6 +49,13 @@ public sealed class KiloServeAttach(IConsoleHost host, ICredentialVault credenti
         var app = host.AppOf(handle) ?? "agent";
         if (host.KiloSession(handle) is not { } target)
         {
+            // CB-3469: a Kilo command helps nobody whose agent runs another app.
+            if (host.AppOf(handle) is { } other && Config.DefaultAdapters.NormalizeApp(other) != "kilo-code")
+            {
+                return KiloAttachResult.Refuse(
+                    $"@{handle} is in use in a {other} session on its computer, and the console can't show that conversation. A message on the board reaches it; the console works again when that session ends");
+            }
+
             return KiloAttachResult.Refuse(
                 $"no live Kilo session is registered for @{handle}: only an agent running under kilo serve (start one with `coordboard-client kilo-session {handle} --start`) can be attached without starting a second agent process");
         }

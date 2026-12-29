@@ -43,10 +43,8 @@ public sealed class ReadingCommands
                 || !call.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object || !Is(p, "name", "approval_request")
                 || !p.TryGetProperty("arguments", out var args) || args.ValueKind != JsonValueKind.Object || !Is(args, "tool_name", "Bash")
                 || args.EnumerateObject().Any(a => a.Name is not ("tool_name" or "input" or "tool_use_id"))
-                || !args.TryGetProperty("input", out var input) || input.ValueKind != JsonValueKind.Object
-                || input.EnumerateObject().Any(a => a.Name is not ("command" or "description" or "timeout" or "run_in_background"))
-                || !input.TryGetProperty("command", out var command) || command.ValueKind != JsonValueKind.String
-                || !Allows(handle, command.GetString()!)) return null;
+                || !args.TryGetProperty("input", out var input) || CommandOf(input) is not { } command
+                || !Allows(handle, command)) return null;
             return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
             {
                 jsonrpc = "2.0",
@@ -58,9 +56,36 @@ public sealed class ReadingCommands
         {
             return null;
         }
-
-        static bool Is(JsonElement e, string name, string value) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() == value;
     }
+
+    /// <summary>
+    /// CB-3949: the same for a request over ACP (the console, a wake turn). Only Claude Code's own shape of a Bash call counts:
+    /// the tool's name and its raw input. The title is for people and is not judged.
+    /// </summary>
+    public bool Allows(string handle, Acp.AcpPermissionRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.InputJson is not { Length: > 0 } json || !WorkRules.ReadingAllowed(_config.Current)
+            || DefaultAdapters.NormalizeApp(_config.Current.Agents.GetValueOrDefault(handle)?.App ?? "") != Claude.ClaudeOptions.App) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement is { ValueKind: JsonValueKind.Object } call && Is(call, "name", "Bash") && Is(call, "kind", "execute")
+                && call.TryGetProperty("rawInput", out var input) && CommandOf(input) is { } command && Allows(handle, command);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool Is(JsonElement e, string name, string value) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() == value;
+
+    /// <summary>The command of a Bash call; null when its input has anything this client doesn't know.</summary>
+    private static string? CommandOf(JsonElement input) =>
+        input.ValueKind == JsonValueKind.Object
+        && !input.EnumerateObject().Any(a => a.Name is not ("command" or "description" or "timeout" or "run_in_background"))
+        && input.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.String ? command.GetString() : null;
 
     /// <summary>Whether the command needs no answer from the board. One that passes is written to the client's log.</summary>
     public bool Allows(string handle, string command)

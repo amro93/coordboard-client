@@ -158,11 +158,12 @@ public sealed record CheckedScript(string Path, bool Exists, bool Allowed, strin
 /// <param name="Committed">Git shows one commit on the check's branch with that file alone and its changed text.</param>
 /// <param name="OwnPushAllowed">The rules let the agent push its own branch.</param>
 /// <param name="OwnPushReached">The client's own trial push (nothing sent) was accepted by the repository's server.</param>
+/// <param name="HasRemote">The agent's folder has a remote <c>origin</c> (CB-3950).</param>
 /// <param name="InstructionsFile">The project's instructions the agent was asked to read; null when it has none.</param>
 /// <param name="Script">The project's test script; null when the project names none.</param>
 /// <param name="TimedOut">The run did not end in time and was stopped.</param>
 public sealed record CheckFacts(string File, bool Committed, bool OwnPushAllowed, bool OwnPushReached, string? InstructionsFile,
-    CheckedScript? Script, bool TimedOut);
+    CheckedScript? Script, bool TimedOut, bool HasRemote = true);
 
 /// <summary>CB-2493: turns the evidence of a check into its lines.</summary>
 public static class CheckJudge
@@ -205,6 +206,7 @@ public static class CheckJudge
 
         var own = !facts.OwnPushAllowed ? new ReadinessItem(ReadinessKeys.PushOwn, ReadinessStates.Failed, "the rules refuse a push of the agent's own branch", ReadinessStates.Retry)
             : facts.OwnPushReached ? new(ReadinessKeys.PushOwn, ReadinessStates.Ok)
+            : !facts.HasRemote ? new(ReadinessKeys.PushOwn, ReadinessStates.Failed, "the agent's folder is not connected to a repository (git has no remote \"origin\"): choose a clone of the project's repository as its folder", ReadinessStates.Retry)
             : new(ReadinessKeys.PushOwn, ReadinessStates.Failed, "the repository's server did not accept a trial push: check the git sign-in on this computer", ReadinessStates.Retry);
 
         var script = facts.Script switch

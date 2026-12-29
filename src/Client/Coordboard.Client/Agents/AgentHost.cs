@@ -1917,6 +1917,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     public void AttachConsole(ConsoleSessionManager console) => Console = console;
 
+    /// <summary>CB-3949: answers a wake turn's requests for commands that only read; null: the board is always asked.</summary>
+    public ReadingCommands? Reading { get; set; }
+
     public string? AppOf(string handle) => _agents.TryGetValue(handle, out var a) ? a.App : null;
 
     public bool IsWakeRunning(string handle) => _agents.TryGetValue(handle, out var a) && (a.Running || a.Waking);
@@ -2957,6 +2960,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// </summary>
     private async Task<bool> AskBoardPermissionAsync(string handle, global::Coordboard.Client.Agents.Acp.AcpPermissionRequest request, CancellationToken ct)
     {
+        if (Reading is { } reading && await Task.Run(() => reading.Allows(handle, request), ct).ConfigureAwait(false)) return true;
         string? toolKind = null;
         if (request.InputJson is { } json)
         {
