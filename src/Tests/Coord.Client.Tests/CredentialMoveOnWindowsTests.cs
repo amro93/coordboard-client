@@ -1,15 +1,16 @@
 using System.Diagnostics;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using Coordboard.Client.Config;
 using Coordboard.Client.Security;
-using Microsoft.Extensions.Time.Testing;
 
 namespace Coord.Client.Tests;
 
 /// <summary>
-/// CB-2910: the move to the new names (CB-1968) in the real Windows Credential Manager, with everything a client keeps there:
-/// update, rollback, update again, a second start and the clean-up. The older build is played by the store itself under the
-/// old names. Only on a Windows build machine, never on somebody's computer, and under a prefix of its own.
+/// CB-2911: the copy of the saved secrets to their new names (CB-1968) in the real Windows Credential Manager, with everything
+/// a client keeps there: update, rollback, update again, a second start, a sign-out in an older client and the removal. The
+/// older build is played by the store itself under the old names, which stay (CB-2926). Only on a Windows machine that GitHub
+/// lends for one run, never on somebody's computer, and under a prefix of its own.
 /// </summary>
 public sealed class CredentialMoveOnWindowsTests : IDisposable
 {
@@ -35,21 +36,56 @@ public sealed class CredentialMoveOnWindowsTests : IDisposable
 
     public void Dispose()
     {
-        if (!OperatingSystem.IsWindows() || !OnABuildMachine) return;
+        if (!OperatingSystem.IsWindows() || !OnGitHubsMachine) return;
+        RemoveAllAsync().GetAwaiter().GetResult();
+        Listed().ShouldBeEmpty("the test leaves nothing in Credential Manager");
+    }
+
+    /// <summary>
+    /// Removes whatever is listed under this test's prefix, also a part of a long secret whose first part is not there: a test
+    /// may have ended in the middle of a write. Each entry is made a short secret of its own first, which the store can delete.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private async Task RemoveAllAsync()
+    {
         var store = new WindowsCredentialStore(_prefix);
-        foreach (var name in CredentialNameMove.NamesOf(Config()))
+        foreach (var name in Listed())
         {
-            store.DeleteAsync(name.OldName).GetAwaiter().GetResult();
-            store.DeleteAsync(name.Name).GetAwaiter().GetResult();
+            await store.SetAsync(name, []);
+            await store.DeleteAsync(name);
         }
     }
 
-    private static bool OnABuildMachine => Environment.GetEnvironmentVariable("GITHUB_ACTIONS") is "true";
+    /// <summary>
+    /// A machine of GitHub's own, for one run. Three variables together, which its runner sets: one that somebody has set on
+    /// their own computer is not enough, and neither is a runner that a person installed (that one is "self-hosted").
+    /// </summary>
+    private static bool OnGitHubsMachine =>
+        Environment.GetEnvironmentVariable("GITHUB_ACTIONS") is "true"
+        && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") is "github-hosted"
+        && Environment.GetEnvironmentVariable("GITHUB_RUN_ID") is { Length: > 0 };
+
+    private const string OnlyThere = "only on GitHub's own Windows machines: it writes to the real Credential Manager";
+
+    [Fact]
+    public async Task The_clean_up_of_these_tests_also_removes_a_part_without_its_first_part()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows() && OnGitHubsMachine, OnlyThere);
+        if (!OperatingSystem.IsWindows()) return;
+        var store = new WindowsCredentialStore(_prefix);
+        await store.SetAsync("long", RandomNumberGenerator.GetBytes(5000), TestContext.Current.CancellationToken);
+        await store.SetAsync("half#1", RandomNumberGenerator.GetBytes(100), TestContext.Current.CancellationToken); // as after a write that was cut off
+        Listed().Count.ShouldBeGreaterThan(2);
+
+        await RemoveAllAsync();
+
+        Listed().ShouldBeEmpty();
+    }
 
     [Fact]
     public async Task Everything_a_client_saved_survives_update_rollback_and_update_again()
     {
-        Assert.SkipUnless(OperatingSystem.IsWindows() && OnABuildMachine, "only on a Windows build machine: it writes to the real Credential Manager");
+        Assert.SkipUnless(OperatingSystem.IsWindows() && OnGitHubsMachine, OnlyThere);
         if (!OperatingSystem.IsWindows()) return;
         var ct = TestContext.Current.CancellationToken;
         var older = new WindowsCredentialStore(_prefix); // the build before CB-1968: the same store, the old names
@@ -81,7 +117,7 @@ public sealed class CredentialMoveOnWindowsTests : IDisposable
         await updated.SetAsync(signIn, saved[signIn], ct);
         await ShouldHoldAsync("after the update");
 
-        // 2. Going back within the waiting time: the older build finds everything, the renewed sign-in too, and renews it again.
+        // 2. Going back: the older build finds everything, the renewed sign-in too, and renews it again.
         await OlderShouldHoldAsync("after the rollback");
         saved[signIn] = RandomNumberGenerator.GetBytes(900);
         await older.SetAsync(signIn.OldName, saved[signIn], ct);
@@ -93,22 +129,21 @@ public sealed class CredentialMoveOnWindowsTests : IDisposable
         second.Failed.ShouldBeEmpty();
         await ShouldHoldAsync("after the second update");
 
-        // 4. The old names stay for the waiting time, and go after it.
-        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
-        List<string> log = [];
-        var cleanUp = CredentialNameMove.DeleteOldNamesWhenSafeAsync(new CredentialVault(new WindowsCredentialStore(_prefix)), Config, null, false, clock, log.Add, ct);
-        clock.Advance(CredentialNameMove.DeleteAfter - TimeSpan.FromSeconds(1));
-        cleanUp.IsCompleted.ShouldBeFalse();
-        await OlderShouldHoldAsync("just before the clean-up");
-        clock.Advance(TimeSpan.FromSeconds(1));
-        (await cleanUp).ShouldBeTrue();
-        log.Count(l => l.EndsWith("old name removed", StringComparison.Ordinal)).ShouldBe(names.Count, string.Join('\n', log));
-        await ShouldHoldAsync("after the clean-up");
-        foreach (var name in names) (await older.GetAsync(name.OldName, ct)).ShouldBeNull($"an older build finds nothing any more: {name.OldName}");
+        // 4. Both names are there, each once: no part is left of the longer sign-ins from before.
+        Listed().ShouldBe(names.SelectMany(n => new[] { n.OldName, n.Name }), ignoreOrder: true);
 
-        // Credential Manager's own list: the new names only, no part of a longer secret left over.
-        Listed().ShouldBe(names.Select(n => n.Name), ignoreOrder: true);
-        foreach (var name in names) (await updated.DeleteAsync(name, ct)).ShouldBeTrue();
+        // 5. Signed out in the older build: the next start doesn't bring the sign-in back by its new name. The rest stays.
+        (await older.DeleteAsync(signIn.OldName, ct)).ShouldBeTrue();
+        saved.Remove(signIn);
+        var third = new CredentialVault(new WindowsCredentialStore(_prefix));
+        (await third.CopyOldNamesAsync(names, ct)).Failed.ShouldBeEmpty();
+        (await third.GetAsync(signIn, ct)).ShouldBeNull();
+        await ShouldHoldAsync("after the sign-out");
+        await OlderShouldHoldAsync("after the sign-out");
+        Listed().ShouldBe(saved.Keys.SelectMany(n => new[] { n.OldName, n.Name }), ignoreOrder: true);
+
+        // 6. Removing a secret removes it under both names.
+        foreach (var name in saved.Keys) (await third.DeleteAsync(name, ct)).ShouldBeTrue();
         Listed().ShouldBeEmpty();
     }
 }
