@@ -350,15 +350,24 @@ public sealed class AgentFolders(
     /// <summary>
     /// CB-3635: the last try to link this folder failed, and the next one would have to try again (<see cref="LinkProblem"/>): the
     /// finding stays until then. A folder linked by hand meanwhile needs no try, so its finding goes and the agent is woken.
+    /// CB-3432: so does one whose obstacle is gone, for the agent's wake tries again. Only an obstacle that was seen when the link
+    /// failed counts: after any other failure the files look writable all the time, and the agent would be woken every minute.
     /// </summary>
     private bool StillNotLinked(string handle, string folder)
     {
         if (!_problems.TryGetValue(handle, out var p) || !p.Problem.StartsWith($"{LinkFailed}{folder} to the board ", StringComparison.Ordinal)) return false;
         var cfg = config.Current;
         var app = cfg.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } recorded ? recorded : p.App;
-        return !WorkFolderCheck.BoardLink(app, folder, cfg.Project, configPath).Linked || LacksRules(app, folder, cfg)
+        var needsATry = !WorkFolderCheck.BoardLink(app, folder, cfg.Project, configPath).Linked || LacksRules(app, folder, cfg)
             || FolderOwner.Other(handle, app, folder, cfg.Project, configPath, _apps) is not null || FolderOwner.LacksProject(handle, app, folder, config, _apps);
+        return needsATry && !(_linkBlocked.GetValueOrDefault(handle) && WorkFolderCheck.CanWriteLink(_apps.LinkedFiles(app, folder), canWrite));
     }
+
+    /// <summary>CB-3432: agents whose link failed last, and whether <see cref="WorkFolderCheck.CanWriteLink"/> saw what was in the way.</summary>
+    private readonly ConcurrentDictionary<string, bool> _linkBlocked = new(StringComparer.OrdinalIgnoreCase);
+
+    private void NoteWhatBlocks(string handle, string app, string folder) =>
+        _linkBlocked[handle] = !WorkFolderCheck.CanWriteLink(_apps.LinkedFiles(app, folder), canWrite);
 
     /// <summary>CB-3635: the list has its yes, but a Claude agent's folder has none of its rules: the agent could not work there.</summary>
     private bool LacksRules(string app, string folder, ClientConfig cfg) =>
@@ -492,6 +501,7 @@ public sealed class AgentFolders(
         // CB-3461: a folder taken over from another agent.
         if (FolderOwner.Settle(handle, app, folder, config, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath, AtHome, log, _apps) is { } others)
         {
+            NoteWhatBlocks(handle, app, folder);
             return others;
         }
 
@@ -519,6 +529,8 @@ public sealed class AgentFolders(
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {
+            NoteWhatBlocks(handle, app, folder);
+            // CB-4068: the board knows this sentence by its words and says the next step in the reader's language: don't reword it.
             return $"{LinkFailed}{folder} to the board failed: {e.Message.TrimEnd('.')}. Repair that, then press Start on @{handle}'s page: the client tries again";
         }
     }

@@ -478,7 +478,7 @@ public static class AgentLink
         return written;
     }
 
-    private static JsonObject Parse(string? existing, string name)
+    internal static JsonObject Parse(string? existing, string name)
     {
         try
         {

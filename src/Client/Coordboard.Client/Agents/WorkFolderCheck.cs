@@ -114,6 +114,40 @@ public static class WorkFolderCheck
             : $"the client cannot write to {folder} (permission denied), so linking it or committing there fails. Give the client's user write access, or choose a folder it owns.";
 
     /// <summary>
+    /// CB-3432: whether the app's link files (<see cref="IAgentAppCatalog.LinkedFiles"/>) could be written now; nothing is changed.
+    /// It knows the usual obstacles (a folder where the file belongs, a file or folder without write access, a file that is not
+    /// valid JSON), not every one: a yes is no promise that the link succeeds.
+    /// </summary>
+    public static bool CanWriteLink(IEnumerable<string> files, Func<string, bool>? canWrite = null)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        return files.All(file =>
+        {
+            if (Directory.Exists(file)) return false;
+            var parent = Path.GetDirectoryName(file);
+            while (parent is not null && !Directory.Exists(parent))
+            {
+                if (File.Exists(parent)) return false;
+                parent = Path.GetDirectoryName(parent); // link makes the folders in between
+            }
+
+            if (parent is null || NotWritable(parent, canWrite) is not null) return false;
+            if (!File.Exists(file)) return true;
+            try
+            {
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                using var reader = new StreamReader(stream);
+                AgentLink.Parse(reader.ReadToEnd(), Path.GetFileName(file));
+                return true;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                return false;
+            }
+        });
+    }
+
+    /// <summary>
     /// 5. Why <paramref name="folder"/> is no work folder when it sits inside another agent's folder or the merge worker's
     /// (the same folder is CB-1327's shared-folder check).
     /// </summary>
