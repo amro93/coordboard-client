@@ -117,7 +117,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         psi.CreateNoWindow = true;
         // CB-1204: the agent's configured environment (e.g. CLAUDE_CODE_EXECUTABLE), on top of the client's.
         foreach (var (name, value) in _agent.Environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
-        if (_ledger is { Client.Length: > 0 }) psi.Environment[AcpProcessLedger.StartedBy] = _ledger.Client; // CB-4053
+        _ledger?.Mark(psi); // CB-4053
         try
         {
             _proc = Process.Start(psi) ?? throw new AcpStartException(AcpFailure.StartFailed, $"'{_agent}' did not start");
@@ -246,7 +246,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         {
             while (!token.IsCancellationRequested && await proc.StandardOutput.ReadLineAsync(token).ConfigureAwait(false) is { } line)
             {
-                if (first && !OperatingSystem.IsWindows() && Volatile.Read(ref _row) is { } row)
+                if (first && Volatile.Read(ref _row) is { } row)
                 {
                     // Only if it is still the one that runs: a row taken off meanwhile stays off.
                     var now = _ledger!.Refresh(row);

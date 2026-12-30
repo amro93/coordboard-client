@@ -919,6 +919,11 @@ public static class LocalApi
                 return Results.Problem(detail: "This client can't restart itself: stop it and start it again.", statusCode: 409);
             }
 
+            if (restarter.Problem is { } problem)
+            {
+                return Results.Problem(detail: $"The client was not restarted: {problem}.", statusCode: 409);
+            }
+
             try
             {
                 restarter.Restart(withoutPortOption: true);

@@ -48,8 +48,11 @@ public sealed class AgentWindowOpener(
 
     public TimeSpan VerifyDelay { get; init; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>CB-4196: after how many further looks (3: about 6 s) the board is told that the window waits. One that joins sooner has nothing to say.</summary>
+    public int NoteAfter { get; init; } = 3;
+
     /// <param name="handle">The agent whose window opens.</param>
-    /// <param name="progress">CB-3636: told once when a Claude Code window is open and the client waits for it to join the board.</param>
+    /// <param name="progress">CB-3636: told once when a Claude Code window has not joined the board after <see cref="NoteAfter"/> looks.</param>
     /// <param name="ct">Ends the wait.</param>
     public Task<AgentWindowResult> OpenAsync(string handle, Func<string, Task>? progress = null, CancellationToken ct = default)
     {
@@ -188,6 +191,7 @@ public sealed class AgentWindowOpener(
                 return new(Failed, $"@{handle}'s running turn did not stop within {EndRunWait.TotalSeconds:0} s: no window was opened; try again", conversation, folder);
             }
 
+            var watch = await WindowWatch.BeginAsync(processes, exe, window.File, ct).ConfigureAwait(false);
             var before = clock.GetUtcNow();
             int pid;
             try
@@ -220,7 +224,14 @@ public sealed class AgentWindowOpener(
                         conversation, folder, pid);
                 }
 
-                if (read == 0) await WaitsAsync(handle, progress).ConfigureAwait(false);
+                if (await watch.ClosedAsync(pid, ct).ConfigureAwait(false))
+                {
+                    var refused = host.AttachRefusedSince(handle, before) is { } r ? $" (the client refused its board connection: {r})" : "";
+                    return new(Failed, $"a window opened (pid {pid}), but the window was closed before Claude Code joined the board{refused}. " +
+                        $"The client runs @{handle} again. To run it by hand: {line}", conversation, folder, pid);
+                }
+
+                if (read == NoteAfter) await WaitsAsync(handle, progress).ConfigureAwait(false);
             }
 
             var why = await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, config.Current, pid, before, ct).ConfigureAwait(false);

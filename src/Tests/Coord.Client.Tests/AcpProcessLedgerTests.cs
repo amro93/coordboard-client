@@ -25,6 +25,12 @@ public sealed class AcpProcessLedgerTests : IDisposable
 
     public void Dispose()
     {
+        foreach (var run in _runs)
+        {
+            run.Kill();
+            run.Dispose();
+        }
+
         foreach (var process in _started)
         {
             if (!process.HasExited) process.Kill(entireProcessTree: true);
@@ -94,10 +100,11 @@ public sealed class AcpProcessLedgerTests : IDisposable
         await HostHarness.Eventually(() => Pids().Length == 4);
         _store.LoadAcpProcesses().Select(r => r.Handle).ShouldBe(["kilo-dev", "claude-dev"], ignoreOrder: true);
         var all = Pids();
-        // Not Windows: the first answer writes the program again, for the process became another one after its start.
+        // The first answer writes the program again: not Windows, for the process became another one after its start; Windows, for it
+        // may have had no name yet. A busy machine needs a while for two answers.
         await first.SendMessageAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize"}""");
         await second.SendMessageAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize"}""");
-        await HostHarness.Eventually(() => _store.LoadAcpProcesses().All(r => ProcessIdentity.Of(r.Pid)?.Program == r.Program));
+        await HostHarness.Eventually(() => _store.LoadAcpProcesses().All(r => r.Program.Length > 0 && ProcessIdentity.Of(r.Pid)?.Program == r.Program), 30_000);
 
         await NewClient().ReapAsync();
 
@@ -386,6 +393,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
         await HostHarness.Eventually(() => Pids().Length == 2);
         var all = Pids();
         _store.LoadAcpProcesses().ShouldHaveSingleItem().Handle.ShouldBe("kilo-dev");
+        await HostHarness.Eventually(() => _store.LoadAcpProcesses().Single().Program.Length > 0, 30_000); // Windows may name it a moment later
 
         await NewClient().ReapAsync();
 
@@ -428,6 +436,109 @@ public sealed class AcpProcessLedgerTests : IDisposable
 
         Runs(child).ShouldBeFalse();
         _store.LoadAcpProcesses().ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// CB-3303: an agent that starts its commands as Claude Code does, each in a session and process group of its own. It then ends
+    /// (or, with <paramref name="staysOn"/>, does not). Gives the number of each command.
+    /// </summary>
+    private async Task<int[]> CommandsOfTheirOwnGroupAsync(string client, string commands, int count, bool staysOn = false)
+    {
+        var script = $"cd '{_dir}'; {commands} {(staysOn ? "wait" : "sleep 0.2")}";
+        var run = new SystemProcessRunner(new AcpProcessLedger(_store, _log, client)).Start(new ProcessSpec("sh", ["-c", script], _dir,
+            new Dictionary<string, string>(), null, Owner: Owner));
+        _runs.Add(run);
+        if (!staysOn) await run.Exit.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => Directory.GetFiles(_dir, "*.pid").Count(f => File.ReadAllText(f).Trim().Length > 0) == count);
+        int[] pids = [.. Directory.GetFiles(_dir, "*.pid").Order(StringComparer.Ordinal).Select(f => int.Parse(File.ReadAllText(f), CultureInfo.InvariantCulture))];
+        pids.ShouldAllBe(p => Runs(p));
+        return pids;
+    }
+
+    private static string Command(string name) => $"setsid sh -c 'echo $$ > {name}.pid; exec sleep 600' </dev/null >/dev/null 2>&1 &";
+
+    private readonly List<IAgentProcess> _runs = [];
+
+    [Fact]
+    public async Task What_an_ended_agent_left_in_process_groups_of_their_own_is_ended_though_its_row_is_gone()
+    {
+        if (!SeesGroups) return;
+        var left = await CommandsOfTheirOwnGroupAsync(GoneClient, Command("a") + Command("b"), 2);
+        await HostHarness.Eventually(() => _store.LoadAcpProcesses().Count == 0);
+        var stranger = Endless();
+
+        await NewClient().ReapAsync();
+
+        left.Where(Runs).ShouldBeEmpty();
+        Runs(stranger.Id).ShouldBeTrue();
+        var line = _log.Snapshot().ShouldHaveSingleItem();
+        line.Message.ShouldStartWith("ended what agents of an earlier client had left running: ");
+        left.ShouldAllBe(p => line.Message.Contains($"sleep (process {p})", StringComparison.Ordinal));
+        _store.LoadAcpClients().ShouldBeEmpty("nothing is left to look for");
+    }
+
+    [Fact]
+    public async Task What_carries_the_mark_of_a_client_that_runs_or_of_one_this_list_does_not_know_is_not_touched()
+    {
+        if (!SeesGroups) return;
+        var client = Endless();
+        var running = await CommandsOfTheirOwnGroupAsync(ProcessIdentity.Of(client.Id)!.Key, Command("a"), 1);
+        // A client with a data folder of its own, for instance in a container: its number says nothing here.
+        var start = new ProcessStartInfo("sleep", ["600"]) { UseShellExecute = false };
+        start.Environment[AcpProcessLedger.StartedBy] = "2147483645@1";
+        var foreign = Process.Start(start)!;
+        _started.Add(foreign);
+        try
+        {
+            await NewClient().ReapAsync();
+
+            Runs(running[0]).ShouldBeTrue();
+            Runs(foreign.Id).ShouldBeTrue();
+            _log.Snapshot().ShouldBeEmpty();
+            _store.LoadAcpClients().ShouldHaveSingleItem("it still runs");
+        }
+        finally
+        {
+            await EndAloneAsync(running[0]);
+        }
+    }
+
+    [Fact]
+    public async Task A_client_that_a_command_of_an_ended_agent_started_spares_itself_and_its_own_command_line()
+    {
+        if (!SeesGroups) return;
+        // As in "coordboard-client | tee log": the second program shares the process group with the client.
+        var pids = await CommandsOfTheirOwnGroupAsync(GoneClient,
+            "setsid sh -c 'sleep 600 & echo $! > a.pid; sleep 600 & echo $! > b.pid; wait' </dev/null >/dev/null 2>&1 &" + Command("c"), 3);
+        var (self, beside, other) = (pids[0], pids[1], pids[2]);
+        try
+        {
+            await new AcpProcessLedger(_store, _log, ProcessIdentity.Of(self)!.Key, self).ReapAsync();
+
+            Runs(self).ShouldBeTrue();
+            Runs(beside).ShouldBeTrue();
+            Runs(other).ShouldBeFalse();
+            _log.Snapshot().ShouldContain(e => e.Message.StartsWith("left running: processes ", StringComparison.Ordinal)
+                && e.Message.EndsWith("that an agent of an earlier client started, because a client was started from there", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await EndAloneAsync(self);
+            await EndAloneAsync(beside);
+        }
+    }
+
+    [Fact]
+    public async Task An_agent_that_is_left_running_keeps_its_commands()
+    {
+        if (!SeesGroups) return;
+        var pids = await CommandsOfTheirOwnGroupAsync(GoneClient, Command("a") + "sleep 600 & echo $! > b.pid;", 2, staysOn: true);
+        var self = pids[1];
+
+        await new AcpProcessLedger(_store, _log, ProcessIdentity.Of(self)!.Key, self).ReapAsync();
+
+        pids.ShouldAllBe(p => Runs(p));
+        await EndAloneAsync(pids[0]);
     }
 
     [Fact]

@@ -60,6 +60,9 @@ public sealed record ClientUpdateContext(
     string? PointerPath,
     string TempDir)
 {
+    /// <summary>CB-4183: why no other client can take over from this one (its keyring would be gone); null when one can.</summary>
+    public string? CannotBeFollowed { get; init; }
+
     /// <summary>This process (its exe's folder, its arguments and the folder it was started in).</summary>
     public static ClientUpdateContext ForThisProcess(ConfigStore config)
     {
@@ -72,7 +75,10 @@ public sealed record ClientUpdateContext(
             StartDirectory ?? Environment.CurrentDirectory,
             config.Current.Port,
             ClientBuilds.PathFor(config.FilePath),
-            Path.GetTempPath());
+            Path.GetTempPath())
+        {
+            CannotBeFollowed = KeyringSession.Problem(),
+        };
     }
 
     /// <summary>The working folder at start (Program sets it first thing; the client may change folders later).</summary>
@@ -198,6 +204,11 @@ public sealed class ClientUpdater(IClientBuildFeed feed, IUpdateLauncher launche
                 return Failed(build, "This client has no client.json folder to keep its build pointer in.");
             }
 
+            if (context.CannotBeFollowed is { } alone)
+            {
+                return Refused(build, alone);
+            }
+
             log?.Write(LogKinds.Info, null, $"update: downloading {build.File} ({build.Version})");
             Directory.CreateDirectory(context.TempDir);
             zip = Path.Combine(context.TempDir, $"coordboard-client-{Guid.NewGuid():N}.zip");
@@ -222,7 +233,7 @@ public sealed class ClientUpdater(IClientBuildFeed feed, IUpdateLauncher launche
             log?.Write(LogKinds.Info, null, $"update: {build.Version} unpacked into {newDir}");
             if (await launcher.TryBuildAsync(ClientBuilds.ExeIn(newDir), build.Version, ct).ConfigureAwait(false) is { } reason)
             {
-                return Refused(build, reason);
+                return Refused(build, $"the new build was tried before the running client stopped, and {reason}");
             }
 
             untried = null;
@@ -261,10 +272,9 @@ public sealed class ClientUpdater(IClientBuildFeed feed, IUpdateLauncher launche
         }
     }
 
-    /// <summary>CB-2684: the new build does not run here: this client goes on, and the board hears why like for a rollback.</summary>
-    private ClientUpdateResult Refused(ClientBuildManifest build, string reason)
+    /// <summary>CB-2684: the new build can't run here: this client goes on, and the board hears why like for a rollback.</summary>
+    private ClientUpdateResult Refused(ClientBuildManifest build, string why)
     {
-        var why = $"the new build was tried before the running client stopped, and {reason}";
         log?.Write(LogKinds.Error, null, $"update to {build.Version} refused: {why}");
         try
         {

@@ -261,6 +261,26 @@ public sealed class AgentStateStore : IDisposable
         return rows;
     }
 
+    /// <summary>CB-3303: a client that started agents; it stays known until a later one has ended what they left.</summary>
+    public void SaveAcpClient(string client) =>
+        WithDb(db => Exec(db, null, "INSERT INTO acp_clients(client_instance) VALUES ($c) ON CONFLICT DO NOTHING", ("$c", client)));
+
+    public List<string> LoadAcpClients()
+    {
+        var clients = new List<string>();
+        WithDb(db =>
+        {
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT client_instance FROM acp_clients";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) clients.Add(r.GetString(0));
+        });
+        return clients;
+    }
+
+    public void DeleteAcpClient(string client) =>
+        WithDb(db => Exec(db, null, "DELETE FROM acp_clients WHERE client_instance = $c", ("$c", client)));
+
     public void DeleteAcpProcess(int pid, string started) =>
         WithDb(db => Exec(db, null, "DELETE FROM acp_processes WHERE pid = $pid AND start_time = $st", ("$pid", pid), ("$st", started)));
 
@@ -776,6 +796,7 @@ public sealed class AgentStateStore : IDisposable
                 calls INTEGER NOT NULL, PRIMARY KEY(project, handle));
             CREATE TABLE IF NOT EXISTS remembered_runs(project TEXT NOT NULL, handle TEXT NOT NULL, file_name TEXT NOT NULL,
                 args TEXT NOT NULL, work_dir TEXT NOT NULL, saved_at TEXT NOT NULL, PRIMARY KEY(project, handle));
+            CREATE TABLE IF NOT EXISTS acp_clients(client_instance TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS acp_processes(pid INTEGER NOT NULL, start_time TEXT NOT NULL, exe TEXT NOT NULL, project TEXT NOT NULL,
                 handle TEXT NOT NULL, run_id TEXT NULL, client_instance TEXT NOT NULL, PRIMARY KEY(pid, start_time));
             """);
