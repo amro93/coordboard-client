@@ -289,7 +289,7 @@ public sealed class McpProxyTests
     {
         var n = 0;
         var rig = new Rig((_, _) => Interlocked.Increment(ref n) == 1
-            ? throw new HttpRequestException("connection refused")
+            ? throw Refused()
             : Json200("""{"jsonrpc":"2.0","id":1,"result":{}}"""));
         rig.Proxy.RetryDelays = [TimeSpan.Zero];
 
@@ -297,6 +297,27 @@ public sealed class McpProxyTests
 
         ctx.Response.StatusCode.ShouldBe(200);
         rig.Handler.Calls.Count.ShouldBe(2);
+    }
+
+    // What SocketsHttpHandler throws when no connection could be made.
+    private static HttpRequestException Refused() => new(HttpRequestError.ConnectionError, "connection refused");
+
+    [Theory]
+    [InlineData(HttpRequestError.ResponseEnded)]
+    [InlineData(HttpRequestError.Unknown)] // a reset while sending or waiting
+    public async Task CB3995_a_tools_call_whose_connection_was_lost_is_sent_once_because_the_board_may_have_done_it(HttpRequestError lost)
+    {
+        var rig = new Rig((_, _) => throw new HttpRequestException(lost, "An error occurred while sending the request."));
+        rig.Proxy.RetryDelays = [TimeSpan.Zero, TimeSpan.Zero];
+
+        ShouldSayTheBoardIsAway(await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"x"}"""), bearer: rig.Token));
+        rig.Handler.Calls.Count.ShouldBe(1);
+
+        // With a key the board does the write once, however often it arrives; and a request that writes nothing may be repeated.
+        await rig.SendAsync(Call("task_update", """{"key":"BIM-1","note":"y"}"""), bearer: rig.Token, idempotencyKey: "call-1");
+        rig.Handler.Calls.Count.ShouldBe(4);
+        await rig.SendAsync(Encoding.UTF8.GetBytes("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""), bearer: rig.Token);
+        rig.Handler.Calls.Count.ShouldBe(7);
     }
 
     // CB-2196: what SocketsHttpHandler throws when a connect runs past BoardHttp.ConnectTimeout.
@@ -380,15 +401,20 @@ public sealed class McpProxyTests
     [InlineData("no connection")]
     [InlineData("time limit")]
     [InlineData("broken off")]
+    [InlineData("broken off after its first bytes")]
     [InlineData("no token")]
     public async Task CB3995_calls_without_an_answer_from_the_board_are_not_a_loop(string outage)
     {
         var away = true;
         var rig = new Rig((_, _) => !away ? Json200("""{"jsonrpc":"2.0","id":1,"result":{}}""") : outage switch
         {
-            "no connection" => throw new HttpRequestException("connection refused"),
+            "no connection" => throw Refused(),
             "time limit" => throw ConnectTimedOut(),
             "broken off" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new BrokenStream()) { Headers = { ContentLength = 7 } } },
+            "broken off after its first bytes" => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(new BrokenStream("{\"jsonrpc\":")) { Headers = { ContentLength = 70, ContentType = new("application/json") } },
+            },
             "no token" => throw new Coordboard.Client.Server.ServerApiException(502, "POST /token → 502: <html>Bad Gateway</html>"),
             _ => GatewayPage((HttpStatusCode)int.Parse(outage, System.Globalization.CultureInfo.InvariantCulture)),
         });
@@ -479,6 +505,11 @@ public sealed class McpProxyTests
         loops.ShouldBeEmpty();
     }
 
+    private sealed class AnswerHandler(Func<HttpResponseMessage> answer) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(answer());
+    }
+
     /// <summary>The bridge's HTTP client, straight into the proxy.</summary>
     private sealed class ProxyHandler(Rig rig) : HttpMessageHandler
     {
@@ -492,14 +523,77 @@ public sealed class McpProxyTests
         }
     }
 
-    /// <summary>An answer whose connection breaks before its first byte.</summary>
-    private sealed class BrokenStream : MemoryStream
+    /// <summary>An answer whose connection breaks after <paramref name="first"/>.</summary>
+    private sealed class BrokenStream(string first = "") : MemoryStream
     {
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            throw new IOException("The response ended prematurely.");
+        private byte[]? _first = first.Length == 0 ? null : Encoding.UTF8.GetBytes(first);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var bytes = Interlocked.Exchange(ref _first, null) ?? throw new IOException("The response ended prematurely.");
+            bytes.CopyTo(buffer);
+            return ValueTask.FromResult(bytes.Length);
+        }
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken) =>
             throw new IOException("The response ended prematurely.");
+    }
+
+    /// <summary>A real connection: the server reads the whole call, answers with <paramref name="answer"/> and hangs up.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 70\r\n\r\n{\"jsonrpc\":")]
+    [InlineData("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")]
+    public async Task CB3995_the_bridge_sends_a_tools_call_once_when_its_answer_is_lost(string answer)
+    {
+        var call = Encoding.UTF8.GetString(Call("task_update", """{"key":"BIM-1","note":"x"}""", 4));
+        using var server = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        var arrived = 0;
+        var serving = Task.Run(async () =>
+        {
+            while (true)
+            {
+                using var client = await server.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var got = new StringBuilder();
+                var buffer = new byte[4096];
+                while (!got.ToString().Contains(call, StringComparison.Ordinal) && await stream.ReadAsync(buffer) is > 0 and var n)
+                {
+                    got.Append(Encoding.UTF8.GetString(buffer, 0, n));
+                }
+
+                Interlocked.Increment(ref arrived);
+                await stream.WriteAsync(Encoding.UTF8.GetBytes(answer));
+            }
+        });
+        using var http = new HttpClient();
+        var output = new StringWriter();
+
+        await McpStdioCommand.PumpAsync(http, $"http://127.0.0.1:{((IPEndPoint)server.LocalEndpoint).Port}/mcp", "t", new StringReader(call), output, TextWriter.Null);
+        server.Stop();
+        await Should.ThrowAsync<Exception>(() => serving); // the accept ended with the server
+
+        arrived.ShouldBe(1);
+        using var doc = System.Text.Json.JsonDocument.Parse(output.ToString());
+        doc.RootElement.GetProperty("id").GetInt32().ShouldBe(4);
+        output.ToString().ShouldContain("Wait about 30 seconds");
+    }
+
+    [Fact]
+    public async Task CB3995_the_bridge_sends_a_tools_call_again_when_no_connection_was_made()
+    {
+        var n = 0;
+        using var http = new HttpClient(new AnswerHandler(() => ++n < 3 ? throw Refused() : Json200("""{"jsonrpc":"2.0","id":1,"result":{"done":true}}""")));
+        var output = new StringWriter();
+
+        await McpStdioCommand.PumpAsync(http, "http://127.0.0.1:7788/mcp", "t", new StringReader(Encoding.UTF8.GetString(Call("task_update", "{}"))), output, TextWriter.Null);
+
+        n.ShouldBe(3);
+        output.ToString().ShouldContain("\"done\":true");
     }
 
     [Theory]

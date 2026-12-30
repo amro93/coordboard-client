@@ -47,12 +47,12 @@ public sealed class DaemonLink : HttpMessageHandler
     {
         if (Target is not { } target)
         {
-            throw new HttpRequestException("connection refused (the coordboard client is not running)");
+            throw new HttpRequestException(HttpRequestError.ConnectionError, "connection refused (the coordboard client is not running)");
         }
 
         if (Interlocked.Decrement(ref _failNext) >= 0)
         {
-            throw new HttpRequestException("connection reset (dropped)");
+            throw new HttpRequestException(HttpRequestError.ConnectionError, "connection reset (dropped)");
         }
 
         Interlocked.CompareExchange(ref _failNext, 0, -1);
