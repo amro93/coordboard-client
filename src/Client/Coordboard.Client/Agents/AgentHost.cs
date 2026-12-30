@@ -1470,7 +1470,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             try
             {
                 process = await StartAcpTurnAsync(a, workDir, prompt, token, mcpUrl, cfg, run.FreshSession ? null : a.CliSessionId, chosen).ConfigureAwait(false);
-                process ??= _runner.Start(spec);
+                process ??= _runner.Start(spec with { Owner = new Acp.AcpProcessOwner(project, a.Handle, run.RunId) });
             }
             catch (Exception e)
             {

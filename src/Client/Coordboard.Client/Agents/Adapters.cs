@@ -32,7 +32,9 @@ public sealed record ProcessSpec(
     IReadOnlyDictionary<string, string> Env,
     string? StdIn,
     // CB-2351: the input stays open for more messages (JSON lines) until the client closes it.
-    bool TakesMessages = false);
+    bool TakesMessages = false,
+    // CB-3303: whose agent this is. Its process is written down, so a client that starts can end what a killed one left.
+    Acp.AcpProcessOwner? Owner = null);
 
 /// <summary>What the adapter read from the agent app's output during a run.</summary>
 public sealed class RunUsage

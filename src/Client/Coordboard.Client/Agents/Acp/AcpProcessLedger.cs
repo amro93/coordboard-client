@@ -14,8 +14,8 @@ public sealed record AcpProcessOwner(string Project, string Handle, Guid? RunId)
 public sealed record AcpProcessRow(int Pid, string Started, string Program, string Project, string Handle, Guid? RunId, string Client);
 
 /// <summary>
-/// CB-1971: the agent processes of this computer's clients, so that a client that starts can end what a crashed one left. A
-/// process is ended only when its number, its start and its program are all the ones that were written: a number the system
+/// CB-1971: the agent processes of this computer's clients, so that a client that starts can end what a crashed one left:
+/// those of console sessions and, since CB-3303, those of ordinary runs. A process is ended only when its number, its start and its program are all the ones that were written: a number the system
 /// has given to something else is never touched, and neither is a process of a client that still runs. When the agent itself has
 /// ended, what is left of its process group is ended if <see cref="StartedBy"/> proves whose it is (CB-4053).
 /// A database that can't be read or written never stops the client or an agent: that is said once.
@@ -72,6 +72,10 @@ public sealed class AcpProcessLedger
         return Try(() => _store.SaveAcpProcess(now)) ? now : row;
     }
 
+    /// <summary>CB-3303, Linux: whether something the agent started still runs in the process group it led.</summary>
+    internal static bool LeftSomething(AcpProcessRow row) =>
+        ProcessIdentity.CountOfThisBoot(row.Started) is { } since && AgentTree.GroupOf(row.Pid, since).Count > 0;
+
     internal void Remove(AcpProcessRow row) => Try(() => _store.DeleteAcpProcess(row.Pid, row.Started));
 
     /// <summary>Ends what clients that are gone have left, each with a line in the log. Called once, before the first agent starts.</summary>
@@ -86,14 +90,17 @@ public sealed class AcpProcessLedger
 
     private async Task ReapAsync(AcpProcessRow row, int[] clients)
     {
-        var what = $"{(row.Program.Length == 0 ? "an agent" : Path.GetFileName(row.Program))} (process {row.Pid.ToString(CultureInfo.InvariantCulture)})";
         var agent = row.Handle.Length == 0 ? null : row.Handle;
         var now = ProcessIdentity.Of(row.Pid);
+        // CB-3303: an agent may be cut off before what it became was written (it is started as setsid). The client's mark proves it then.
+        var marked = now is not null && now.Started == row.Started && Carries(row.Pid, row.Client);
+        var name = marked && now!.Program.Length > 0 ? now.Program : row.Program;
+        var what = $"{(name.Length == 0 ? "an agent" : Path.GetFileName(name))} (process {row.Pid.ToString(CultureInfo.InvariantCulture)})";
         if (now is null)
         {
             if (!await ReapGroupAsync(row, what, agent, clients).ConfigureAwait(false)) return; // tried again at the next start
         }
-        else if (now.Is(row.Pid, row.Started, row.Program))
+        else if (marked || now.Is(row.Pid, row.Started, row.Program))
         {
             var tree = new AgentTree(row.Pid, clients);
             if (tree.Spares(row.Pid))

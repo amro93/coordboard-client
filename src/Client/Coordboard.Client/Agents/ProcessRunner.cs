@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
+using Coordboard.Client.Agents.Acp;
 
 namespace Coordboard.Client.Agents;
 
@@ -42,7 +43,8 @@ public interface IAgentProcess : IDisposable
     }
 }
 
-public sealed class SystemProcessRunner : IProcessRunner
+/// <param name="ledger">CB-3303: where the agents' processes are written down (those with a <see cref="ProcessSpec.Owner"/>); null writes none.</param>
+public sealed class SystemProcessRunner(AcpProcessLedger? ledger = null) : IProcessRunner
 {
     public IAgentProcess Start(ProcessSpec spec)
     {
@@ -67,7 +69,9 @@ public sealed class SystemProcessRunner : IProcessRunner
             psi.Environment[k] = v;
         }
 
-        return new SystemAgentProcess(psi, spec.StdIn, spec.TakesMessages, ownGroup: OperatingSystem.IsWindows() || setsid is not null);
+        var written = spec.Owner is null ? null : ledger;
+        if (written is { Client.Length: > 0 }) psi.Environment[AcpProcessLedger.StartedBy] = written.Client; // CB-4053
+        return new SystemAgentProcess(psi, spec.StdIn, spec.TakesMessages, ownGroup: OperatingSystem.IsWindows() || setsid is not null, written, spec.Owner);
     }
 
     private sealed class SystemAgentProcess : IAgentProcess
@@ -77,11 +81,15 @@ public sealed class SystemProcessRunner : IProcessRunner
         private readonly TaskCompletionSource<int> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly bool _ownGroup;
         private readonly Lock _input = new();
+        private readonly AcpProcessLedger? _ledger;
+        private AcpProcessRow? _row;
+        private int _spoke;
         private bool _inputOpen;
 
-        public SystemAgentProcess(ProcessStartInfo psi, string? stdin, bool takesMessages, bool ownGroup)
+        public SystemAgentProcess(ProcessStartInfo psi, string? stdin, bool takesMessages, bool ownGroup, AcpProcessLedger? ledger, AcpProcessOwner? owner)
         {
             _ownGroup = ownGroup;
+            _ledger = ledger;
             _process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             _process.OutputDataReceived += (_, e) => Line(e.Data);
             _process.ErrorDataReceived += (_, e) => Line(e.Data);
@@ -90,9 +98,17 @@ public sealed class SystemProcessRunner : IProcessRunner
                 _process.WaitForExit(); // drains the async output readers
                 _output.Writer.TryComplete();
                 _exit.TrySetResult(_process.ExitCode);
+                Forget();
             };
             _process.Start();
             ChildProcessJob.Add(_process);
+            if (_ledger?.Add(_process.Id, owner) is { } row)
+            {
+                Volatile.Write(ref _row, row);
+                if (_process.HasExited) Forget(); // its end may have come before the row
+                else if (!OperatingSystem.IsWindows()) _ = LookAgainAsync();
+            }
+
             _process.BeginOutputReadLine();
             _process.BeginErrorReadLine();
             if (stdin is not null)
@@ -171,10 +187,36 @@ public sealed class SystemProcessRunner : IProcessRunner
 
         public void Dispose() => _process.Dispose();
 
+        /// <summary>
+        /// CB-3303: the agent has ended. Its row goes, unless something it started still runs in its process group: then the row
+        /// stays, and the next client ends that.
+        /// </summary>
+        private void Forget()
+        {
+            if (Volatile.Read(ref _row) is { } row && !AcpProcessLedger.LeftSomething(row) && Interlocked.Exchange(ref _row, null) is { } last) _ledger!.Remove(last);
+        }
+
+        /// <summary>Not Windows: the process became another program after its start (setsid, a script's <c>env</c>): what it is now is written.</summary>
+        private void WriteProgram()
+        {
+            if (Volatile.Read(ref _row) is not { } row) return;
+            var now = _ledger!.Refresh(row);
+            // Only if it is still the one that runs: a row taken off meanwhile stays off.
+            if (Interlocked.CompareExchange(ref _row, now, row) != row && Volatile.Read(ref _row) is null) _ledger.Remove(row);
+        }
+
+        /// <summary>An agent that says nothing is looked at once more.</summary>
+        private async Task LookAgainAsync()
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            if (Volatile.Read(ref _spoke) == 0) WriteProgram();
+        }
+
         private void Line(string? data)
         {
             if (data is not null)
             {
+                if (Interlocked.Exchange(ref _spoke, 1) == 0 && !OperatingSystem.IsWindows()) WriteProgram();
                 _output.Writer.TryWrite(data);
             }
         }
@@ -184,7 +226,8 @@ public sealed class SystemProcessRunner : IProcessRunner
 /// <summary>
 /// Windows: every agent process the client starts is put in one job object that kills its processes when the client
 /// ends, even when the client is killed or its window is closed, so no agent keeps running unseen next to a new client
-/// (SOP 25). Other systems: the processes are stopped on a clean stop.
+/// (SOP 25). Other systems: the processes are stopped on a clean stop, and what a killed client left is ended by the next one at
+/// its start (CB-3303, <see cref="AcpProcessLedger"/>).
 /// </summary>
 internal static class ChildProcessJob
 {

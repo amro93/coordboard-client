@@ -122,7 +122,7 @@ public static class ClientApp
         s.AddSingleton(o.Admin ?? new LocalAdmin());
         s.AddSingleton(new Update.UpdateReadyGate(o.UpdateReadyToken, config.FilePath));
         s.AddSingleton(o.Browser ?? new SystemBrowserLauncher());
-        s.AddSingleton(o.ProcessRunner ?? new SystemProcessRunner());
+        s.AddSingleton(sp => o.ProcessRunner ?? new SystemProcessRunner(sp.GetRequiredService<Agents.Acp.AcpProcessLedger>()));
         // CB-1966: the one connection of this project: its token (AuthHandler) and tenant header (TenantHandler) on every
         // request, over the shared primary handler (CB-1101: bounded connects, TCP keepalive).
         s.AddSingleton(sp => new Connection.BoardConnection(
