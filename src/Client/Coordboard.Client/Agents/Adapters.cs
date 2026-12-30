@@ -254,6 +254,7 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         if (string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase))
         {
             env[BoardCallLimits.ClaudeVariable] = BoardCallLimits.ClaudeToolTimeout(Environment.GetEnvironmentVariable(BoardCallLimits.ClaudeVariable));
+            env[BoardCallLimits.ClaudeStartVariable] = BoardCallLimits.ClaudeStartTimeout(Environment.GetEnvironmentVariable(BoardCallLimits.ClaudeStartVariable)); // CB-1259
             env[BackgroundWork.ClaudeVariable] = BackgroundWork.ClaudeLimit(Environment.GetEnvironmentVariable(BackgroundWork.ClaudeVariable), ctx.MaxRunMinutes); // CB-2351
         }
 
@@ -431,6 +432,7 @@ public static partial class OutputParsers
     {
         if (!TryParse(line, out var root))
         {
+            usage.BoardToolsMissing ??= ClaudePromptToolMissing(line);
             return;
         }
 
@@ -600,6 +602,27 @@ public static partial class OutputParsers
         JsonValueKind.Array => content.EnumerateArray().Select(i => Str(i, "text")).FirstOrDefault(t => t is not null),
         _ => null,
     };
+
+    /// <summary>
+    /// CB-1259: why a run ended at its start because Claude Code did not find the tool it asks for permissions with, or null.
+    /// It says so in plain text: "MCP tool mcp__coordboard__approval_request (passed via --permission-prompt-tool) not found.
+    /// Available MCP tools: ...". The start line can't tell: a server that is still starting is fine there. When other board
+    /// tools are named, the connection is there and only this tool is missing.
+    /// </summary>
+    public static string? ClaudePromptToolMissing(string line)
+    {
+        var board = $"mcp__{Setup.McpConfigWriter.ServerName}__";
+        const string Said = "(passed via --permission-prompt-tool) not found";
+        var at = line.IndexOf(Said, StringComparison.Ordinal);
+        if (at < 0 || !line[..at].Contains(board, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return line[(at + Said.Length)..].Contains(board, StringComparison.Ordinal)
+            ? "the board's tool list has no approval_request, the tool Claude Code asks for permissions with (check the agent's roles and access rules on the board)"
+            : "the board's tools did not come in the time Claude Code waits for them at the start";
+    }
 
     /// <summary>
     /// CB-1261: why Claude Code's <c>system/init</c> line shows the run without the board's tools, or null. The line lists

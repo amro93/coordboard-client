@@ -31,6 +31,17 @@ public class BoardCallLimitsTests
     public void Claude_code_gets_the_longer_of_its_environments_limit_and_ours(string? inherited, string expected) =>
         BoardCallLimits.ClaudeToolTimeout(inherited).ShouldBe(expected);
 
+    [Theory] // CB-1259: Claude Code's own 30 s was too short over a slow line
+    [InlineData(null, "90000")]
+    [InlineData("30000", "90000")]
+    [InlineData("120000", "120000")]
+    public void Claude_code_waits_long_enough_for_the_boards_tools_at_the_start(string? inherited, string expected)
+    {
+        BoardCallLimits.ClaudeStartTimeout(inherited).ShouldBe(expected);
+        var spec = new TemplateAdapter("claude-code", DefaultAdapters.All["claude-code"]).Build(Ctx(true));
+        long.Parse(spec.Env[BoardCallLimits.ClaudeStartVariable], System.Globalization.CultureInfo.InvariantCulture).ShouldBeGreaterThanOrEqualTo(90_000);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
