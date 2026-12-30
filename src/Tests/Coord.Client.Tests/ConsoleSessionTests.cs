@@ -2383,6 +2383,209 @@ public sealed class ConsoleSessionTests
 
     #endregion
 
+    #region CB-2727: answer chunks are kept while the client runs, even over a long connection loss
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CB2727_every_piece_of_an_answer_survives_a_long_connection_loss(bool timesOut)
+    {
+        var file = MemoryFile();
+        var (h, manager, acp) = Client(file, waitForCancel: true);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await manager.PromptAsync(Handle, id, "count words", "po");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "user_prompt"));
+
+        // Cut the connection before the first answer piece; the batch holds only that piece (no end event).
+        h.Api.ConsoleUploadFault = timesOut ? NoAnswer : Away;
+        acp.Session!.Raise("assistant_message_chunk", new { text = "word1 " });
+        // Far past the old 8 tries (about 30 s) that used to drop non-end batches.
+        await HostHarness.Eventually(() => h.Api.FailedConsoleUploads > 20);
+
+        // Later pieces arrive while the connection is still down.
+        acp.Session.Raise("assistant_message_chunk", new { text = "word2 " });
+        acp.Session.Raise("assistant_message_chunk", new { text = "word3" });
+        await HostHarness.Eventually(() => h.Api.FailedConsoleUploads > 40);
+
+        // Connection returns and the turn finishes: every piece must arrive, in order, once.
+        h.Api.ConsoleUploadFault = null;
+        await manager.CancelAsync(Handle, TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+
+        var all = Uploaded(h.Api);
+        var chunks = all.Where(e => e.Kind == "assistant_message_chunk").ToList();
+        chunks.Select(e => e.Data.GetProperty("text").GetString()).ShouldBe(["word1 ", "word2 ", "word3"]);
+        all.Select(e => e.Sequence).ShouldBe(Enumerable.Range(1, all.Count).Select(i => (long)i));
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2727_a_refused_answer_batch_is_given_up_so_later_events_still_flow()
+    {
+        var file = MemoryFile();
+        var (h, manager, acp) = Client(file, waitForCancel: true);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await manager.PromptAsync(Handle, id, "count words", "po");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "user_prompt"));
+
+        h.Api.ConsoleUploadFault = new ServerApiException(400, "bad event");
+        h.Api.ConsoleUploadFaultWhen = r => r.Events.Any(e => e.Kind == "assistant_message_chunk");
+        acp.Session!.Raise("assistant_message_chunk", new { text = "bad" });
+        await HostHarness.Eventually(() => h.Api.FailedConsoleUploads > 0);
+
+        acp.Session.Raise("tool_call", new { toolCallId = "t1", name = "Bash", status = "completed" });
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "tool_call"));
+
+        Uploaded(h.Api).ShouldNotContain(e => e.Kind == "assistant_message_chunk");
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2727_a_503_outage_longer_than_eight_tries_loses_nothing()
+    {
+        var file = MemoryFile();
+        var (h, manager, acp) = Client(file, waitForCancel: true);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await manager.PromptAsync(Handle, id, "count words", "po");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.started"));
+
+        h.Api.ConsoleUploadFault = new ServerApiException(503, "service unavailable");
+        acp.Session!.Raise("assistant_message_chunk", new { text = "word1 " });
+        await HostHarness.Eventually(() => h.Api.FailedConsoleUploads > 20);
+        acp.Session.Raise("assistant_message_chunk", new { text = "word2" });
+
+        h.Api.ConsoleUploadFault = null;
+        await manager.CancelAsync(Handle, TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+
+        var all = Uploaded(h.Api);
+        all.Where(e => e.Kind == "assistant_message_chunk").Select(e => e.Data.GetProperty("text").GetString())
+            .ShouldBe(["word1 ", "word2"]);
+        all.Select(e => e.Sequence).ShouldBe(Enumerable.Range(1, all.Count).Select(i => (long)i));
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2727_a_persistent_500_on_one_event_splits_the_batch_and_does_not_block_later_events()
+    {
+        var file = MemoryFile();
+        var (h, manager, acp) = Client(file, waitForCancel: true);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await manager.PromptAsync(Handle, id, "count words", "po");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.started"));
+
+        h.Api.ConsoleUploadFault = new ServerApiException(500, "22P05 unsupported Unicode escape sequence");
+        h.Api.ConsoleUploadFaultWhen = r => r.Events.Any(e =>
+            e.Kind == "assistant_message_chunk" && e.Data.TryGetProperty("text", out var t) && t.GetString() == "bad");
+        acp.Session!.Raise("assistant_message_chunk", new { text = "good1" });
+        acp.Session.Raise("assistant_message_chunk", new { text = "bad" });
+        acp.Session.Raise("assistant_message_chunk", new { text = "good2" });
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e =>
+            e.Kind == "assistant_message_chunk" && e.Data.TryGetProperty("text", out var t) && t.GetString() == "good2"));
+
+        acp.Session.Raise("tool_call", new { toolCallId = "t1", name = "Bash", status = "completed" });
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "tool_call"));
+
+        Uploaded(h.Api).Where(e => e.Kind == "assistant_message_chunk").Select(e => e.Data.GetProperty("text").GetString())
+            .ShouldBe(["good1", "good2"]);
+        h.Api.FailedConsoleUploads.ShouldBeGreaterThanOrEqualTo(8);
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2727_a_short_500_outage_retries_and_loses_nothing()
+    {
+        var file = MemoryFile();
+        var (h, manager, acp) = Client(file, waitForCancel: true);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await manager.PromptAsync(Handle, id, "count words", "po");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.started"));
+
+        var remaining = 3;
+        h.Api.ConsoleUploadFault = new ServerApiException(500, "database restarting");
+        h.Api.ConsoleUploadFaultWhen = _ => Interlocked.Decrement(ref remaining) >= 0;
+        acp.Session!.Raise("assistant_message_chunk", new { text = "survived" });
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "assistant_message_chunk"));
+
+        Uploaded(h.Api).Where(e => e.Kind == "assistant_message_chunk").Select(e => e.Data.GetProperty("text").GetString())
+            .ShouldBe(["survived"]);
+        h.Api.FailedConsoleUploads.ShouldBe(3);
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task CB2727_stopping_the_client_gives_a_waiting_batch_one_last_try()
+    {
+        var file = MemoryFile();
+        var (h, manager, acp) = Client(file, waitForCancel: true);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await manager.PromptAsync(Handle, id, "count words", "po");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.started"));
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.UploadRetryDelay = _ =>
+        {
+            waiting.TrySetResult();
+            return TimeSpan.FromSeconds(30);
+        };
+        h.Api.ConsoleUploadFault = Away;
+        acp.Session!.Raise("assistant_message_chunk", new { text = "last-chunk" });
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        // The board is back while the batch sits in its backoff delay; stopping gives it one last try right away.
+        h.Api.ConsoleUploadFault = null;
+        await manager.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Uploaded(h.Api).Where(e => e.Kind == "assistant_message_chunk").Select(e => e.Data.GetProperty("text").GetString())
+            .ShouldBe(["last-chunk"]);
+        Uploaded(h.Api).Select(e => e.Kind).ShouldContain("session.closed");
+    }
+
+    [Fact]
+    public async Task CB2727_a_persistent_500_keeps_the_end_of_a_turn_until_the_board_is_back()
+    {
+        var file = MemoryFile();
+        var (h, manager, _) = Client(file);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.started"));
+
+        var singleEndAttempts = 0;
+        h.Api.ConsoleUploadFault = new ServerApiException(500, "database unavailable");
+        h.Api.ConsoleUploadFaultWhen = r =>
+        {
+            if (r.Events.Count == 1 && r.Events[0].Kind == "turn.ended") Interlocked.Increment(ref singleEndAttempts);
+            return true;
+        };
+        await manager.PromptAsync(Handle, id, "hello", "po");
+        // Past the 8 whole-batch tries plus the one-by-one split, turn.ended is still retried on its own and stays remembered.
+        await HostHarness.Eventually(() => Volatile.Read(ref singleEndAttempts) >= 5 && h.Api.FailedConsoleUploads > 20);
+
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Select(e => e.Kind).ShouldBe(["turn.ended"]);
+        h.Api.ConsoleUploadFault = null;
+        h.Api.ConsoleUploadFaultWhen = null;
+
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        await HostHarness.Eventually(() => new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count == 0);
+        Uploaded(h.Api).Count(e => e.Kind == "turn.ended").ShouldBe(1);
+        await manager.StopAsync(CancellationToken.None);
+    }
+
+    #endregion
+
     #region Recovery: a lost ACP session reopens and resumes
 
     [Fact]

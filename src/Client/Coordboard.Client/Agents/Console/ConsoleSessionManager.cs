@@ -1148,6 +1148,10 @@ public sealed class ConsoleSessionManager(
     /// <summary>CB-2525: the board read the upload and will never take it (as opposed to not being reachable, busy or signed out).</summary>
     private static bool IsRefusal(Exception e) => e is ServerApiException { Status: 400 or 403 or 404 or 410 or 413 or 422 };
 
+    /// <summary>CB-2727: the board could not be reached, was busy, or asked to sign in again: keep retrying while the client runs.</summary>
+    private static bool IsTransientUploadError(Exception e) => e is not ServerApiException api
+        || api.Status is 401 or 408 or 429 or 502 or 503 or 504;
+
     private OpenConsole NewOpen(string handle, Guid sessionId, long startSequence = 0, IReadOnlyList<ConsoleEventUpload>? unsent = null)
     {
         var open = new OpenConsole(handle, sessionId, this, startSequence, unsent ?? []) { LastActivityAt = _clock.GetUtcNow() };
@@ -2571,16 +2575,19 @@ public sealed class ConsoleSessionManager(
 
     private sealed class ConsoleEventUploader
     {
-        /// <summary>Tries per event batch: about 30 s of backoff in all. A batch with an end event is tried until the board has it (CB-2525).</summary>
-        private const int UploadAttempts = 8;
+        /// <summary>Tries before logging that a transient upload is delayed, and consecutive non-transient server errors (e.g. 500) before splitting a batch to drop only the failing event(s) — about 30 s of backoff (CB-2727).</summary>
+        private const int LogAfterAttempts = 8;
+        private const int MaxServerErrorAttempts = 8;
 
         private readonly ConsoleSessionManager _owner;
         private readonly string _handle;
         private readonly Guid _sessionId;
         private readonly Channel<ConsoleEventUpload> _queue = Channel.CreateUnbounded<ConsoleEventUpload>(new UnboundedChannelOptions { SingleReader = true });
         private readonly object _seqGate = new();
+        private readonly CancellationTokenSource _abandonCts = new();
         private long _sequence;
         private bool _completed;
+        private volatile bool _giveUpNonEnds;
         private readonly Task _pump;
 
         public long LastSequence
@@ -2628,7 +2635,13 @@ public sealed class ConsoleSessionManager(
             }
             catch (Exception e) when (e is TimeoutException or OperationCanceledException)
             {
-                // Best effort: the session is closing anyway.
+                // Best effort: the session is closing anyway; stop retrying non-end batches once the close gives up,
+                // while remembered end events still wait for the board (CB-2525).
+                _giveUpNonEnds = true;
+                if (_owner._memory.UnsentOf(_handle, _sessionId).Count == 0)
+                {
+                    try { await _abandonCts.CancelAsync().ConfigureAwait(false); } catch (ObjectDisposedException) { }
+                }
             }
         }
 
@@ -2642,7 +2655,7 @@ public sealed class ConsoleSessionManager(
                     var batch = new List<ConsoleEventUpload> { first };
                     await Task.Delay(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false);
                     while (batch.Count < 100 && _queue.Reader.TryRead(out var next)) batch.Add(next);
-                    await SendAsync(batch).ConfigureAwait(false);
+                    if (!await SendAsync(batch).ConfigureAwait(false)) return;
                 }
 
                 var tail = new List<ConsoleEventUpload>();
@@ -2653,11 +2666,22 @@ public sealed class ConsoleSessionManager(
             {
                 _owner._log.Write(LogKinds.Error, null, $"console event upload stopped: {e.Message}");
             }
+            finally
+            {
+                _abandonCts.Dispose();
+            }
         }
 
-        private async Task SendAsync(List<ConsoleEventUpload> batch)
+        private bool IsStopping()
         {
-            if (_owner._config.Current.Project is null) return;
+            try { return _owner._loopCts.IsCancellationRequested; }
+            catch (ObjectDisposedException) { return true; }
+        }
+
+        private async Task<bool> SendAsync(List<ConsoleEventUpload> batch, bool allowSplit = true)
+        {
+            if (_owner._config.Current.Project is null) return true;
+            var nonTransient = 0;
             for (var attempt = 0; ; attempt++)
             {
                 try
@@ -2665,36 +2689,96 @@ public sealed class ConsoleSessionManager(
                     await _owner.UploadAsync(_handle, _sessionId, batch, CancellationToken.None).ConfigureAwait(false);
                     _owner._memory.Delivered(_handle, _sessionId, batch);
                     Sent?.Invoke(batch.Max(b => b.Sequence));
-                    return;
+                    return true;
                 }
                 catch (Exception e) // also a request that timed out: that is a TaskCanceledException, and nothing cancels an upload here
                 {
-                    if (attempt >= UploadAttempts - 1)
+                    var ends = batch.Where(IsEnd).ToList();
+                    if (IsRefusal(e))
                     {
-                        var ends = batch.Where(IsEnd).ToList();
-                        var refused = IsRefusal(e);
-                        if (refused && ends.Count > 0 && ends.Count < batch.Count)
+                        if (ends.Count > 0 && ends.Count < batch.Count)
                         {
                             // CB-2525: something else in the batch may be what the board refuses: the end goes alone.
                             batch = ends;
+                            nonTransient = 0;
                             attempt = -1;
                             continue;
                         }
 
-                        // A stopping client leaves the end event remembered for its next start.
-                        if (!refused && _owner._loopCts.IsCancellationRequested) return;
+                        _owner._memory.Delivered(_handle, _sessionId, ends);
+                        _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
+                        return true;
+                    }
 
-                        // CB-2525: an end event is kept until the board has it, as long as this console is the remembered one.
-                        if (refused || ends.Count == 0 || _owner._memory.UnsentOf(_handle, _sessionId).Count == 0)
+                    // A stopping client leaves remembered end events on disk for its next start.
+                    if (IsStopping()) return false;
+
+                    var hasRememberedEnd = ends.Count > 0 && _owner._memory.UnsentOf(_handle, _sessionId).Count > 0;
+                    if (IsTransientUploadError(e))
+                    {
+                        nonTransient = 0;
+                    }
+                    else
+                    {
+                        // CB-2727: a short database outage can answer 500, so retry the batch several times first. If a 500
+                        // (or another non-transient error) still persists, send the events one by one and drop only non-end
+                        // events that still fail so one un-storable event never blocks later console events; a remembered
+                        // end event (turn.ended, session.lost) is kept and retried with backoff until the board accepts it (CB-2525).
+                        nonTransient++;
+                        var limit = allowSplit ? MaxServerErrorAttempts : 1;
+                        if (nonTransient >= limit)
                         {
-                            _owner._memory.Delivered(_handle, _sessionId, ends);
-                            _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
-                            return;
+                            if (allowSplit && batch.Count > 1)
+                            {
+                                _owner._log.Write(LogKinds.Info, _handle, $"console event batch upload failed after {nonTransient} tries ({batch.Count} events), sending one by one: {e.Message}");
+                                foreach (var item in batch)
+                                {
+                                    if (!await SendAsync([item], allowSplit: false).ConfigureAwait(false)) return false;
+                                }
+
+                                return true;
+                            }
+
+                            if (!hasRememberedEnd)
+                            {
+                                _owner._memory.Delivered(_handle, _sessionId, ends);
+                                _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
+                                return true;
+                            }
                         }
                     }
 
-                    // Back off up to 15 s: a short network or API outage (a redeploy) delays the transcript, it does not drop it.
-                    await Task.Delay(_owner.UploadRetryDelay(attempt)).ConfigureAwait(false);
+                    // Once CloseAsync has given up waiting, drop batches that carry no remembered end event.
+                    if (_giveUpNonEnds && !hasRememberedEnd)
+                    {
+                        _owner._memory.Delivered(_handle, _sessionId, ends);
+                        _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
+                        return true;
+                    }
+
+                    if (attempt == LogAfterAttempts - 1)
+                    {
+                        _owner._log.Write(LogKinds.Info, _handle, $"console event batch upload delayed ({batch.Count} events), retrying: {e.Message}");
+                    }
+
+                    // CB-2727: back off up to 15 s and keep trying while the client runs, so a connection loss delays the transcript instead of dropping pieces of an answer.
+                    try
+                    {
+                        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_owner._loopCts.Token, _abandonCts.Token);
+                        await Task.Delay(_owner.UploadRetryDelay(attempt), stop.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception waitEx) when (waitEx is OperationCanceledException or ObjectDisposedException)
+                    {
+                        // CB-2727: if the client is stopping while a batch is waiting between retries, give it one last try
+                        // in case the board came back during the wait; if that try fails, IsStopping() above stops the pump.
+                        if (IsStopping()) continue;
+                        if (_giveUpNonEnds && (ends.Count == 0 || _owner._memory.UnsentOf(_handle, _sessionId).Count == 0))
+                        {
+                            _owner._memory.Delivered(_handle, _sessionId, ends);
+                            _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
+                            return true;
+                        }
+                    }
                 }
             }
         }
