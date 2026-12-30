@@ -54,7 +54,8 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
   });
 
   return (
-    <li className="space-y-1.5 rounded-md border px-3 py-2">
+    // CB-2981: paths and versions stand in most of the texts here; each may break anywhere, or it widens the page.
+    <li className="space-y-1.5 rounded-md border px-3 py-2 [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-medium">{cli.name}</span>
         <span className="text-xs text-muted-foreground">{cli.provider}</span>
@@ -81,7 +82,7 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
           value={path}
           onChange={(event) => setPath(event.target.value)}
           placeholder={cli.path ?? t("build.pathHint")}
-          className="min-w-64 flex-1 rounded-md border bg-background px-2 py-1 font-mono text-[12px]"
+          className="min-w-0 flex-[1_1_16rem] rounded-md border bg-background px-2 py-1 font-mono text-[12px]"
           data-testid={`cli-path-${cli.name}`}
         />
         <Button hint={t("hint.cliSave")} onClick={() => save.mutate()} disabled={save.isPending} data-testid={`cli-save-${cli.name}`}>
@@ -122,7 +123,7 @@ export function CliPathRow({ cli }: { cli: CliStatus }) {
         <ul className="space-y-1 border-t pt-1.5" data-testid={`cli-candidates-${cli.name}`}>
           {cli.candidates.map((candidate) => (
             <li key={candidate.path} className="flex flex-wrap items-center gap-2 text-[11.5px]">
-              <code className="min-w-0 flex-1 break-all font-mono">{candidate.path}</code>
+              <code className="min-w-0 flex-[1_1_16rem] break-all font-mono">{candidate.path}</code>
               <span className="text-muted-foreground">{candidate.version ?? "?"}</span>
               <span className="text-muted-foreground">{candidate.source}</span>
               {candidate.inUse ? (

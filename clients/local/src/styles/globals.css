@@ -518,6 +518,8 @@
 
   /* Atmospheric background: one soft glow in the active brand colour. */
   body {
+    /* CB-2981: an address or path longer than its line breaks instead of running out of its box. */
+    overflow-wrap: break-word;
     background-image:
       radial-gradient(ellipse 60% 40% at 15% -5%, oklch(from var(--brand-600) l c h / 0.10), transparent 70%);
   }

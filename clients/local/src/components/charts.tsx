@@ -230,10 +230,11 @@ export function AgentTimeline({
             // CB-3840: on a phone the strip stands under the name; beside it there is no room for sixty minutes.
             <div key={row.agent} className="grid items-center gap-x-3 gap-y-1 sm:grid-cols-[12rem_1fr]">
               <div className="flex min-w-0 items-center gap-2">
-                <span className="truncate text-xs font-medium" title={row.agent}>
+                {/* CB-2981: a long status ("messages waiting since ...") is shortened; it neither hides the name nor runs over the strip. */}
+                <span className="truncate text-xs font-medium sm:max-w-[60%] sm:shrink-0" title={row.agent}>
                   {row.agent}
                 </span>
-                <span className="hidden shrink-0 sm:inline">
+                <span className="hidden min-w-0 sm:flex">
                   <StatusBadge status={status.status} detail={status.detail} />
                 </span>
               </div>
