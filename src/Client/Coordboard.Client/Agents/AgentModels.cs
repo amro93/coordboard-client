@@ -471,6 +471,12 @@ public sealed class AgentState(string handle)
 
     public ITimer? WakeTimer { get; set; }
 
+    /// <summary>
+    /// CB-4101: why the last wake got no run slot (the app is paused here, or its slots are taken), so its work waits for the
+    /// wake timer. Null once a wake got further.
+    /// </summary>
+    public string? TurnedAway { get; set; }
+
     /// <summary>CB-357: when the scheduled wake timer fires (null when none is set).</summary>
     public DateTimeOffset? NextWakeAt { get; set; }
 

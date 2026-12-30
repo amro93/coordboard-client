@@ -21,6 +21,12 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
     private readonly Dictionary<string, DateTimeOffset> _paused = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _pausedSince = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// CB-4101: the pause of an app ended early or got shorter. Every project's host tries its agents again that the pause
+    /// turned away: they wait for the old end. Raised outside the lock.
+    /// </summary>
+    public event Action<string>? Eased;
+
     /// <summary>The app's slot count (null = no cap).</summary>
     public int? LimitOf(string app)
     {
@@ -119,13 +125,16 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
             if (until is { } end && end > clock.GetUtcNow())
             {
                 _paused[key] = end;
-                return;
             }
-
-            _paused.Remove(key);
-            _pausedSince.Remove(key);
-            _metrics.ProviderPaused(key, false);
+            else
+            {
+                _paused.Remove(key);
+                _pausedSince.Remove(key);
+                _metrics.ProviderPaused(key, false);
+            }
         }
+
+        Eased?.Invoke(key);
     }
 
     /// <summary>The app's pause end on this machine, if it is paused now.</summary>
