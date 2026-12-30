@@ -192,7 +192,9 @@ public sealed class DoctorWatchdogTests
             await AdvanceUntilAsync(h, watchdog.Debounce, () => watchdog.Runs >= 2, "the run after the refusal");
 
             h.Log.Snapshot().ShouldContain(l => l.Message == "doctor run: work folder refused: coord-client-1");
-            doctor.Last.ShouldNotBeNull().Findings.ShouldContain(f => f.Id == "agent-needs-work-folder:coord-client-1");
+            // CB-4271: Runs counts a run when it starts, Last is its report when it ends. The clock stands still from here, so
+            // the finding can't come from the minute's run.
+            await HostHarness.Eventually(() => doctor.Last?.Findings.Any(f => f.Id == "agent-needs-work-folder:coord-client-1") == true);
             await cts.CancelAsync();
             await loop;
         }
