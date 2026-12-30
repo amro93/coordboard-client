@@ -34,7 +34,7 @@ public static class RunCommand
         var cliSecret = await store.GetStringAsync(CredentialKeys.CliSecret(port));
         if (cliSecret is null)
         {
-            Console.Error.WriteLine(LocalClientMessage.NotRunning(port));
+            Console.Error.WriteLine(await LocalClientMessage.NoKeyAsync(port).ConfigureAwait(false));
             return LocalClientMessage.ExitCode;
         }
 
