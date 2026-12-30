@@ -1206,14 +1206,22 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         if (!forced && claim.Messages.Count == 0 && Driver.IsSupervised(a.Handle) && Driver.IsUnchecked(claim.CurrentCard)
             && claim.CurrentCard is { Fence: { } uncheckedFence } uncheckedCard)
         {
-            var recheck = await Driver.CheckAsync(project, a.Handle, new DrivenCard(uncheckedCard.Key, uncheckedFence),
-                new TurnFacts(false, null, null, null, null, false, null), ct);
+            // CB-3129: in the folder of its turn. Without one no gate ran, and the card passed unverified.
+            var left = new DrivenCard(uncheckedCard.Key, uncheckedFence);
+            var (checkDir, checkTree) = await TurnFolderAsync(a.Handle, cfg, project, left, ct);
+            lock (a.Gate)
+            {
+                a.ActiveWorktree = checkTree;
+            }
+
+            var recheck = await Driver.CheckAsync(project, a.Handle, left, new TurnFacts(false, null, null, null, null, false, null), ct, checkDir);
             lock (a.Gate)
             {
                 a.NudgePrompt = recheck.Outcome == CheckOutcome.Nudged ? recheck.NudgePrompt : a.NudgePrompt;
                 a.Card = recheck.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced ? null : claim.CurrentCard;
             }
 
+            await SettleWorktreeAsync(a, recheck.Outcome);
             return new WakeResult(WakeOutcome.NothingNew);
         }
 
@@ -1409,19 +1417,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
             prompt = (nudgeUsed ?? SupervisedDriver.NudgePromptFor(driven.Key, new TurnFacts(false, null, null, null, null, false, null))) + "\n\n" + prompt;
         }
-        string? workDir = cfg.Agents.TryGetValue(a.Handle, out var local) ? local.WorkDir : null;
-        WorktreeSpec? wtSpec = null;
-        if (driven is not null && _worktrees is not null && !string.IsNullOrWhiteSpace(workDir))
-        {
-            var facts = _workspace.Probe(workDir);
-            if (facts.Repo)
-            {
-                var repoName = Path.GetFileName(workDir.TrimEnd('\\', '/'));
-                if (string.IsNullOrWhiteSpace(repoName)) repoName = "repo";
-                wtSpec = new WorktreeSpec(cfg.Tenant ?? "default", project, repoName, facts.Remote ?? workDir, driven.Key, driven.Fence, SourceRepoDir: workDir);
-                workDir = await _worktrees.EnsureAsync(wtSpec, ct);
-            }
-        }
+        var local = cfg.Agents.GetValueOrDefault(a.Handle);
+        var (workDir, wtSpec) = await TurnFolderAsync(a.Handle, cfg, project, driven, ct);
         lock (a.Gate)
         {
             a.ActiveWorktree = wtSpec;
@@ -1546,6 +1543,45 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         _metrics?.Record(Hosting.MetricSeries.WakesStarted, a.Handle);
         if (newConversation is not null) _ = ReportNewConversationAsync(a.Handle, newConversation, claim.CurrentCard?.Key);
         return new WakeResult(WakeOutcome.Started, task);
+    }
+
+    /// <summary>The folder a turn works in: the agent's own, or for a supervised card in a repository the card's worktree (CB-506).</summary>
+    private async Task<(string? WorkDir, WorktreeSpec? Worktree)> TurnFolderAsync(string handle, Config.ClientConfig cfg, string project, DrivenCard? driven, CancellationToken ct)
+    {
+        var workDir = cfg.Agents.GetValueOrDefault(handle)?.WorkDir;
+        if (driven is null || _worktrees is null || string.IsNullOrWhiteSpace(workDir)) return (workDir, null);
+        var facts = _workspace.Probe(workDir);
+        if (!facts.Repo) return (workDir, null);
+        var repoName = Path.GetFileName(workDir.TrimEnd('\\', '/'));
+        if (string.IsNullOrWhiteSpace(repoName)) repoName = "repo";
+        var spec = new WorktreeSpec(cfg.Tenant ?? "default", project, repoName, facts.Remote ?? workDir, driven.Key, driven.Fence, SourceRepoDir: workDir);
+        return (await _worktrees.EnsureAsync(spec, ct), spec);
+    }
+
+    /// <summary>After a card's check: its commits go back to the agent's repository, and a worktree nothing needs any more goes.</summary>
+    private async Task SettleWorktreeAsync(AgentState a, CheckOutcome outcome)
+    {
+        WorktreeSpec? worktree;
+        lock (a.Gate)
+        {
+            worktree = a.ActiveWorktree;
+            if (outcome is CheckOutcome.Blocked or CheckOutcome.Fenced or CheckOutcome.Verifying) a.ActiveWorktree = null;
+        }
+
+        if (worktree is null || _worktrees is null) return;
+        if (outcome is CheckOutcome.Verifying or CheckOutcome.Nudged or CheckOutcome.Blocked)
+        {
+            await _worktrees.SyncBranchToSourceAsync(worktree, ct: CancellationToken.None);
+        }
+
+        WorktreeOutcome? end = outcome switch
+        {
+            CheckOutcome.Verifying => WorktreeOutcome.Done,
+            CheckOutcome.Blocked => WorktreeOutcome.Blocked,
+            CheckOutcome.Fenced => WorktreeOutcome.Cancelled,
+            _ => null,
+        };
+        if (end is { } known) await _worktrees.CompleteAsync(worktree, known, CancellationToken.None);
     }
 
     private async Task<Leftovers?> KeepLeftoversAsync(AgentState a, string? workDir, string? card, RunRecord? lastRun, string deviceToken, string project, CancellationToken ct)
@@ -1875,7 +1911,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         finally
         {
             await _sessions.EndAsync(run.RunId, "run ended");
-            await leaseCts.CancelAsync(); // before anything that can fail: a card without a run must not be kept
+            await leaseCts.CancelAsync(); // before anything that can fail: a card without a run must not be kept (its check renews by itself, CB-3129)
             process?.Dispose();
             if (lease is not null) await lease;
         }
@@ -1985,32 +2021,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
                         _supervisorMetrics.CardBlocked(project, app, BlockReasonOf(check.Reason));
                     }
 
-                    WorktreeSpec? activeWt;
                     lock (a.Gate)
                     {
                         a.NudgePrompt = check.Outcome == CheckOutcome.Nudged ? check.NudgePrompt : null;
                         if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced) a.Card = null;
-                        activeWt = a.ActiveWorktree;
-                        if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced or CheckOutcome.Verifying) a.ActiveWorktree = null;
                     }
-                    if (activeWt is not null && _worktrees is not null)
-                    {
-                        if (check.Outcome is CheckOutcome.Verifying or CheckOutcome.Nudged or CheckOutcome.Blocked)
-                        {
-                            await _worktrees.SyncBranchToSourceAsync(activeWt, ct: CancellationToken.None);
-                        }
-                        var wtOutcome = check.Outcome switch
-                        {
-                            CheckOutcome.Verifying => (WorktreeOutcome?)WorktreeOutcome.Done,
-                            CheckOutcome.Blocked => WorktreeOutcome.Blocked,
-                            CheckOutcome.Fenced => WorktreeOutcome.Cancelled,
-                            _ => null,
-                        };
-                        if (wtOutcome is { } wo)
-                        {
-                            await _worktrees.CompleteAsync(activeWt, wo, CancellationToken.None);
-                        }
-                    }
+
+                    await SettleWorktreeAsync(a, check.Outcome);
                 }
             }
         }
