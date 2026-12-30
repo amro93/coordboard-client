@@ -125,7 +125,8 @@ public sealed record ClaimResponse(
     bool CardClaimed = false,
     bool WorkWaiting = false,
     TaskToken? TaskToken = null, // CB-543, CB-491
-    IReadOnlyList<PeekItem>? PeekItems = null, int PeekCount = 0, bool Stop = false); // CB-613
+    IReadOnlyList<PeekItem>? PeekItems = null, int PeekCount = 0, bool Stop = false, // CB-613
+    string? LeftOut = null); // CB-3340: cards the claim left out and why, also when it gave no card; an older board does not say
 
 public sealed record SessionStart(Guid SessionId, string? CardKey, string? HandoverNote);
 

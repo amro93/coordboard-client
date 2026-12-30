@@ -1062,9 +1062,10 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
         var now = _clock.GetUtcNow();
         _metrics?.Record(Hosting.MetricSeries.MessagesWaiting, a.Handle, claim.Messages.Count);
-        _log.Write(LogKinds.Claim, a.Handle, claim.CardClaimed
+        _log.Write(LogKinds.Claim, a.Handle, (claim.CardClaimed
             ? $"claimed {claim.Messages.Count} message(s) and card {claim.CurrentCard?.Key} ({reason})"
-            : $"claimed {claim.Messages.Count} message(s) ({reason})");
+            : $"claimed {claim.Messages.Count} message(s) ({reason})")
+            + (string.IsNullOrWhiteSpace(claim.LeftOut) ? "" : $". {claim.LeftOut}")); // CB-3340
 
         try
         {
