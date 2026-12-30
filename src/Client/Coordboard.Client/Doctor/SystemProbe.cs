@@ -152,12 +152,8 @@ public sealed class SystemProbe(bool listeners = true) : ISystemProbe
 
             try
             {
-                var cmd = File.ReadAllText(Path.Combine(dir, "cmdline")).Replace('\0', ' ').Trim();
                 var stat = File.ReadAllText(Path.Combine(dir, "stat"));
-                var close = stat.LastIndexOf(')');
-                var name = stat[(stat.IndexOf('(') + 1)..close];
-                var ppid = int.Parse(stat[(close + 2)..].Split(' ')[1], CultureInfo.InvariantCulture);
-                list.Add(new ProcessInfo(pid, ppid, name, cmd));
+                list.Add(FromProc(pid, stat, File.ReadAllText(Path.Combine(dir, "cmdline")), () => Program(dir)));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException)
             {
@@ -166,6 +162,50 @@ public sealed class SystemProbe(bool listeners = true) : ISystemProbe
         }
 
         return new SystemSnapshot(list, new Dictionary<int, IReadOnlyList<int>>());
+    }
+
+    /// <summary>The longest process name Linux keeps in <c>/proc/N/stat</c>; a longer one is cut there.</summary>
+    private const int LongestStatName = 15;
+
+    /// <summary>
+    /// One process as Linux gives it: <c>stat</c> and <c>cmdline</c> of <c>/proc/N</c>, and the program file, asked only when needed.
+    /// CB-2972: a name of 15 characters may be cut ("coordboard-clie"), so nothing that looks for "coordboard-client" found it: the whole
+    /// name is the program's, when that begins with the cut one. Public for tests.
+    /// </summary>
+    public static ProcessInfo FromProc(int pid, string stat, string cmdline, Func<string?> program)
+    {
+        ArgumentNullException.ThrowIfNull(stat);
+        ArgumentNullException.ThrowIfNull(cmdline);
+        ArgumentNullException.ThrowIfNull(program);
+        var close = stat.LastIndexOf(')');
+        var name = stat[(stat.IndexOf('(') + 1)..close];
+        var parent = int.Parse(stat[(close + 2)..].Split(' ')[1], CultureInfo.InvariantCulture);
+        var args = cmdline.TrimEnd('\0').Split('\0');
+        if (Encoding.UTF8.GetByteCount(name) == LongestStatName)
+        {
+            var file = program();
+            name = new[] { args[0], file }.Select(p => PortablePath.FileName(p ?? "")).FirstOrDefault(n => n.StartsWith(name, StringComparison.Ordinal)) ?? name;
+            // Started by its bare name (from PATH) the line does not say which build it is; the program file does.
+            if (file is not null && args[0] == name && PortablePath.FileName(file) == name) args[0] = file;
+        }
+
+        // An argument with a space stays one, as in a Windows command line. A single one is a line some programs write themselves.
+        return new ProcessInfo(pid, parent, name, args.Length == 1 ? args[0].Trim() : AppProcesses.JoinArgs(args));
+    }
+
+    /// <summary>The program file of a process; null when it isn't ours to see. An updated client's file is gone while it still runs.</summary>
+    private static string? Program(string dir)
+    {
+        const string Deleted = " (deleted)";
+        try
+        {
+            var file = new FileInfo(Path.Combine(dir, "exe")).LinkTarget;
+            return file?.EndsWith(Deleted, StringComparison.Ordinal) == true ? file[..^Deleted.Length] : file;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 }
 
