@@ -1045,8 +1045,12 @@ public sealed class FakeAgentTokens : IAgentTokenSource, Coordboard.Client.Conne
     void Coordboard.Client.Connection.ITokenProvider.Invalidate(Coordboard.Client.Connection.TokenKind kind,
         Coordboard.Client.Connection.TokenScope scope, string? refused) => Invalidate(scope.Handle!, scope.Session);
 
+    /// <summary>CB-4282: what the board answers when a turn's token is asked for.</summary>
+    public Exception? MintFailure { get; set; }
+
     public Task<TaskToken> MintForTurnAsync(string handle, Guid sessionId, string cardKey, CancellationToken ct)
     {
+        if (MintFailure is { } refused) return Task.FromException<TaskToken>(refused);
         var t = new TaskToken($"task-jwt-{handle}-{cardKey}", 600, cardKey, 1);
         _taskTokens[("", handle, cardKey)] = t;
         return Task.FromResult(t);
