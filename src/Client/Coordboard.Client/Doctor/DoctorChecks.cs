@@ -742,7 +742,7 @@ public static class DoctorChecks
             }
 
             var app = local?.App ?? a.App ?? "generic";
-            var adapter = c.Config.Adapters.TryGetValue(app, out var custom) ? custom : Config.DefaultAdapters.All.GetValueOrDefault(app);
+            var adapter = c.Config.Adapters.ContainsKey(app) || Config.DefaultAdapters.All.ContainsKey(app) ? Config.DefaultAdapters.Resolve(c.Config, app) : null;
             if (adapter?.Command is not { Length: > 0 } command)
             {
                 continue;
