@@ -153,6 +153,23 @@ public sealed class AgentAppCatalogTests
         AgentApps.Find("antigravity")!.ConfigFile.ShouldBe("~/.gemini/antigravity/mcp_config.json");
     }
 
+    /// <summary>CB-4193: the check that tells the board and the wakes had a list each, and Goose was in one only.</summary>
+    [Fact]
+    public void An_app_whose_wakes_use_ACP_is_checked_with_the_same_command()
+    {
+        _catalog.All.Where(p => p.DefaultAcpCommand is not null).Select(p => p.Key).ShouldBe(["goose"]);
+        foreach (var app in _catalog.All)
+        {
+            (Coordboard.Client.Agents.Acp.AcpRegistry.For(app.Key, null).Command?.ToString()).ShouldBe(app.AcpCommand, app.Key);
+            if (app.DefaultAcpCommand is { } wakes) wakes.ShouldBe(app.AcpCommand);
+        }
+
+        DefaultAdapters.AcpOf(null, "goose").ShouldBe("goose acp");
+        DefaultAdapters.AcpOf(new AgentLocalConfig { Acp = " " }, "goose").ShouldBe("goose acp");
+        DefaultAdapters.AcpOf(new AgentLocalConfig { Acp = "none" }, "goose").ShouldBe("none");
+        DefaultAdapters.AcpOf(null, "kilo").ShouldBeNull();
+    }
+
     [Fact]
     public void A_custom_catalog_can_replace_the_profiles()
     {

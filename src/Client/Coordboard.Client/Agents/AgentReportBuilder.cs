@@ -235,7 +235,7 @@ public sealed partial class AgentReportBuilder
         // CB-2087: an ACP bridge agent's own HTTP MCP session is not hand-attached (see AcpBridge, shared with the
         // console queue). Reporting mcp-attached made the console read-only despite the ACP badge. The board derives
         // attached from this mode alone (AttachedIdle), so no server/frontend ACP override is needed.
-        var acpBridge = AcpBridge.IsOwnHttpMcpSession(local?.Acp, attached, _host.IsAttachedOnly(a.Handle));
+        var acpBridge = AcpBridge.IsOwnHttpMcpSession(DefaultAdapters.AcpOf(local, appKey), attached, _host.IsAttachedOnly(a.Handle));
         var mode = attached is not null && !consoleOpen && !acpBridge
             ? attached.ViaMcp ? AgentModes.McpAttached : AgentModes.RunAttached
             : _host.IsAttachedOnly(a.Handle)

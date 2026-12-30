@@ -576,7 +576,7 @@ public sealed class ConsoleSessionManager(
                 // terminal — the same predicate the report uses, so badge, prompt box and queue agree. It re-attaches
                 // after a restart, so queueing behind it would wait forever.
                 var acpBridge = AcpBridge.IsOwnHttpMcpSession(
-                    _config.Current.Agents.GetValueOrDefault(handle)?.Acp, attached, _host.IsAttachedOnly(handle));
+                    AcpLineOf(handle), attached, _host.IsAttachedOnly(handle));
                 // CB-2080: an attached console prompts the live Kilo session directly; the person's own hand-attached
                 // window (and the run row it keeps) is that very session, not a turn this console has to wait behind.
                 var reason = open.TurnRunning || open.Pumping || open.Queue.Count > 0
@@ -1193,6 +1193,12 @@ public sealed class ConsoleSessionManager(
         }
     }
 
+    private string? AcpLineOf(string handle)
+    {
+        var local = _config.Current.Agents.GetValueOrDefault(handle);
+        return DefaultAdapters.AcpOf(local, _host.AppOf(handle) ?? local?.App);
+    }
+
     private bool ResolveCommand(string handle, out AcpAgentCommand? command, out string? why)
     {
         var cfg = _config.Current;
@@ -1209,7 +1215,7 @@ public sealed class ConsoleSessionManager(
     private bool WakeBlocksQueue(string handle, OpenConsole open) =>
         !open.AttachedOnly && _host.IsWakeRunning(handle)
         && !AcpBridge.IsOwnHttpMcpSession(
-            _config.Current.Agents.GetValueOrDefault(handle)?.Acp, _host.AttachedFor(handle), _host.IsAttachedOnly(handle));
+            AcpLineOf(handle), _host.AttachedFor(handle), _host.IsAttachedOnly(handle));
 
     private void StartPumpLocked(string handle, OpenConsole open)
     {
@@ -1346,7 +1352,8 @@ public sealed class ConsoleSessionManager(
             }
         }
 
-        string? mode = null;
+        // CB-4193: the mode the agent's wakes start in. For Goose it is "approve": without it, it runs its tools unasked.
+        var mode = local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(appKey);
         if (appKey == Claude.ClaudeOptions.App)
         {
             try

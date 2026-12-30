@@ -50,11 +50,18 @@ public sealed record AgentAppProfile(
     IReadOnlyList<string> LinkedFiles,
     IReadOnlyList<string> UserSettingsFiles,
     IReadOnlyList<string> SessionLogs,
-    string? DefaultAcpCommand = null,
+    string? AcpCommand = null,
+    bool WakesOverAcp = false,
     string? DefaultAcpMode = null,
     bool DefaultCanCompact = false,
     string? ReportName = null)
 {
+    /// <summary>
+    /// The ACP command its wakes use when the agent has no <c>acp</c> of its own; null for an app whose wakes run its CLI
+    /// unless it has one. <see cref="AcpCommand"/> is the one place that names an app's command (CB-4193).
+    /// </summary>
+    public string? DefaultAcpCommand => WakesOverAcp ? AcpCommand : null;
+
     public bool SupportsWindow => Window != AgentWindowKind.None;
 
     public bool CanResumeConversation => Conversations != AgentConversationKind.None;
@@ -100,7 +107,7 @@ public sealed class AgentAppCatalog : IAgentAppCatalog
             AgentWindowKind.ClaudeConversation, AgentConversationKind.ClaudeCode, ["--resume", "{conversation}"],
             AgentSettingsKind.ClaudeMcpJson, ".mcp.json", [".mcp.json", ".claude/settings.local.json"], [],
             ["{home}/.claude/projects/{workdirSlug}/*.jsonl"],
-            DefaultCanCompact: true),
+            AcpCommand: Acp.AcpRegistry.ClaudeAdapter, DefaultCanCompact: true),
         new("gemini-cli", "Gemini CLI", "gemini", "gemini", ["gemini"],
             AgentWindowKind.None, AgentConversationKind.None, [],
             AgentSettingsKind.GeminiSettingsJson, ".gemini/settings.json", [], [], []),
@@ -113,18 +120,20 @@ public sealed class AgentAppCatalog : IAgentAppCatalog
         new("kilo-code", "Kilo Code", "kilo", "kilo", ["kilo", "kilocode"],
             AgentWindowKind.None, AgentConversationKind.KiloCode, ["--session", "{conversation}"],
             AgentSettingsKind.KiloJson, "kilo.json", ["kilo.json"], [], [],
-            ReportName: "Kilo"),
+            AcpCommand: "kilo acp", ReportName: "Kilo"),
         new("antigravity", "Antigravity", "antigravity", "antigravity", ["antigravity", "agy"],
             AgentWindowKind.Folder, AgentConversationKind.None, [],
             AgentSettingsKind.AntigravityMcpJson, null, [], [".gemini/antigravity/mcp_config.json"],
-            ["{appdata}/Antigravity/logs/*.log", "{home}/.gemini/antigravity-cli/log/*.log", "{home}/.gemini/antigravity-cli/cli.log"]),
+            ["{appdata}/Antigravity/logs/*.log", "{home}/.gemini/antigravity-cli/log/*.log", "{home}/.gemini/antigravity-cli/cli.log"],
+            AcpCommand: "agy acp"),
+        // No AcpCommand: `opencode acp` is used only when the agent says so (its headless run detects a denied shell tool, ACP does not).
         new("opencode", "OpenCode", "opencode", "opencode", ["opencode"],
             AgentWindowKind.None, AgentConversationKind.None, [],
             AgentSettingsKind.OpenCodeJson, "opencode.json", ["opencode.json"], [], []),
         new("goose", "Goose", "goose", "goose", ["goose"],
             AgentWindowKind.None, AgentConversationKind.None, [],
             AgentSettingsKind.GooseYaml, null, [], [".config/goose/config.yaml"], [],
-            DefaultAcpCommand: "goose acp", DefaultAcpMode: "approve"),
+            AcpCommand: "goose acp", WakesOverAcp: true, DefaultAcpMode: "approve"),
     ];
 
     /// <summary>The built-in catalog, for code paths and tests constructed without DI.</summary>

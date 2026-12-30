@@ -69,6 +69,26 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
+    [Theory]
+    [InlineData(null, "approve")] // without it Goose runs its tools unasked
+    [InlineData("chat", "chat")]
+    public async Task CB4193_a_goose_console_opens_without_an_acp_setting_in_the_mode_its_wakes_have(string? own, string mode)
+    {
+        var dir = Directory.CreateTempSubdirectory("cb4193-");
+        var acp = new FakeAcp();
+        using var h = new HostHarness(cfg => cfg.Agents[Handle] = new AgentLocalConfig { WorkDir = dir.FullName, AcpMode = own });
+        h.AddAgent(Handle, app: "goose");
+        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        h.Host.AttachConsole(manager);
+
+        var opened = await manager.OpenAsync(Handle, Guid.NewGuid());
+
+        opened.Status.ShouldBe("done", opened.Detail);
+        acp.Opens.ShouldHaveSingleItem().Command.ToString().ShouldBe("goose acp");
+        acp.AskedModes.ShouldBe([mode]);
+        await manager.CloseAsync(Handle, "test");
+    }
+
     [Fact]
     public async Task A_kilo_console_session_without_a_work_folder_does_not_write_kilo_json_in_the_temp_folder()
     {

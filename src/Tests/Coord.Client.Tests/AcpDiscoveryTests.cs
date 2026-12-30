@@ -62,6 +62,7 @@ public sealed class AcpDiscoveryTests
     [InlineData("Kilo Code", "kilo acp")]
     [InlineData("antigravity", "agy acp")]
     [InlineData("claude", "claude-agent-acp")]
+    [InlineData("Goose", "goose acp")] // CB-4193
     public void The_registry_names_each_ACP_app_s_command(string app, string command) =>
         AcpRegistry.For(app, null).Command!.ToString().ShouldBe(command);
 
@@ -70,6 +71,8 @@ public sealed class AcpDiscoveryTests
     {
         AcpRegistry.For("muse", null).ShouldBe((null, "no ACP command known for muse"));
         AcpRegistry.For("gemini", null).Reason.ShouldBe("no ACP command known for gemini-cli");
+        AcpRegistry.For("opencode", null).Reason.ShouldBe("no ACP command known for opencode", "only when the agent says so");
+        AcpRegistry.For("goose", "none").ShouldBe((null, "ACP turned off for this agent (acp none)"));
         AcpRegistry.For("muse", "D:/tools/muse-acp --stdio").Command!.ToString().ShouldBe("D:/tools/muse-acp --stdio");
         AcpRegistry.For("kilo", "none").ShouldBe((null, "ACP turned off for this agent (acp none)"));
     }
@@ -90,6 +93,19 @@ public sealed class AcpDiscoveryTests
         handle.ShouldBe("kilo-dev");
         report.ShouldBe(report with { Supported = true, Protocol = 1, Agent = "kilo/7.8.40", Reason = null });
         report.AuthMethods.ShouldBe(["api-key"]);
+    }
+
+    [Fact]
+    public async Task CB4193_a_goose_agent_without_an_acp_setting_is_checked_and_reported_as_ACP_v1()
+    {
+        var (h, acp, d) = Setup(c => c.Agents["goose-off"] = new AgentLocalConfig { Acp = "none" });
+        using var _ = h;
+        acp.Answers["goose"] = () => new AcpOpenResult(new OpenSession("goose/1.64.0", []), null);
+
+        var done = await d.ReportAsync([("goose-dev", "goose"), ("goose-off", "goose")], force: false);
+
+        done.Select(x => $"{x.Handle}: {x.Result}").ShouldBe(["goose-dev: ACP v1 (goose/1.64.0)", "goose-off: MCP-only (ACP turned off for this agent (acp none))"]);
+        acp.Opened.ShouldHaveSingleItem().Command.ToString().ShouldBe("goose acp");
     }
 
     [Fact]
