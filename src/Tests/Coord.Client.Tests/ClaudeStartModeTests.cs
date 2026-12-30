@@ -444,7 +444,10 @@ public sealed class ClaudeStartModeTests : IDisposable
     {
         var folder = Path.Combine(_root, "hooks");
         var had = new Dictionary<string, string> { ["GIT_CONFIG_COUNT"] = "2" };
+        var shown = GitLock.Env(folder, had.GetValueOrDefault);
+        Directory.Exists(folder).ShouldBeFalse("a preview writes no hooks (CB-3881)");
         var first = GitLock.Install(folder, had.GetValueOrDefault);
+        first.ShouldBe(shown);
         first["GIT_CONFIG_COUNT"].ShouldBe("3");
         first["GIT_CONFIG_KEY_2"].ShouldBe("core.hooksPath");
         GitLock.Install(folder, first.GetValueOrDefault).ShouldBe(first);

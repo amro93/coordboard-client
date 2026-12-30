@@ -114,20 +114,12 @@ public sealed class AgentWindowOpener(
         };
     }
 
-    private async Task<AgentWindowResult> ClaudeAsync(string handle, string? workDir, Func<string, Task>? progress, CancellationToken ct)
+    /// <summary>
+    /// The conversation a Claude Code window opens on and the folder it opens in; null: a new conversation, or no folder. It only
+    /// looks, so the preview of a window asks the same (CB-3881).
+    /// </summary>
+    public async Task<(string? Conversation, string? Folder)> ConversationAsync(string handle, string? workDir, CancellationToken ct = default)
     {
-        if (host.AttachedFor(handle) is { } open)
-        {
-            return new(Refused, $"@{handle} is already open in a session{(open.WrapperPid is { } p ? $" (pid {p})" : "")}: " +
-                "switch to that window, or close it first (a second window on one conversation would collide); Restart starts it again");
-        }
-
-        var command = DefaultAdapters.Resolve(config.Current, "claude-code").Command;
-        if (string.IsNullOrWhiteSpace(command) || _find(command) is not { } exe)
-        {
-            return new(Refused, $"Claude Code is not installed here ({command} was not found)");
-        }
-
         // The conversation and its folder: Claude Code resumes a conversation only from the folder it was made in.
         string? conversation = null;
         var folder = workDir;
@@ -150,6 +142,24 @@ public sealed class AgentWindowOpener(
             }
         }
 
+        return (conversation, folder);
+    }
+
+    private async Task<AgentWindowResult> ClaudeAsync(string handle, string? workDir, Func<string, Task>? progress, CancellationToken ct)
+    {
+        if (host.AttachedFor(handle) is { } open)
+        {
+            return new(Refused, $"@{handle} is already open in a session{(open.WrapperPid is { } p ? $" (pid {p})" : "")}: " +
+                "switch to that window, or close it first (a second window on one conversation would collide); Restart starts it again");
+        }
+
+        var command = DefaultAdapters.Resolve(config.Current, "claude-code").Command;
+        if (string.IsNullOrWhiteSpace(command) || _find(command) is not { } exe)
+        {
+            return new(Refused, $"Claude Code is not installed here ({command} was not found)");
+        }
+
+        var (conversation, folder) = await ConversationAsync(handle, workDir, ct).ConfigureAwait(false);
         if (folder is null || !Directory.Exists(folder))
         {
             return new(Refused, AgentFolders.NoFolderRefusal(handle, "claude-code", config.Current));

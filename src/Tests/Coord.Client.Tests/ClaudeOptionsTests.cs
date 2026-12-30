@@ -18,6 +18,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
+using NSubstitute;
 
 namespace Coord.Client.Tests;
 
@@ -499,7 +500,7 @@ public sealed class ClaudeOptionsTests : IDisposable
             };
             var built = Build(One(name, value));
             using var h = Harness(new Dictionary<string, object> { [name] = value });
-            var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "run", null, null, null, TestContext.Current.CancellationToken);
+            var preview = await PreviewAsync(h, "run");
             var wake = await h.Host.WakeAsync(Handle, "test");
             if (says is null)
             {
@@ -618,7 +619,7 @@ public sealed class ClaudeOptionsTests : IDisposable
 
         foreach (var continued in new[] { false, true })
         {
-            var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "run", null, null, null, ct);
+            var preview = await PreviewAsync(h, "run");
             preview.Problems.ShouldBeEmpty();
             await h.RunOnceAsync(0, TimeSpan.FromSeconds(10), Handle);
             var spec = h.Runner.Last.Spec;
@@ -676,6 +677,15 @@ public sealed class ClaudeOptionsTests : IDisposable
         await foreach (var line in process.Output.ReadAllAsync(ct)) lines.Add(line);
         (await process.Exit.WaitAsync(TimeSpan.FromSeconds(30), ct)).ShouldBe(7, string.Join('\n', lines));
         return JsonSerializer.Deserialize<string[]>(lines.ShouldHaveSingleItem())!;
+    }
+
+    /// <summary>What the client's page shows before a start.</summary>
+    private async Task<ClaudePreview> PreviewAsync(HostHarness h, string start, Dictionary<string, JsonElement>? options = null)
+    {
+        using var store = new AgentStateStore(Path.Combine(_root, "windows.db"));
+        var opener = new AgentWindowOpener(h.Config, h.Host, store, new AppConversationLocator(_root, _ => null, (_, _, _, _) => Task.FromResult<string?>(null)),
+            Substitute.For<IAppProcesses>(), h.Clock, h.Log);
+        return await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, start, options, null, null, opener, TestContext.Current.CancellationToken);
     }
 
     private HostHarness Harness(object options, string? acp = null, string? runArgs = null, string model = "", string? program = null)
@@ -793,7 +803,7 @@ public sealed class ClaudeOptionsTests : IDisposable
         report.Agents.Single().Command.ShouldNotBeNull().ShouldContain("--proxy-password=" + ReportRedactor.Mask);
         foreach (var kind in new[] { "run", "window", "console" })
         {
-            HidesIt(JsonSerializer.Serialize(await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, kind, null, null, null, TestContext.Current.CancellationToken)));
+            HidesIt(JsonSerializer.Serialize(await PreviewAsync(h, kind)));
         }
 
         HidesIt(JsonSerializer.Serialize(report));
@@ -868,7 +878,7 @@ public sealed class ClaudeOptionsTests : IDisposable
     public async Task The_preview_is_what_a_run_starts_and_hides_secrets()
     {
         using var h = Harness(new Dictionary<string, object> { ["effort"] = "high", ["append-system-prompt"] = "Use token: ghp_abcdefgh12345678\nand be short" }, model: "haiku");
-        var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "run", null, null, null, TestContext.Current.CancellationToken);
+        var preview = await PreviewAsync(h, "run");
 
         (await h.Host.WakeAsync(Handle, "test")).Outcome.ShouldBe(WakeOutcome.Started);
         await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
@@ -884,9 +894,9 @@ public sealed class ClaudeOptionsTests : IDisposable
         JsonSerializer.Serialize(preview).ShouldNotContain("ghp_abcdefgh12345678");
         preview.Line.ShouldNotBeNull().ShouldContain("--effort=high");
 
-        var console = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "console", null, null, null, TestContext.Current.CancellationToken);
+        var console = await PreviewAsync(h, "console");
         console.Console!["claudeCode"]!["options"]!["effort"]!.GetValue<string>().ShouldBe("high");
-        (await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, "run", One("effort", "hihg"), null, null, TestContext.Current.CancellationToken))
+        (await PreviewAsync(h, "run", One("effort", "hihg")))
             .Problems.ShouldHaveSingleItem().Option.ShouldBe("effort");
     }
 

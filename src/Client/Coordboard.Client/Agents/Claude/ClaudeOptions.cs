@@ -179,12 +179,14 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
 
     /// <summary>
     /// The command of a start from the options given (null: the saved ones), built by the start's own code. What only the run itself
-    /// decides (a supervised run, a card that needs a plan first) is said in a note.
+    /// decides (a supervised run, a card that needs a plan first) is said in a note. <paramref name="opener"/> opens the windows, so it
+    /// says which conversation one opens on (CB-3881).
     /// </summary>
     public async Task<ClaudePreview> PreviewAsync(AgentHost host, string handle, string start, IReadOnlyDictionary<string, JsonElement>? options,
-        IReadOnlyDictionary<string, ClaudeExtraOption>? extras, string? clientExe, CancellationToken ct = default)
+        IReadOnlyDictionary<string, ClaudeExtraOption>? extras, string? clientExe, AgentWindowOpener opener, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(host);
+        ArgumentNullException.ThrowIfNull(opener);
         var cfg = config.Current;
         var local = cfg.Agents.GetValueOrDefault(handle);
         var agent = host.Find(handle);
@@ -192,7 +194,7 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         var program = kind == ClaudeStartKind.Console ? ConsoleProgram(local) : Program();
         var chosen = await BuildAsync(options ?? local?.ClaudeOptions, extras ?? local?.ClaudeExtraOptions, kind, agent?.Model, program, ct).ConfigureAwait(false);
         // CB-3615: the board's last word; a start asks again.
-        chosen = chosen.WithMode(host.StartsInBypass(handle));
+        chosen = chosen.WithMode(host.StartsInBypass(handle)) with { Env = host.GitLockPreview() };
         if (chosen.Error is not null) return new(start, null, [], null, null, chosen.Problems, chosen.Notes);
         if (kind == ClaudeStartKind.Console)
         {
@@ -204,8 +206,10 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         var notes = chosen.Notes;
         if (kind == ClaudeStartKind.Window)
         {
-            var conversation = agent is { SessionId: { } id } ? id.ToString() : null;
-            if (ClaudeWindow.Plan(config, handle, local?.WorkDir ?? Path.GetTempPath(), conversation, clientExe, out var refusal, chosen) is not { } window)
+            // A work folder that is not there yet is made by the start, not by looking at it.
+            var workDir = local?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir) ? dir : null;
+            var (conversation, folder) = await opener.ConversationAsync(handle, workDir, ct).ConfigureAwait(false);
+            if (ClaudeWindow.Plan(config, handle, folder ?? local?.WorkDir ?? Path.GetTempPath(), conversation, clientExe, out var refusal, chosen) is not { } window)
             {
                 return new(start, null, [], null, null, [new("", refusal!)], chosen.Notes);
             }

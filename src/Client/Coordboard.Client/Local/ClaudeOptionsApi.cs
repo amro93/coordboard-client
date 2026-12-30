@@ -62,7 +62,7 @@ public static class ClaudeOptionsApi
                 ?? Answer(await host.ClaudeOptions.SaveAsync(handle, choice.Options ?? [], choice.Extra ?? [], choice.Confirmed ?? [], ct)))
             .Audited("claude-options", c => c.HttpContext.GetRouteValue("handle")?.ToString());
 
-        agent.MapPost("/preview", async (string handle, PreviewRequest ask, AgentHost host, ConfigStore config, CancellationToken ct) =>
+        agent.MapPost("/preview", async (string handle, PreviewRequest ask, AgentHost host, AgentWindowOpener opener, ConfigStore config, CancellationToken ct) =>
         {
             if (NotClaude(host, config, handle) is { } no) return no;
             if ((ask.Start ?? "run") is not ("run" or "resume" or "window" or "console"))
@@ -73,7 +73,7 @@ public static class ClaudeOptionsApi
             // What the page shows before it is saved: an unknown option counts as confirmed for the installed version.
             var version = ask.Extra is { Count: > 0 } ? (await host.ClaudeOptions.HelpAsync(host.ClaudeOptions.Program(), ct))?.Version : null;
             var extras = ask.Extra?.ToDictionary(e => e.Key, e => new ClaudeExtraOption { Value = e.Value, Version = version }, StringComparer.Ordinal);
-            return Results.Json(await host.ClaudeOptions.PreviewAsync(host, handle, ask.Start ?? "run", ask.Options, extras, AgentWindowOpener.CurrentClientExe(), ct), Json);
+            return Results.Json(await host.ClaudeOptions.PreviewAsync(host, handle, ask.Start ?? "run", ask.Options, extras, AgentWindowOpener.CurrentClientExe(), opener, ct), Json);
         });
 
         agent.MapPost("/old-args", async (string handle, OldArgsAnswer answer, AgentHost host, ConfigStore config, CancellationToken ct) =>
