@@ -38,7 +38,10 @@ public enum WakeOutcome
     NeedsPlan,
 }
 
-public sealed record WakeResult(WakeOutcome Outcome, Task<RunRecord>? Run = null);
+/// <param name="Outcome">How the wake ended.</param>
+/// <param name="Run">The run it started.</param>
+/// <param name="TryAgain">CB-2973: it failed for a reason that passes (no connection, a board that restarts): the same wake can work a moment later.</param>
+public sealed record WakeResult(WakeOutcome Outcome, Task<RunRecord>? Run = null, bool TryAgain = false);
 
 /// <summary>One run of an agent app (shown in the local UI, reported to the board).</summary>
 public sealed class RunRecord
@@ -429,6 +432,21 @@ public sealed class AgentState(string handle)
 
     /// <summary>CB-3497: the run to go on with never reached the agent: it has not seen <see cref="InterruptedMessages"/>.</summary>
     public bool InterruptedUnseen { get; set; }
+
+    /// <summary>
+    /// CB-2973: when a claim went out whose answer never came, or null. The board may have booked messages for it, which no
+    /// later claim gives out again: the next wake looks for them.
+    /// </summary>
+    public DateTimeOffset? ClaimUnansweredSince { get; set; }
+
+    /// <summary>CB-2973: messages a wake has claimed and no run has yet. A client that ends here hands them to the next run.</summary>
+    public List<long> ClaimedMessages { get; set; } = [];
+
+    /// <summary>CB-2973: the card of <see cref="ClaimedMessages"/>, or the one that was claimed with them.</summary>
+    public string? ClaimedCard { get; set; }
+
+    /// <summary>CB-2973: the last wake failed for a reason that passes; the agent is woken once when the board is back.</summary>
+    public bool MissedWake { get; set; }
 
     public bool LastStartFailed { get; set; }
 
