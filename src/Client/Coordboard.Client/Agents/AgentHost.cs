@@ -2767,9 +2767,20 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         var decided = chosen.WithMode(bypass);
         if (peek) return decided with { Env = GitLockPreview() };
+        return WithGitLock(handle, decided);
+    }
+
+    /// <summary>
+    /// CB-3615: the start with the lock inside git, its hooks written; where they can't be written, bypass mode is refused. CB-4195:
+    /// also for the window's line on the page, which a person can paste as it stands.
+    /// </summary>
+    internal Claude.ClaudeStartArgs WithGitLock(string handle, Claude.ClaudeStartArgs decided)
+    {
         if (GitLockEnv(handle, out var unwritten) is { } env) return decided with { Env = env };
         // With checks a push still asks; without them this lock is what is left.
-        return bypass ? decided with { Problems = [new("permission-mode", $"bypass mode needs the git hooks that refuse a push to main: {unwritten}")] } : decided;
+        return decided.Bypass
+            ? decided with { Problems = [new("permission-mode", $"bypass mode needs the git hooks that refuse a push to main: {unwritten}")] }
+            : decided with { Notes = [.. decided.Notes, new("", $"It starts without the git hooks that refuse a push to main: {unwritten}.")] };
     }
 
     /// <summary>

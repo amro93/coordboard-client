@@ -194,7 +194,9 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         var program = kind == ClaudeStartKind.Console ? ConsoleProgram(local) : Program();
         var chosen = await BuildAsync(options ?? local?.ClaudeOptions, extras ?? local?.ClaudeExtraOptions, kind, agent?.Model, program, ct).ConfigureAwait(false);
         // CB-3615: the board's last word; a start asks again.
-        chosen = chosen.WithMode(host.StartsInBypass(handle)) with { Env = host.GitLockPreview() };
+        chosen = chosen.WithMode(host.StartsInBypass(handle));
+        // CB-4195: a window's line names files. They are written for it, so that it works when a person pastes it.
+        chosen = kind == ClaudeStartKind.Window && chosen.Error is null ? host.WithGitLock(handle, chosen) : chosen with { Env = host.GitLockPreview() };
         if (chosen.Error is not null) return new(start, null, [], null, null, chosen.Problems, chosen.Notes);
         if (kind == ClaudeStartKind.Console)
         {
@@ -215,13 +217,22 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
             }
 
             args = window.Args;
+            try
+            {
+                window.Write();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                notes = [.. notes, new("", $"This line does not work yet: a file it names could not be written ({e.Message})")];
+            }
         }
         else
         {
             var spec = new TemplateAdapter(App, DefaultAdapters.Resolve(cfg, App)).Build(new RunContext(handle, cfg.Project ?? "", agent?.Model,
                 agent?.SessionId ?? Guid.Empty, FreshSession: start != "resume", "", local?.WorkDir, Hidden, host.McpUrl, Claude: chosen));
             args = spec.Args;
-            notes = [.. notes, new("", "The client can add to a run when it starts: the board's connection for a supervised run, and the refused editing tools for a card that needs a plan first.")];
+            notes = [.. notes, new("", "The client can add to a run when it starts: the board's connection for a supervised run, and the refused editing tools for a card that needs a plan first."),
+                new("", "This line leaves out the client's lock that refuses a push to main, a deletion and a forced push: the client puts it in the environment of a run, not in the command. An agent you start with this line works without that lock.")];
         }
 
         var exe = chosen.Program ?? program ?? "claude";

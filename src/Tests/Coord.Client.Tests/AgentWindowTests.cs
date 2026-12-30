@@ -188,6 +188,63 @@ public sealed class AgentWindowTests : IDisposable
         preview.Args[guard + 1].From.ShouldBe("client");
     }
 
+    /// <summary>The window's files are kept by agent: an agent of its own, so that no other test writes them.</summary>
+    private HostHarness HarnessOf(string agent)
+    {
+        var h = new HostHarness(cfg => cfg.Agents[agent] = new AgentLocalConfig { WorkDir = _workDir, App = "claude-code" }, _store);
+        h.AddAgent(agent, app: "claude-code");
+        h.Host.ClaudeOptions = new ClaudeOptions(h.Config, new ClaudeHelp((_, _, _) => Task.FromResult<string?>(null)));
+        return h;
+    }
+
+    [Fact]
+    public async Task CB4195_the_files_the_windows_line_names_are_there_before_a_window_was_opened()
+    {
+        var agent = "pasted-" + Guid.NewGuid().ToString("N")[..8];
+        using var h = HarnessOf(agent);
+        var windows = new FakeWindows();
+        Task<ClaudePreview> Preview() =>
+            h.Host.ClaudeOptions.PreviewAsync(h.Host, agent, "window", null, null, Client, Opener(h, windows), TestContext.Current.CancellationToken);
+
+        var preview = await Preview();
+
+        windows.Started.ShouldBeEmpty();
+        preview.Notes.ShouldBeEmpty();
+        var args = preview.Args.Select(a => a.Text).ToList();
+        File.ReadAllText(args[args.IndexOf("--mcp-config") + 1]).ShouldContain(agent);
+        var settings = args[args.IndexOf("--settings") + 1];
+        var env = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(settings))!["env"]!.AsObject();
+        var hooks = env.Single(e => e.Key.StartsWith("GIT_CONFIG_VALUE_", StringComparison.Ordinal)).Value!.GetValue<string>();
+        File.Exists(Path.Combine(hooks, "pre-push")).ShouldBeTrue("the lock itself");
+
+        // A file that can't be written: the line would not work, and the page says so.
+        File.Delete(settings);
+        Directory.CreateDirectory(settings);
+        try
+        {
+            (await Preview()).Notes.ShouldHaveSingleItem().Message.ShouldStartWith("This line does not work yet: a file it names could not be written");
+        }
+        finally
+        {
+            Directory.Delete(settings);
+        }
+    }
+
+    [Theory]
+    [InlineData("run", true)]
+    [InlineData("resume", true)]
+    [InlineData("window", false)]
+    public async Task CB4195_the_line_of_a_run_says_that_the_lock_is_not_in_it(string start, bool says)
+    {
+        var agent = "pasted-" + Guid.NewGuid().ToString("N")[..8];
+        using var h = HarnessOf(agent);
+
+        var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, agent, start, null, null, Client, Opener(h, new FakeWindows()), TestContext.Current.CancellationToken);
+
+        preview.Line.ShouldNotBeNull();
+        preview.Notes.Any(n => n.Message.Contains("lock that refuses a push to main", StringComparison.Ordinal)).ShouldBe(says);
+    }
+
     /// <summary>CommandLineToArgvW's reading of a command line (the Windows C runtime's rules).</summary>
     private static List<string> SplitArgs(string line)
     {
