@@ -6,7 +6,10 @@ using Coordboard.Client.Config;
 
 namespace Coordboard.Client.Doctor;
 
-/// <summary>A coordboard-client process read from its command line: serve, <c>run &lt;handle&gt;</c> or <c>mcp &lt;handle&gt;</c>.</summary>
+/// <summary>
+/// A coordboard-client process read from its command line: serve, <c>run &lt;handle&gt;</c>, <c>mcp &lt;handle&gt;</c>, or the
+/// command that holds an agent's window open (<see cref="IsWindow"/>).
+/// </summary>
 public sealed record ClientProcess(ProcessInfo Process, string Exe, string Mode, string? Handle, string? ConfigPath, string? Child)
 {
     /// <summary>The install folder (one per build, e.g. coordboard-cb-client-2c83c00).</summary>
@@ -14,6 +17,14 @@ public sealed record ClientProcess(ProcessInfo Process, string Exe, string Mode,
 
     /// <summary>The agent it runs for, as named on its command line: <c>handle</c> or <c>PROJECT/handle</c>; null when it names none.</summary>
     public AgentAddress? Address => string.IsNullOrWhiteSpace(Handle) ? null : AgentAddress.Parse(Handle);
+
+    /// <summary>
+    /// CB-2879: it only holds an agent's window open (<c>agent-window</c>, <c>kilo-session</c>) and ends with it. It launches no
+    /// board connection, so it names no agent here: with a <see cref="Handle"/> it would count as a second launcher.
+    /// </summary>
+    public bool IsWindow => Mode is AgentWindowCommand.HelperCommand or KiloWindow;
+
+    private const string KiloWindow = "kilo-session";
 
     public static ClientProcess? From(ProcessInfo p)
     {
@@ -44,8 +55,8 @@ public sealed record ClientProcess(ProcessInfo Process, string Exe, string Mode,
             }
         }
 
-        var mode = words.Count > 0 && words[0] is "run" or "mcp" ? words[0] : "serve";
-        var handle = mode == "serve" ? null : words.ElementAtOrDefault(1);
+        var mode = words.Count > 0 && words[0] is "run" or "mcp" or AgentWindowCommand.HelperCommand or KiloWindow ? words[0] : "serve";
+        var handle = mode is "run" or "mcp" ? words.ElementAtOrDefault(1) : null;
         var child = sep >= 0 && sep + 1 < t.Count ? string.Join(' ', t[(sep + 1)..]) : null;
         return new ClientProcess(p, t[0], mode, handle?.ToLowerInvariant(), config, child);
     }
@@ -585,12 +596,14 @@ public static class DoctorChecks
     public static IEnumerable<DoctorFinding> MixedInstalls(DoctorContext c)
     {
         var clients = Clients(c);
-        var installs = clients.Select(p => p.Install).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToList();
+        // CB-2879: a window that was open during a client update keeps the old build until it is closed; nothing is mixed up.
+        var working = clients.Where(p => !p.IsWindow).ToList();
+        var installs = working.Select(p => p.Install).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToList();
         if (installs.Count > 1)
         {
             yield return new("mixed-installs:builds", "mixed-installs", null, Severities.Low,
                 $"{installs.Count} client builds run at once",
-                string.Join("; ", installs.Select(i => $"{i}: {string.Join(", ", clients.Where(p => p.Install.Equals(i, StringComparison.OrdinalIgnoreCase)).Select(p => p.Handle ?? p.Mode))}")),
+                string.Join("; ", installs.Select(i => $"{i}: {string.Join(", ", working.Where(p => p.Install.Equals(i, StringComparison.OrdinalIgnoreCase)).Select(p => p.Handle ?? p.Mode))}")),
                 "Install one build and restart the wrappers and app MCP settings on it.", FixKinds.Confirm, "CB-338");
         }
 

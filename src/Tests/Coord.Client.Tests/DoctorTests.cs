@@ -440,6 +440,68 @@ public sealed class DoctorTests
         findings.Single(f => f.Id == "mixed-installs:configs").Evidence.ShouldContain(@"D:\Repos\coordboard-agent-tools\client.json");
     }
 
+    private const string OldAgentWindow = $"\"{ExeF7}\" agent-window kilo-dev -- C:\\apps\\claude.exe --resume abc";
+    private const string OldKiloWindow = $"\"{ExeF7}\" kilo-session kilo-dev --attach 47800 --session ses_1";
+
+    [Theory]
+    [InlineData(OldAgentWindow)]
+    [InlineData(OldKiloWindow)]
+    public void CB2879_a_window_left_open_by_a_client_update_is_no_mixed_install(string window)
+    {
+        ProcessInfo[] updated =
+        [
+            P(1, 0, "explorer.exe"),
+            P(10, 1, "coordboard-client.exe", $"\"{Exe2c}\""),
+            P(20, 1, "coordboard-client.exe", window),
+        ];
+
+        Run(DoctorChecks.MixedInstalls, Context(updated)).ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("", "serve")]
+    [InlineData(" run kilo-dev -- C:\\apps\\kilo.exe", "kilo-dev")]
+    [InlineData(" mcp kilo-dev", "kilo-dev")]
+    public void CB2879_another_build_that_serves_runs_or_connects_an_agent_is_still_reported_beside_a_window(string command, string named)
+    {
+        ProcessInfo[] mixed =
+        [
+            P(1, 0, "explorer.exe"),
+            P(10, 1, "coordboard-client.exe", $"\"{Exe2c}\""),
+            P(20, 1, "coordboard-client.exe", $"\"{Exe78}\"{command}"),
+            P(30, 1, "coordboard-client.exe", OldAgentWindow),
+        ];
+
+        var f = Run(DoctorChecks.MixedInstalls, Context(mixed)).ShouldHaveSingleItem();
+
+        f.Id.ShouldBe("mixed-installs:builds");
+        f.Title.ShouldBe("2 client builds run at once");
+        f.Evidence.ShouldBe($"coordboard-cb-client-2c83c00: serve; coordboard-cb-client-78e5029: {named}");
+    }
+
+    [Theory]
+    [InlineData(OldAgentWindow, "agent-window")]
+    [InlineData(OldKiloWindow, "kilo-session")]
+    public void CB2879_a_windows_command_is_no_launcher_of_its_agent(string window, string mode)
+    {
+        var read = ClientProcess.From(P(20, 1, "coordboard-client.exe", window))!;
+        (read.Mode, read.IsWindow, read.Handle, read.Address).ShouldBe((mode, true, null, null));
+
+        // The window, the app in it and the app's board server: one launcher.
+        ProcessInfo[] open =
+        [
+            P(1, 0, "explorer.exe"),
+            P(20, 1, "coordboard-client.exe", window),
+            P(21, 20, "claude.exe", @"C:\apps\claude.exe"),
+            P(22, 21, "coordboard-client.exe", $"\"{Exe2c}\" mcp kilo-dev"),
+        ];
+        Run(DoctorChecks.TwoLaunchers, Context(open)).ShouldBeEmpty();
+        Run(DoctorChecks.AppSessions, Context(open)).ShouldBeEmpty();
+        AppRestarter.AppProcessesOf(new SystemSnapshot(open, new Dictionary<int, IReadOnlyList<int>>()), "kilo-dev", @"C:\apps\claude.exe", Context(open).Config)
+            .ShouldHaveSingleItem().Pid.ShouldBe(21);
+        ProcessTree.IsBoardHelper(open[1]).ShouldBeTrue();
+    }
+
     [Fact]
     public void An_adapter_whose_command_is_missing_is_reported_but_attached_only_agents_are_not()
     {
