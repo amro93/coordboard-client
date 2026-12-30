@@ -4,8 +4,8 @@ using Coordboard.Client.Server;
 namespace Coordboard.Client.Agents;
 
 /// <summary>A run cut off by a client stop or restart: the card and the messages it was handling.</summary>
-/// <summary>A run that was cut off. <paramref name="Died"/> (CB-3801): its program ended by itself with an error.</summary>
-public sealed record InterruptedRun(string? Card, IReadOnlyList<long> Messages, bool Died = false);
+/// <summary>A run that was cut off. <paramref name="Died"/> (CB-3801): its program ended by itself with an error. <paramref name="NoBoardTools"/> (CB-1259): it had no board tools and did nothing.</summary>
+public sealed record InterruptedRun(string? Card, IReadOnlyList<long> Messages, bool Died = false, bool NoBoardTools = false);
 
 /// <summary>CB-32: the session continues on a new card.</summary>
 public sealed record CardChange(string From, string To);
@@ -79,8 +79,8 @@ public static class PromptBuilder
         if (interrupted is not null)
         {
             sb.AppendLine().AppendLine("## Your last run was interrupted");
-            sb.Append(interrupted.Died
-                ? "Your program ended with an error while you were working"
+            sb.Append(interrupted.NoBoardTools ? "It started without the board's tools and was ended before you could work"
+                : interrupted.Died ? "Your program ended with an error while you were working"
                 : "The coord client stopped (a restart or an update) while you were working");
             if (!string.IsNullOrWhiteSpace(interrupted.Card))
             {

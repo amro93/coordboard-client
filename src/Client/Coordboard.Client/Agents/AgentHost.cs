@@ -921,7 +921,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                      || (Driver.IsSupervised(a.Handle) && Driver.IsNudging(claim.CurrentCard))
                      || a.LostBackground is not null; // CB-2351: the agent waits for a result that will never come
             a.ForceRun = false;
-            resumed = a.ResumeInterrupted ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages], a.DiedRuns > 0) : null;
+            resumed = a.ResumeInterrupted
+                ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages], a.DiedRuns > 0, EndedWithoutBoardTools(a.Runs.LastOrDefault(r => !r.HandStarted)))
+                : null;
         }
 
         // CB-543: with auto-claim off, a free agent starts when the board says work waits for it (WorkWaiting: a "Work ready",
@@ -1872,6 +1874,16 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 a.DiedRuns = 0;
             }
+            // CB-1259: a run without the board's tools did none of its work. The board gave its messages out already, so the next
+            // try after the pause takes them, and the card, again; there is no last try, for the pauses grow (up to MaxBackoff).
+            // A supervised card has its own check after each turn.
+            else if (EndedWithoutBoardTools(run) && !usage.LimitHit
+                     && (a.RunMessages.Count > 0 || (run.Card is not null && !Driver.IsSupervised(a.Handle))))
+            {
+                a.ResumeInterrupted = true;
+                a.InterruptedCard = Driver.IsSupervised(a.Handle) ? null : run.Card;
+                a.InterruptedMessages = [.. a.RunMessages];
+            }
             else if (stopResult is null && run.Result == RunResults.Error && !usage.LimitHit && a.SignedOutReason is null
                      && !usage.PermissionDenied && !Driver.IsSupervised(a.Handle)
                      && (a.Process is not null || a.DiedRuns > 0) && (a.RunMessages.Count > 0 || run.Card is not null))
@@ -2495,12 +2507,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// agent of every device and every person, with kind and roles. Null when the read fails, so a caller that
     /// decides trust from it trusts no one.
     /// </summary>
-    public async Task<IReadOnlyList<AgentStartAsk.BoardParticipant>?> ReadBoardParticipantsAsync(string handle,
-        CancellationToken ct = default)
+    public Task<IReadOnlyList<AgentStartAsk.BoardParticipant>?> ReadBoardParticipantsAsync(string handle,
+        CancellationToken ct = default) => ReadBoardParticipantsAsync(handle, _deviceTokens.GetAsync, ct);
+
+    private async Task<IReadOnlyList<AgentStartAsk.BoardParticipant>?> ReadBoardParticipantsAsync(string handle,
+        Func<CancellationToken, Task<string>> bearer, CancellationToken ct)
     {
         try
         {
-            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            var token = await bearer(ct).ConfigureAwait(false);
             var text = await _api.CallToolAsync(token, _config.Current.Project!, "agents", new { }, ct).ConfigureAwait(false);
             return AgentStartAsk.ParseParticipants(text);
         }
@@ -2542,10 +2557,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>CB-1261: the start of a run's error when it started without the board's tools.</summary>
     public const string NoBoardToolsReason = "no board tools";
 
+    private static bool EndedWithoutBoardTools(RunRecord? run) =>
+        run is { Result: RunResults.Error, Error: { } error } && error.StartsWith(NoBoardToolsReason, StringComparison.Ordinal);
+
     /// <summary>
     /// CB-1261: tells the board once (the scrum master, else the project manager) that this agent's runs start without the
     /// board's tools, with the reason, the machine and the next try; again only after a run has ended well. Best effort:
-    /// a failed post is logged and tried at the next such run.
+    /// a failed post is logged and tried at the next such run. It goes out with the agent's own token (CB-1259): the
+    /// computer's has no right to any board tool.
     /// </summary>
     private async Task ReportNoBoardToolsAsync(AgentState a, string app, string missing, DateTimeOffset? nextTry)
     {
@@ -2555,7 +2574,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             a.BoardToolsReported = true;
         }
 
-        var recipient = AgentStartAsk.PickRecipient(await ReadBoardParticipantsAsync(a.Handle).ConfigureAwait(false) ?? []);
+        var recipient = AgentStartAsk.PickRecipient(
+            await ReadBoardParticipantsAsync(a.Handle, c => ReportTokenAsync(a.Handle, c), CancellationToken.None).ConfigureAwait(false) ?? []);
         var title = $"{a.Handle} runs without the board's tools on {Environment.MachineName}";
         var body = $"{a.Handle} ({app}) on {Environment.MachineName} started a run without the board's tools: {missing}. " +
                    "Every board call of such a run fails, so the client stopped it" +
@@ -2564,7 +2584,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                    "(the client's Logs page). This is said once; the next run that works clears it.";
         try
         {
-            var token = await _deviceTokens.GetAsync(CancellationToken.None).ConfigureAwait(false);
+            var token = await ReportTokenAsync(a.Handle, CancellationToken.None).ConfigureAwait(false);
             await _api.CallToolAsync(token, _config.Current.Project!, "board_post",
                 new { to = recipient, title, body, priority = "high" }, CancellationToken.None).ConfigureAwait(false);
             _log.Write(LogKinds.Info, a.Handle, $"told {recipient}: runs start without the board's tools ({missing})");
