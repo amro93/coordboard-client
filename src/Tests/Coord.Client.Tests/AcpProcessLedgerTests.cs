@@ -297,7 +297,8 @@ public sealed class AcpProcessLedgerTests : IDisposable
     public async Task An_agent_whose_program_file_was_replaced_is_ended()
     {
         if (!Directory.Exists("/proc") || !File.Exists("/bin/sleep")) return;
-        var app = Path.Combine(_dir, "agent-app");
+        // It keeps its name: where sleep is one of many in a single program (Ubuntu 26.04), a copy with another name ends at once.
+        var app = Path.Combine(_dir, "sleep");
         File.Copy("/bin/sleep", app);
         var agent = Process.Start(new ProcessStartInfo(app, ["600"]) { UseShellExecute = false })!;
         _started.Add(agent);
