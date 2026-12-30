@@ -15,7 +15,8 @@ public sealed record AcpProcessRow(int Pid, string Started, string Program, stri
 
 /// <summary>
 /// CB-1971: the agent processes of this computer's clients, so that a client that starts can end what a crashed one left:
-/// those of console sessions and, since CB-3303, those of ordinary runs. A process is ended only when its number, its start and its program are all the ones that were written: a number the system
+/// those of console sessions and, since CB-3303, those of ordinary runs. A process is ended only when its number and its start are
+/// the ones that were written, and its program is too or (Linux) it carries that client's mark: a number the system
 /// has given to something else is never touched, and neither is a process of a client that still runs. When the agent itself has
 /// ended, what is left of its process group is ended if <see cref="StartedBy"/> proves whose it is (CB-4053).
 /// A database that can't be read or written never stops the client or an agent: that is said once.
