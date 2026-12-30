@@ -322,6 +322,7 @@ public static class ClientApp
         s.AddSingleton<WorkspaceReporter>();
         s.AddSingleton<MergePreflight>();
         s.AddSingleton<HandoverPreflight>(); // CB-1262
+        s.AddSingleton<HandoverTestChanges>(); // CB-3029
         s.AddSingleton<TrunkVerifier>();
         // CB-676: the client takes a merge turn only when mergeWorker.enabled is on and the board names this device.
         s.AddSingleton(_ => new MergeWorker(config)); // CB-3067: with this project's settings, which hold the allowed commands

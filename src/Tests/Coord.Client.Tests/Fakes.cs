@@ -829,6 +829,12 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>What GET merge-commits answers (CB-97).</summary>
     public MergeCommits MergeCommitsResult { get; set; } = new(null, []);
 
+    /// <summary>CB-3029: what the project says about counting removed and skipped tests.</summary>
+    public TestChangeSetting TestChangeSettingResult { get; set; } = new(true, null);
+
+    public Task<TestChangeSetting> GetTestChangeSettingAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
+        Task.FromResult(TestChangeSettingResult);
+
     public List<(string Handle, string? Card)> MergeCommitCalls { get; } = [];
 
     /// <summary>Cards the board wants checked against the trunk (CB-99).</summary>
