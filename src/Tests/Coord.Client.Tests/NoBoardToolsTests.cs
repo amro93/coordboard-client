@@ -104,6 +104,64 @@ public sealed class NoBoardToolsTests
         Posts(h).Single().ShouldContain("did not come in the time");
     }
 
+    [Theory] // the board gives a message out once, so the client keeps it itself
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CB1259_the_message_of_a_run_without_the_board_tools_is_tried_again_after_each_pause_until_it_works(bool tooLate)
+    {
+        using var h = new HostHarness();
+        h.AddAgent();
+        h.Api.Claims.Enqueue(FakeServerApi.Batch("fp-1", null, 7));
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-1", null);
+        await h.StartRunAsync(Agent);
+        var agent = h.Host.Find(Agent)!;
+
+        // More often than a program that died is started again (CB-3801): nothing is given up.
+        for (var n = 1; n <= AgentHost.MaxDiedRetries + 2; n++)
+        {
+            var run = agent.RunTask!;
+            if (tooLate)
+            {
+                h.Clock.Advance(TimeSpan.FromSeconds(95));
+                h.Runner.Last.Emit(NotFound + "none");
+            }
+            else
+            {
+                h.Runner.Last.Emit(Failed);
+            }
+
+            await run;
+            h.Clock.Advance(agent.BackoffUntil!.Value - h.Clock.GetUtcNow());
+            await HostHarness.Eventually(() => h.Runner.Started.Count == n + 1 && agent.RunTask is not null);
+            var prompt = h.Runner.Last.Spec.StdIn!;
+            prompt.ShouldContain("It started without the board's tools");
+            prompt.ShouldContain("#7");
+        }
+
+        Posts(h).Count.ShouldBe(1);
+        lock (h.Api.Runs) h.Api.Runs.ShouldNotContain(r => r.Report.Result == RunResults.Stuck);
+        var last = agent.RunTask!;
+        h.Runner.Last.Emit(Init("""[{"name":"coordboard","status":"connected"}]""", """["mcp__coordboard__board_inbox"]"""));
+        h.Runner.Last.ExitWith(0);
+        await last;
+        agent.ResumeInterrupted.ShouldBeFalse();
+    }
+
+    [Fact] // the computer's own token has no right to any board tool
+    public async Task CB1259_the_report_goes_out_with_the_agents_own_token()
+    {
+        using var h = new HostHarness();
+        h.AddAgent();
+        await RunWithoutToolsAsync(h);
+
+        lock (h.Api.ToolCalls)
+        {
+            var calls = h.Api.ToolCallsWithAuth.Where(c => c.Tool is "agents" or "board_post").ToList();
+            calls.Select(c => c.Tool).ShouldBe(["agents", "board_post"]);
+            calls.ShouldAllBe(c => c.Bearer.StartsWith($"agent-jwt-{Agent}-", StringComparison.Ordinal));
+        }
+    }
+
     [Fact]
     public async Task A_run_with_the_board_tools_is_not_stopped()
     {
