@@ -281,7 +281,13 @@ public sealed class HandAttachedRestarter(
                     continue;
                 }
 
-                await LaunchOneAsync(row, state).ConfigureAwait(false);
+                // CB-2837: a person may have closed this run, or started another command, while an earlier agent was attached.
+                if (store.LoadRememberedRuns(project).Find(r => string.Equals(r.Handle, row.Handle, StringComparison.Ordinal)) is not { } current)
+                {
+                    continue;
+                }
+
+                await LaunchOneAsync(current, state).ConfigureAwait(false);
             }
         }
         finally
