@@ -286,6 +286,40 @@ public sealed class SupervisorLoopTests
     }
 
     [Fact]
+    public async Task One_renewal_without_an_answer_does_not_end_the_renewing_and_a_good_one_starts_the_count_again()
+    {
+        // CB-3128: a time-out ends as cancelled although the turn goes on.
+        using var h = Supervised();
+        h.AddAgent();
+        h.Api.ClaimFactory = _ => Claim(h, "running", fence: 4);
+        var (wake, process) = await h.StartRunAsync();
+        var noAnswer = new TaskCanceledException("no answer in 60 s");
+        async Task BeatAsync(int nth, Exception? failure)
+        {
+            await HostHarness.Eventually(() => h.Host.Driver.LeaseLoopsStarted >= nth); // CB-594: the timer is registered first
+            h.Api.LeaseFailure = () => failure;
+            h.Clock.Advance(SupervisedDriver.DefaultHeartbeatEvery);
+            await HostHarness.Eventually(() => h.Host.Driver.LeaseLoopsStarted > nth); // the beat is over, the next one waits
+        }
+
+        await BeatAsync(1, noAnswer);
+        h.Api.LeaseRenewals.ShouldBeEmpty();
+        await BeatAsync(2, null);
+        h.Api.LeaseRenewals.Count.ShouldBe(1);
+        await BeatAsync(3, noAnswer); // the first in a row again, not the second
+        await BeatAsync(4, null);
+
+        h.Api.LeaseRenewals.Count.ShouldBe(2);
+        process.Killed.ShouldBeFalse();
+        bool SaysEnded() => h.Log.Snapshot(_ => true, 100).Any(e => e.Message.Contains("its lease is no longer renewed", StringComparison.Ordinal));
+        SaysEnded().ShouldBeFalse("the turn still goes on");
+
+        process.ExitWith(0);
+        (await wake.Run!).Result.ShouldBe(RunResults.Ok);
+        await HostHarness.Eventually(SaysEnded);
+    }
+
+    [Fact]
     public void The_heartbeat_interval_times_the_failure_window_must_fit_inside_the_lease()
     {
         Should.NotThrow(() => SupervisedDriver.EnsureHeartbeatTiming(new ClientConfig()));

@@ -479,6 +479,9 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
         {
             // the turn ended
         }
+
+        // CB-3128: the other ends have a line of their own, so a card whose lease is no longer renewed always says why.
+        log.Write(LogKinds.Info, handle, $"{card.Key}: the turn ended, so its lease is no longer renewed (fence {card.Fence})");
     }
 
     /// <summary>
