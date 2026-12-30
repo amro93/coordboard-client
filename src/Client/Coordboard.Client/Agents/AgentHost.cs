@@ -2766,7 +2766,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         var decided = chosen.WithMode(bypass);
-        if (peek) return decided;
+        if (peek) return decided with { Env = GitLockPreview() };
         if (GitLockEnv(handle, out var unwritten) is { } env) return decided with { Env = env };
         // With checks a push still asks; without them this lock is what is left.
         return bypass ? decided with { Problems = [new("permission-mode", $"bypass mode needs the git hooks that refuse a push to main: {unwritten}")] } : decided;
@@ -2847,9 +2847,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     private IReadOnlyDictionary<string, string>? GitLockEnv(string handle, out string? unwritten)
     {
         unwritten = null;
-        var folder = _config.FilePath is { Length: > 0 } file && Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } settings
-            ? Path.Combine(settings, "git-hooks")
-            : Path.Combine(Path.GetTempPath(), $"coordboard-git-hooks-{Environment.ProcessId}");
+        var folder = GitLockFolder();
         try
         {
             return Claude.GitLock.Install(folder);
@@ -2861,6 +2859,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
             return null;
         }
     }
+
+    /// <summary>CB-3881: the environment a start would get from <see cref="GitLockEnv"/>, to show it: no hook is written.</summary>
+    public IReadOnlyDictionary<string, string> GitLockPreview() => Claude.GitLock.Env(GitLockFolder());
+
+    private string GitLockFolder() =>
+        _config.FilePath is { Length: > 0 } file && Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } settings
+            ? Path.Combine(settings, "git-hooks")
+            : Path.Combine(Path.GetTempPath(), $"coordboard-git-hooks-{Environment.ProcessId}");
 
     /// <summary>CB-1204: the ACP client a wake run uses for an agent with an <see cref="AgentLocalConfig.Acp"/> command (null: never).</summary>
     public global::Coordboard.Client.Agents.Acp.IAcpSessionClient? AcpClient { get; set; }

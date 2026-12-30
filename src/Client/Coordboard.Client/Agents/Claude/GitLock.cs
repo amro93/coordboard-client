@@ -71,10 +71,16 @@ public static class GitLock
     public static IReadOnlyDictionary<string, string> Install(string folder, Func<string, string?>? current = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folder);
-        current ??= Environment.GetEnvironmentVariable;
         Directory.CreateDirectory(folder);
         foreach (var hook in Hooks) Write(Path.Combine(folder, hook), hook == PrePush ? Push : PassOn);
+        return Env(folder, current);
+    }
 
+    /// <summary>What <see cref="Install"/> gives the agent's environment, without writing anything (CB-3881: for a preview).</summary>
+    public static IReadOnlyDictionary<string, string> Env(string folder, Func<string, string?>? current = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(folder);
+        current ??= Environment.GetEnvironmentVariable;
         // A client that was itself started by an agent has the setting already: the hooks still have to find the project's own.
         var had = int.TryParse(current(Before) ?? current(Count), out var n) && n >= 0 ? n : 0;
         return new Dictionary<string, string>(StringComparer.Ordinal)

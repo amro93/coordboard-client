@@ -1,4 +1,5 @@
 using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.Claude;
 using Coordboard.Client.Config;
 using Coordboard.Client.Doctor;
 using Coordboard.Client.Hosting;
@@ -158,6 +159,33 @@ public sealed class AgentWindowTests : IDisposable
         h.Host.AttachedFor(Agent).ShouldNotBeNull();
         h.Host.IsLocallyPaused(Agent).ShouldBeFalse(); // the hold is lifted; the attached session holds the agent
         _store.LoadConversation("BIM", Agent).ShouldNotBeNull().Id.ShouldBe("sess-7");
+    }
+
+    [Theory]
+    [InlineData("runs")] // the conversation of the client's own runs, in the card's folder
+    [InlineData("window")] // only the one recorded at the last window
+    [InlineData(null)] // none yet
+    public async Task CB3881_the_preview_of_a_window_is_what_the_window_starts_with(string? conversation)
+    {
+        using var h = conversation == "runs" ? Harness(cliSession: "sess-7", cliDir: _cardDir) : Harness();
+        if (conversation == "window") _store.SaveConversation("BIM", Agent, new AppConversation("claude-code", "sess-7", _workDir, h.Clock.GetUtcNow()));
+        h.Host.ClaudeOptions = new ClaudeOptions(h.Config, new ClaudeHelp((_, _, _) => Task.FromResult<string?>(null)));
+        var windows = new FakeWindows();
+        Attaches(h, windows);
+        var opener = Opener(h, windows);
+
+        var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Agent, "window", null, null, Client, opener, TestContext.Current.CancellationToken);
+        windows.Started.ShouldBeEmpty();
+        (await opener.OpenAsync(Agent)).Status.ShouldBe("done");
+
+        var args = windows.Started.ShouldHaveSingleItem().Args;
+        preview.Problems.ShouldBeEmpty();
+        preview.Args.Select(a => a.Text).ShouldBe(args);
+        args.Contains("--resume").ShouldBe(conversation is not null);
+        var guard = args.ToList().IndexOf("--settings");
+        guard.ShouldBeGreaterThan(0, "the window refuses a push to main");
+        preview.Args[guard].From.ShouldBe("client");
+        preview.Args[guard + 1].From.ShouldBe("client");
     }
 
     /// <summary>CommandLineToArgvW's reading of a command line (the Windows C runtime's rules).</summary>

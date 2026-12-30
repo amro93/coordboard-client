@@ -159,9 +159,13 @@ public sealed class AppRestartTests : IDisposable
         Wire(h, processes, "claude-web-1", oldRun);
         var locator = new AppConversationLocator(_root, _ => null, (_, _, _, _) => Task.FromResult<string?>(null));
 
+        // What it asks about has every part it then starts with, the guard's settings too (CB-3881).
+        var ask = await Restarter(h, processes, locator).RestartAsync("claude-web-1", confirmed: false);
         var result = await Restarter(h, processes, locator).RestartAsync("claude-web-1", confirmed: true);
 
         result.Outcome.ShouldBe(RestartOutcomes.Restarted, result.Detail);
+        processes.Started.Single().Args.ShouldContain("--settings");
+        ask.Detail.ShouldContain(" --settings ");
         result.Conversation.ShouldBe(current.ToString());
         processes.Killed.ShouldBe([700]);
         processes.Started.Single().Args.Take(3).ShouldBe(["--permission-mode=manual", "--resume", current.ToString()]);
