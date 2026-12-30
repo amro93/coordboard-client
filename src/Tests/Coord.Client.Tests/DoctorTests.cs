@@ -443,6 +443,10 @@ public sealed class DoctorTests
     private const string OldAgentWindow = $"\"{ExeF7}\" agent-window kilo-dev -- C:\\apps\\claude.exe --resume abc";
     private const string OldKiloWindow = $"\"{ExeF7}\" kilo-session kilo-dev --attach 47800 --session ses_1";
 
+    /// <summary>A window's command names no settings file, so it belongs to the client with the default one: any other client leaves it out.</summary>
+    private static DoctorContext DefaultClient(IEnumerable<ProcessInfo> processes) =>
+        Context(processes) with { ConfigPath = ConfigStore.DefaultPath() };
+
     [Theory]
     [InlineData(OldAgentWindow)]
     [InlineData(OldKiloWindow)]
@@ -455,7 +459,7 @@ public sealed class DoctorTests
             P(20, 1, "coordboard-client.exe", window),
         ];
 
-        Run(DoctorChecks.MixedInstalls, Context(updated)).ShouldBeEmpty();
+        Run(DoctorChecks.MixedInstalls, DefaultClient(updated)).ShouldBeEmpty();
     }
 
     [Theory]
@@ -472,7 +476,7 @@ public sealed class DoctorTests
             P(30, 1, "coordboard-client.exe", OldAgentWindow),
         ];
 
-        var f = Run(DoctorChecks.MixedInstalls, Context(mixed)).ShouldHaveSingleItem();
+        var f = Run(DoctorChecks.MixedInstalls, DefaultClient(mixed)).ShouldHaveSingleItem();
 
         f.Id.ShouldBe("mixed-installs:builds");
         f.Title.ShouldBe("2 client builds run at once");
@@ -495,9 +499,9 @@ public sealed class DoctorTests
             P(21, 20, "claude.exe", @"C:\apps\claude.exe"),
             P(22, 21, "coordboard-client.exe", $"\"{Exe2c}\" mcp kilo-dev"),
         ];
-        Run(DoctorChecks.TwoLaunchers, Context(open)).ShouldBeEmpty();
-        Run(DoctorChecks.AppSessions, Context(open)).ShouldBeEmpty();
-        AppRestarter.AppProcessesOf(new SystemSnapshot(open, new Dictionary<int, IReadOnlyList<int>>()), "kilo-dev", @"C:\apps\claude.exe", Context(open).Config)
+        Run(DoctorChecks.TwoLaunchers, DefaultClient(open)).ShouldBeEmpty();
+        Run(DoctorChecks.AppSessions, DefaultClient(open)).ShouldBeEmpty();
+        AppRestarter.AppProcessesOf(new SystemSnapshot(open, new Dictionary<int, IReadOnlyList<int>>()), "kilo-dev", @"C:\apps\claude.exe", DefaultClient(open).Config)
             .ShouldHaveSingleItem().Pid.ShouldBe(21);
         ProcessTree.IsBoardHelper(open[1]).ShouldBeTrue();
     }
