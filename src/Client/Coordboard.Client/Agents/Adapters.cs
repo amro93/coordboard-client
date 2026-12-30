@@ -117,6 +117,8 @@ public sealed class RunUsage
     /// its result line too. Apart from <see cref="ExternalSessionId"/>, which also tells a run that began from one that did not (CB-32).
     /// </summary>
     internal string? ClaudeConversation { get; set; }
+    /// <summary>CB-3497: Claude Code could not resume: it has no conversation with that id (never had it, or not for this folder).</summary>
+    internal bool ConversationMissing { get; set; }
     /// <summary>Goose streams assistant text in fragments of one message; the parser appends fragments with the same id.</summary>
     internal string? LastStreamMessageId { get; set; }
     /// <summary>An ACP turn's streamed agent text chunks (joined for <see cref="LastText"/>).</summary>
@@ -452,6 +454,7 @@ public static partial class OutputParsers
         if (!TryParse(line, out var root))
         {
             usage.BoardToolsMissing ??= ClaudePromptToolMissing(line);
+            if (SaysNoConversation(line)) usage.ConversationMissing = true;
             return;
         }
 
@@ -554,6 +557,14 @@ public static partial class OutputParsers
         }
         else if (type == "result")
         {
+            // CB-3497: Claude Code 2.1.358 names the reason; an older one only has the text.
+            if (Str(root, "startup_failure_reason") == "resume_target_not_found"
+                || (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array
+                    && errors.EnumerateArray().Any(e => e.ValueKind == JsonValueKind.String && SaysNoConversation(e.GetString()!))))
+            {
+                usage.ConversationMissing = true;
+            }
+
             // CB-2351: a resumed conversation that lost a background command first reports that, with an empty result line of
             // its own (no turns), and only then takes the prompt. The run has not even begun, so its turn has not ended.
             var promptStillWaits = !usage.PromptAnswered
@@ -592,6 +603,9 @@ public static partial class OutputParsers
             usage.RefusedCommands = [.. usage.RefusedCommands, .. PermissionDenialReport.FromResultLine(line)];
         }
     }
+
+    private static bool SaysNoConversation(string text) =>
+        text.TrimStart().StartsWith("No conversation found with session ID", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// CB-2497: a call's outcome. Claude Code names a refusal twice (its own event at once, then the call's result): the

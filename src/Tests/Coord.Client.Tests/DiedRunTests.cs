@@ -150,13 +150,21 @@ public sealed class DiedRunTests : IDisposable
     }
 
     [Fact]
-    public async Task A_program_that_never_started_did_not_die_but_a_retry_that_cannot_start_keeps_the_message()
+    public async Task A_program_that_never_started_did_not_die_and_its_message_comes_again()
     {
         using (var never = Harness(messages: 7))
         {
             never.Runner.FailStart = true;
             await (await never.Host.WakeAsync(Agent, "push")).Run!;
             never.Host.Find(Agent)!.DiedRuns.ShouldBe(0);
+            // CB-3497: the board gave the message out, but no agent has seen it.
+            never.Host.Find(Agent)!.InterruptedMessages.ShouldBe([7L]);
+            never.Runner.FailStart = false;
+            await NextRunAsync(never, 1, TimeSpan.FromMinutes(1));
+            var prompt = never.Runner.Last.Spec.StdIn!;
+            prompt.ShouldContain("It could not start, so nothing was done in it");
+            prompt.ShouldContain("These messages were meant for it and are not settled yet: #7");
+            await DieAsync(never, Work, code: 0);
             never.Host.Find(Agent)!.ResumeInterrupted.ShouldBeFalse();
         }
 

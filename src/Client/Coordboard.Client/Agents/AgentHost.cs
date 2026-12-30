@@ -953,7 +953,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                      || a.LostBackground is not null; // CB-2351: the agent waits for a result that will never come
             a.ForceRun = false;
             resumed = a.ResumeInterrupted
-                ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages], a.DiedRuns > 0, EndedWithoutBoardTools(a.Runs.LastOrDefault(r => !r.HandStarted)))
+                ? new InterruptedRun(a.InterruptedCard, [.. a.InterruptedMessages], a.DiedRuns > 0, EndedWithoutBoardTools(a.Runs.LastOrDefault(r => !r.HandStarted)), a.InterruptedUnseen)
                 : null;
         }
 
@@ -1176,6 +1176,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         var app = local?.App ?? a.App ?? "generic";
 
         RunRecord run;
+        string? newConversation = null;
         lock (a.Gate)
         {
             // CB-2642: a pause (this client's or the board's) or a STOP that came while this wake was starting acts here, before
@@ -1219,6 +1220,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 a.SessionCard = claim.CurrentCard?.Key;
                 a.ForceFresh = false;
                 a.SessionNeverBegan = false;
+                newConversation = freshReason == a.NewConversationBecause ? freshReason : null;
+                a.NewConversationBecause = null;
                 a.LastStartFailed = false;
                 a.StartFailures = 0;
                 a.LastContextTokens = null;
@@ -1234,6 +1237,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             // CB-3801: a resumed run that is cut off again must not lose what it took over.
             a.RunMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
             a.InterruptedMessages = [];
+            a.InterruptedUnseen = false;
             a.SameUnreadRepeats = 0;
             a.StuckReported = false;
             a.StuckReason = null;
@@ -1276,6 +1280,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         }
 
         _metrics?.Record(Hosting.MetricSeries.WakesStarted, a.Handle);
+        if (newConversation is not null) _ = ReportNewConversationAsync(a.Handle, newConversation, claim.CurrentCard?.Key);
         return new WakeResult(WakeOutcome.Started, task);
     }
 
@@ -1761,7 +1766,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
         bool pending;
         LostBackground? lost = null;
         DateTimeOffset? diedRetryAt = null;
+        DateTimeOffset? unseenRetryAt = null;
         IReadOnlyList<long>? gaveUpOn = null;
+        bool conversationGone;
         // One locked step: a save in between sees either the running run or the ended run with its resume flags.
         lock (a.Gate)
         {
@@ -1824,9 +1831,18 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 run.Error = a.SignedOutReason ?? run.Error;
             }
 
+            // CB-3497: the conversation to continue does not exist, so another try can't find it either.
+            conversationGone = usage.ConversationMissing && usage.ClaudeConversation is null && !run.FreshSession
+                               && stopResult is null && run.Result == RunResults.Error;
+            if (conversationGone)
+            {
+                run.Error = $"{SessionContinuity.ConversationGone}: the next run starts a new one";
+                a.NewConversationBecause = SessionContinuity.ConversationGone;
+            }
+
             duration = end - run.StartedAt;
             // CB-1261: a run without the board's tools always backs off, however long it took to say so.
-            fastFailure = run.Result is RunResults.Error or RunResults.Loop && (duration < FastFailure || usage.BoardToolsMissing is not null) && !usage.LimitHit;
+            fastFailure = run.Result is RunResults.Error or RunResults.Loop && (duration < FastFailure || usage.BoardToolsMissing is not null) && !usage.LimitHit && !conversationGone;
 
             if (!string.IsNullOrWhiteSpace(usage.ExternalSessionId))
             {
@@ -1915,6 +1931,17 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.InterruptedCard = Driver.IsSupervised(a.Handle) ? null : run.Card;
                 a.InterruptedMessages = [.. a.RunMessages];
             }
+            // CB-3497: the run never reached the agent, so what it was given was not delivered: the next one gets it again. After a
+            // missing conversation that is at once, in a new one; after a program that can't be started it follows the back-off.
+            else if (stopResult is null && run.Result == RunResults.Error && !usage.LimitHit
+                     && (conversationGone || (a.Process is null && a.DiedRuns == 0 && a.RunMessages.Count > 0)))
+            {
+                a.ResumeInterrupted = true;
+                a.InterruptedUnseen = true;
+                a.InterruptedCard = Driver.IsSupervised(a.Handle) ? null : run.Card;
+                a.InterruptedMessages = [.. a.RunMessages];
+                if (!conversationGone && backoffUntil is null) unseenRetryAt = end + DiedRetryPause;
+            }
             else if (stopResult is null && run.Result == RunResults.Error && !usage.LimitHit && a.SignedOutReason is null
                      && !usage.PermissionDenied && !Driver.IsSupervised(a.Handle)
                      && (a.Process is not null || a.DiedRuns > 0) && (a.RunMessages.Count > 0 || run.Card is not null))
@@ -1992,6 +2019,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
+        if (unseenRetryAt is { } startAgainAt && !_stopping)
+        {
+            ScheduleWake(a, startAgainAt, "the last run could not start");
+        }
+
         await SaveAndReportAsync(run);
         if (gaveUpOn is not null)
         {
@@ -2028,9 +2060,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         Console?.OnWakeEnded(a.Handle);
-        if (pending && !_stopping)
+        if ((pending || conversationGone) && !_stopping)
         {
-            _ = WakeAsync(a.Handle, "push during run");
+            _ = WakeAsync(a.Handle, conversationGone ? "the last conversation is gone" : "push during run");
         }
     }
 
@@ -3210,6 +3242,23 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
+    /// <summary>CB-3497: the agent's page says that a new conversation was started, and why.</summary>
+    private async Task ReportNewConversationAsync(string handle, string because, string? card)
+    {
+        Task SendAsync() => SendNewConversationAsync(handle, because, card);
+        if (!await TrySendAsync(handle, "new conversation", SendAsync).ConfigureAwait(false))
+        {
+            QueueReportRetry(new PendingReport(handle, "new conversation", SendAsync, null));
+        }
+    }
+
+    private async Task SendNewConversationAsync(string handle, string because, string? card)
+    {
+        var token = await ReportTokenAsync(handle, CancellationToken.None).ConfigureAwait(false);
+        await _api.CallToolAsync(token, _config.Current.Project!, "board_status",
+            new { text = $"started a new conversation{(card is null ? "" : $" on {card}")}: {because}" }, CancellationToken.None).ConfigureAwait(false);
+    }
+
     /// <summary>CB-2018: tell the board a conversation is full and, with auto compact off, was left as it is.</summary>
     private async Task ReportContextFullAsync(string handle, string reason, string? card, CancellationToken ct)
     {
@@ -3562,6 +3611,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.SessionStartedAt = now;
                 a.ForceFresh = false;
                 a.SessionNeverBegan = false;
+                a.NewConversationBecause = SessionContinuity.ResumesBySessionId(_config.Current, AppOf(a)) ? SessionContinuity.BegunInWindow : null;
             }
 
             a.Running = true;
@@ -3860,6 +3910,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.SessionStartedAt = now;
                 a.ForceFresh = false;
                 a.SessionNeverBegan = false;
+                a.NewConversationBecause = SessionContinuity.ResumesBySessionId(_config.Current, AppOf(a)) ? SessionContinuity.BegunInWindow : null;
             }
 
             a.Running = true;
@@ -4500,6 +4551,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 SessionCost = a.SessionCost,
                 ForceFresh = a.ForceFresh,
                 SessionNeverBegan = a.SessionNeverBegan,
+                NewConversationBecause = a.NewConversationBecause,
+                InterruptedUnseen = a.InterruptedUnseen,
                 LastStartFailed = a.LastStartFailed,
                 StartFailures = a.StartFailures,
                 LastProgressNote = a.LastProgressNote,
@@ -4671,6 +4724,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
         a.SessionCost = s.SessionCost;
         a.ForceFresh = s.ForceFresh;
         a.SessionNeverBegan = s.SessionNeverBegan;
+        a.NewConversationBecause = s.NewConversationBecause;
+        a.InterruptedUnseen = s.InterruptedUnseen;
         a.LastStartFailed = s.LastStartFailed;
         a.StartFailures = s.StartFailures is 0 && s.LastStartFailed ? 1 : s.StartFailures; // state saved before CB-32
         a.LastProgressNote = s.LastProgressNote;

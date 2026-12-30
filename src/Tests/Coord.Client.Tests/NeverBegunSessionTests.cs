@@ -153,9 +153,10 @@ public sealed class NeverBegunSessionTests : IDisposable
     {
         using var h = new HostHarness();
         h.AddAgent(app: "other");
-        await RunWithoutProgramAsync(h);
-        SetApp(h, "claude-code");
         h.Api.ClaimFactory = _ => FakeServerApi.Batch("nothing", null);
+        (await (await h.Host.WakeByHandAsync(Agent)).Run!).Result.ShouldBe(RunResults.Error); // no message: nothing has to come again (CB-3497)
+        h.Host.Find(Agent)!.BackoffUntil = null;
+        SetApp(h, "claude-code");
 
         (await h.Host.WakeAsync(Agent, "push")).Outcome.ShouldBe(WakeOutcome.NothingNew);
 

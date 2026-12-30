@@ -4,8 +4,8 @@ using Coordboard.Client.Server;
 namespace Coordboard.Client.Agents;
 
 /// <summary>A run cut off by a client stop or restart: the card and the messages it was handling.</summary>
-/// <summary>A run that was cut off. <paramref name="Died"/> (CB-3801): its program ended by itself with an error. <paramref name="NoBoardTools"/> (CB-1259): it had no board tools and did nothing.</summary>
-public sealed record InterruptedRun(string? Card, IReadOnlyList<long> Messages, bool Died = false, bool NoBoardTools = false);
+/// <summary>A run that was cut off. <paramref name="Died"/> (CB-3801): its program ended by itself with an error. <paramref name="NoBoardTools"/> (CB-1259): it had no board tools and did nothing. <paramref name="Unseen"/> (CB-3497): it never reached the agent.</summary>
+public sealed record InterruptedRun(string? Card, IReadOnlyList<long> Messages, bool Died = false, bool NoBoardTools = false, bool Unseen = false);
 
 /// <summary>CB-32: the session continues on a new card.</summary>
 public sealed record CardChange(string From, string To);
@@ -79,7 +79,8 @@ public static class PromptBuilder
         if (interrupted is not null)
         {
             sb.AppendLine().AppendLine("## Your last run was interrupted");
-            sb.Append(interrupted.NoBoardTools ? "It started without the board's tools and was ended before you could work"
+            sb.Append(interrupted.Unseen ? "It could not start, so nothing was done in it"
+                : interrupted.NoBoardTools ? "It started without the board's tools and was ended before you could work"
                 : interrupted.Died ? "Your program ended with an error while you were working"
                 : "The coord client stopped (a restart or an update) while you were working");
             if (!string.IsNullOrWhiteSpace(interrupted.Card))
@@ -90,7 +91,7 @@ public static class PromptBuilder
             sb.AppendLine(". Continue where you left off: check what you already did (git status, the card) before redoing anything.");
             if (interrupted.Messages.Count > 0)
             {
-                sb.Append("You had read these messages and not settled them yet: ")
+                sb.Append(interrupted.Unseen ? "These messages were meant for it and are not settled yet: " : "You had read these messages and not settled them yet: ")
                     .Append(string.Join(", ", interrupted.Messages.Select(n => "#" + n)))
                     .AppendLine(". Settle each one (board_done, board_blocked or board_wait), see board_inbox.");
             }
