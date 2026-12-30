@@ -371,7 +371,7 @@ public sealed class HandAttachedRestartTests : IDisposable
         Coordboard.Client.RunCommand.HandleSignal(
             System.Runtime.InteropServices.PosixSignal.SIGHUP,
             isWindows: true,
-            () => stoppedByUser = true,
+            byUser => stoppedByUser = byUser,
             () => killed = true,
             s => postedUserStop = s);
 
@@ -386,7 +386,7 @@ public sealed class HandAttachedRestartTests : IDisposable
         Coordboard.Client.RunCommand.HandleSignal(
             System.Runtime.InteropServices.PosixSignal.SIGTERM,
             isWindows: true,
-            () => stoppedByUser = true,
+            byUser => stoppedByUser = byUser,
             () => killed = true,
             s => postedUserStop = s);
 
@@ -396,19 +396,20 @@ public sealed class HandAttachedRestartTests : IDisposable
     }
 
     [Theory]
-    [InlineData(System.Runtime.InteropServices.PosixSignal.SIGTERM)]
-    [InlineData(System.Runtime.InteropServices.PosixSignal.SIGHUP)]
-    [InlineData(System.Runtime.InteropServices.PosixSignal.SIGINT)]
-    public void CB4208_a_stop_signal_waits_for_the_end_of_the_run_unless_the_child_does_not_go(System.Runtime.InteropServices.PosixSignal signal)
+    [InlineData(System.Runtime.InteropServices.PosixSignal.SIGTERM, false)] // a shutdown: the run comes back with the computer
+    [InlineData(System.Runtime.InteropServices.PosixSignal.SIGHUP, true)]
+    [InlineData(System.Runtime.InteropServices.PosixSignal.SIGINT, true)]
+    public void CB4208_a_stop_signal_waits_for_the_end_of_the_run_unless_the_child_does_not_go(System.Runtime.InteropServices.PosixSignal signal, bool aPersonsStop)
     {
-        var posted = 0;
+        List<bool> stops = [], posted = [];
 
-        Coordboard.Client.RunCommand.HandleSignal(signal, isWindows: false, () => { }, () => true, _ => posted++)
+        Coordboard.Client.RunCommand.HandleSignal(signal, isWindows: false, stops.Add, () => true, posted.Add)
             .ShouldBeTrue("the wrapper posts the end itself and then exits");
-        posted.ShouldBe(0);
+        stops.ShouldBe([aPersonsStop]);
+        posted.ShouldBeEmpty();
 
-        Coordboard.Client.RunCommand.HandleSignal(signal, isWindows: false, () => { }, () => false, _ => posted++).ShouldBeFalse();
-        posted.ShouldBe(1, "the end is posted before the signal ends the wrapper");
+        Coordboard.Client.RunCommand.HandleSignal(signal, isWindows: false, stops.Add, () => false, posted.Add).ShouldBeFalse();
+        posted.ShouldBe([aPersonsStop], "the end is posted before the signal ends the wrapper");
     }
 
     [Fact]

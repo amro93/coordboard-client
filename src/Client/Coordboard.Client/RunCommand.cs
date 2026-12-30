@@ -123,7 +123,10 @@ public static class RunCommand
         ConsoleCancelEventHandler? cancelHandler = null;
         Process? child = null;
         // CB-4208: a stop signal is held back until the end is posted, so a client that hangs must not keep the wrapper alive.
-        using var stopLimit = new CancellationTokenSource();
+        // Not disposed: a handler may still run when they are taken off at the end.
+#pragma warning disable CA2000
+        var stopLimit = new CancellationTokenSource();
+#pragma warning restore CA2000
 
         async Task PostEndAsync(int code, bool userStopped)
         {
@@ -161,9 +164,9 @@ public static class RunCommand
         // CB-4208: from before the child starts until the end is posted: a signal in between ended the wrapper without a word.
         using var signals = RegisterSignalHandlers(
             OperatingSystem.IsWindows(),
-            () =>
+            byUser =>
             {
-                stoppedByUser = true;
+                if (byUser) stoppedByUser = true;
                 stopLimit.CancelAfter(TimeSpan.FromSeconds(10));
             },
             () => Volatile.Read(ref child) is { } started && KillTree(started),
@@ -205,38 +208,40 @@ public static class RunCommand
     /// Ends the child's process tree on stop signals. On Windows, <see cref="PosixSignal.SIGHUP"/> (CTRL_CLOSE_EVENT)
     /// means the user closed the terminal window, so we mark user-stopped, kill the child, and post /end synchronously
     /// within the ~5 s OS window; SIGTERM (logoff/shutdown) is left as a restart case. Elsewhere the signal's own action, the
-    /// end of this wrapper, is held back (CB-4208): it came before the end of the run was posted.
+    /// end of this wrapper, is held back (CB-4208): it came before the end of the run was posted. SIGTERM is no user's stop there
+    /// either: a shutdown sends it, and the run comes back with the computer.
     /// </summary>
-    internal static IDisposable? RegisterSignalHandlers(bool isWindows, Action onUserStop, Func<bool> killChild, Action<bool> postEndSync)
+    internal static IDisposable? RegisterSignalHandlers(bool isWindows, Action<bool> onStop, Func<bool> killChild, Action<bool> postEndSync)
     {
         var signals = isWindows
             ? new[] { PosixSignal.SIGHUP }
             : [PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT];
         var regs = signals.Select(sig => PosixSignalRegistration.Create(sig, context =>
         {
-            if (HandleSignal(sig, isWindows, onUserStop, killChild, postEndSync)) context.Cancel = true;
+            if (HandleSignal(sig, isWindows, onStop, killChild, postEndSync)) context.Cancel = true;
         })).ToList();
         return new Disposables(regs);
     }
 
     /// <summary>
     /// True: the wrapper goes on, because the child is gone (what <paramref name="killChild"/> answers) and it now posts the
-    /// end and exits by itself.
+    /// end and exits by itself. <paramref name="onStop"/> and <paramref name="postEndSync"/> hear whether a person stopped it.
     /// </summary>
-    internal static bool HandleSignal(PosixSignal signal, bool isWindows, Action onUserStop, Func<bool> killChild, Action<bool> postEndSync)
+    internal static bool HandleSignal(PosixSignal signal, bool isWindows, Action<bool> onStop, Func<bool> killChild, Action<bool> postEndSync)
     {
         if (isWindows)
         {
             if (signal != PosixSignal.SIGHUP) return false;
-            onUserStop();
+            onStop(true);
             killChild();
             postEndSync(true);
             return false;
         }
 
-        onUserStop();
+        var byUser = signal != PosixSignal.SIGTERM;
+        onStop(byUser);
         if (killChild()) return true;
-        postEndSync(true); // the child does not go: nobody would wait for it to the end
+        postEndSync(byUser); // the child does not go: nobody would wait for it to the end
         return false;
     }
 
