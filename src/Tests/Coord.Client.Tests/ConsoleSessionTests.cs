@@ -1478,7 +1478,7 @@ public sealed class ConsoleSessionTests
         var refused = Path.Combine(root, "typed-by-hand");
         Directory.CreateDirectory(refused);
         await File.WriteAllTextAsync(Path.Combine(refused, "notes.txt"), "mine");
-        h.Host.Folders = new AgentFolders(h.Config, new FakeGit(), "/opt/coordboard-client", null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(root, "home"));
+        h.Host.Folders = new AgentFolders(h.Config, new FakeGit(), "/opt/coordboard-client", null, h.Log, h.Clock, userHome: Path.Combine(root, "home"));
         var reports = new AgentReportBuilder(h.Host, h.Config, new NoBranchProbe(), h.Clock, _ => null, root);
         var a = h.Host.Find(Handle)!;
         var session = Guid.NewGuid();

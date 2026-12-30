@@ -700,6 +700,7 @@ public sealed class KiloSessionManagerTests
 
         res.Outcome.ShouldBe(KiloSessionOutcomes.Failed);
         h.Api.ToolCalls.Where(c => c.Tool == "board_post").ShouldHaveSingleItem().Args.ToString()!.ShouldContain("to = role:scrum_master");
+        AsTheAgent(h, "agents", "board_post");
     }
 
     [Fact]
@@ -719,7 +720,7 @@ public sealed class KiloSessionManagerTests
     }
 
     [Fact]
-    public async Task Start_uses_reply_recipe_from_pending_ask_and_saves_it_back()
+    public async Task Start_uses_reply_recipe_from_pending_ask_and_keeps_it()
     {
         var http = new FakeKiloHttp(req =>
         {
@@ -742,20 +743,21 @@ public sealed class KiloSessionManagerTests
             ? $"""
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-                #12346 cb-monitor -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800
+                #12346 admin -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
+                | args: serve --port 47800
                 """
             : tool == "agents" ? BoardAgents : $"{tool}: ok";
 
         var res = await mgr.StartOrRestartAsync("kilo-1", restart: false);
 
         res.Outcome.ShouldBe(KiloSessionOutcomes.Started);
-        res.Detail.ShouldContain("(recipe from cb-monitor)");
+        res.Detail.ShouldContain("(recipe from admin)");
         launcher.ServesExe.ShouldHaveSingleItem().ShouldBe(recipeExe);
         h.Api.ToolCalls.ShouldContain(c => c.Tool == "board_thread");
-        h.Api.ToolCalls.ShouldContain(c => c.Tool == "agent_save");
+        h.Api.ToolCalls.ShouldNotContain(c => c.Tool == "agent_save"); // only the person who answers for the computer may (CB-1463)
         agent.FallbackAskMessage.ShouldBeNull();
-        agent.FallbackRecipeCommand.ShouldBeNull();
+        agent.FallbackRecipeCommand.ShouldBe(recipeExe);
+        AsTheAgent(h, "board_thread", "agents", "board_reply");
     }
 
     [Fact]
@@ -784,7 +786,7 @@ public sealed class KiloSessionManagerTests
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
                 #12346 kilo-dev -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800
+                | args: serve --port 47800
                 """
             : tool == "agents" ? BoardAgents : $"{tool}: ok";
 
@@ -795,6 +797,15 @@ public sealed class KiloSessionManagerTests
         launcher.ServesStarted.ShouldBeEmpty();
         h.Api.ToolCalls.ShouldNotContain(c => c.Tool == "agent_save");
         agent.FallbackAskMessage.ShouldBe(12345);
+    }
+
+    /// <summary>CB-4169: these tools were called, each with the agent's own token, and none with the computer's.</summary>
+    private static void AsTheAgent(HostHarness h, params string[] tools)
+    {
+        h.Api.RefusedToolCalls.ShouldBeEmpty();
+        var calls = h.Api.ToolCallsWithAuth.Where(c => tools.Contains(c.Tool)).ToList();
+        calls.Select(c => c.Tool).Distinct().ShouldBe(tools, ignoreOrder: true);
+        calls.ShouldAllBe(c => c.Bearer.StartsWith("agent-jwt-kilo-1-", StringComparison.Ordinal));
     }
 
     /// <summary>CB-721 rework round 3: the board's <c>agents</c> answer: a person, the scrum master and two builders,
@@ -815,6 +826,7 @@ public sealed class KiloSessionManagerTests
     [Theory]
     [InlineData("claude-costs")] // an agent of another device, not homed here: the old local-list rule took it for a person
     [InlineData("stranger")] // a sender the board does not list at all
+    [InlineData("cb-monitor")] // the asked one, but an agent: a path counts only from a person (CB-4169)
     public async Task Start_ignores_a_reply_recipe_from_an_agent_of_another_device_or_an_unknown_sender(string sender)
     {
         var http = new FakeKiloHttp(req => new HttpResponseMessage(HttpStatusCode.NotFound));
@@ -870,7 +882,7 @@ public sealed class KiloSessionManagerTests
     }
 
     [Fact]
-    public async Task Start_takes_a_reply_recipe_from_a_person_and_runs_it_as_serve_on_its_own_port_saving_the_command_only()
+    public async Task Start_takes_a_reply_recipe_from_a_person_and_runs_it_as_serve_on_its_own_port_keeping_the_command_only()
     {
         var http = new FakeKiloHttp(req =>
         {
@@ -890,7 +902,7 @@ public sealed class KiloSessionManagerTests
         agent.FallbackAskRecipient = "scrum_master";
         h.Api.ToolAnswer = (tool, _) => tool switch
         {
-            "board_thread" => ReplyThread("admin", recipeExe) + "\nargs: serve --port 47800",
+            "board_thread" => ReplyThread("admin", recipeExe) + "\n| args: serve --port 47800",
             "agents" => BoardAgents,
             _ => $"{tool}: ok",
         };
@@ -901,9 +913,8 @@ public sealed class KiloSessionManagerTests
         res.Detail.ShouldContain("(recipe from admin)");
         launcher.ServesExe.ShouldHaveSingleItem().ShouldBe(recipeExe);
         launcher.ServesStarted.ShouldHaveSingleItem().Port.ShouldBe(res.Port!.Value); // its own port, never the reply's --port
-        var save = h.Api.ToolCalls.Single(c => c.Tool == "agent_save").Args.ToString()!;
-        save.ShouldContain($"run_command = {recipeExe}");
-        save.ShouldContain("run_args =  }");
+        agent.FallbackRecipeCommand.ShouldBe(recipeExe);
+        agent.FallbackRecipeArgs.ShouldBeNull();
     }
 
     [Fact]
@@ -930,8 +941,8 @@ public sealed class KiloSessionManagerTests
             ? $"""
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-                #12346 cb-monitor -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800; rm -rf /
+                #12346 admin -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
+                | args: serve --port 47800; rm -rf /
                 """
             : tool == "agents" ? BoardAgents : $"{tool}: ok";
 
@@ -945,7 +956,7 @@ public sealed class KiloSessionManagerTests
     }
 
     [Fact]
-    public async Task Start_keeps_learned_recipe_and_tells_helper_when_save_back_fails()
+    public async Task Start_keeps_learned_recipe_and_tells_the_helper_who_can_save_it()
     {
         var http = new FakeKiloHttp(req =>
         {
@@ -969,11 +980,10 @@ public sealed class KiloSessionManagerTests
             "board_thread" => $"""
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-                #12346 cb-monitor -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800
+                #12346 admin -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
+                | args: serve --port 47800
                 """,
             "agents" => BoardAgents,
-            "agent_save" => throw new InvalidOperationException("agent_save: forbidden"),
             _ => $"{tool}: ok",
         };
 
@@ -983,7 +993,7 @@ public sealed class KiloSessionManagerTests
         agent.FallbackAskMessage.ShouldBeNull();
         agent.FallbackRecipeCommand.ShouldBe(recipeExe);
         agent.FallbackRecipeArgs.ShouldBeNull(); // CB-721 rework round 3: a recipe is the command only
-        h.Api.ToolCalls.ShouldContain(c => c.Tool == "board_reply");
+        h.Api.ToolCalls.Single(c => c.Tool == "board_reply").Args.ToString()!.ShouldContain("the person who answers for this computer");
     }
 
     [Fact]
@@ -1085,8 +1095,8 @@ public sealed class KiloSessionManagerTests
             ? $"""
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-                #12346 cb-monitor -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800
+                #12346 admin -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
+                | args: serve --port 47800
                 """
             : tool == "agents" ? BoardAgents : $"{tool}: ok";
 

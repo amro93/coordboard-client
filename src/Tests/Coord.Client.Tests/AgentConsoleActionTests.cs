@@ -38,9 +38,25 @@ public sealed class AgentConsoleActionTests
         await HostHarness.Eventually(() => process.Killed);
         (await wake.Run!).Result.ShouldBe(RunResults.Killed);
 
-        (await h.Host.SendMessageAsync(Handle, "after the build")).ShouldBeTrue();
+        h.Host.SendMessage(Handle, "after the build").ShouldBeTrue();
         var (_, next) = await h.StartRunAsync();
         next.Spec.StdIn!.ShouldContain("after the build");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // it used to be posted with the computer's own token, which the board refuses (CB-4169)
+    public async Task CB4169_the_operators_message_starts_the_next_turn_and_no_board_tool_is_called_for_it(bool supervised)
+    {
+        using var h = new HostHarness();
+        h.AddAgent();
+        h.Config.Update(c => c.Agents[Handle].Supervised = supervised);
+
+        h.Host.SendMessage(Handle, "after the build").ShouldBeTrue();
+
+        h.Host.Find(Handle)!.OperatorNote.ShouldBe("after the build");
+        h.Api.RefusedToolCalls.ShouldBeEmpty();
+        h.Api.ToolCalls.ShouldNotContain(c => c.Tool == "board_post");
     }
 }
 

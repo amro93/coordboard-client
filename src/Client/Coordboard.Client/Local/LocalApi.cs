@@ -704,7 +704,7 @@ public static class LocalApi
                 "stop" => (host.StopAgent(handle, kill: false), "stopped"),
                 "kill" => (host.StopAgent(handle, kill: true), "killed"),
                 "interrupt" => (host.Interrupt(handle, message!), "interrupted; the next turn starts with the message"),
-                "send-message" => (await host.SendMessageAsync(handle, message!, ct), "message sent (next turn, or the inbox for an assist session)"),
+                "send-message" => (host.SendMessage(handle, message!), "message kept for the agent's next turn"),
                 "wake" => await WakeAsync(handle, host),
                 // CB-3615: the answer "with permission checks". Bypass is chosen on the board only, where the person is known.
                 "with-checks" => await ChecksAsync(handle, host, ct),

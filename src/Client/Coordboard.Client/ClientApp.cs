@@ -393,7 +393,6 @@ public static class ClientApp
                 configPath: !string.Equals(Path.GetFullPath(file), Path.GetFullPath(ConfigStore.DefaultPath()), StringComparison.Ordinal)
                     ? Path.GetFullPath(file)
                     : null,
-                api: sp.GetRequiredService<IServerApi>(), deviceTokens: sp.GetRequiredService<IDeviceTokenSource>(),
                 log: sp.GetRequiredService<ActivityLog>(), clock: sp.GetRequiredService<TimeProvider>(),
                 apps: sp.GetRequiredService<IAgentAppCatalog>()));
         }

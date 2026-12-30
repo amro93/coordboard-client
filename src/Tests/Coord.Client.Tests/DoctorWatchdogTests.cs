@@ -176,7 +176,7 @@ public sealed class DoctorWatchdogTests
             using var h = new HostHarness();
             h.AddAgent("coord-client-1", app: "opencode");
             h.Config.Update(c => c.Agents["coord-client-1"] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
-            var folders = new AgentFolders(h.Config, new FakeGit(), "coordboard-client", null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+            var folders = new AgentFolders(h.Config, new FakeGit(), "coordboard-client", null, h.Log, h.Clock);
             h.Host.Folders = folders;
             var store = CredentialVault.InMemory();
             var keys = new DeviceKeys(store);
@@ -212,7 +212,7 @@ public sealed class DoctorWatchdogTests
             using var h = new HostHarness();
             h.AddAgent("coord-client-1", app: "opencode");
             h.Config.Update(c => c.Agents["coord-client-1"] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
-            var folders = new AgentFolders(h.Config, new FakeGit { Missing = true }, "coordboard-client", null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+            var folders = new AgentFolders(h.Config, new FakeGit { Missing = true }, "coordboard-client", null, h.Log, h.Clock);
             h.Host.Folders = folders;
             var store = CredentialVault.InMemory();
             var keys = new DeviceKeys(store);

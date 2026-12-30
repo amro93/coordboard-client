@@ -255,7 +255,7 @@ public sealed class AgentState(string handle)
     public string? FallbackAskRecipient { get; set; }
 
     /// <summary>
-    /// CB-721: a working run recipe learned from an answer, kept until the board entry has it. The board stays the
+    /// CB-721: a working run recipe learned from an answer, kept until the client restarts. The board stays the
     /// source of truth for <see cref="RunCommand"/> / <see cref="RunArgs"/> (SyncAgents overwrites those); this is
     /// only consulted when the board has no usable recipe, so the next failure needs no one.
     /// </summary>

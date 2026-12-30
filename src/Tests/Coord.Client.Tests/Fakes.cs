@@ -211,13 +211,23 @@ public sealed class FakeServerApi : IServerApi
 
     public List<(string Bearer, string Tool, object Args)> ToolCallsWithAuth { get; } = [];
 
+    /// <summary>CB-4169: the tools called with a computer's own token.</summary>
+    public ConcurrentQueue<string> RefusedToolCalls { get; } = new();
+
     public AgentHomeInfo? AgentHome { get; set; }
 
     public Task<AgentHomeInfo> GetAgentHomeAsync(string bearer, string project, string handle, CancellationToken ct) =>
         Task.FromResult(AgentHome ?? new AgentHomeInfo(handle, true, "agent", null, null));
 
+    /// <summary>CB-4169: like the board, it gives a computer's own token no board tool: such a call fails and is kept in <see cref="RefusedToolCalls"/>.</summary>
     public Task<string> CallToolAsync(string bearer, string project, string tool, object args, CancellationToken ct)
     {
+        if (bearer == FakeDeviceTokens.Token || bearer.StartsWith(DeviceTokenPrefix + "-", StringComparison.Ordinal))
+        {
+            RefusedToolCalls.Enqueue(tool);
+            return Task.FromException<string>(new ServerApiException(400, $"POST /api/v1/coord/projects/{project}/tools/{tool} → 400: permission_denied"));
+        }
+
         lock (ToolCalls)
         {
             ToolCalls.Add((tool, args));
@@ -948,9 +958,11 @@ public sealed class FakeProcessRunner : IProcessRunner
 
 public sealed class FakeDeviceTokens : IDeviceTokenSource
 {
+    public const string Token = "device-token";
+
     public int Invalidations;
 
-    public Task<string> GetAsync(CancellationToken ct) => Task.FromResult("device-token");
+    public Task<string> GetAsync(CancellationToken ct) => Task.FromResult(Token);
 
     public void Invalidate() => Interlocked.Increment(ref Invalidations);
 }

@@ -16,19 +16,24 @@ public static class AgentStartAsk
 
     private static readonly Regex MessageNumber = new(@"#(\d+)", RegexOptions.Compiled);
     private static readonly Regex ThreadLine = new(@"^#(\d+)\s+(\S+)\s+->\s+(.+?):\s+(.*)$", RegexOptions.Compiled);
-    private static readonly Regex AgentsLine = new(@"^(\S+)\s+\[(\w+)[^\]]*\][^\n]*?;\s*roles\s+([^;]*)", RegexOptions.Compiled);
+    private static readonly Regex ThreadEntry = new(@"^#\d+\s.*\s->\s", RegexOptions.Compiled);
+    private static readonly Regex ThreadHead = new(@"^Thread #\d+ \((\d+) messages\)$", RegexOptions.Compiled);
+    private static readonly Regex Sponsor = new(@";\s*sponsor\s+([^;]+)", RegexOptions.Compiled);
+    private static readonly Regex AgentsLine = new(@"^(\S+)\s+\[(\w+)[^\]]*\][^\n]*?; roles ([^;]*)", RegexOptions.Compiled);
 
     /// <summary>
     /// CB-721 rework round 3: one participant of the project as the board lists it (the <c>agents</c> tool): every
     /// agent of every device and every person, with their kind and roles. The client's own agent list holds only
     /// the agents homed on this device, so who may answer an ask is decided from this list, never from that one.
+    /// CB-4169: also the name the board shows and, for an agent, the name of its sponsor (the person who answers for it).
     /// </summary>
-    public sealed record BoardParticipant(string Handle, bool IsPerson, IReadOnlyList<string> Roles);
+    public sealed record BoardParticipant(string Handle, bool IsPerson, IReadOnlyList<string> Roles, string? Sponsor = null, string? Name = null);
 
     /// <summary>
     /// CB-721 rework round 3: reads the board's <c>agents</c> answer, one participant per line:
     /// <c>handle [human|agent, ...] state: name; roles a, b; ...</c> (<c>roles -</c> is none). Lines that do not
-    /// match are skipped, so an unreadable answer gives an empty list and no reply is trusted.
+    /// match are skipped, so an unreadable answer gives an empty list and no reply is trusted. CB-4169: so is a line with
+    /// "; roles " twice: the first one may be part of a name somebody chose.
     /// </summary>
     public static IReadOnlyList<BoardParticipant> ParseParticipants(string? agentsText)
     {
@@ -36,16 +41,20 @@ public static class AgentStartAsk
         foreach (var line in (agentsText ?? "").Split('\n'))
         {
             var match = AgentsLine.Match(line.Trim());
-            if (!match.Success)
+            if (!match.Success || line.Split("; roles ").Length != 2)
             {
                 continue;
             }
+
+            var head = line[..line.IndexOf("; roles ", StringComparison.Ordinal)];
+            var name = head.LastIndexOf(": ", StringComparison.Ordinal) is var at and >= 0 ? head[(at + 2)..].Trim() : null;
+            var sponsor = Sponsor.Match(line) is { Success: true } s ? s.Groups[1].Value.Trim() : null;
 
             var roles = match.Groups[3].Value.Trim() is "-" or ""
                 ? []
                 : match.Groups[3].Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             list.Add(new BoardParticipant(match.Groups[1].Value,
-                string.Equals(match.Groups[2].Value, "human", StringComparison.OrdinalIgnoreCase), roles));
+                string.Equals(match.Groups[2].Value, "human", StringComparison.OrdinalIgnoreCase), roles, sponsor, name));
         }
 
         return list;
@@ -54,15 +63,34 @@ public static class AgentStartAsk
     /// <summary>
     /// Who the ask goes to: the scrum-master role (the monitor holds it) when any agent of the project holds it (the
     /// board's list, CB-721 rework round 3), else the project manager. The board delivers a role post to one
-    /// available holder.
+    /// available holder. CB-4169: never to <paramref name="self"/>, the agent it goes out as: when that one alone holds the
+    /// roles, the board would refuse the post, so it goes to the agent's sponsor, else to every person of the project.
     /// </summary>
-    public static string PickRecipient(IEnumerable<BoardParticipant> participants)
+    public static string PickRecipient(IEnumerable<BoardParticipant> participants, string self)
     {
         ArgumentNullException.ThrowIfNull(participants);
-        return participants.Any(p => !p.IsPerson && p.Roles.Any(r => string.Equals(r, "scrum_master", StringComparison.OrdinalIgnoreCase)))
-            ? "role:scrum_master"
-            : "role:project_manager";
+        ArgumentException.ThrowIfNullOrWhiteSpace(self);
+        var all = participants.ToList();
+        var others = all.Where(p => !IsSame(p.Handle, self)).ToList();
+        if (others.Exists(p => !p.IsPerson && Holds(p, "scrum_master")))
+        {
+            return "role:scrum_master";
+        }
+
+        var people = others.Where(p => p.IsPerson).ToList();
+        if (people.Count == 0 || others.Exists(p => Holds(p, "project_manager")))
+        {
+            return "role:project_manager";
+        }
+
+        var sponsor = all.Find(p => IsSame(p.Handle, self))?.Sponsor;
+        var named = sponsor is null ? [] : people.Where(p => IsSame(p.Name, sponsor)).ToList();
+        return string.Join(", ", (named.Count == 1 ? named : people).Select(p => p.Handle));
     }
+
+    private static bool IsSame(string? a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private static bool Holds(BoardParticipant p, string role) => p.Roles.Any(r => IsSame(r, role));
 
     /// <summary>Composes the ask: the agent, the machine, what was tried, the exact error, and how to answer.</summary>
     public static (string Title, string Body) BuildAsk(string handle, string machine, string tried, string error,
@@ -79,7 +107,7 @@ public static class AgentStartAsk
             How should it run {handle}? Reply in this thread with the run recipe:
             command: <the {expectedCommand} command or its full path, e.g. {expectedCommand}>
 
-            The client runs that command as `serve` on its own port, so no arguments are needed. It tries a recipe once; when it works, it saves it on the board so the next failure needs no one. If you fix the run recipe on the agent's page instead, the client picks it up on its own.
+            A full path counts only when a person answers: it decides what runs on that computer. An agent can name the command alone, or ask a person to answer here. The client runs the command as `serve` on its own port, so no arguments are needed. It tries a recipe once and says here how it went. If the person who answers for that computer sets the run recipe on the agent's page instead, the client picks it up on its own.
             """);
     }
 
@@ -119,6 +147,20 @@ public static class AgentStartAsk
         return known.Roles.Any(r =>
             (askedRole is not null && string.Equals(r, askedRole, StringComparison.OrdinalIgnoreCase))
             || string.Equals(r, "project_manager", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// CB-4169: why the command of a trusted sender's reply can't be used, or null. A full path decides what runs on this
+    /// computer, which on the board only a person may set (the run recipe, CB-1463): an agent, also the asked one, can name
+    /// only the command, which is then looked up on this computer's own PATH.
+    /// </summary>
+    public static string? CheckReplyCommand(string command, string sender, IReadOnlyList<BoardParticipant>? participants)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(command);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sender);
+        return command.IndexOfAny(['/', '\\', ':']) < 0 || participants?.Any(p => p.IsPerson && IsSame(p.Handle, sender)) == true
+            ? null
+            : $"{sender} is an agent, and a path ({command}) counts only from a person";
     }
 
     /// <summary>
@@ -190,7 +232,10 @@ public static class AgentStartAsk
 
     /// <summary>
     /// The replies in a <c>board_thread</c> text after the ask itself, in order: (message number, sender, body).
-    /// A message body may run over several lines; continuation lines belong to the message above them.
+    /// A message body may run over several lines. CB-4169: the board marks each line after the first with "| " (CB-3057), so
+    /// only marked lines belong to the message above them, and what somebody writes in a message can't pass for a reply of
+    /// somebody else. A board from before the marks shows a body's lines bare: when the thread then has more or fewer entries
+    /// than its head says, no reply counts.
     /// </summary>
     public static IReadOnlyList<(long Number, string Sender, string Body)> FindReplies(string? threadText, long askNumber)
     {
@@ -200,9 +245,31 @@ public static class AgentStartAsk
             return replies;
         }
 
+        int? said = null;
+        var entries = 0;
+        var inReply = false;
         // A CRLF thread (a Windows checkout or a reply typed on Windows) must not leave '\r' in reply bodies.
         foreach (var line in threadText.Split('\n').Select(l => l.TrimEnd('\r')))
         {
+            if (said is null && entries == 0 && ThreadHead.Match(line) is { Success: true } head)
+            {
+                said = int.TryParse(head.Groups[1].Value, out var count) ? count : null;
+                continue;
+            }
+
+            if (inReply && line.StartsWith('|'))
+            {
+                var last = replies[^1];
+                replies[^1] = (last.Item1, last.Item2, last.Item3 + "\n" + (line.StartsWith("| ", StringComparison.Ordinal) ? line[2..] : line[1..]));
+                continue;
+            }
+
+            inReply = false; // any other line ends the message above it, also one that is no message ("Closed by ...")
+            if (ThreadEntry.IsMatch(line))
+            {
+                entries++;
+            }
+
             var match = ThreadLine.Match(line);
             if (match.Success)
             {
@@ -216,14 +283,10 @@ public static class AgentStartAsk
                     ? rest[(rest.IndexOf(" | ", StringComparison.Ordinal) + 3)..]
                     : rest;
                 replies.Add((number, match.Groups[2].Value, body));
-            }
-            else if (replies.Count > 0 && line.Length > 0)
-            {
-                var last = replies[^1];
-                replies[^1] = (last.Item1, last.Item2, last.Item3 + "\n" + line);
+                inReply = true;
             }
         }
 
-        return replies;
+        return said == entries ? replies : [];
     }
 }
