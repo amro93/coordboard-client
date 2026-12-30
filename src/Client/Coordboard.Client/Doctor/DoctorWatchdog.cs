@@ -159,7 +159,7 @@ public sealed class DoctorReporter(IServerApi api, IDeviceTokenSource deviceToke
 /// what it tried, so the board shows "fixed itself" or one item with what was already tried.
 /// </summary>
 public sealed class DoctorWatchdog(DoctorService doctor, DoctorReporter reporter, PushListener push, TimeProvider clock, ActivityLog log,
-    DoctorFixer? fixer = null, AgentFolders? folders = null)
+    DoctorFixer? fixer = null, AgentFolders? folders = null, AgentHost? host = null)
 {
     public TimeSpan Interval { get; init; } = TimeSpan.FromSeconds(60);
 
@@ -193,6 +193,7 @@ public sealed class DoctorWatchdog(DoctorService doctor, DoctorReporter reporter
     public async Task<int> RunOnceAsync(CancellationToken ct = default)
     {
         Runs++;
+        if (host is not null) await host.RestoreFoldersAsync(ct).ConfigureAwait(false); // CB-3633: before the run, so it reports what is still wrong
         var report = await doctor.RunAsync(ct).ConfigureAwait(false);
         var sent = await reporter.ReportAsync(report, ct).ConfigureAwait(false);
         if (fixer is null || !report.Findings.Any(f => f.FixKind == FixKinds.Auto))

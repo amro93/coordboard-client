@@ -32,7 +32,8 @@ public sealed record AgentFolderResult(string? Folder, string? Problem, bool Cre
 /// </list>
 /// A failure (git missing, no permission) leaves nothing half-written: what this call made is removed again, and the agent
 /// gets one health finding (sent by the doctor) that says how to fix it by hand. The finding goes once the agent has a
-/// folder. A failed set-up is tried again after <see cref="RetryAfter"/>, not on every wake.
+/// folder. A failed set-up is tried again after <see cref="RetryAfter"/>, not on every wake. CB-3633: a recorded folder that was
+/// deleted is made again without a wake, before the doctor's run (<see cref="AgentHost.RestoreFoldersAsync"/>).
 /// </summary>
 public sealed class AgentFolders(
     ConfigStore config,
@@ -316,7 +317,7 @@ public sealed class AgentFolders(
                 Try(undo[i]);
             }
 
-            return Problem(handle, app, $"setting up {folder} failed: {e.Message}");
+            return Problem(handle, app, SetUpFailed(folder) + e.Message);
         }
     }
 
@@ -367,7 +368,7 @@ public sealed class AgentFolders(
         _apps.For(app).Key == "claude-code" && Setup.HeadlessPermissions.RulesIfApproved(cfg) is { } rules
         && Setup.HeadlessPermissions.HasNoneOf(folder, rules, userHome is null ? null : Path.Combine(userHome, ".claude"));
 
-    private static string SetUpFailed(string folder) => $"setting up {folder} failed: ";
+    internal static string SetUpFailed(string folder) => $"setting up {folder} failed: ";
 
     /// <summary>CB-3608: when the client last tried to make an agent's folder a worktree.</summary>
     private readonly ConcurrentDictionary<string, DateTimeOffset> _worktreeTried = new(StringComparer.OrdinalIgnoreCase);
@@ -659,6 +660,13 @@ public sealed class AgentFolders(
             var top = TopMissing(parent);
             Directory.CreateDirectory(parent);
             undo.Add(() => Directory.Delete(top, recursive: true));
+        }
+
+        // CB-3633: git still lists a recorded worktree whose folder was deleted, and makes none there until it is off the list.
+        // Its branch stays.
+        if (!exists && config.Current.Agents.GetValueOrDefault(handle)?.WorkDir is { Length: > 0 } recorded && GitCheckout.SamePath(recorded, folder))
+        {
+            git.Run(r.Top, "worktree", "remove", "--force", folder);
         }
 
         var branch = HomeBranch(handle);

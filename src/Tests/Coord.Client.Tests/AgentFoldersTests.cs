@@ -188,6 +188,92 @@ public sealed class AgentFoldersTests : IDisposable
         Notices().ShouldBeEmpty();
     }
 
+    // ---- CB-3633: a recorded folder that was deleted comes back without a wake ----
+
+    [Fact]
+    public async Task CB3633_a_deleted_worktree_is_made_again_on_its_branch_with_real_git_and_the_agent_is_idle_again()
+    {
+        using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
+        var (git, own) = RealRepositoryAndAFolderWithoutGit(h);
+        (await h.Host.EnsureWorkFolderAsync(Agent)).Folder.ShouldBe(own);
+        git.Run(own, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "the agent's commit").ShouldNotBeNull();
+        var commit = git.Run(own, "rev-parse", "HEAD");
+        var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+        Directory.Delete(own, recursive: true);
+        reports.Build(h.Host.Find(Agent)!).Status.ShouldBe("no work folder");
+
+        await h.Host.RestoreFoldersAsync();
+
+        Directory.Exists(own).ShouldBeTrue();
+        git.Run(own, "rev-parse", "--abbrev-ref", "HEAD").ShouldBe($"agent/{Agent}-home");
+        git.Run(own, "rev-parse", "HEAD").ShouldBe(commit, "the commits on its branch are still there");
+        AgentLink.FolderLinksBoard(own).ShouldBeTrue();
+        await HostHarness.Eventually(() => reports.Build(h.Host.Find(Agent)!).Status == "idle");
+    }
+
+    [Fact]
+    public async Task CB3633_a_folder_that_cannot_be_made_is_tried_every_ten_minutes_and_the_report_says_why()
+    {
+        BuilderInRepo();
+        _git.FailWorktreeAdd = true;
+        var own = Path.Combine(_projects, "coordboard-" + Agent);
+        using var h = new HostHarness(cfg =>
+        {
+            cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" };
+            cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" };
+        });
+        h.AddAgent(Agent, app: "claude-code");
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
+
+        for (var minute = 0; minute < 10; minute++)
+        {
+            await h.Host.RestoreFoldersAsync();
+            _git.CallsOf("worktree", "add").Count().ShouldBe(1, $"minute {minute}");
+            h.Host.Folders.HealthFindings().ShouldHaveSingleItem().Evidence.ShouldStartWith($"setting up {own} failed: ");
+            var report = reports.Build(h.Host.Find(Agent)!);
+            report.Status.ShouldBe("no work folder");
+            report.StatusReason.ShouldNotBeNull().ShouldStartWith($"its work folder {own} does not exist: setting up {own} failed: ");
+            h.Clock.Advance(TimeSpan.FromMinutes(1));
+        }
+
+        _git.FailWorktreeAdd = false;
+        h.Api.Claims.Enqueue(FakeServerApi.Batch("f1", "CB-1", 1)); // came while the folder was missing
+        await h.Host.RestoreFoldersAsync();
+
+        Directory.Exists(own).ShouldBeTrue();
+        h.Host.Folders.HealthFindings().ShouldBeEmpty();
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+        h.Runner.Started.ShouldHaveSingleItem().Spec.WorkDir.ShouldBe(own);
+    }
+
+    [Fact]
+    public async Task CB3633_a_folder_that_exists_and_is_refused_is_not_touched_and_neither_is_that_of_a_paused_agent()
+    {
+        using var h = new HostHarness();
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        File.WriteAllText(Path.Combine(own, "notes.txt"), "mine");
+        var gone = Path.Combine(_root, "gone");
+        h.AddAgent(Agent, app: "claude-code");
+        h.AddAgent("claude-paused", app: "claude-code");
+        h.Host.Find("claude-paused")!.LocalPaused = true;
+        h.Config.Update(c =>
+        {
+            c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" };
+            c.Agents["claude-paused"] = new AgentLocalConfig { WorkDir = gone, App = "claude-code" };
+        });
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        (await h.Host.WakeAsync(Agent, "test")).Outcome.ShouldBe(WakeOutcome.NeedsFolder);
+        var calls = _git.Calls.Count;
+
+        await h.Host.RestoreFoldersAsync();
+
+        _git.Calls.Count.ShouldBe(calls);
+        Directory.EnumerateFileSystemEntries(own).Select(Path.GetFileName).ShouldBe(["notes.txt"]);
+        Directory.Exists(gone).ShouldBeFalse("it is made once the agent may work again");
+    }
+
     // ---- CB-3608: a recorded folder without git is judged the same before and after the agent's first file ----
 
     /// <summary>The project's repository with real git, the builder's worktree of it, and the agent's recorded folder without git.</summary>
