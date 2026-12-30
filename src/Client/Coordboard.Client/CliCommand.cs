@@ -18,14 +18,14 @@ public static class CliCommand
 
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error)
     {
-        if (args.Length < 2)
+        var action = args.Length > 0 ? args[0].Trim().ToLowerInvariant() : "";
+        if (args.Length < 2 && action != "status") // the only one that names no app
         {
             error.WriteLine(Usage);
             return 2;
         }
 
-        var action = args[0].Trim().ToLowerInvariant();
-        var name = args[1].Trim();
+        var name = args.Length > 1 ? args[1].Trim() : "";
         if (action == "install")
         {
             return await InstallAsync(name, config, output, error).ConfigureAwait(false);
