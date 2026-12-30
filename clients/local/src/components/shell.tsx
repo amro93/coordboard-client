@@ -106,9 +106,9 @@ export function Shell({
               <div className="min-w-0">
                 <h1 className="text-base font-semibold md:text-lg">{t("shell.title")}</h1>
                 <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                  <span className="inline-flex items-center gap-1.5">
-                    <span aria-hidden className={cn("size-2 rounded-full", conn.tone)} />
-                    <span>{conn.label}</span>
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <span aria-hidden className={cn("size-2 shrink-0 rounded-full", conn.tone)} />
+                    <span className="shrink-0">{conn.label}</span>
                     {conn.detail && <span className="max-w-[22rem] truncate" title={conn.detail}>{conn.detail}</span>}
                   </span>
                   <span aria-hidden>·</span>

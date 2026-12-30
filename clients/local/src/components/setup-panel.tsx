@@ -70,8 +70,11 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
                 )}
               >
                 <input type="radio" name="app" value={a.key} disabled={!a.found || !!a.byHand} checked={chosenApp === a.key} onChange={() => setApp(a.key)} />
-                <span className="font-medium">{a.name}</span>
-                <span className="truncate text-xs text-muted-foreground">{a.found ? a.path : t("setup.notInstalled", { command: a.key })}</span>
+                {/* CB-2981: a path with no room beside the name stands under it, whole. */}
+                <span className="flex min-w-0 flex-wrap items-center gap-x-2">
+                  <span className="font-medium">{a.name}</span>
+                  <span className={cn("min-w-0 text-xs text-muted-foreground", a.found && "break-all")}>{a.found ? a.path : t("setup.notInstalled", { command: a.key })}</span>
+                </span>
               </label>
               {a.found && a.byHand && (
                 <div className="grid gap-1 px-3 text-xs" data-testid={`setup-by-hand-${a.key}`}>

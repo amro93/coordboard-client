@@ -61,9 +61,9 @@ export function StatusBadge({ status, detail }: { status: AgentStatus; detail?: 
   const { t } = useTranslation();
   const key = statusKeys[status];
   return (
-    <span className="inline-flex items-center gap-1.5 text-xs" title={detail ?? undefined}>
-      <span className={cn("size-2 rounded-full", statusColors[status] ?? "bg-status-idle")} />
-      <span className="font-medium">{key ? t(key) : status}</span>
+    <span className="inline-flex min-w-0 items-center gap-1.5 text-xs" title={detail ?? undefined}>
+      <span className={cn("size-2 shrink-0 rounded-full", statusColors[status] ?? "bg-status-idle")} />
+      <span className="shrink-0 font-medium">{key ? t(key) : status}</span>
       {detail && <span className="truncate text-muted-foreground">{detail}</span>}
     </span>
   );
