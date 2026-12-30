@@ -43,6 +43,23 @@ public sealed class ClientUpdateTests : IDisposable
     // ---- trampoline ----
 
     [Fact]
+    public void CB4201_the_notes_and_the_warning_of_an_offer_reach_the_page()
+    {
+        var web = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        const string offer = """{"version":"1.5.0+76c8190","os":"win-x64","file":"c.zip","size":1,"sha256":"aa","notes":"https://x.invalid/v1.5.0","warning":"Please read first: x."}""";
+
+        var read = System.Text.Json.JsonSerializer.Deserialize<ClientBuildManifest>(offer, web)!;
+        (read.Notes, read.Warning).ShouldBe(("https://x.invalid/v1.5.0", "Please read first: x."));
+        var shown = System.Text.Json.JsonSerializer.Serialize(new ClientUpdateAvailability("1.4.2", read, true, false, null, null), web);
+        shown.ShouldContain("\"notes\":\"https://x.invalid/v1.5.0\"");
+        shown.ShouldContain("\"warning\":\"Please read first: x.\"");
+
+        // An older board says nothing about them.
+        var old = System.Text.Json.JsonSerializer.Deserialize<ClientBuildManifest>("""{"version":"1.5.0","file":"c.zip","size":1,"sha256":"aa"}""", web)!;
+        (old.Notes, old.Warning).ShouldBe((null, null));
+    }
+
+    [Fact]
     public void ClientUpdate_trampoline_runs_the_active_build_only_when_it_is_another_folder_with_an_exe()
     {
         var other = Path.Combine(_root, "builds", "coordboard-cb-client-bbbbbbb");

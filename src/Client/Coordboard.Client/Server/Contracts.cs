@@ -208,7 +208,14 @@ public sealed record ClientActionReport(
 /// <summary>CB-725: the board's answer to a command step: go on (<c>Run</c>), or stop because it is expired or finished.</summary>
 public sealed record DeviceCommandProgressAnswer(bool Run, string Status, string? Reason);
 
-public sealed record ClientBuildManifest(string Version, string File, long Size, string Sha256, string? Os = null, string? Url = null);
+public sealed record ClientBuildManifest(string Version, string File, long Size, string Sha256, string? Os = null, string? Url = null)
+{
+    /// <summary>CB-4201: the address of the version's notes, for the page's "What is new"; null without notes or from an older board.</summary>
+    public string? Notes { get; init; }
+
+    /// <summary>CB-4201: what a person should read before the update, from the notes; null when they name nothing.</summary>
+    public string? Warning { get; init; }
+}
 
 /// <summary>CB-583: the board's row for one action, as the Audit page reads it.</summary>
 public sealed record ClientActionDto(
