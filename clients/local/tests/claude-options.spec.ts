@@ -74,6 +74,9 @@ const dialog = (page: Page) => page.getByTestId("claude-options");
 const openOptions = async (page: Page) => {
   await page.getByTestId("action-start-options").click();
   await expect(dialog(page).getByRole("heading", { name: "Chosen options" })).toBeVisible();
+  // CB-4059: the mouse still stands where the button was, beside or on a field: its hint would open and take the first Escape.
+  await page.mouse.move(1, 1, { steps: 5 });
+  await expect(page.locator("[data-slot=tooltip]")).toHaveCount(0);
 };
 
 test("options are chosen, seen in the command, saved, and there again", async ({ page }) => {
