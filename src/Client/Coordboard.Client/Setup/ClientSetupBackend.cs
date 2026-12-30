@@ -17,6 +17,7 @@ namespace Coordboard.Client.Setup;
 public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore config, int? boundPort = null) : ISetupBackend
 {
     private string? _connected; // CB-3675: the agent the sign-in made; its app is the one the person picks in the wizard
+    private string? _setUp; // CB-2703: the agent this setup made or kept
 
     public string ConfigPath => config.Path ?? "(in memory)";
 
@@ -114,6 +115,7 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
     public async Task<AgentSetupResult> SetupAgentAsync(AgentSetupRequest request, CancellationToken ct = default)
     {
         var result = await services.GetRequiredService<AgentSetupService>().SetupAsync(request, ct).ConfigureAwait(false);
+        _setUp = result.Handle;
         if (string.Equals(result.Handle, _connected, StringComparison.OrdinalIgnoreCase) && config.Current.Project is { } project)
         {
             var (_, problem) = await LinkCommand.SetAppAsync(services.GetRequiredService<IServerApi>(), BoardBearer.Device, project, config, result.Handle, result.App, ct).ConfigureAwait(false);
@@ -150,7 +152,8 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
 
     public async Task<SetupDoctorResult> RunDoctorAsync(CancellationToken ct = default)
     {
-        var report = await services.GetRequiredService<DoctorService>().RunAsync(ct).ConfigureAwait(false);
+        var report = await SetupCheck.RunAsync(services.GetRequiredService<DoctorService>().RunAsync, _setUp,
+            services.GetRequiredService<TimeProvider>(), ct).ConfigureAwait(false);
         IReadOnlyList<string> lines = [.. report.Findings.Select(f => $"[{f.Severity}] {f.Title}: {f.Evidence}")];
         return new SetupDoctorResult(report.Healthy, lines);
     }
