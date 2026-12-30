@@ -229,6 +229,7 @@ They are saved in `client.json` under the agent:
 
 The client checks them when they are saved and again at every start, and uses the same ones for a run without a window, for
 a window and for the console. With one wrong value the agent does not start, and the message says what is expected.
+A model set on the board is given to a window as `--model`, as it is to a run; without one the model chosen here counts.
 
 | Option | Value | Run | Window | Console |
 |---|---|---|---|---|

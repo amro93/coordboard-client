@@ -24,13 +24,20 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
     /// <summary>
     /// The window's plan; nothing is written yet. Null, with the reason, when the window could never join the board: this
     /// client can't name its own program and the folder has no link that works in a window, or when one of the agent's own start
-    /// options (<paramref name="chosen"/>, CB-3616) is wrong.
+    /// options (<paramref name="chosen"/>, CB-3616) or the model set on the board (CB-4311) is wrong.
     /// </summary>
     public static ClaudeWindow? Plan(ConfigStore config, string handle, string folder, string? conversation, string? clientExe, out string? refusal,
         Claude.ClaudeStartArgs? chosen = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         refusal = chosen?.Error is { } wrong ? $"a start option of @{handle} is wrong. {wrong}" : null;
+        // A run gives any text on; a window may start through a shell or claude.cmd, which would read some of it as commands.
+        var model = string.IsNullOrWhiteSpace(chosen?.BoardModel) ? null : chosen.BoardModel.Trim();
+        if (refusal is null && model is not null && !Claude.ClaudeStartArgs.IsModelName(model))
+        {
+            refusal = $"the model set on the board for @{handle} ('{Claude.ClaudeStartArgs.Short(model)}') is not a model name. Expected for example opus. Change it on the board.";
+        }
+
         if (refusal is not null) return null;
         List<string> args = conversation is null ? [] : [.. AppConversationLocator.ResumeArgs("claude-code", conversation)];
         string? file = null;
@@ -53,6 +60,12 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
             file = Path.Combine(SettingsFolder(config), $"{address.Replace('/', '-')}.mcp.json");
             content = AgentLink.ClaudeMcpJson(null, clientExe, address, config.FilePath);
             args.AddRange(["--mcp-config", file]);
+        }
+
+        // CB-4311: the board's model wins over the one chosen on this computer, so it has to be given, the way a run gets it.
+        if (model is not null)
+        {
+            args.AddRange(DefaultAdapters.Resolve(cfg, "claude-code").ModelArgs.Select(a => a.Replace("{model}", model, StringComparison.Ordinal)));
         }
 
         args.AddRange(["--allowedTools", TemplateAdapter.BoardToolsAllow]);

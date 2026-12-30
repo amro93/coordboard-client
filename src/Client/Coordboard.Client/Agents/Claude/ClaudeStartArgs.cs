@@ -62,6 +62,9 @@ public sealed partial record ClaudeStartArgs(
     /// <summary>CB-3615: what the agent's environment gets: the second lock inside git (<see cref="GitLock"/>).</summary>
     public IReadOnlyDictionary<string, string> Env { get; init; } = new Dictionary<string, string>();
 
+    /// <summary>CB-4311: the model the board set for the agent, for a window's command line (a run's adapter adds it itself); null: none.</summary>
+    public string? BoardModel { get; init; }
+
     public static ClaudeStartArgs None { get; } = new([], null, null, false, [], []);
 
     /// <summary>The problems in one sentence each; null when the agent may start.</summary>
@@ -272,6 +275,9 @@ public sealed partial record ClaudeStartArgs(
         // "no-chrome": true would read as "chrome": true.
         return ClaudeOptionCatalog.IsNegative(option, name) ? $"{option.Negative}: use {option.Name} with the value false." : null;
     }
+
+    /// <summary>Whether <paramref name="model"/> can be a model's name: nothing a shell or <c>claude.cmd</c> would read as something else.</summary>
+    public static bool IsModelName(string model) => ModelName().IsMatch(model);
 
     /// <summary>What is wrong with an option the client does not know; null when it may be given (once confirmed).</summary>
     public static string? ExtraProblem(string name, string? value)
