@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using Coordboard.Client.Hosting;
 using Microsoft.Data.Sqlite;
@@ -18,7 +20,8 @@ public sealed record AcpProcessRow(int Pid, string Started, string Program, stri
 /// those of console sessions and, since CB-3303, those of ordinary runs. A process is ended only when its number and its start are
 /// the ones that were written, and its program is too or (Linux) it carries that client's mark: a number the system
 /// has given to something else is never touched, and neither is a process of a client that still runs. When the agent itself has
-/// ended, what is left of its process group is ended if <see cref="StartedBy"/> proves whose it is (CB-4053).
+/// ended, what is left of its process group is ended if <see cref="StartedBy"/> proves whose it is (CB-4053). An agent app may
+/// give each command a process group of its own (Claude Code does), so on Linux every process with that mark is looked for too.
 /// A database that can't be read or written never stops the client or an agent: that is said once.
 /// </summary>
 public sealed class AcpProcessLedger
@@ -37,6 +40,7 @@ public sealed class AcpProcessLedger
     private readonly string _client;
     private readonly int _self;
     private int _failureSaid;
+    private int _known;
 
     public AcpProcessLedger(AgentStateStore store, ActivityLog log) : this(store, log, ProcessIdentity.Of(Environment.ProcessId)?.Key ?? "")
     {
@@ -51,8 +55,17 @@ public sealed class AcpProcessLedger
         _client = client;
     }
 
-    /// <summary>CB-4053: the client as its agents carry it in <see cref="StartedBy"/>; empty when it can't be told apart from others.</summary>
-    internal string Client => _client;
+    /// <summary>
+    /// CB-4053: the agent about to start, and all it starts, carries this client in <see cref="StartedBy"/>. CB-3303: the client is
+    /// written down before its first one, for a program may outlive its agent, whose own row is gone then.
+    /// </summary>
+    internal void Mark(ProcessStartInfo agent)
+    {
+        if (_client.Length == 0) return; // it can't be told apart from others
+        agent.Environment[StartedBy] = _client;
+        if (_store.Path is null || !Directory.Exists("/proc") || Interlocked.Exchange(ref _known, 1) != 0) return;
+        if (!Try(() => _store.SaveAcpClient(_client))) Volatile.Write(ref _known, 0);
+    }
 
     /// <summary>Writes a process that has just started; null when it can't be told apart from others, or has ended already.</summary>
     internal AcpProcessRow? Add(int pid, AcpProcessOwner? owner)
@@ -64,11 +77,11 @@ public sealed class AcpProcessLedger
 
     /// <summary>
     /// Not Windows: a process becomes another program without a new number (setsid, then a script's <c>env</c>, then node), so what
-    /// it is by the time it answers is written again.
+    /// it is by the time it answers is written again. Windows may not name a program right after its start (CB-3303): then the same.
     /// </summary>
     internal AcpProcessRow? Refresh(AcpProcessRow row)
     {
-        if (ProcessIdentity.Of(row.Pid) is not { } id || id.Started != row.Started || id.Program == row.Program) return row;
+        if (ProcessIdentity.Of(row.Pid) is not { } id || id.Started != row.Started || id.Program.Length == 0 || id.Program == row.Program) return row;
         var now = row with { Program = id.Program };
         return Try(() => _store.SaveAcpProcess(now)) ? now : row;
     }
@@ -83,13 +96,69 @@ public sealed class AcpProcessLedger
     public async Task ReapAsync()
     {
         List<AcpProcessRow> rows = [];
-        if (!Try(() => rows = _store.LoadAcpProcesses())) return;
+        List<string> known = [];
+        if (!Try(() => (rows, known) = (_store.LoadAcpProcesses(), _store.LoadAcpClients()))) return;
         // CB-4053: an agent's shell may have started a client, this one too: that is no part of what is ended.
-        int[] clients = [_self, .. rows.Where(r => Runs(r.Client)).Select(r => PidOf(r.Client)!.Value).Distinct()];
-        await Task.WhenAll(rows.Where(r => r.Client != _client && !Runs(r.Client)).Select(r => ReapAsync(r, clients))).ConfigureAwait(false);
+        var all = rows.Select(r => r.Client).Concat(known).Distinct().ToLookup(c => c == _client || Runs(c));
+        int[] clients = [_self, .. all[true].Where(c => c != _client).Select(c => PidOf(c)!.Value)];
+        var kept = new Kept();
+        await Task.WhenAll(rows.Where(r => all[false].Contains(r.Client)).Select(r => ReapAsync(r, clients, kept))).ConfigureAwait(false);
+        foreach (var client in all[false])
+        {
+            // An agent that is left running keeps its programs, and which of them are its own can't be told.
+            if (kept.Agents.ContainsKey(client) || await ReapMarkedAsync(client, clients, kept).ConfigureAwait(false)) Try(() => _store.DeleteAcpClient(client));
+        }
     }
 
-    private async Task ReapAsync(AcpProcessRow row, int[] clients)
+    /// <summary>What is left running on purpose: the clients with an agent this one was started from, and the processes already named in the log.</summary>
+    private sealed class Kept
+    {
+        public ConcurrentDictionary<string, bool> Agents { get; } = new(StringComparer.Ordinal);
+
+        public ConcurrentDictionary<int, bool> Said { get; } = new();
+    }
+
+    /// <summary>
+    /// CB-3303, Linux: ends every process that carries the mark of a client that is gone, whatever process group it is in and
+    /// whether or not its agent is still on the list. A client that runs is spared, with what it started, what it was started by
+    /// and the rest of the command line it stands in. False when something could not be ended.
+    /// </summary>
+    private async Task<bool> ReapMarkedAsync(string client, int[] clients, Kept kept)
+    {
+        var ended = new Dictionary<int, string>();
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            var spared = AgentTree.WithGroupsOf(clients);
+            var marked = AgentTree.All().Where(p => Carries(p, client)).Order().ToList();
+            var trees = marked.Where(p => !spared.Contains(p)).Select(p => (Pid: p, Tree: new AgentTree(p, clients))).Where(t => !t.Tree.Spares(t.Pid)).ToList();
+            if (trees.Count == 0)
+            {
+                SayKept([.. marked.Where(p => !kept.Said.ContainsKey(p))], "that an agent of an earlier client started", null, kept);
+                if (ended.Count > 0) _log.Write(LogKinds.Info, null, $"ended what agents of an earlier client had left running: {Listed(ended)}");
+                return true;
+            }
+
+            foreach (var (pid, _) in trees) ended.TryAdd(pid, Path.GetFileName(ProcessIdentity.Of(pid)?.Program ?? ""));
+            if (watch.Elapsed >= ReapLimit)
+            {
+                _log.Write(LogKinds.Error, null, $"what agents of an earlier client left running could not be ended: {Listed(trees.ToDictionary(t => t.Pid, t => ended[t.Pid]))}");
+                return false; // tried again at the next start
+            }
+
+            // Looked at again after this: one of them may have started another just before its end.
+            await Task.WhenAll(trees.Select(t => t.Tree.GoneAsync(ReapLimit - watch.Elapsed, kill: true))).ConfigureAwait(false);
+        }
+    }
+
+    private static string Listed(Dictionary<int, string> processes)
+    {
+        const int most = 20;
+        var named = processes.Take(most).Select(p => $"{(p.Value.Length == 0 ? "a program" : p.Value)} (process {p.Key.ToString(CultureInfo.InvariantCulture)})");
+        return string.Join(", ", named) + (processes.Count > most ? $" and {(processes.Count - most).ToString(CultureInfo.InvariantCulture)} more" : "");
+    }
+
+    private async Task ReapAsync(AcpProcessRow row, int[] clients, Kept kept)
     {
         var agent = row.Handle.Length == 0 ? null : row.Handle;
         var now = ProcessIdentity.Of(row.Pid);
@@ -99,7 +168,7 @@ public sealed class AcpProcessLedger
         var what = $"{(name.Length == 0 ? "an agent" : Path.GetFileName(name))} (process {row.Pid.ToString(CultureInfo.InvariantCulture)})";
         if (now is null)
         {
-            if (!await ReapGroupAsync(row, what, agent, clients).ConfigureAwait(false)) return; // tried again at the next start
+            if (!await ReapGroupAsync(row, what, agent, clients, kept).ConfigureAwait(false)) return; // tried again at the next start
         }
         else if (marked || now.Is(row.Pid, row.Started, row.Program))
         {
@@ -107,11 +176,12 @@ public sealed class AcpProcessLedger
             if (tree.Spares(row.Pid))
             {
                 _log.Write(LogKinds.Info, agent, $"{what}, which an earlier client left running, is left running: this client was started from it");
+                kept.Agents[row.Client] = true;
                 Remove(row);
                 return;
             }
 
-            if (ProcessIdentity.CountOfThisBoot(row.Started) is { } since) SayKept([.. AgentTree.GroupOf(row.Pid, since).Where(tree.Spares)], what, agent);
+            if (ProcessIdentity.CountOfThisBoot(row.Started) is { } since) SayKept([.. AgentTree.GroupOf(row.Pid, since).Where(tree.Spares)], $"in the process group of {what}, an agent of an earlier client", agent, kept);
             if (!await tree.GoneAsync(ReapLimit, kill: true).ConfigureAwait(false))
             {
                 _log.Write(LogKinds.Error, agent, $"{what}, which an earlier client left running, could not be ended");
@@ -135,14 +205,14 @@ public sealed class AcpProcessLedger
     /// a group is empty the system may give its number away. One member that carries the client's mark is, and then it counts for all
     /// of them, since a number belongs to one group at a time. Without it nothing is ended. False when something could not be ended.
     /// </summary>
-    private async Task<bool> ReapGroupAsync(AcpProcessRow row, string what, string? agent, int[] clients)
+    private async Task<bool> ReapGroupAsync(AcpProcessRow row, string what, string? agent, int[] clients, Kept kept)
     {
         if (ProcessIdentity.CountOfThisBoot(row.Started) is not { } since || AgentTree.GroupOf(row.Pid, since) is not { Count: > 0 } left) return true;
         var tree = new AgentTree(row.Pid, since, clients);
-        var kept = left.Where(tree.Spares).ToList();
-        SayKept(kept, what, agent);
-        if (kept.Count == left.Count) return true;
-        var who = Named([.. left.Except(kept)]);
+        var spared = left.Where(tree.Spares).ToList();
+        SayKept(spared, $"in the process group of {what}, an agent of an earlier client", agent, kept);
+        if (spared.Count == left.Count) return true;
+        var who = Named([.. left.Except(spared)]);
         if (!left.Any(p => Carries(p, row.Client)))
         {
             _log.Write(LogKinds.Error, agent, $"{who} may be left from {what}, an agent of an earlier client that has ended. That is not certain, so nothing was ended: end it on this computer if you don't need it");
@@ -159,10 +229,11 @@ public sealed class AcpProcessLedger
         return true;
     }
 
-    private void SayKept(List<int> kept, string what, string? agent)
+    private void SayKept(List<int> spared, string where, string? agent, Kept kept)
     {
-        if (kept.Count == 0) return;
-        _log.Write(LogKinds.Info, agent, $"left running: {Named(kept)} in the process group of {what}, an agent of an earlier client, because a client was started from there");
+        if (spared.Count == 0) return;
+        foreach (var pid in spared) kept.Said[pid] = true;
+        _log.Write(LogKinds.Info, agent, $"left running: {Named(spared)} {where}, because a client was started from there");
     }
 
     private static string Named(List<int> pids) =>

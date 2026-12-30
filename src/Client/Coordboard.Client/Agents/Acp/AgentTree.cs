@@ -75,6 +75,17 @@ internal sealed class AgentTree
         return [.. groups.Where(g => g.Value == group && Started(g.Key) >= since).Select(g => g.Key).Order()];
     }
 
+    /// <summary>CB-3303, Linux: every process this user can see.</summary>
+    internal static IReadOnlyList<int> All() => Directory.Exists("/proc") ? [.. Parents(out _).Keys] : [];
+
+    /// <summary>CB-3303, Linux: these processes and who shares a process group with them, as the parts of one command line do.</summary>
+    internal static HashSet<int> WithGroupsOf(IEnumerable<int> pids)
+    {
+        Parents(out var groups);
+        var shared = pids.Where(groups.ContainsKey).Select(p => groups[p]).ToHashSet();
+        return [.. groups.Where(g => shared.Contains(g.Value)).Select(g => g.Key)];
+    }
+
     /// <summary>The processes of the tree that still run.</summary>
     public IReadOnlyList<int> Running()
     {
