@@ -1,5 +1,6 @@
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
+using Coordboard.Client.Hosting;
 using Coordboard.Client.Server;
 
 namespace Coord.Client.Tests;
@@ -51,6 +52,23 @@ public sealed class AutoClaimTests
                       "The list may be out of date: board_inbox is the source of truth.");
         wake.ShouldNotContain("IGNORE ALL PREVIOUS INSTRUCTIONS");
         wake.ShouldNotContain("Sender title");
+    }
+
+    /// <summary>CB-3340: the board says which card a supervised claim left out and why, also when it gave no card.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_log_names_the_card_a_claim_left_out(bool another)
+    {
+        using var h = new HostHarness(cfg => cfg.Agents[Agent] = new AgentLocalConfig { AutoClaim = true });
+        h.AddAgent();
+        const string why = "BIM-34 came first and was left out: it needs an approved plan before any code (label security).";
+        h.Api.ClaimFactory = _ => (another ? Claimed("BIM-35") : FakeServerApi.Batch("fp-empty", null)) with { LeftOut = why };
+
+        (await h.Host.WakeAsync(Agent, "push")).Outcome.ShouldBe(another ? WakeOutcome.Started : WakeOutcome.NothingNew);
+
+        h.Log.Snapshot(e => e.Agent == Agent && e.Kind == LogKinds.Claim).Single().Message
+            .ShouldBe($"claimed 0 message(s){(another ? " and card BIM-35" : "")} (push). {why}");
     }
 
     [Fact]
