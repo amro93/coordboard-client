@@ -17,6 +17,12 @@ public static class SessionContinuity
     /// <summary>CB-3497: a window makes a conversation with an id of its own, which the client is not told.</summary>
     public const string BegunInWindow = "the last session began in a window, and its conversation can't be continued from here";
 
+    /// <summary>
+    /// CB-4177: a wake that was to start fresh claims with a new session id, and the board then ends the old session. When no
+    /// run began, the client still has the old id: it must not go on with it, the board refuses its token.
+    /// </summary>
+    public const string EndedOnBoard = "an earlier wake, which had no work, ended the last session on the board";
+
     /// <summary>CB-3497: whether the app resumes by the client's own session id, so only a conversation the client began itself.</summary>
     public static bool ResumesBySessionId(ClientConfig config, string app) =>
         DefaultAdapters.Resolve(config, app).ResumeArgs.Any(a => a.Contains("{sessionId}", StringComparison.Ordinal));
@@ -70,7 +76,7 @@ public static class SessionContinuity
             return (true, "the last session never began"); // CB-3424: Claude Code refuses to resume a conversation it never had
         }
 
-        if (a.NewConversationBecause is { } because)
+        if (a.NewConversationBecause is { } because and not EndedOnBoard)
         {
             return (true, because); // CB-3497: a resume can only fail
         }
@@ -97,6 +103,7 @@ public static class SessionContinuity
             return (true, $"context {a.LastContextTokens} > {backstop} tokens: fresh instead of waiting for the app to compact");
         }
 
-        return (false, null);
+        // CB-4177: last, so a reason that still holds is the one that is told.
+        return a.NewConversationBecause is EndedOnBoard ? (true, EndedOnBoard) : (false, null);
     }
 }

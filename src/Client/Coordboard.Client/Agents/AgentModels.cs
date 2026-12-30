@@ -421,7 +421,8 @@ public sealed class AgentState(string handle)
 
     /// <summary>
     /// CB-3497: why the next run starts a new conversation (plain words, for the agent's page), or null: the app no longer has
-    /// the last one, or the session began in a window, whose conversation has an id of its own. Like
+    /// the last one, the session began in a window, whose conversation has an id of its own, or a wake without work ended it on
+    /// the board (CB-4177). Like
     /// <see cref="SessionNeverBegan"/> it does not make a wake run when nothing is new.
     /// </summary>
     public string? NewConversationBecause { get; set; }

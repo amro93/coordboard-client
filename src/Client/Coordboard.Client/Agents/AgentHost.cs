@@ -891,6 +891,15 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         }
 
         var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim, Supervised: supervised), ct);
+        if (preFresh)
+        {
+            lock (a.Gate)
+            {
+                // CB-4177: the board has the new session now, not the one kept here. A run that begins clears this.
+                if (a.SessionId is not null) a.NewConversationBecause ??= SessionContinuity.EndedOnBoard;
+            }
+        }
+
         if (claim.CardClaimed)
         {
             // CB-680 (sop-v2/09 §1): the claims meter carries the project and the agent's app (the CLI).
@@ -3589,7 +3598,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 throw new InvalidOperationException($"Agent '{handle}' is already running.");
             }
 
-            var fresh = a.SessionId is null || a.ForceFresh || a.SessionNeverBegan;
+            var fresh = a.SessionId is null || a.ForceFresh || a.SessionNeverBegan || a.NewConversationBecause is SessionContinuity.EndedOnBoard;
             if (fresh)
             {
                 EndTokens(a, null);
@@ -3888,7 +3897,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             RefuseEndedSession();
-            var fresh = a.SessionId is null || a.ForceFresh || a.SessionNeverBegan;
+            var fresh = a.SessionId is null || a.ForceFresh || a.SessionNeverBegan || a.NewConversationBecause is SessionContinuity.EndedOnBoard;
             if (fresh)
             {
                 EndTokens(a, null);

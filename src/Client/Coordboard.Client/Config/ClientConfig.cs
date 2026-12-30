@@ -258,29 +258,36 @@ public sealed class EnrolmentConfig
 /// <summary>How to start one agent app. Placeholders: {sessionId} {prompt} {model} {handle} {project} {mcpUrl} {workDir}.</summary>
 public sealed class AdapterConfig
 {
-    public string Command { get; set; } = "";
+    [JsonIgnore]
+    public string Command { get => GivenCommand ?? ""; set => GivenCommand = value; }
 
     /// <summary>Arguments for a fresh session.</summary>
-    public List<string> FreshArgs { get; set; } = [];
+    [JsonIgnore]
+    public List<string> FreshArgs { get => GivenFreshArgs ?? []; set => GivenFreshArgs = value; }
 
     /// <summary>Arguments to continue a session; empty = same as <see cref="FreshArgs"/>.</summary>
-    public List<string> ResumeArgs { get; set; } = [];
+    [JsonIgnore]
+    public List<string> ResumeArgs { get => GivenResumeArgs ?? []; set => GivenResumeArgs = value; }
 
     /// <summary>Appended when the agent has a model set.</summary>
-    public List<string> ModelArgs { get; set; } = [];
+    [JsonIgnore]
+    public List<string> ModelArgs { get => GivenModelArgs ?? []; set => GivenModelArgs = value; }
 
     /// <summary>
     /// CB-362: appended when the current card requires plan approval before editing code. Makes the run read-only
     /// (disallowing the editing tools) while leaving the board MCP tools callable, so the agent can write the plan
     /// and ask for its approval. Claude Code's own <c>--permission-mode plan</c> is not used: it blocks the board tools.
     /// </summary>
-    public List<string> ReadOnlyArgs { get; set; } = [];
+    [JsonIgnore]
+    public List<string> ReadOnlyArgs { get => GivenReadOnlyArgs ?? []; set => GivenReadOnlyArgs = value; }
 
     /// <summary><c>stdin</c> (default) or <c>arg</c> (the prompt is only passed through a {prompt} placeholder).</summary>
-    public string PromptVia { get; set; } = "stdin";
+    [JsonIgnore]
+    public string PromptVia { get => GivenPromptVia ?? "stdin"; set => GivenPromptVia = value; }
 
     /// <summary>Output parser: <c>claude-stream-json</c>, <c>codex-json</c>, <c>kilo-json</c>, <c>antigravity-stream-json</c> or <c>text</c>.</summary>
-    public string Parser { get; set; } = "text";
+    [JsonIgnore]
+    public string Parser { get => GivenParser ?? "text"; set => GivenParser = value; }
 
     /// <summary>
     /// CB-498: true: a run the client stopped (graceful stop) is resumed in the same session at the next wake; false: the
@@ -306,13 +313,15 @@ public sealed class AdapterConfig
     /// line for the <c>text</c> parser and on error lines for JSON parsers. <c>off</c>: never from output (an app whose
     /// own text often talks about limits); limits then come only from the board.
     /// </summary>
-    public string LimitDetection { get; set; } = "auto";
+    [JsonIgnore]
+    public string LimitDetection { get => GivenLimitDetection ?? "auto"; set => GivenLimitDetection = value; }
 
     /// <summary>
     /// CB-435: regular expressions (case-insensitive) that replace the built-in limit phrases for this app, e.g. only
     /// its real error line (<c>^error:.*quota</c>), so prose in the agent's answer is never read as a limit.
     /// </summary>
-    public List<string> LimitPatterns { get; set; } = [];
+    [JsonIgnore]
+    public List<string> LimitPatterns { get => GivenLimitPatterns ?? []; set => GivenLimitPatterns = value; }
 
     /// <summary>
     /// CB-794: where an attached session of this app (a person's own window, or a hand-attached agent) writes its provider
@@ -320,9 +329,77 @@ public sealed class AdapterConfig
     /// <c>{localappdata}</c> and <c>{workdirSlug}</c> (the work folder as Claude Code names its project folder) and a
     /// <c>*</c> in the file name. Empty: the built-in places (<see cref="Agents.AttachedLimitWatcher.DefaultSessionLogs"/>).
     /// </summary>
-    public List<string> SessionLogs { get; set; } = [];
+    [JsonIgnore]
+    public List<string> SessionLogs { get => GivenSessionLogs ?? []; set => GivenSessionLogs = value; }
 
-    public Dictionary<string, string> Env { get; set; } = new(StringComparer.Ordinal);
+    [JsonIgnore]
+    public Dictionary<string, string> Env { get => GivenEnv ?? new(StringComparer.Ordinal); set => GivenEnv = value; }
+
+    // CB-4177: what client.json really says; null = left out. Only these are read and written, so a file with one setting
+    // keeps that one setting when the client saves it.
+    [JsonInclude, JsonPropertyName("command")]
+    internal string? GivenCommand { get; set; }
+
+    [JsonInclude, JsonPropertyName("freshArgs")]
+    internal List<string>? GivenFreshArgs { get; set; }
+
+    [JsonInclude, JsonPropertyName("resumeArgs")]
+    internal List<string>? GivenResumeArgs { get; set; }
+
+    [JsonInclude, JsonPropertyName("modelArgs")]
+    internal List<string>? GivenModelArgs { get; set; }
+
+    [JsonInclude, JsonPropertyName("readOnlyArgs")]
+    internal List<string>? GivenReadOnlyArgs { get; set; }
+
+    [JsonInclude, JsonPropertyName("promptVia")]
+    internal string? GivenPromptVia { get; set; }
+
+    [JsonInclude, JsonPropertyName("parser")]
+    internal string? GivenParser { get; set; }
+
+    [JsonInclude, JsonPropertyName("limitDetection")]
+    internal string? GivenLimitDetection { get; set; }
+
+    [JsonInclude, JsonPropertyName("limitPatterns")]
+    internal List<string>? GivenLimitPatterns { get; set; }
+
+    [JsonInclude, JsonPropertyName("sessionLogs")]
+    internal List<string>? GivenSessionLogs { get; set; }
+
+    [JsonInclude, JsonPropertyName("env")]
+    internal Dictionary<string, string>? GivenEnv { get; set; }
+
+    /// <summary>
+    /// CB-4177: these settings, with what they leave out taken from the app's built-in ones. A value that is given wins, also
+    /// an empty list. An older client wrote every value it was not given into the file too, the command as "": an app can't
+    /// start without a command, so in such an entry a value that is only the empty default counts as left out.
+    /// </summary>
+    internal AdapterConfig Over(AdapterConfig builtIn)
+    {
+        ArgumentNullException.ThrowIfNull(builtIn);
+        var filledIn = GivenCommand is not null && string.IsNullOrWhiteSpace(GivenCommand);
+        return new AdapterConfig
+        {
+            Command = string.IsNullOrWhiteSpace(GivenCommand) ? builtIn.Command : GivenCommand,
+            FreshArgs = List(GivenFreshArgs) ?? builtIn.FreshArgs,
+            ResumeArgs = List(GivenResumeArgs) ?? builtIn.ResumeArgs,
+            ModelArgs = List(GivenModelArgs) ?? builtIn.ModelArgs,
+            ReadOnlyArgs = List(GivenReadOnlyArgs) ?? builtIn.ReadOnlyArgs,
+            PromptVia = Text(GivenPromptVia, "stdin") ?? builtIn.PromptVia,
+            Parser = Text(GivenParser, "text") ?? builtIn.Parser,
+            ResumeAfterStop = ResumeAfterStop ?? builtIn.ResumeAfterStop,
+            CanCompact = CanCompact ?? builtIn.CanCompact,
+            ContextLimitTokens = ContextLimitTokens ?? builtIn.ContextLimitTokens,
+            LimitDetection = Text(GivenLimitDetection, "auto") ?? builtIn.LimitDetection,
+            LimitPatterns = List(GivenLimitPatterns) ?? builtIn.LimitPatterns,
+            SessionLogs = List(GivenSessionLogs) ?? builtIn.SessionLogs,
+            Env = GivenEnv ?? builtIn.Env,
+        };
+
+        List<string>? List(List<string>? given) => filledIn && given is { Count: 0 } ? null : given;
+        string? Text(string? given, string empty) => filledIn && given == empty ? null : given;
+    }
 }
 
 public sealed class AgentCliPath
@@ -548,21 +625,23 @@ public static class DefaultAdapters
         ["generic"] = new() { Command = "", FreshArgs = ["{prompt}"], PromptVia = "arg", Parser = "text" },
     };
 
+    /// <summary>
+    /// The settings an app runs with: client.json's entry, joined with the built-in one for what it leaves out (CB-4177). An
+    /// app that is not built in has only its entry.
+    /// </summary>
     public static AdapterConfig Resolve(ClientConfig config, string app)
     {
-        if (config.Adapters.TryGetValue(app, out var configured))
-        {
-            return configured;
-        }
-
         var key = NormalizeApp(app);
-        if (config.Adapters.TryGetValue(key, out configured))
+        var builtIn = All.GetValueOrDefault(key);
+        if (config.Adapters.TryGetValue(app, out var configured) || config.Adapters.TryGetValue(key, out configured))
         {
-            return configured;
+            return builtIn is null || key == Generic ? configured : configured.Over(builtIn);
         }
 
-        return All.TryGetValue(key, out var builtIn) ? builtIn : All["generic"];
+        return builtIn ?? All[Generic];
     }
+
+    private const string Generic = "generic";
 
     /// <summary>
     /// CB-498: the apps verified to resume their session after a polite stop or a kill (CB-485,
