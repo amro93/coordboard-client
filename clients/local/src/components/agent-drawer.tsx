@@ -15,7 +15,7 @@ import { useDialog } from "@/lib/use-dialog";
 
 /** CB-416: the selected agent's drawer: current card, context, session timeline (runs and detach reasons), last tool
  * calls, the actions that exist today (each disruptively confirmed where it changes the session) and their local log. */
-export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agent; projectUrl?: string | null; onClose: () => void }) {
+export function AgentDrawer({ agent, projectUrl = null, asRoot = false, onClose }: { agent: Agent; projectUrl?: string | null; asRoot?: boolean; onClose: () => void }) {
   const { t } = useTranslation();
   const drawer = useDialog<HTMLElement>(onClose);
   const queryClient = useQueryClient();
@@ -250,6 +250,7 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
           handle={agent.handle}
           last={agent.startMode ?? "checks"}
           boardUrl={projectUrl}
+          asRoot={asRoot}
           onClose={() => setAsking(null)}
           onChecks={() => {
             const { label, start } = asking;

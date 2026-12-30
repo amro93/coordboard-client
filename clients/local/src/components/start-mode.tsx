@@ -7,8 +7,8 @@ import { useDialog } from "@/lib/use-dialog";
  * CB-3615: before a Claude Code agent starts: with permission checks, or in bypass mode? This page knows the computer, not the
  * person in front of it, so it takes "with checks" itself and opens the board for bypass, where the person confirms it.
  */
-export function StartModeDialog({ handle, last, boardUrl, onChecks, onClose }: {
-  handle: string; last: "checks" | "bypass"; boardUrl: string | null; onChecks: () => void; onClose: () => void;
+export function StartModeDialog({ handle, last, boardUrl, asRoot, onChecks, onClose }: {
+  handle: string; last: "checks" | "bypass"; boardUrl: string | null; asRoot: boolean; onChecks: () => void; onClose: () => void;
 }) {
   const { t } = useTranslation();
   const ref = useDialog<HTMLDivElement>(onClose);
@@ -28,10 +28,11 @@ export function StartModeDialog({ handle, last, boardUrl, onChecks, onClose }: {
         <h2 id={id} className="text-sm font-semibold">{t("startMode.title", { handle })}</h2>
         <p className="mt-1 text-[12.5px] text-muted-foreground">{t(last === "bypass" ? "startMode.lastBypass" : "startMode.lastChecks")}</p>
         <p className="mt-3 text-[12.5px]">{t("startMode.checksHint")}</p>
-        <p className="mt-2 text-[12.5px]">{t("startMode.bypassHint")}</p>
+        <p className="mt-2 text-[12.5px]">{t(asRoot ? "startMode.asRoot" : "startMode.bypassHint")}</p>
         <div className="mt-4 flex flex-wrap justify-end gap-2">
           <Button onClick={onClose} data-testid="start-mode-cancel">{t("drawer.cancel")}</Button>
-          {boardUrl && (
+          {asRoot && <Button disabled hint={t("startMode.asRoot")} disabledHint={t("startMode.asRoot")} data-testid="start-mode-bypass">{t("startMode.bypassName")}</Button>}
+          {boardUrl && !asRoot && (
             <a
               href={`${boardUrl}/team/${encodeURIComponent(handle)}`}
               target="_blank"

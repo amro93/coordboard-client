@@ -242,6 +242,8 @@ public static class LocalApi
                     approvalUrl = device.ApprovalUrl(),
                     // CB-3615: the project on the board, where bypass mode is chosen.
                     projectUrl = cfg.ServerUri is { } web && cfg.Project is { } key ? $"{web.GetLeftPart(UriPartial.Authority)}/projects/{Uri.EscapeDataString(key)}" : null,
+                    // CB-4349: Claude Code refuses bypass mode for root, so the page doesn't offer it.
+                    runsAsRoot = Agents.Claude.ClaudeStartArgs.RunsAsRoot,
                     credentialStore = store.StoreName,
                     contextLimitTokens = cfg.ContextLimitTokens,
                     maxRunMinutes = cfg.MaxRunMinutes,

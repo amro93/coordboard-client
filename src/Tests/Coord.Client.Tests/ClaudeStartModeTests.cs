@@ -385,6 +385,18 @@ public sealed class ClaudeStartModeTests : IDisposable
         other.Host.View(other.Host.Find(Handle)!).StartMode.ShouldBeNull();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_report_says_whether_the_client_runs_as_root(bool root)
+    {
+        using var h = Harness(Checks);
+        var builder = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, x => x, _home);
+        builder.RunsAsRoot.ShouldBe(ClaudeStartArgs.RunsAsRoot, "the same rule as the refusal before a start");
+        builder.RunsAsRoot = root;
+        builder.BuildClient().RunsAsRoot.ShouldBe(root);
+    }
+
     [Fact]
     public void The_report_says_who_can_ask_and_what_was_set_by_hand()
     {

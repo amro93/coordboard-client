@@ -30,6 +30,8 @@ export type DeviceState = {
   approvalUrl: string | null;
   /** CB-3615: the project on the board (absent from an older client). */
   projectUrl?: string | null;
+  /** CB-4349: the client runs as root, where Claude Code refuses bypass mode. */
+  runsAsRoot?: boolean;
   credentialStore: string;
   contextLimitTokens: number;
   maxRunMinutes: number;
