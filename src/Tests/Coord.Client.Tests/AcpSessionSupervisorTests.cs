@@ -42,17 +42,35 @@ public sealed class AcpSessionSupervisorTests : IDisposable
 
     private int[] Alive() => [.. Pids().Where(IsFakeAgent)];
 
-    /// <summary>An id may belong to another program by now: only a process of the runtime that runs fake-agent counts.</summary>
+    /// <summary>
+    /// An id may belong to another program by now: only a process of the runtime that runs fake-agent counts. CB-4271: on Linux
+    /// .NET calls a child that has ended alive until it has collected it, up to some 40 ms later, so the system has the last word.
+    /// </summary>
     private static bool IsFakeAgent(int pid)
     {
         try
         {
             using var process = Process.GetProcessById(pid);
-            return !process.HasExited && process.ProcessName is "dotnet" or "fake-agent";
+            return !process.HasExited && process.ProcessName is "dotnet" or "fake-agent" && !HasEnded(pid);
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException)
         {
             return false;
+        }
+    }
+
+    /// <summary>Linux: whether the process is gone or only waits to be collected (a zombie). Elsewhere <see cref="Process.HasExited"/> is enough.</summary>
+    private static bool HasEnded(int pid)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        try
+        {
+            var stat = File.ReadAllText($"/proc/{pid}/stat");
+            return stat[stat.LastIndexOf(')') + 2] is 'Z' or 'X';
+        }
+        catch (IOException)
+        {
+            return true;
         }
     }
 

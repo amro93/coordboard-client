@@ -196,8 +196,7 @@ public sealed class PortMoveTests : IDisposable
         old.Attaches.ShouldBe(1);
 
         await old.DisposeAsync();
-        await using var moved = await StubClient.StartAsync();
-        moved.Port.ShouldNotBe(old.Port);
+        await using var moved = await StubClient.StartElsewhereAsync(old.Port);
         ListeningPort.Write(ConfigPath, moved.Port, Environment.ProcessId, DateTimeOffset.UtcNow);
         wire.Send("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_status"}}""");
         var call = await wire.AnswerAsync(2, cts.Token);
@@ -230,7 +229,7 @@ public sealed class PortMoveTests : IDisposable
         wire.Send("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_status"}}""");
         var away = await wire.AnswerAsync(2, cts.Token);
         // It starts on another port: the next call finds it at once.
-        await using var moved = await StubClient.StartAsync();
+        await using var moved = await StubClient.StartElsewhereAsync(old.Port);
         using var running = ClientInstanceLock.TryAcquire(ConfigPath, TimeSpan.Zero)!;
         ListeningPort.Write(ConfigPath, moved.Port, Environment.ProcessId, DateTimeOffset.UtcNow);
         wire.Send("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_status"}}""");
@@ -879,6 +878,18 @@ public sealed class PortMoveTests : IDisposable
             var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
             stub = new StubClient(app, new Uri(address).Port);
             return stub;
+        }
+
+        /// <summary>
+        /// CB-4271: a client on another port than <paramref name="taken"/>. The system may give out a port again as soon as it is
+        /// free; a call then reaches the new client at the old address, without a new attach.
+        /// </summary>
+        public static async Task<StubClient> StartElsewhereAsync(int taken)
+        {
+            var client = await StartAsync();
+            if (client.Port != taken) return client;
+            await using var holds = client; // keeps the port until the second one has its own
+            return await StartAsync();
         }
 
         public async ValueTask DisposeAsync() => await _app.DisposeAsync();
