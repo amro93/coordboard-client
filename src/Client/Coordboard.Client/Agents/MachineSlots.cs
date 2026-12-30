@@ -21,6 +21,9 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
     private readonly Dictionary<string, DateTimeOffset> _paused = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _pausedSince = new(StringComparer.OrdinalIgnoreCase);
 
+    // CB-2892: a failed sign-in is a pause of its own: a new sign-in ends it, and never the usage limit beside it.
+    private readonly Dictionary<string, (DateTimeOffset Since, DateTimeOffset Until)> _signedOut = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// CB-4101: the pause of an app ended early or got shorter. Every project's host tries its agents again that the pause
     /// turned away: they wait for the old end. Raised outside the lock.
@@ -44,16 +47,15 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
         var now = clock.GetUtcNow();
         lock (_gate)
         {
-            if (_paused.TryGetValue(key, out var until))
+            if (PauseOf(key, now) is { } pause)
             {
-                if (until > now)
-                {
-                    retryAt = until;
-                    why = $"{key} paused on this machine until {until:u} (a usage limit or a failed sign-in)";
-                    return false;
-                }
+                retryAt = pause.Until;
+                why = pause.Why;
+                return false;
+            }
 
-                _paused.Remove(key);
+            if (_paused.Remove(key) | _signedOut.Remove(key))
+            {
                 _pausedSince.Remove(key);
                 _metrics.ProviderPaused(key, false);
             }
@@ -113,6 +115,63 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
     }
 
     /// <summary>
+    /// CB-2892: a run of <paramref name="app"/> ended because the app's sign-in failed: it rests for every agent here until
+    /// <see cref="EndSignInPause"/>, at the latest until <paramref name="until"/>. A second failure keeps the first one's
+    /// beginning: a sign-in between the two still counts as new.
+    /// </summary>
+    public void PauseForSignIn(string app, DateTimeOffset until)
+    {
+        var key = DefaultAdapters.NormalizeApp(app);
+        var now = clock.GetUtcNow();
+        lock (_gate)
+        {
+            var since = _signedOut.TryGetValue(key, out var have) && have.Until > now ? have.Since : now;
+            _signedOut[key] = (since, until);
+            _metrics.ProviderPaused(key, true);
+        }
+    }
+
+    /// <summary>CB-2892: the app is signed in again. False when it was not paused for that. A usage limit goes on.</summary>
+    public bool EndSignInPause(string app)
+    {
+        var key = DefaultAdapters.NormalizeApp(app);
+        lock (_gate)
+        {
+            if (!_signedOut.Remove(key)) return false;
+            _metrics.ProviderPaused(key, PauseOf(key, clock.GetUtcNow()) is not null);
+        }
+
+        Eased?.Invoke(key);
+        return true;
+    }
+
+    /// <summary>CB-2892: the apps that rest because their sign-in failed, with when that began.</summary>
+    public IReadOnlyList<(string App, DateTimeOffset Since)> SignedOut()
+    {
+        var now = clock.GetUtcNow();
+        lock (_gate)
+        {
+            return [.. _signedOut.Where(p => p.Value.Until > now).Select(p => (p.Key, p.Value.Since))];
+        }
+    }
+
+    /// <summary>The app's pause now, the one that ends last, with the reason for a person; null when it isn't paused (call under the lock).</summary>
+    private (DateTimeOffset Until, string Why)? PauseOf(string key, DateTimeOffset now)
+    {
+        var limit = _paused.TryGetValue(key, out var end) && end > now ? end : (DateTimeOffset?)null;
+        if (_signedOut.TryGetValue(key, out var signIn) && signIn.Until > now && !(limit >= signIn.Until))
+        {
+            var what = SignInFailure.Command(key) is { } command ? $"run `{command}` there" : "sign in to it there";
+            var then = AppSignIn.CanAsk(key)
+                ? "the client looks every few minutes and goes on by itself"
+                : "then restart the client and clear the pause on the board's Team page";
+            return (signIn.Until, $"{key} is paused on this computer because its sign-in failed: {what}, {then} (at the latest {signIn.Until:u})");
+        }
+
+        return limit is { } until ? (until, $"{key} is paused on this computer until {until:u} (a usage limit)") : null;
+    }
+
+    /// <summary>
     /// CB-3822: the board ended or shortened a usage limit, so the pause it caused here ends then too (null = now). It never
     /// makes a pause longer.
     /// </summary>
@@ -130,7 +189,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
             {
                 _paused.Remove(key);
                 _pausedSince.Remove(key);
-                _metrics.ProviderPaused(key, false);
+                _metrics.ProviderPaused(key, PauseOf(key, clock.GetUtcNow()) is not null);
             }
         }
 
@@ -143,7 +202,16 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
         var key = DefaultAdapters.NormalizeApp(app);
         lock (_gate)
         {
-            return _paused.TryGetValue(key, out var until) && until > clock.GetUtcNow() ? until : null;
+            return PauseOf(key, clock.GetUtcNow())?.Until;
+        }
+    }
+
+    /// <summary>CB-2892: why the app rests on this computer and what ends it, for a person; null when it isn't paused.</summary>
+    public string? WhyPaused(string app)
+    {
+        lock (_gate)
+        {
+            return PauseOf(DefaultAdapters.NormalizeApp(app), clock.GetUtcNow())?.Why;
         }
     }
 
@@ -164,12 +232,19 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
         {
             return
             [
-                .. _paused
-                    .Where(p => p.Value > now)
-                    .Select(p => new SupervisorAlerts.PausedProvider(p.Key, _pausedSince.GetValueOrDefault(p.Key, now), p.Value))
+                .. _paused.Keys.Union(_signedOut.Keys, StringComparer.OrdinalIgnoreCase)
+                    .Select(key => (Key: key, Pause: PauseOf(key, now)))
+                    .Where(p => p.Pause is not null)
+                    .Select(p => new SupervisorAlerts.PausedProvider(p.Key, Since(p.Key, now), p.Pause!.Value.Until))
                     .OrderBy(p => p.Provider, StringComparer.OrdinalIgnoreCase),
             ];
         }
+    }
+
+    private DateTimeOffset Since(string key, DateTimeOffset now)
+    {
+        var limit = _paused.TryGetValue(key, out var until) && until > now ? _pausedSince.GetValueOrDefault(key, now) : now;
+        return _signedOut.TryGetValue(key, out var signIn) && signIn.Until > now && signIn.Since < limit ? signIn.Since : limit;
     }
 
     /// <summary>The runs of each app going now (for the local page and the doctor).</summary>

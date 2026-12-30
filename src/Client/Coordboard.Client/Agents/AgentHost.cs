@@ -160,6 +160,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     private readonly ConcurrentDictionary<string, AgentState> _detached = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, AgentState> _checked = new(StringComparer.Ordinal); // CB-2493: held for their check
 
+    /// <summary>CB-2892: the apps whose failed sign-in this host told a board of, with the project and the agent that did.</summary>
+    private readonly ConcurrentDictionary<string, (string Project, string Handle)> _signInTrips = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>The project the agents and the saved state belong to.</summary>
     private string? _project;
     private volatile bool _stopping;
@@ -203,7 +206,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         _alertEvents = alertEvents ?? new Hosting.SupervisorAlertEvents(clock);
         _supervisorMetrics = supervisorMetrics ?? new Hosting.SupervisorMetrics(_alertEvents);
         _slots = slots ?? new MachineSlots(config, clock, _supervisorMetrics);
-        _slots.Eased += WakeTurnedAway;
+        _slots.Eased += OnPauseEased;
         _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
         _workspace = workspace ?? new GitWorkspaceProbe();
         _worktrees = worktrees;
@@ -917,6 +920,32 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
         _log.Write(LogKinds.Wake, a.Handle, $"the wake is tried again at {at:HH:mm:ss} UTC");
         ScheduleWake(a, at, "the last wake failed");
+    }
+
+    /// <summary>CB-2892: a pause of the app on this computer ended early or got shorter: the board first, then the agents it turned away.</summary>
+    private void OnPauseEased(string app)
+    {
+        // CB-2892: this project's board was told of the failed sign-in: its pause ends first, or the next claim is refused.
+        if (_signInTrips.TryGetValue(app, out var trip) && !_slots.SignedOut().Any(x => string.Equals(x.App, app, StringComparison.OrdinalIgnoreCase))
+            && _signInTrips.TryRemove(app, out _))
+        {
+            foreach (var a in _agents.Values.Where(x => string.Equals(ProviderOf(x), app, StringComparison.OrdinalIgnoreCase)))
+            {
+                lock (a.Gate) a.SignedOutReason = null;
+            }
+
+            _ = EndThenWakeAsync();
+        }
+        else
+        {
+            WakeTurnedAway(app);
+        }
+
+        async Task EndThenWakeAsync()
+        {
+            await Driver.EndSignInPauseAsync(trip.Project, trip.Handle, app, CancellationToken.None).ConfigureAwait(false);
+            if (!_stopping) WakeTurnedAway(app);
+        }
     }
 
     /// <summary>
@@ -1870,7 +1899,16 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     var until = classified.RetryAt ?? _clock.GetUtcNow().AddHours(classified.Kind == RunErrorKind.Auth ? 24 : 1);
                     if (classified.Kind == RunErrorKind.Auth) _alertEvents.AuthFailed();
                     var kind = classified.Kind == RunErrorKind.Auth ? "auth" : "usage_limit";
-                    _slots.Pause(app, until);
+                    if (classified.Kind == RunErrorKind.Auth)
+                    {
+                        _signInTrips[DefaultAdapters.NormalizeApp(app)] = (project, a.Handle);
+                        _slots.PauseForSignIn(app, until);
+                    }
+                    else
+                    {
+                        _slots.Pause(app, until);
+                    }
+
                     await Driver.TripBreakerAsync(project, a.Handle, app, kind, until, classified.Reason, CancellationToken.None);
                     await Driver.ReleaseForErrorAsync(project, a.Handle, driven, kind, null, classified.Reason, CancellationToken.None);
                 }
@@ -4486,9 +4524,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             turnedAway = a.TurnedAway;
         }
 
-        if (_slots.PausedUntil(ProviderOf(a)) is { } until)
+        if (_slots.WhyPaused(ProviderOf(a)) is { } paused)
         {
-            return $"{ProviderOf(a)} is paused on this computer until {until:u} (a usage limit or a failed sign-in)"
+            return paused
                    + (turnedAway is null ? "" : "; work is waiting for this agent");
         }
 
@@ -5019,7 +5057,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     public void Dispose()
     {
         _reportRetryCts.Cancel();
-        _slots.Eased -= WakeTurnedAway; // the slots outlive one project's host
+        _slots.Eased -= OnPauseEased; // the slots outlive one project's host
         foreach (var a in _agents.Values)
         {
             a.WakeTimer?.Dispose();

@@ -220,6 +220,8 @@ public static class ClientApp
             s.AddHostedService<Agents.Acp.AcpLeftovers>(); // CB-1971: before the worker, so before any agent starts
             s.AddHostedService(sp => sp.GetRequiredService<ClientWorker>());
             s.AddHostedService<AttachedLimitWatch>(); // CB-794: a usage limit in an attached Claude Code / Antigravity session
+            s.AddHostedService(sp => new SignInWatch(sp.GetRequiredService<MachineSlots>(), new AppSignIn(sp.GetRequiredService<IProcessRunner>()),
+                sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ActivityLog>())); // CB-2892: a new sign-in ends the app's pause
             s.AddHostedService<ClientStatusPulse>(); // CB-724: a closed agent window shows on the board's Devices page within seconds
             s.AddHostedService(sp => sp.GetRequiredService<Enrolments>()); // the other projects' workers
             s.AddHostedService<SupervisorLoop>(); // CB-494: claims for supervised agents of every project, under one machine gate

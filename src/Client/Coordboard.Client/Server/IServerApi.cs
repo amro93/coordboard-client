@@ -209,6 +209,12 @@ public interface IServerApi
     Task<ProviderBreakerDto> TripProviderBreakerAsync(string deviceToken, string project, string handle, string provider, string kind, DateTimeOffset pausedUntil, string reason, CancellationToken ct) =>
         Task.FromResult(new ProviderBreakerDto(provider, kind, reason, pausedUntil, DateTimeOffset.UtcNow, handle));
 
+    /// <summary>
+    /// CB-2892: POST /agents/{handle}/providers/signed-in: the app is signed in again on this computer, so the pause that this
+    /// computer's failed sign-in caused on the board ends. False when the board has no such pause.
+    /// </summary>
+    Task<bool> EndSignInPauseAsync(string deviceToken, string project, string handle, string provider, CancellationToken ct) => Task.FromResult(false);
+
     /// <summary>CB-512: GET /agents/{handle}/providers: lists active provider breakers for this tenant.</summary>
     [Obsolete("CB-1958: no caller; remove after the connection service lands (slice 7).")]
     Task<IReadOnlyList<ProviderBreakerDto>> GetProviderBreakersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>

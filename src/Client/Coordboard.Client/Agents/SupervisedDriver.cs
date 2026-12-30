@@ -548,6 +548,20 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
         }
     }
 
+    /// <summary>CB-2892: the app is signed in again here: the board's pause for the failed sign-in ends too.</summary>
+    public async Task EndSignInPauseAsync(string project, string handle, string provider, CancellationToken ct)
+    {
+        try
+        {
+            if (await api.EndSignInPauseAsync(BoardBearer.Device, project, handle, provider, ct).ConfigureAwait(false))
+                log.Write(LogKinds.Wake, handle, $"the board's pause of {provider} ended: it is signed in again");
+        }
+        catch (Exception e) when (!Cancelled(e, ct))
+        {
+            log.Write(LogKinds.Error, handle, $"could not end the board's pause of {provider}, an admin can clear it on the Team page: {e.Message}");
+        }
+    }
+
     /// <summary>CB-3068: the caller cancelled. A board call that gets no answer in time also ends as cancelled, but it is a failed call.</summary>
     private static bool Cancelled(Exception e, CancellationToken ct) => e is OperationCanceledException && ct.IsCancellationRequested;
 
