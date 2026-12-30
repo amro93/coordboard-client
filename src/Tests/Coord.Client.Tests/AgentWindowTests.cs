@@ -188,6 +188,57 @@ public sealed class AgentWindowTests : IDisposable
         preview.Args[guard + 1].From.ShouldBe("client");
     }
 
+    [Theory]
+    [InlineData("haiku", null, "--model haiku", "board")] // no start options at all
+    [InlineData("haiku", "sonnet", "--model haiku", "board")]
+    [InlineData(null, "sonnet", "--model=sonnet", "you")]
+    [InlineData(" ", "sonnet", "--model=sonnet", "you")]
+    [InlineData(null, null, null, null)]
+    public async Task CB4311_a_window_and_its_preview_get_the_boards_model_else_the_one_chosen_here(string? board, string? own, string? expected, string? from)
+    {
+        using var h = Harness(cliSession: "sess-7", cliDir: _cardDir);
+        SetBoardModel(h, board);
+        if (own is not null) h.Config.Update(c => c.Agents[Agent].ClaudeOptions = new() { ["model"] = System.Text.Json.JsonSerializer.SerializeToElement(own) });
+        h.Host.ClaudeOptions = new ClaudeOptions(h.Config, new ClaudeHelp((_, _, _) => Task.FromResult<string?>(null)));
+        var windows = new FakeWindows();
+        Attaches(h, windows);
+        var opener = Opener(h, windows);
+
+        var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Agent, "window", null, null, Client, opener, TestContext.Current.CancellationToken);
+        (await opener.OpenAsync(Agent)).Status.ShouldBe("done");
+
+        var args = windows.Started.ShouldHaveSingleItem().Args;
+        ModelIn(args).ShouldBe(expected);
+        preview.Args.Select(a => a.Text).ShouldBe(args);
+        preview.Args.Where(a => a.Text.StartsWith("--model", StringComparison.Ordinal)).Select(a => a.From).ShouldBe(from is null ? [] : [from]);
+
+        static string? ModelIn(IReadOnlyList<string> args)
+        {
+            var at = args.ToList().FindIndex(a => a.StartsWith("--model", StringComparison.Ordinal));
+            args.Count(a => a.StartsWith("--model", StringComparison.Ordinal)).ShouldBe(at < 0 ? 0 : 1);
+            return at < 0 ? null : args[at] == "--model" ? $"--model {args[at + 1]}" : args[at];
+        }
+    }
+
+    [Theory]
+    [InlineData("opus&calc")]
+    [InlineData("--dangerously-skip-permissions")]
+    public async Task CB4311_a_board_model_that_is_no_model_name_opens_no_window_and_says_why(string model)
+    {
+        using var h = Harness();
+        SetBoardModel(h, model);
+        var windows = new FakeWindows();
+
+        var r = await Opener(h, windows).OpenAsync(Agent);
+
+        r.Status.ShouldBe("refused");
+        r.Detail.ShouldContain("is not a model name");
+        windows.Started.ShouldBeEmpty();
+    }
+
+    private static void SetBoardModel(HostHarness h, string? model) =>
+        h.Host.SyncAgents([.. h.Host.Agents.Select(a => new AgentInfo(a.ParticipantId, a.Handle, a.Name, a.App, model, a.Roles, false, false, null))]);
+
     /// <summary>The window's files are kept by agent: an agent of its own, so that no other test writes them.</summary>
     private HostHarness HarnessOf(string agent)
     {
