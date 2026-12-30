@@ -234,6 +234,7 @@ public sealed class CliStartupTests
     }
 
     [Theory]
+    [InlineData("cli", "status")]
     [InlineData("cli", "status", "all")]
     [InlineData("merge-key", "--project", "ONE")]
     [InlineData("merge-key", "status", "--project", "ONE")]
@@ -247,6 +248,32 @@ public sealed class CliStartupTests
             exitCode.ShouldBe(0, stderr);
             stdout.ShouldNotBeEmpty();
         });
+    }
+
+    [Fact]
+    public void Cli_status_lists_the_apps_with_and_without_a_word_after_it()
+    {
+        var (exitCode, stdout, stderr, _) = Run("cli", "status");
+        exitCode.ShouldBe(0, stderr);
+        Apps(stdout).ShouldContain("claude-code");
+        var (withWord, stdoutWithWord, stderrWithWord, _) = Run("cli", "status", "all");
+        withWord.ShouldBe(0, stderrWithWord);
+        Apps(stdout).ShouldBe(Apps(stdoutWithWord));
+
+        static string[] Apps(string list) => [.. list.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split(':')[0])];
+    }
+
+    [Theory]
+    [InlineData("cli")]
+    [InlineData("cli", "set-path")]
+    [InlineData("cli", "clear-path")]
+    [InlineData("cli", "install")]
+    public void A_cli_command_without_its_app_prints_the_usage(params string[] args)
+    {
+        var (exitCode, stdout, stderr, _) = Run(args);
+        exitCode.ShouldBe(2);
+        stdout.ShouldBeEmpty();
+        OneLine(stderr).ShouldStartWith("usage: coordboard-client cli set-path");
     }
 
     [Fact]
