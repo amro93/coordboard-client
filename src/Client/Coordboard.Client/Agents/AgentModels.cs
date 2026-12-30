@@ -416,6 +416,16 @@ public sealed class AgentState(string handle)
     /// </summary>
     public bool SessionNeverBegan { get; set; }
 
+    /// <summary>
+    /// CB-3497: why the next run starts a new conversation (plain words, for the agent's page), or null: the app no longer has
+    /// the last one, or the session began in a window, whose conversation has an id of its own. Like
+    /// <see cref="SessionNeverBegan"/> it does not make a wake run when nothing is new.
+    /// </summary>
+    public string? NewConversationBecause { get; set; }
+
+    /// <summary>CB-3497: the run to go on with never reached the agent: it has not seen <see cref="InterruptedMessages"/>.</summary>
+    public bool InterruptedUnseen { get; set; }
+
     public bool LastStartFailed { get; set; }
 
     /// <summary>CB-32: failed starts in a row of the current session (the first is retried in it, the second starts fresh).</summary>

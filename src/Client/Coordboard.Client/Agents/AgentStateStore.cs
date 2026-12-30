@@ -30,6 +30,8 @@ public sealed class SavedAgent
     public SessionCostMark? SessionCost { get; set; }
     public bool ForceFresh { get; set; }
     public bool SessionNeverBegan { get; set; }
+    public string? NewConversationBecause { get; set; }
+    public bool InterruptedUnseen { get; set; }
     public bool LastStartFailed { get; set; }
 
     public int StartFailures { get; set; }

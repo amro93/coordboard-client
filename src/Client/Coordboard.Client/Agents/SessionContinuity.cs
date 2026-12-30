@@ -11,6 +11,16 @@ public static class SessionContinuity
     /// <summary>The first failed start is retried in the same session; this many in a row start a fresh one.</summary>
     public const int StartFailuresBeforeFresh = 2;
 
+    /// <summary>CB-3497: Claude Code answered that it has no conversation with the session's id.</summary>
+    public const string ConversationGone = "Claude Code no longer has the last conversation for this folder on this computer";
+
+    /// <summary>CB-3497: a window makes a conversation with an id of its own, which the client is not told.</summary>
+    public const string BegunInWindow = "the last session began in a window, and its conversation can't be continued from here";
+
+    /// <summary>CB-3497: whether the app resumes by the client's own session id, so only a conversation the client began itself.</summary>
+    public static bool ResumesBySessionId(ClientConfig config, string app) =>
+        DefaultAdapters.Resolve(config, app).ResumeArgs.Any(a => a.Contains("{sessionId}", StringComparison.Ordinal));
+
     /// <summary>Whether the app compacts its own context (set per adapter; unset: Claude Code only).</summary>
     public static bool CanCompact(ClientConfig config, string app) =>
         DefaultAdapters.Resolve(config, app).CanCompact ?? AgentAppCatalog.Default.For(app).DefaultCanCompact;
@@ -58,6 +68,11 @@ public static class SessionContinuity
         if (a.SessionNeverBegan)
         {
             return (true, "the last session never began"); // CB-3424: Claude Code refuses to resume a conversation it never had
+        }
+
+        if (a.NewConversationBecause is { } because)
+        {
+            return (true, because); // CB-3497: a resume can only fail
         }
 
         if (a.StartFailures >= StartFailuresBeforeFresh)
