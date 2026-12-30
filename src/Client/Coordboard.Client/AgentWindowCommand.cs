@@ -1,6 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Text;
+using Coordboard.Client.Agents;
 
 namespace Coordboard.Client;
 
@@ -23,9 +23,7 @@ public static class AgentWindowCommand
     /// The programs this command can run: an exe, or a batch file such as npm's <c>claude.cmd</c>. Windows opens other
     /// files (a script by its association) only through the shell.
     /// </summary>
-    internal static bool CanRun(string file) => IsBatch(file) || Path.GetExtension(file).Equals(".exe", StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsBatch(string file) => Path.GetExtension(file).ToUpperInvariant() is ".CMD" or ".BAT";
+    internal static bool CanRun(string file) => SafeStart.IsBatchFile(file) || Path.GetExtension(file).Equals(".exe", StringComparison.OrdinalIgnoreCase);
 
     public static int Execute(string[] args)
     {
@@ -74,54 +72,12 @@ public static class AgentWindowCommand
     /// <summary>The app in this console, with its arguments unchanged. Internal for tests.</summary>
     internal static ProcessStartInfo StartInfo(string file, IReadOnlyList<string> args, Func<string, string?> env)
     {
-        ProcessStartInfo psi;
-        if (IsBatch(file))
-        {
-            // Only cmd can run a batch file, and it reads the line itself before the app does: quote for both.
-            var line = string.Join(' ', args.Prepend(file).Select(BatchArgument));
-            psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), $"/d /e:ON /v:OFF /s /c \"{line}\"");
-        }
-        else
-        {
-            psi = new ProcessStartInfo(file);
-            foreach (var a in args)
-            {
-                psi.ArgumentList.Add(a);
-            }
-        }
-
-        psi.UseShellExecute = false;
-        psi.InheritedHandles = [];
+        var psi = SafeStart.For(file, args, windows: true); // only Windows opens windows this way
         if (env(KeepTitleVariable) is null)
         {
             psi.Environment[KeepTitleVariable] = "1";
         }
 
         return psi;
-    }
-
-    /// <summary>
-    /// One argument for <c>cmd /c</c> and for the program the batch file hands it to: always in quotes (so &amp; | &lt; &gt; ^ ( )
-    /// are text), a quote doubled, backslashes before a quote doubled, and after each % an empty substring of %cd%, so cmd
-    /// finds no variable name. A line break ends the command for cmd and can't be passed.
-    /// </summary>
-    private static string BatchArgument(string argument)
-    {
-        if (argument.AsSpan().IndexOfAny('\r', '\n', '\0') >= 0)
-        {
-            throw new ArgumentException("a batch file can't take an argument with a line break");
-        }
-
-        var sb = new StringBuilder("\"");
-        var slashes = 0;
-        foreach (var c in argument)
-        {
-            if (c == '"') sb.Append('\\', slashes).Append('"');
-            else if (c == '%') sb.Append("%%cd:~,");
-            slashes = c == '\\' ? slashes + 1 : 0;
-            sb.Append(c);
-        }
-
-        return sb.Append('\\', slashes).Append('"').ToString();
     }
 }

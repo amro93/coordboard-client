@@ -98,18 +98,11 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
 
     public int StartServe(string kiloExe, int port, string workDir, string password, string? clientBinDir)
     {
-        var psi = new ProcessStartInfo(kiloExe)
-        {
-            WorkingDirectory = workDir,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            InheritedHandles = [],
-        };
-        psi.ArgumentList.Add("serve");
-        psi.ArgumentList.Add("--port");
-        psi.ArgumentList.Add(port.ToString(CultureInfo.InvariantCulture));
+        var psi = SafeStart.For(kiloExe, ["serve", "--port", port.ToString(CultureInfo.InvariantCulture)]);
+        psi.WorkingDirectory = workDir;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.CreateNoWindow = true;
         psi.Environment["KILO_SERVER_PASSWORD"] = password;
         psi.Environment["KILO_SERVER_USERNAME"] = "kilo";
         if (!string.IsNullOrWhiteSpace(clientBinDir))
@@ -216,8 +209,8 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
         ProcessStartInfo kiloPsi;
         if (_host == ConsoleHost.Windows)
         {
-            kiloPsi = new ProcessStartInfo(kiloExe) { WorkingDirectory = workDir, UseShellExecute = false, InheritedHandles = [] };
-            foreach (var a in kiloArgs) kiloPsi.ArgumentList.Add(a);
+            kiloPsi = SafeStart.For(kiloExe, kiloArgs);
+            kiloPsi.WorkingDirectory = workDir;
         }
         else
         {

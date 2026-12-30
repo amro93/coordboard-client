@@ -49,29 +49,17 @@ public sealed class SystemProcessRunner : IProcessRunner
         var file = CommandResolver.Resolve(spec.FileName);
         // CB-498: the agent leads its own process group, so a graceful stop signals it and its children, not the client.
         var setsid = GracefulStop.SetSid();
-        var psi = new ProcessStartInfo(setsid ?? file)
-        {
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = string.IsNullOrWhiteSpace(spec.WorkDir) ? Environment.CurrentDirectory : spec.WorkDir,
-            InheritedHandles = [],
-        };
+        var psi = SafeStart.For(file, spec.Args, setsid);
+        psi.RedirectStandardInput = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.CreateNoWindow = true;
+        psi.WorkingDirectory = string.IsNullOrWhiteSpace(spec.WorkDir) ? Environment.CurrentDirectory : spec.WorkDir;
         if (OperatingSystem.IsWindows())
         {
             psi.CreateNewProcessGroup = true;
-        }
-
-        if (setsid is not null)
-        {
-            psi.ArgumentList.Add(file);
-        }
-
-        foreach (var a in spec.Args)
-        {
-            psi.ArgumentList.Add(a);
+            // CB-3066: what npm installs reads UTF-8, whatever the console's code page is.
+            if (SafeStart.IsBatchFile(file)) psi.StandardInputEncoding = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         }
 
         foreach (var (k, v) in spec.Env)
