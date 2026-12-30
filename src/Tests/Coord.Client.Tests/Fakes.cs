@@ -772,8 +772,19 @@ public sealed class FakeServerApi : IServerApi
         return Task.CompletedTask;
     }
 
-    /// <summary>CB-1713: console event uploads, as the board received them.</summary>
-    public List<(string Project, string Handle, Guid Session, ConsoleUploadRequest Request)> ConsoleUploads { get; } = [];
+    /// <summary>
+    /// CB-1713: console event uploads, as the board has received them by now. A copy: the client goes on uploading while a test walks
+    /// the list, which ended it with "Collection was modified" (CB-4246).
+    /// </summary>
+    public IReadOnlyList<(string Project, string Handle, Guid Session, ConsoleUploadRequest Request)> ConsoleUploads
+    {
+        get
+        {
+            lock (_consoleUploads) return [.. _consoleUploads];
+        }
+    }
+
+    private readonly List<(string Project, string Handle, Guid Session, ConsoleUploadRequest Request)> _consoleUploads = [];
 
     public int ConsoleWatchers { get; set; }
 
@@ -797,9 +808,9 @@ public sealed class FakeServerApi : IServerApi
             return Task.FromException<ConsoleUploadAnswer>(fault);
         }
 
-        lock (ConsoleUploads)
+        lock (_consoleUploads)
         {
-            ConsoleUploads.Add((project, handle, sessionId, request));
+            _consoleUploads.Add((project, handle, sessionId, request));
         }
 
         return Task.FromResult(new ConsoleUploadAnswer(request.Events.Count, 0, ConsoleWatchers));

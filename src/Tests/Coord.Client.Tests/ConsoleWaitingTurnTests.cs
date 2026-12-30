@@ -43,10 +43,7 @@ public sealed class ConsoleWaitingTurnTests
 
     private static List<JsonElement> Ended(HostHarness h)
     {
-        lock (h.Api.ConsoleUploads)
-        {
-            return [.. h.Api.ConsoleUploads.SelectMany(u => u.Request.Events).Where(e => e.Kind == "turn.ended").Select(e => e.Data)];
-        }
+        return [.. h.Api.ConsoleUploads.SelectMany(u => u.Request.Events).Where(e => e.Kind == "turn.ended").Select(e => e.Data)];
     }
 
     [Theory]
