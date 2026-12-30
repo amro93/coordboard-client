@@ -108,11 +108,27 @@ public sealed class SignInService
 
         if (!string.IsNullOrWhiteSpace(project)) query["project"] = project.Trim();
         if (!string.IsNullOrWhiteSpace(deviceName)) query["device_name"] = deviceName.Trim();
+        query["installation"] = Installation();
         if (computer is { } known) query["computer"] = known.ToString();
         else query["connect"] = "agent";
         var qs = string.Join('&', query.Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
         var sep = discovery.AuthorizationEndpoint.Query.Length > 0 ? "&" : "?";
         return new BrowserSignInPrompt(new Uri(discovery.AuthorizationEndpoint + sep + qs), state, now + PendingLifetime);
+    }
+
+    /// <summary>
+    /// CB-4139: this installation's own id (<see cref="ClientConfig.Installation"/>), made once and saved before the board is
+    /// asked: a client that stops right after the approval sends the same one on its retry and gets the agent of that approval.
+    /// </summary>
+    private string Installation()
+    {
+        static bool Fits(string? id) => !string.IsNullOrWhiteSpace(id) && id.Length <= 80; // the board keeps no more
+        return Fits(_config.Current.Installation)
+            ? _config.Current.Installation!
+            : _config.Update(c =>
+            {
+                if (!Fits(c.Installation)) c.Installation = Guid.NewGuid().ToString("N");
+            }).Installation!;
     }
 
     /// <summary>An attempt that another one replaced: an answer that still comes for it is refused.</summary>
@@ -162,6 +178,7 @@ public sealed class SignInService
         if (!string.IsNullOrWhiteSpace(project)) form["project"] = project.Trim();
         if (!string.IsNullOrWhiteSpace(_config.Current.Tenant)) form["tenant"] = _config.Current.Tenant.Trim();
         if (!string.IsNullOrWhiteSpace(deviceName)) form["device_name"] = deviceName.Trim();
+        form["installation"] = Installation();
         if (computer is { } known) form["computer"] = known.ToString();
         var answer = await _api.RequestDeviceAuthorizationAsync(deviceEndpoint, form, ct);
         var now = _clock.GetUtcNow();

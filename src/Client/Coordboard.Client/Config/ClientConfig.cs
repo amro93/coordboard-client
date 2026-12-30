@@ -16,6 +16,14 @@ public sealed class ClientConfig
     public Guid? DeviceId { get; set; }
     public string? DeviceName { get; set; }
     public string? Fingerprint { get; set; }
+
+    /// <summary>
+    /// CB-4139: a random id of this installation, made at its first sign-in and sent with each one, so the board tells a retry
+    /// of this computer from another computer of the same name. Not there before, so the copies of an image on which the client
+    /// was never connected get one each. Machine-level.
+    /// </summary>
+    public string? Installation { get; set; }
+
     public int Port { get; set; } = 7788;
 
     /// <summary>

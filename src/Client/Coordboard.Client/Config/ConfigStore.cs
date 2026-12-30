@@ -173,6 +173,7 @@ public sealed class ConfigStore : IDisposable
         machine.AgentClis = view.AgentClis; // CB-2286: a CLI installed through another project's client keeps its saved path
         machine.AutoInstallClaudeAcp = view.AutoInstallClaudeAcp;
         machine.HttpAgentAddress = view.HttpAgentAddress; // CB-3350
+        machine.Installation = view.Installation; // CB-4139
     }
 
     /// <summary>Follows hand edits of the file while the client runs.</summary>
