@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CB-3682, CB-3676, CB-3844: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
+# CB-3682, CB-3676, CB-3844, CB-4183: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
 # The script finds "its" client by process name, so the test runs in a process space of its own (unshare, as root): it can
 # never see or stop a real client of this machine. Where that isn't possible it refuses to run.
 set -euo pipefail
@@ -33,7 +33,8 @@ real_git="$(command -v git)"
 tool() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$tools/$1"; chmod +x "$tools/$1"; }
 tool secret-tool 'exit 0'
 tool gnome-keyring-daemon 'cat > /dev/null'
-tool dbus-run-session 'shift; export DBUS_SESSION_BUS_ADDRESS=stand-in; exec "$@"'
+tool dbus-send 'echo "   boolean true"'
+tool dbus-run-session 'echo session >> "$HOME/keyring-sessions"; shift; export DBUS_SESSION_BUS_ADDRESS=stand-in; exec "$@"'
 tool claude-agent-acp 'exit 0'
 tool claude 'exit 0'
 tool node 'echo 22'
@@ -286,6 +287,44 @@ expect "update ends well" cloud "$kept" update
 expect "the new client is installed" test "$(version)" = "1.3.0+abcdef0"
 expect "and was started" grep -qx 'start 1.3.0' "$work/starts"
 expect "the one from before is gone" test ! -e "$installed.previous"
+
+# --- CB-4183: the client ends for an update from the board: its helper starts the next one, in the same keyring session
+# The helper as the daemon sees it: a process with the client's name and the argument update-apply.
+printf '#!/bin/bash\nsleep 3\nexec "%s" serve\n' "$installed/coordboard-client" > "$work/coordboard-client"; chmod +x "$work/coordboard-client"
+sessions() { grep -c session "$home/keyring-sessions"; }
+before="$(sessions)"; : > "$work/starts"
+env HOME="$home" setsid "$work/coordboard-client" update-apply > /dev/null 2>&1 < /dev/null &
+sleep 1; pkill -f "$installed/coordboard-client serve" || true
+sleep 14
+expect "the helper's client is the only one that was started" test "$(grep -c start "$work/starts")" = 1
+expect "and runs" running
+expect "in the keyring session from before" test "$(sessions)" = "$before"
+pkill -x coordboard-clie || true
+sleep 13
+expect "when it ends, the daemon starts the next one" running
+expect "in that session too" test "$(sessions)" = "$before"
+expect "stop ends well" cloud "$kept" stop
+refute "no client is left" running
+refute "and no daemon" pgrep -f keep-coordboard-client.sh
+expect "up starts it again" cloud "$kept" up
+
+# --- a second client of the same user beside it, with a client.json of its own: it is never taken for this one
+mkdir -p "$work/other"
+printf '#!/bin/bash\nsleep 600 & trap "kill %%1; exit" TERM; wait\n' > "$work/other/coordboard-client"; chmod +x "$work/other/coordboard-client"
+env HOME="$home" "$work/other/coordboard-client" serve --config "$work/other/client.json" > /dev/null 2>&1 < /dev/null &
+second=$!
+env HOME="$work/other" "$work/other/coordboard-client" serve > /dev/null 2>&1 < /dev/null &
+third=$!
+sleep 1; : > "$work/starts"
+pkill -f "$installed/coordboard-client serve" || true
+sleep 13
+expect "the client ends beside two others: the daemon starts it again" grep -q start "$work/starts"
+expect "stop ends well beside them" cloud "$kept" stop
+refute "it ends this client" pgrep -f "$installed/coordboard-client serve"
+expect "and leaves the one with its own --config" kill -0 "$second"
+expect "and the one with its own home folder" kill -0 "$third"
+expect "up beside them" cloud "$kept" up
+kill "$second" "$third"
 
 # --- a damaged download
 release 1.4.0 answers

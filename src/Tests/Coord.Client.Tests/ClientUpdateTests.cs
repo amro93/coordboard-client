@@ -106,6 +106,61 @@ public sealed class ClientUpdateTests : IDisposable
     }
 
     [Fact]
+    public async Task ClientUpdate_is_refused_before_the_download_when_the_keyring_ends_with_the_client()
+    {
+        var feed = new FakeFeed(Zip((ClientBuilds.ExeName, "new build")));
+        var launcher = new FakeLauncher();
+        var r = await Updater(feed, launcher, KeyringSession.EndsWithClient).UpdateAsync();
+
+        r.Outcome.ShouldBe(ClientUpdateResults.Failed);
+        r.Detail.ShouldContain("coordboard-cloud.sh update");
+        r.Detail.ShouldContain("keeps running");
+        feed.Downloads.ShouldBe(0);
+        launcher.Helpers.ShouldBeEmpty();
+        launcher.Stops.ShouldBe(0);
+        ClientBuilds.Read(_pointer)!.LastUpdate!.Reason.ShouldBe(KeyringSession.EndsWithClient, "the board hears why");
+    }
+
+    [Fact]
+    public void Client_restart_is_refused_when_the_keyring_ends_with_the_client()
+    {
+        var launcher = new FakeLauncher();
+        var restarter = new ClientRestarter(launcher, new ClientUpdateContext(_running, Current, 4242, ["serve"], _root, 7788, _pointer, _temp)
+        {
+            CannotBeFollowed = KeyringSession.EndsWithClient,
+        });
+
+        Should.Throw<InvalidOperationException>(() => restarter.Restart("client")).Message.ShouldBe(KeyringSession.EndsWithClient);
+        launcher.Helpers.ShouldBeEmpty();
+        launcher.Stops.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData(true, "dbus-run-sessio")]
+    [InlineData(true, "coordboard-clie", "dbus-run-sessio")] // the installed build waits for the active one
+    [InlineData(false, "bash", "dbus-run-sessio")] // the loop in the session outlives the client
+    [InlineData(false, "systemd")]
+    [InlineData(false)]
+    public void Keyring_session_ends_with_the_client_only_when_the_client_is_its_program(bool ends, params string[] above)
+    {
+        (string, int)? Read(int pid) => pid switch
+        {
+            1 => ("coordboard-clie", above.Length > 0 ? 2 : 0),
+            _ when pid - 2 < above.Length => (above[pid - 2], pid - 1 < above.Length ? pid + 1 : 0),
+            _ => null,
+        };
+
+        KeyringSession.EndsWith(1, Read).ShouldBe(ends);
+    }
+
+    [Fact]
+    public void Keyring_session_reads_the_name_and_the_parent_of_a_process()
+    {
+        KeyringSession.Parse(["Name:\tdbus-run-sessio", "Umask:\t0022", "Pid:\t12", "PPid:\t7"]).ShouldBe(("dbus-run-sessio", 7));
+        KeyringSession.Parse(["Name:\tx"]).ShouldBeNull();
+    }
+
+    [Fact]
     public async Task ClientUpdate_refuses_a_sha_mismatch_and_removes_the_download()
     {
         var feed = new FakeFeed(Zip((ClientBuilds.ExeName, "new build")), sha: new string('0', 64));
@@ -785,8 +840,11 @@ public sealed class ClientUpdateTests : IDisposable
         return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    private ClientUpdater Updater(FakeFeed feed, FakeLauncher launcher) =>
-        new(feed, launcher, new ClientUpdateContext(_running, Current, 4242, ["--config", "C:/cfg/client.json"], _root, 7788, _pointer, _temp));
+    private ClientUpdater Updater(FakeFeed feed, FakeLauncher launcher, string? cannotBeFollowed = null) =>
+        new(feed, launcher, new ClientUpdateContext(_running, Current, 4242, ["--config", "C:/cfg/client.json"], _root, 7788, _pointer, _temp)
+        {
+            CannotBeFollowed = cannotBeFollowed,
+        });
 
     private static byte[] Zip(params (string Name, string Text)[] entries)
     {

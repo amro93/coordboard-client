@@ -84,6 +84,9 @@ public interface IBoardCommandActions
     /// <summary>False when this project's services cannot restart the client (a second project on the same client).</summary>
     bool CanRestartClient => true;
 
+    /// <summary>CB-4183: why a restart would leave the computer without a working client; null when it can be done.</summary>
+    string? RestartProblem => null;
+
     /// <summary>Starts the restart helper and stops this client shortly after (the done step goes out first).</summary>
     void RestartClient();
 
@@ -417,6 +420,7 @@ public sealed class BoardCommandRunner(
             case "client.restart":
                 if (!actions.CanRestartClient)
                     return new("refused", "this client serves several projects: restart it from its first project's Connected client page");
+                if (actions.RestartProblem is { } problem) return new("refused", problem);
                 return new("done", "the client is restarting; it is back in a few seconds with the same agents");
             case "client.install":
                 // CB-1448: only a name from this list; the install service checks the recipe and asks the board for approval.
@@ -538,6 +542,8 @@ public sealed class ClientBoardCommandActions(
 
     /// <summary>A project served next to the first one has no restarter of its own; its Restart client is refused before this.</summary>
     public bool CanRestartClient => clientRestarter is not null;
+
+    public string? RestartProblem => clientRestarter?.Problem;
 
     public void RestartClient() => clientRestarter?.Restart();
 

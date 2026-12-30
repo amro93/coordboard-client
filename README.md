@@ -303,7 +303,9 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
   used, and what was installed stays. It also installs what is missing (`libsecret-tools`, `gnome-keyring`, `dbus`, and
   from npm the `@agentclientprotocol/claude-agent-acp` adapter, which needs Node.js 22+) and keeps a copy of itself in
   `~/.local/bin`. It then starts the client in its own keyring session under a **restart daemon**
-  (`~/.local/bin/keep-coordboard-client.sh`, restarts it 10 s after any exit) and adds **startup triggers** (`~/.bashrc`,
+  (`~/.local/bin/keep-coordboard-client.sh`, restarts it 10 s after any exit). The daemon keeps that session when the client
+  ends, so the board's **Update** and **Restart client** work. A computer set up before that change says so when you press
+  Update; run `update` there once. The script also adds **startup triggers** (`~/.bashrc`,
   `~/.profile` and a Claude Code `SessionStart` hook) that start the daemon whenever the container comes back. The
   keyring password is generated once into `~/.config/coordboard/keyring.pass` (mode 600); for a keyring made before, pass
   its password once as `COORDBOARD_KEYRING_PASSWORD`. `--server URL` picks another board (default
