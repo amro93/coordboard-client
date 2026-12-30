@@ -38,6 +38,8 @@ public static class AcpCheckCommand
         {
             var url = "/api/local/acp-check" + (handle is null ? "" : "?handle=" + Uri.EscapeDataString(handle));
             using var response = await http.PostAsync(new Uri(url, UriKind.Relative), null, ct).ConfigureAwait(false);
+            var body = await LocalClientMessage.ReadAsync(http, response,
+                a => a.ValueKind == JsonValueKind.Array && a.EnumerateArray().All(LocalClientMessage.Has("handle", "result")), ct).ConfigureAwait(false); // CB-2904
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
             {
                 await error.WriteLineAsync($"{handle}: not homed on this device").ConfigureAwait(false);
@@ -51,7 +53,7 @@ public static class AcpCheckCommand
             }
 
             response.EnsureSuccessStatusCode();
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            using var doc = JsonDocument.Parse(body);
             var rows = doc.RootElement.EnumerateArray().ToList();
             if (rows.Count == 0) await output.WriteLineAsync("no agents homed on this device").ConfigureAwait(false);
             foreach (var row in rows)

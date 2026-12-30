@@ -218,12 +218,13 @@ public static class CardCommandsCommand
         try
         {
             using var response = await localApi.GetAsync(new Uri(path, UriKind.Relative), ct).ConfigureAwait(false);
+            var body = await LocalClientMessage.ReadAsync(localApi, response, LocalClientMessage.Has("computer"), ct).ConfigureAwait(false); // CB-2904
             if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
                 return (null, $"the client refused the CLI secret ({(int)response.StatusCode}): restart coordboard-client and try again");
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
                 return (null, "the running client is older than this command: update and restart coordboard-client, then try again");
             response.EnsureSuccessStatusCode();
-            var value = await response.Content.ReadFromJsonAsync<T>(Json, ct).ConfigureAwait(false);
+            var value = JsonSerializer.Deserialize<T>(body, Json);
             return value is null ? (null, "the running client gave no answer") : (value, "");
         }
         catch (Exception e) when (LocalClientMessage.IsNoAnswer(e, ct))

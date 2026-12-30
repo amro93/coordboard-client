@@ -57,12 +57,14 @@ public static class DoctorCommand
             {
                 // CB-697: --yes also runs the confirm fixes the client has (it edits another app's settings).
                 using var resp = await http.PostAsync(prefix + "/api/local/doctor/fix" + (args.Contains("--yes") ? "?confirm=true" : ""), null, ct).ConfigureAwait(false);
+                json = await LocalClientMessage.ReadAsync(http, resp, LocalClientMessage.Has("results", "after"), ct).ConfigureAwait(false); // CB-2904
                 resp.EnsureSuccessStatusCode();
-                json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             }
             else
             {
-                json = await http.GetStringAsync(prefix + "/api/local/doctor", ct).ConfigureAwait(false);
+                using var resp = await http.GetAsync(prefix + "/api/local/doctor", ct).ConfigureAwait(false);
+                json = await LocalClientMessage.ReadAsync(http, resp, LocalClientMessage.Has("findings", "at", "processes"), ct).ConfigureAwait(false); // CB-2904
+                resp.EnsureSuccessStatusCode();
             }
         }
         catch (Exception e) when (LocalClientMessage.IsNoAnswer(e, ct))
@@ -108,8 +110,8 @@ public static class DoctorCommand
         {
             using var resp = await http.PostAsJsonAsync($"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/restart",
                 new { confirm = args.Contains("--yes"), pid }, ct).ConfigureAwait(false);
+            json = await LocalClientMessage.ReadAsync(http, resp, LocalClientMessage.Has("outcome"), ct).ConfigureAwait(false); // CB-2904
             resp.EnsureSuccessStatusCode();
-            json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         }
         catch (Exception e) when (LocalClientMessage.IsNoAnswer(e, ct))
         {

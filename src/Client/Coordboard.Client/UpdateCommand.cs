@@ -60,7 +60,7 @@ public static class UpdateCommand
     private static async Task<int> AskAsync(HttpClient http, TextWriter output, TextWriter error)
     {
         using var resp = await http.PostAsync(new Uri("/api/local/update", UriKind.Relative), null).ConfigureAwait(false);
-        var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var body = await LocalClientMessage.ReadAsync(http, resp, LocalClientMessage.Has("outcome")).ConfigureAwait(false); // CB-2904
         string? outcome = null;
         string? detail = null;
         try

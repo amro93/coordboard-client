@@ -69,6 +69,7 @@ public static class StatusCommand
             else
             {
                 using var stateResponse = await http.GetAsync("/api/local/state", ct).ConfigureAwait(false);
+                var stateBody = await LocalClientMessage.ReadAsync(http, stateResponse, LocalClientMessage.Has("agents"), ct).ConfigureAwait(false); // CB-2904
                 if (Refused(stateResponse) is { } why)
                 {
                     await error.WriteLineAsync(why).ConfigureAwait(false);
@@ -76,7 +77,7 @@ public static class StatusCommand
                 }
 
                 stateResponse.EnsureSuccessStatusCode();
-                using var state = JsonDocument.Parse(await stateResponse.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                using var state = JsonDocument.Parse(stateBody);
                 handles.AddRange(state.RootElement.GetProperty("agents").EnumerateArray().Select(a => a.GetProperty("handle").GetString()!));
             }
 
@@ -85,6 +86,8 @@ public static class StatusCommand
             foreach (var h in handles)
             {
                 using var reportResponse = await http.GetAsync($"/api/local/agents/{Uri.EscapeDataString(h)}/report", ct).ConfigureAwait(false);
+                var report = await LocalClientMessage.ReadAsync(http, reportResponse,
+                    r => LocalClientMessage.Has("report")(r) || LocalClientMessage.Has("mode")(r), ct).ConfigureAwait(false);
                 if (Refused(reportResponse) is { } why)
                 {
                     await error.WriteLineAsync(why).ConfigureAwait(false);
@@ -98,8 +101,9 @@ public static class StatusCommand
                 }
 
                 reportResponse.EnsureSuccessStatusCode();
-                var report = await reportResponse.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                var runs = await http.GetStringAsync($"/api/local/runs?handle={Uri.EscapeDataString(h)}", ct).ConfigureAwait(false);
+                using var runsResponse = await http.GetAsync($"/api/local/runs?handle={Uri.EscapeDataString(h)}", ct).ConfigureAwait(false);
+                var runs = await LocalClientMessage.ReadAsync(http, runsResponse, r => r.ValueKind == JsonValueKind.Array, ct).ConfigureAwait(false);
+                runsResponse.EnsureSuccessStatusCode();
                 sb.Append('\n').Append(Format(h, report, runs));
             }
 
