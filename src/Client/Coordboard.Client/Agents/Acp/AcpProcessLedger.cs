@@ -29,6 +29,9 @@ public sealed class AcpProcessLedger
     /// <summary>How long the processes left behind may take to be gone.</summary>
     private static readonly TimeSpan ReapLimit = TimeSpan.FromSeconds(5);
 
+    /// <summary>CB-4246: how long a program without a name is asked for it again.</summary>
+    private static readonly TimeSpan NameLimit = TimeSpan.FromSeconds(2);
+
     /// <summary>
     /// CB-4053: the environment variable that tells which client (<see cref="ProcessIdentity.Key"/>) started an agent. What the agent
     /// starts inherits it, so a process group can be told from a later one that got the same number.
@@ -39,6 +42,7 @@ public sealed class AcpProcessLedger
     private readonly ActivityLog _log;
     private readonly string _client;
     private readonly int _self;
+    private readonly Func<int, ProcessIdentity?> _look;
     private int _failureSaid;
     private int _known;
 
@@ -46,9 +50,10 @@ public sealed class AcpProcessLedger
     {
     }
 
-    // self: the client's own process; tests name another one.
-    internal AcpProcessLedger(AgentStateStore store, ActivityLog log, string client, int? self = null)
+    // self: the client's own process; look: how a process left behind is looked at. Tests name others.
+    internal AcpProcessLedger(AgentStateStore store, ActivityLog log, string client, int? self = null, Func<int, ProcessIdentity?>? look = null)
     {
+        _look = look ?? ProcessIdentity.Of;
         _self = self ?? Environment.ProcessId;
         _store = store;
         _log = log;
@@ -161,7 +166,7 @@ public sealed class AcpProcessLedger
     private async Task ReapAsync(AcpProcessRow row, int[] clients, Kept kept)
     {
         var agent = row.Handle.Length == 0 ? null : row.Handle;
-        var now = ProcessIdentity.Of(row.Pid);
+        var now = await NamedAsync(row).ConfigureAwait(false);
         // CB-3303: an agent may be cut off before what it became was written (it is started as setsid). The client's mark proves it then.
         var marked = now is not null && now.Started == row.Started && Carries(row.Pid, row.Client);
         var name = marked && now!.Program.Length > 0 ? now.Program : row.Program;
@@ -195,9 +200,25 @@ public sealed class AcpProcessLedger
             // CB-4053: the same process, but not provably the same program.
             var program = now.Program.Length == 0 ? "a program this client can't see" : now.Program;
             _log.Write(LogKinds.Error, agent, $"{what}, which an earlier client started, now runs {program}: it is left running, end it on this computer if you don't need it");
+            if (now.Program.Length == 0 && row.Program.Length > 0) return; // CB-4246: it may be the agent: looked at again at the next start
         }
 
         Remove(row);
+    }
+
+    /// <summary>
+    /// CB-4246: the process as it is now. The system may not name the program of a process at one moment and name it at the next
+    /// (Windows, while the program loads its parts), so the same process without a name is looked at again for a short while.
+    /// </summary>
+    private async Task<ProcessIdentity?> NamedAsync(AcpProcessRow row)
+    {
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            var now = _look(row.Pid);
+            if (now is null || now.Started != row.Started || now.Program.Length > 0 || row.Program.Length == 0 || watch.Elapsed >= NameLimit) return now;
+            await Task.Delay(50).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
