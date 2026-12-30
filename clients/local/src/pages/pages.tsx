@@ -45,7 +45,7 @@ export function ComingSoon({ title, subtitle, card }: { title: string; subtitle:
   );
 }
 
-export function AgentsPage({ agents, projectUrl, selected, onSelect }: { agents: Agent[]; projectUrl?: string | null; selected: string | null; onSelect: (handle: string) => void }) {
+export function AgentsPage({ agents, projectUrl, asRoot, selected, onSelect }: { agents: Agent[]; projectUrl?: string | null; asRoot?: boolean; selected: string | null; onSelect: (handle: string) => void }) {
   const { t } = useTranslation();
   const agent = agents.find((a) => a.handle === selected) ?? null;
   return (
@@ -53,7 +53,7 @@ export function AgentsPage({ agents, projectUrl, selected, onSelect }: { agents:
       <PageHeading title={t("nav.agents")} subtitle={t("page.agents.subtitle")} />
       <AgentsTable agents={agents} selected={selected} onSelect={onSelect} />
       <RunsTable handle={selected} />
-      {agent && <AgentDrawer agent={agent} projectUrl={projectUrl} onClose={() => onSelect(agent.handle)} />}
+      {agent && <AgentDrawer agent={agent} projectUrl={projectUrl} asRoot={asRoot} onClose={() => onSelect(agent.handle)} />}
     </div>
   );
 }

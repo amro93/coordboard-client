@@ -6,11 +6,11 @@ import { mockConsole, state, withoutHint } from "./mocks";
 
 const BOARD = "https://board.test/projects/BIM";
 
-async function open(page: Page, startMode: "checks" | "bypass" | null) {
+async function open(page: Page, startMode: "checks" | "bypass" | null, runsAsRoot = false) {
   await mockConsole(page);
   const calls: string[] = [];
   await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({
-    json: { ...state, device: { ...state.device, projectUrl: BOARD }, agents: state.agents.map((a) => ({ ...a, startMode })) },
+    json: { ...state, device: { ...state.device, projectUrl: BOARD, runsAsRoot }, agents: state.agents.map((a) => ({ ...a, startMode })) },
   }));
   await page.route(/\/api\/local\/agents\/dev-agent\/(wake|fresh|with-checks)(\?.*)?$/, async (route) => {
     calls.push(route.request().url().split("?")[0].split("/").pop()!);
@@ -42,6 +42,17 @@ test("closing the question starts nothing, by button and by Escape", async ({ pa
   await page.keyboard.press("Escape");
   await expect(question).toHaveCount(0);
   expect(calls).toEqual([]);
+});
+
+test("CB-4349: where the client runs as root, bypass is grey and the question says why", async ({ page }) => {
+  const { calls, drawer, question } = await open(page, "checks", true);
+  await drawer.getByRole("button", { name: "Start / resume" }).click();
+  await expect(question).toContainText("this client runs as root");
+  await expect(question.getByRole("button", { name: "Bypass mode" })).toBeDisabled();
+  await expect(question.getByRole("link")).toHaveCount(0);
+  expect(await withoutHint(page)).toEqual([]);
+  await question.getByTestId("start-mode-checks").click();
+  await expect.poll(() => calls).toEqual(["with-checks", "wake"]);
 });
 
 test("bypass is chosen on the board: the page links there and starts nothing", async ({ page }) => {
