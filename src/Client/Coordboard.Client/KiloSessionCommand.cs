@@ -226,7 +226,7 @@ public static class KiloSessionCommand
 
             server = Start(kilo, ["serve", "--port", port.ToString(CultureInfo.InvariantCulture)], dir, reg.Password, redirect: true);
             // CB-558: kilo serve that exited (it lost the port in a race) is not ready, whatever answers on the port.
-            if (!await ReadyAsync(port, ct).ConfigureAwait(false) || server.HasExited)
+            if (!await KiloHttp.WaitReadyAsync(port, ct).ConfigureAwait(false) || server.HasExited)
             {
                 if (server.HasExited)
                 {
@@ -351,31 +351,6 @@ public static class KiloSessionCommand
 
     private static HttpClient Client(int port, string password) =>
         KiloHttp.Client(port, password, TimeSpan.FromSeconds(10));
-
-    private static async Task<bool> ReadyAsync(int port, CancellationToken ct)
-    {
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-        for (var i = 0; i < 60; i++)
-        {
-            try
-            {
-                // The server answers 401 without the password: any answer means it is up.
-                using var res = await http.GetAsync(new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}/session/status"), ct).ConfigureAwait(false);
-                if (res.StatusCode is HttpStatusCode.OK or HttpStatusCode.Unauthorized)
-                {
-                    return true;
-                }
-            }
-            catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
-            {
-                // not up yet
-            }
-
-            await Task.Delay(1000, ct).ConfigureAwait(false);
-        }
-
-        return false;
-    }
 
     /// <summary>CB-558: true when something already listens on 127.0.0.1:<paramref name="port"/> (public for tests).</summary>
     public static bool PortInUse(int port)

@@ -152,6 +152,7 @@ public sealed class BoardConnectTests : IDisposable
         ex.Message.ShouldContain("~/.config/goose/config.yaml");
         ex.Message.ShouldContain("goose configure");
         ex.Message.ShouldContain("type: stdio");
+        ex.Message.ShouldContain("    timeout: 780\n", Case.Sensitive, "CB-2893: Goose ends a call after it, and the board may take 600 s to answer");
         ex.Message.ShouldContain($"cmd: {Exe}");
         ex.Message.ShouldContain("      - mcp\n      - goose-dev\n      - --config\n");
         ex.Message.ShouldContain(Cfg);

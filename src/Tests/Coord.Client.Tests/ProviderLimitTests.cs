@@ -114,6 +114,23 @@ public sealed class ProviderLimitTests
         classified.RetryAt.ShouldBe(new DateTimeOffset(2026, 12, 24, 16, 0, 0, TimeSpan.Zero));
     }
 
+    /// <summary>CB-2893: a refusal that names no time rests as long wherever it is read.</summary>
+    [Fact]
+    public void Without_a_time_in_the_message_every_reader_takes_the_same_rest()
+    {
+        const string limit = "You've hit your limit";
+        ClassifiedError Ended(string error) => ErrorClassifier.Classify(
+            new TurnFacts(Looped: false, ToolCalls: 0, HeadBefore: null, HeadAfter: null, ExitCode: 1, TimedOut: false, ErrorTail: error), new RunUsage(), Now);
+        var usage = new RunUsage();
+        OutputParsers.DetectLimit(limit, usage, Now);
+
+        usage.LimitUntil.ShouldBe(Now.AddHours(1));
+        AttachedLimitWatcher.TextLine(limit, [], Now)!.Until.ShouldBe(Now.AddHours(1));
+        Ended(limit).ShouldBe(new ClassifiedError(RunErrorKind.UsageLimit, Now.AddHours(1), "usage_limit"));
+        Ended("429 Too Many Requests").ShouldBe(new ClassifiedError(RunErrorKind.RateLimited, Now.AddMinutes(2), "rate_limited"));
+        Ended("401 Unauthorized").ShouldBe(new ClassifiedError(RunErrorKind.Auth, Now.AddHours(24), "auth"));
+    }
+
     [Fact]
     public void A_headless_runs_output_line_records_the_quota_reset()
     {

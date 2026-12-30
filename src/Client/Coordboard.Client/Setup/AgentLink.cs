@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
 
 namespace Coordboard.Client.Setup;
@@ -381,7 +382,8 @@ public static class AgentLink
             "    type: stdio\n" +
             "    name: coordboard\n" +
             "    display_name: Coordboard\n" +
-            "    timeout: 300\n" +
+            // CB-2893: Goose (read in 1.64.0) ends a tool call after this many seconds, whatever progress the server reports.
+            $"    timeout: {BoardCallLimits.App.TotalSeconds:0}\n" +
             "    bundled: null\n" +
             "    available_tools: []\n" +
             $"    cmd: {command}\n" +

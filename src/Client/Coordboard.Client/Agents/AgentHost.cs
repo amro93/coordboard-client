@@ -1901,7 +1901,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 if (classified.Kind == RunErrorKind.RateLimited)
                 {
                     await Driver.ReleaseForErrorAsync(project, a.Handle, driven, "rate_limited",
-                        classified.RetryAt ?? _clock.GetUtcNow().AddMinutes(2), classified.Reason, CancellationToken.None);
+                        classified.RetryAt ?? _clock.GetUtcNow() + RestTimes.RateLimit, classified.Reason, CancellationToken.None);
                 }
                 else if (classified.Kind == RunErrorKind.PermissionDenied)
                 {
@@ -1911,7 +1911,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 }
                 else
                 {
-                    var until = classified.RetryAt ?? _clock.GetUtcNow().AddHours(classified.Kind == RunErrorKind.Auth ? 24 : 1);
+                    var until = classified.RetryAt ?? _clock.GetUtcNow() + (classified.Kind == RunErrorKind.Auth ? RestTimes.SignIn : RestTimes.UsageLimit);
                     if (classified.Kind == RunErrorKind.Auth) _alertEvents.AuthFailed();
                     var kind = classified.Kind == RunErrorKind.Auth ? "auth" : "usage_limit";
                     if (classified.Kind == RunErrorKind.Auth)

@@ -255,7 +255,7 @@ public sealed partial class AttachedLimitWatcher
                     : null;
             }
 
-            return Matches(text, patterns) ? new AttachedLimitHit(text, ProviderLimits.ResetAt(text, now) ?? now.AddHours(1)) : null;
+            return Matches(text, patterns) ? new AttachedLimitHit(text, ProviderLimits.ResetAt(text, now) ?? now + RestTimes.UsageLimit) : null;
         }
         catch (JsonException)
         {
@@ -281,7 +281,7 @@ public sealed partial class AttachedLimitWatcher
 
         var until = ProviderLimits.ResetAt(line, now) ?? (RetryDelay(line) is { } delay ? now + delay : null);
         var said = line.Length > 400 ? line[..400] : line;
-        return new AttachedLimitHit(said.Trim(), until ?? now.AddHours(1));
+        return new AttachedLimitHit(said.Trim(), until ?? now + RestTimes.UsageLimit);
     }
 
     /// <summary>Whether a quota line is a transient rate limit: a per-minute/per-second quota, or a short retryDelay.</summary>
