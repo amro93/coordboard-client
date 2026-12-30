@@ -200,6 +200,7 @@ public sealed class FakeServerApi : IServerApi
 
     public Func<SessionStart, Exception?>? StartSessionFailure { get; set; }
 
+    /// <summary>How many connects were made; <see cref="PushFactory"/> has answered each of them by then.</summary>
     public int PushConnects;
 
     /// <summary>CB-352: the lastSeq each push connection asked to resume from (null = a new client).</summary>
@@ -473,9 +474,25 @@ public sealed class FakeServerApi : IServerApi
     public async IAsyncEnumerable<PushEvent> PushAsync(string deviceToken, string project, long? lastSeq,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        lock (PushLastSeq) PushLastSeq.Add(lastSeq); // CB-1354: before the count, which the tests wait for
-        var n = Interlocked.Increment(ref PushConnects);
-        var channel = PushFactory?.Invoke(n) ?? throw new HttpRequestException("push refused");
+        int n;
+        lock (PushLastSeq)
+        {
+            PushLastSeq.Add(lastSeq);
+            n = PushLastSeq.Count;
+        }
+
+        Channel<PushEvent> channel;
+        try
+        {
+            channel = PushFactory?.Invoke(n) ?? throw new HttpRequestException("push refused");
+        }
+        finally
+        {
+            // Last, also for a refused connect: the tests wait for this count and then read the position and the stream
+            // (CB-1354, CB-1219).
+            Interlocked.Increment(ref PushConnects);
+        }
+
         await foreach (var e in channel.Reader.ReadAllAsync(ct))
         {
             yield return e;
