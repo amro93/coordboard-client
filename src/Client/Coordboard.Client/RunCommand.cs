@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Runtime.InteropServices;
@@ -120,13 +121,19 @@ public static class RunCommand
         var stoppedByUser = false;
         var endPosted = 0;
         ConsoleCancelEventHandler? cancelHandler = null;
+        Process? child = null;
+        // CB-4208: a stop signal is held back until the end is posted, so a client that hangs must not keep the wrapper alive.
+        // Not disposed: a handler may still run when they are taken off at the end.
+#pragma warning disable CA2000
+        var stopLimit = new CancellationTokenSource();
+#pragma warning restore CA2000
 
         async Task PostEndAsync(int code, bool userStopped)
         {
             if (Interlocked.Exchange(ref endPosted, 1) != 0) return;
             try
             {
-                using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(code, StoppedByUser: userStopped || code == 0));
+                using var _ = await http.PostAsJsonAsync($"{address.Prefix}/api/local/attach/{runId}/end", new DetachRequest(code, StoppedByUser: userStopped || code == 0), stopLimit.Token);
             }
             catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
             {
@@ -154,9 +161,20 @@ public static class RunCommand
             }
         }
 
+        // CB-4208: from before the child starts until the end is posted: a signal in between ended the wrapper without a word.
+        using var signals = RegisterSignalHandlers(
+            OperatingSystem.IsWindows(),
+            byUser =>
+            {
+                if (byUser) stoppedByUser = true;
+                stopLimit.CancelAfter(TimeSpan.FromSeconds(10));
+            },
+            () => Volatile.Read(ref child) is { } started && KillTree(started),
+            userStopped => PostEndSync(Volatile.Read(ref child) is { } started ? ReadExitCode(started, exit) : exit, userStopped));
         try
         {
             using var process = Process.Start(psi)!;
+            Volatile.Write(ref child, process);
             // CB-366: the child must never outlive this wrapper (an orphaned bridge kept its port with a revoked token).
             // Windows: a kill-on-close job, so the child ends even when this wrapper is killed. Elsewhere: Ctrl-C, SIGTERM
             // and SIGHUP end the child's tree, and the client's lost-run sweep ends it after a kill -9.
@@ -168,11 +186,6 @@ public static class RunCommand
                 KillTree(process);
             };
             Console.CancelKeyPress += cancelHandler;
-            using var signals = RegisterSignalHandlers(
-                OperatingSystem.IsWindows(),
-                () => stoppedByUser = true,
-                () => KillTree(process),
-                userStopped => PostEndSync(ReadExitCode(process, exit), userStopped));
             var status = await process.WaitForExitStatusAsync(CancellationToken.None);
             exit = status.ExitCode;
         }
@@ -194,30 +207,42 @@ public static class RunCommand
     /// <summary>
     /// Ends the child's process tree on stop signals. On Windows, <see cref="PosixSignal.SIGHUP"/> (CTRL_CLOSE_EVENT)
     /// means the user closed the terminal window, so we mark user-stopped, kill the child, and post /end synchronously
-    /// within the ~5 s OS window; SIGTERM (logoff/shutdown) is left as a restart case.
+    /// within the ~5 s OS window; SIGTERM (logoff/shutdown) is left as a restart case. Elsewhere the signal's own action, the
+    /// end of this wrapper, is held back (CB-4208): it came before the end of the run was posted. SIGTERM is no user's stop there
+    /// either: a shutdown sends it, and the run comes back with the computer.
     /// </summary>
-    internal static IDisposable? RegisterSignalHandlers(bool isWindows, Action onUserStop, Action killChild, Action<bool> postEndSync)
+    internal static IDisposable? RegisterSignalHandlers(bool isWindows, Action<bool> onStop, Func<bool> killChild, Action<bool> postEndSync)
     {
         var signals = isWindows
             ? new[] { PosixSignal.SIGHUP }
             : [PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT];
-        var regs = signals.Select(sig => PosixSignalRegistration.Create(sig, _ => HandleSignal(sig, isWindows, onUserStop, killChild, postEndSync))).ToList();
+        var regs = signals.Select(sig => PosixSignalRegistration.Create(sig, context =>
+        {
+            if (HandleSignal(sig, isWindows, onStop, killChild, postEndSync)) context.Cancel = true;
+        })).ToList();
         return new Disposables(regs);
     }
 
-    internal static void HandleSignal(PosixSignal signal, bool isWindows, Action onUserStop, Action killChild, Action<bool> postEndSync)
+    /// <summary>
+    /// True: the wrapper goes on, because the child is gone (what <paramref name="killChild"/> answers) and it now posts the
+    /// end and exits by itself. <paramref name="onStop"/> and <paramref name="postEndSync"/> hear whether a person stopped it.
+    /// </summary>
+    internal static bool HandleSignal(PosixSignal signal, bool isWindows, Action<bool> onStop, Func<bool> killChild, Action<bool> postEndSync)
     {
         if (isWindows)
         {
-            if (signal != PosixSignal.SIGHUP) return;
-            onUserStop();
+            if (signal != PosixSignal.SIGHUP) return false;
+            onStop(true);
             killChild();
             postEndSync(true);
-            return;
+            return false;
         }
 
-        onUserStop();
-        killChild();
+        var byUser = signal != PosixSignal.SIGTERM;
+        onStop(byUser);
+        if (killChild()) return true;
+        postEndSync(byUser); // the child does not go: nobody would wait for it to the end
+        return false;
     }
 
     private static int ReadExitCode(Process child, int fallback)
@@ -232,19 +257,25 @@ public static class RunCommand
         }
     }
 
-    private static void KillTree(Process child)
+    /// <summary>Ends the child and what it started; whether the child is gone (at most 5 s later).</summary>
+    internal static bool KillTree(Process child)
     {
         try
         {
             child.Kill(entireProcessTree: true);
-            if (!child.TryWaitForExitStatus(TimeSpan.FromSeconds(5), out _))
-            {
-                // The OS will reap it; the child could not be confirmed gone here.
-            }
+        }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception or AggregateException)
+        {
+            // It is gone already, or something under it ended at this moment (CB-4208: that one comes as an AggregateException).
+        }
+
+        try
+        {
+            return child.TryWaitForExitStatus(TimeSpan.FromSeconds(5), out _);
         }
         catch (InvalidOperationException)
         {
-            // already gone
+            return true;
         }
     }
 

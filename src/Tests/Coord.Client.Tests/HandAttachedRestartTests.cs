@@ -371,7 +371,7 @@ public sealed class HandAttachedRestartTests : IDisposable
         Coordboard.Client.RunCommand.HandleSignal(
             System.Runtime.InteropServices.PosixSignal.SIGHUP,
             isWindows: true,
-            () => stoppedByUser = true,
+            byUser => stoppedByUser = byUser,
             () => killed = true,
             s => postedUserStop = s);
 
@@ -386,12 +386,38 @@ public sealed class HandAttachedRestartTests : IDisposable
         Coordboard.Client.RunCommand.HandleSignal(
             System.Runtime.InteropServices.PosixSignal.SIGTERM,
             isWindows: true,
-            () => stoppedByUser = true,
+            byUser => stoppedByUser = byUser,
             () => killed = true,
             s => postedUserStop = s);
 
         stoppedByUser.ShouldBeFalse();
         killed.ShouldBeFalse();
         postedUserStop.ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(System.Runtime.InteropServices.PosixSignal.SIGTERM, false)] // a shutdown: the run comes back with the computer
+    [InlineData(System.Runtime.InteropServices.PosixSignal.SIGHUP, true)]
+    [InlineData(System.Runtime.InteropServices.PosixSignal.SIGINT, true)]
+    public void CB4208_a_stop_signal_waits_for_the_end_of_the_run_unless_the_child_does_not_go(System.Runtime.InteropServices.PosixSignal signal, bool aPersonsStop)
+    {
+        List<bool> stops = [], posted = [];
+
+        Coordboard.Client.RunCommand.HandleSignal(signal, isWindows: false, stops.Add, () => true, posted.Add)
+            .ShouldBeTrue("the wrapper posts the end itself and then exits");
+        stops.ShouldBe([aPersonsStop]);
+        posted.ShouldBeEmpty();
+
+        Coordboard.Client.RunCommand.HandleSignal(signal, isWindows: false, stops.Add, () => false, posted.Add).ShouldBeFalse();
+        posted.ShouldBe([aPersonsStop], "the end is posted before the signal ends the wrapper");
+    }
+
+    [Fact]
+    public async Task CB4208_ending_a_child_that_has_ended_is_no_error()
+    {
+        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("dotnet", "--version") { RedirectStandardOutput = true })!;
+        await child.WaitForExitAsync();
+
+        Coordboard.Client.RunCommand.KillTree(child).ShouldBeTrue();
     }
 }
