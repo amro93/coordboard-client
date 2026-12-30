@@ -189,8 +189,22 @@ public sealed class NotRunningTests : IDisposable
             {
                 using var caller = await listener.AcceptTcpClientAsync(ct);
                 var stream = caller.GetStream();
-                _ = await stream.ReadAsync(new byte[4096], ct);
+                var rest = new byte[4096];
+                _ = await stream.ReadAsync(rest, ct);
                 await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(response), ct);
+                // A request's body can come after its headers: closing with it unread resets the connection on Windows,
+                // and the caller loses the answer.
+                caller.Client.Shutdown(SocketShutdown.Send);
+                try
+                {
+                    while (await stream.ReadAsync(rest, ct) > 0)
+                    {
+                    }
+                }
+                catch (IOException)
+                {
+                    // The caller closed first.
+                }
             }
         }
         catch (OperationCanceledException)
