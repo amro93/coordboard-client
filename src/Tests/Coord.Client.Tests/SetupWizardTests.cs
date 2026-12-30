@@ -211,6 +211,42 @@ public sealed class SetupWizardTests
         text.TrimEnd().ShouldEndWith("Guide: https://coordboard.com/setup-guide");
     }
 
+    /// <summary>CB-2704: a folder has one MCP setting for an app, so a second agent made there could never work.</summary>
+    [Fact]
+    public async Task Setup_twice_in_the_same_folder_keeps_the_agent_and_another_folder_or_app_gets_a_new_one()
+    {
+        var backend = new FakeBackend { SignedIn = true };
+        var folder = backend.DefaultFolder;
+        async Task<string> Run(string app, string dir)
+        {
+            var console = new ScriptedConsole(new ThrowingReader());
+            (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(Yes: true, Unattended: true, App: app, Folder: dir))).ShouldBe(0, console.Output.ToString());
+            return console.Output.ToString();
+        }
+
+        (await Run("claude-code", folder)).ShouldNotContain("kept");
+        (await Run("claude-code", folder)).ShouldContain("claude-code-1 (claude-code) works in this folder already: kept");
+        await Run("kilo", folder);
+        await Run("claude-code", folder + "-2");
+
+        backend.Calls.Where(c => c.StartsWith("agent:", StringComparison.Ordinal)).ShouldBe([
+            $"agent:claude-code:{folder}:", $"agent:claude-code:{folder}:claude-code-1", $"agent:kilo-code:{folder}:", $"agent:claude-code:{folder}-2:",
+        ]);
+    }
+
+    [Theory]
+    [InlineData(false)] // the agent is made and a later step fails
+    [InlineData(true)]  // the board made the agent, then its own step failed
+    public async Task After_a_failure_the_command_to_run_again_names_the_agent_that_was_made(bool inItsOwnStep)
+    {
+        var backend = new FakeBackend { SignedIn = true, AliasFails = true, FailsAfterMaking = inItsOwnStep };
+        var console = new ScriptedConsole(new ThrowingReader());
+
+        (await new SetupWizard(console, backend).RunAsync(new SetupWizardOptions(Yes: true, Unattended: true))).ShouldBe(1);
+
+        console.Output.ToString().ShouldContain($"--project BIM --app claude-code --folder {backend.DefaultFolder} --handle claude-code-1 --yes");
+    }
+
     /// <summary>CB-3795: once the board showed a page or a code, its address is fine; the way to a new one is to run setup again.</summary>
     [Theory]
     [InlineData("code", "Fix: run setup again for a new code: coordboard-client setup --code --server https://board.test --project BIM")]
@@ -389,6 +425,12 @@ public sealed class SetupWizardTests
                 new("goose", "Goose", "~/.config/goose/config.yaml", "goose", "/bin/goose"),
             ]);
 
+        private readonly Dictionary<(string App, string Folder), string> _made = [];
+
+        public bool FailsAfterMaking { get; init; }
+
+        public string? AgentIn(string app, string folder) => _made.GetValueOrDefault((app, folder));
+
         public Task SavePortAsync(int port, CancellationToken ct = default)
         {
             Calls.Add($"port:{port}");
@@ -441,7 +483,10 @@ public sealed class SetupWizardTests
                 throw new AgentHomedElsewhereException(request.Handle!, HomedOn, attached: true, new InvalidOperationException("exists"));
             }
 
-            var handle = request.Handle ?? "claude-builder-1";
+            var handle = request.Handle ?? $"{request.App}-{_made.Count + 1}";
+            _made[(request.App, request.Folder)] = handle;
+            if (FailsAfterMaking) throw new IOException("the MCP setting can't be written");
+
             return Task.FromResult(new AgentSetupResult(handle, request.App, request.Folder, false, false, Path.Combine(request.Folder, ".mcp.json"),
                 new ConnectionTest(true, "pong")));
         }

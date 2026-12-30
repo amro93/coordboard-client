@@ -381,6 +381,24 @@ public sealed class AgentSetupTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CB2704_the_agent_of_a_folder_is_found_by_its_app_and_folder_also_when_its_setup_failed_half_way()
+    {
+        var folder = Path.Combine(_temp, "twice");
+        Directory.CreateDirectory(Path.Combine(folder, ".git"));
+        Directory.CreateDirectory(Path.Combine(folder, ".mcp.json")); // a folder in the place of the setting: writing it fails
+        AgentSetupService.AgentIn(_config.Current, "claude-code", folder).ShouldBeNull();
+
+        var r = await _client.SendAsync(Req(HttpMethod.Post, "/api/local/setup/agent", new { app = "claude-code", folder }));
+
+        r.IsSuccessStatusCode.ShouldBeFalse();
+        var made = _api.Registrations.ShouldHaveSingleItem().Request.Handle;
+        AgentSetupService.AgentIn(_config.Current, "claude", folder + Path.DirectorySeparatorChar).ShouldBe(made);
+        AgentSetupService.AgentIn(_config.Current, "kilo", folder).ShouldBeNull();
+        AgentSetupService.AgentIn(_config.Current, "claude-code", folder + "-2").ShouldBeNull();
+        AgentSetupService.AgentIn(_config.Current, "claude-code", "twice").ShouldBeNull();
+    }
+
+    [Fact]
     public async Task New_folder_setup_creates_initial_empty_commit_and_reports_repo_true()
     {
         var folder = Path.Combine(_temp, "real-git-init");

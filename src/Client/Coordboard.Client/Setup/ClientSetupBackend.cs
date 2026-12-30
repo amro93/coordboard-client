@@ -53,6 +53,8 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
     public Task<IReadOnlyList<DetectedApp>> DetectAppsAsync(CancellationToken ct = default) =>
         Task.FromResult(services.GetRequiredService<AgentSetupService>().Apps());
 
+    public string? AgentIn(string app, string folder) => AgentSetupService.AgentIn(config.Current, app, folder);
+
     public Task SavePortAsync(int port, CancellationToken ct = default)
     {
         // The same check `--port` gets: a port another program holds would stop the client from starting next time.
