@@ -233,21 +233,28 @@ public sealed class DeviceStatusTests
         await h.Worker.StartAsync(default);
         try
         {
-            await HostHarness.Eventually(() => h.Api.SupervisorRegisters >= 1);
+            // CB-1341: the agents are read after the registration, so the first loop is through this only now.
+            await HostHarness.Eventually(() => h.Api.AgentListCalls >= 1, timeoutMs: 60_000);
             var synced = h.Api.AgentListCalls;
 
-            // A heartbeat from a registered instance answers 409: another instance took the device over.
+            // A heartbeat from a registered instance answers 409: another instance took the device over, and holds it: a
+            // loop too many (the client's own beat wakes it as well) must not register again before the checks below.
+            h.Api.SupervisorRegister = (_, _, _, _) =>
+                throw new ServerApiException(409, "another live supervisor instance already holds device");
             h.Api.SupervisorHeartbeat = (_, _, _, _) =>
                 throw new ServerApiException(409, "supervisor instance is no longer the active owner of device");
             h.Worker.Kick();
-            await HostHarness.Eventually(() => h.Api.SupervisorHeartbeats >= 1);
+            // The line is written once the agents are stopped. The heartbeat is counted before its 409: too early to go on.
+            await HostHarness.Eventually(() => h.Host.Log.Snapshot().Any(e => e.Message.Contains("supervisor taken over", StringComparison.Ordinal)), timeoutMs: 60_000);
             h.Api.AgentListCalls.ShouldBe(synced); // the takeover branch does not sync agents
             h.Api.SupervisorUnregisters.ShouldBeEmpty(); // it does not pretend to deregister someone else's takeover
 
-            // It goes back to registering, and does so once the device is free.
+            // It goes back to registering, and does so once the device is free: then it reads its agents again.
             h.Api.SupervisorHeartbeat = null;
+            h.Api.SupervisorRegister = null;
             h.Worker.Kick();
-            await HostHarness.Eventually(() => h.Api.SupervisorRegisters >= 2);
+            await HostHarness.Eventually(() => h.Api.AgentListCalls > synced, timeoutMs: 60_000);
+            h.Api.SupervisorRegisters.ShouldBeGreaterThanOrEqualTo(2);
         }
         finally
         {
