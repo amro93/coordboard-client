@@ -102,6 +102,9 @@ public sealed class ConsoleSessionManager(
     /// <summary>Why an adopted console's session is reopened; the page shows it on the reopen line.</summary>
     internal const string RestartedReason = "the client restarted";
 
+    /// <summary>CB-1945: why an earlier conversation is opened again: a person chose it on the page.</summary>
+    internal const string ContinuedReason = "a person continues this conversation";
+
     /// <summary>
     /// CB-2525: the events that end a turn on the board. The board can't write them itself, so they are kept (also over a
     /// restart, <see cref="ConsoleSessionMemory"/>) until it has accepted them.
@@ -193,6 +196,15 @@ public sealed class ConsoleSessionManager(
 
         /// <summary>The agent's ACP session id, kept after the session is lost so the reopened one resumes it (session/load).</summary>
         public string? LastAcpSessionId { get; set; }
+
+        /// <summary>CB-1945: open that conversation or none: a person asked for it, so a new one must not take its place.</summary>
+        public bool OnlyThat { get; set; }
+
+        /// <summary>CB-1945: where the agent works, from the last session.</summary>
+        public string? Folder { get; set; }
+
+        /// <summary>CB-1945: the conversation is one a person had started in their own window.</summary>
+        public bool PersonsOwn { get; set; }
 
         /// <summary>Why the last session was lost (null: none was); the reopen reports it.</summary>
         public string? LostReason { get; set; }
@@ -353,6 +365,64 @@ public sealed class ConsoleSessionManager(
         return new ConsoleOutcome("done", "console session opened");
     }
 
+    /// <summary>
+    /// CB-1945: goes on with an earlier conversation of this console (<paramref name="sessionId"/>), under the same id, in place of
+    /// the one that is open. It never becomes a new one: when it can't be opened the answer says why. What can be known before
+    /// is looked at first, so a refusal then leaves the open one alone. <paramref name="boardSequence"/> is the last number the
+    /// board has for it; the new events are numbered after that.
+    /// </summary>
+    public async Task<ConsoleOutcome> ContinueAsync(string handle, Guid sessionId, long? boardSequence, CancellationToken ct = default) =>
+        sessionId == Guid.Empty
+            ? new ConsoleOutcome("refused", "the console session id is required")
+            : await InTurnAsync(handle, () => ContinueInTurnAsync(handle, sessionId, boardSequence, ct), ct).ConfigureAwait(false);
+
+    private async Task<ConsoleOutcome> ContinueInTurnAsync(string handle, Guid sessionId, long? boardSequence, CancellationToken ct)
+    {
+        var live = Find(handle) is { } now && now.SessionId == sessionId ? now : null;
+        if (live is not null)
+        {
+            lock (live.Gate)
+            {
+                if (live.Closed) return new ConsoleOutcome("refused", "the console session is closing");
+                if (live.Session is not null) return new ConsoleOutcome("done", "this conversation is open already");
+            }
+        }
+
+        LoseOpenTurn(handle, sessionId);
+        if (_memory.Find(handle, sessionId, _clock.GetUtcNow()) is not { AcpSessionId.Length: > 0 } kept)
+            return new ConsoleOutcome("refused", "this computer does not have that conversation any more");
+        if (kept.Attached) return new ConsoleOutcome("refused", "a person started that conversation in their own window; go on with it there");
+        if (kept.Folder is { } folder && !SameFolder(folder, WorkDirOf(handle)))
+            return new ConsoleOutcome("refused", "that conversation belongs to another work folder than the agent has now");
+        if (!ResolveCommand(handle, out _, out var why)) return new ConsoleOutcome("refused", why ?? "this agent has no ACP command");
+
+        var open = live;
+        if (open is null)
+        {
+            await CloseAsync(handle, "replaced by a new session", ct).ConfigureAwait(false);
+            var last = boardSequence is { } stored && stored > kept.LastSequence ? stored : kept.LastSequence;
+            open = NewOpen(handle, sessionId, ContinueAfter(last), _memory.UnsentOf(handle, sessionId));
+        }
+
+        lock (open.Gate)
+        {
+            open.LastAcpSessionId = kept.AcpSessionId;
+            open.LostReason = ContinuedReason;
+            open.OnlyThat = true;
+        }
+
+        if (await EnsureSessionAsync(handle, open, ct).ConfigureAwait(false)) return new ConsoleOutcome("done", "conversation continued");
+        await RemoveAndCloseAsync(handle, open, "could not open", ct).ConfigureAwait(false);
+        return new ConsoleOutcome("failed", open.OpenError ?? "its session could not be opened");
+    }
+
+    private string? WorkDirOf(string handle) =>
+        _config.Current.Agents.GetValueOrDefault(handle)?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir) ? dir : null;
+
+    private static bool SameFolder(string one, string? other) =>
+        other is not null && string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(one)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(other)),
+            OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
+
     /// <summary>CB-3910: the page shows this answer, so it says the reason itself.</summary>
     private static ConsoleOutcome NotOpened(OpenConsole open, string what) =>
         new("failed", $"the ACP session could not be {what}: {open.OpenError ?? "see the console error"}");
@@ -405,6 +475,7 @@ public sealed class ConsoleSessionManager(
         lock (open.Gate)
         {
             open.LastAcpSessionId = session.SessionId;
+            open.PersonsOwn = true;
         }
 
         open.OnUpdate = ev =>
@@ -1065,6 +1136,8 @@ public sealed class ConsoleSessionManager(
         {
             open.LastAcpSessionId = remembered.AcpSessionId;
             open.LostReason = remembered.Closed ?? RestartedReason;
+            open.Folder = remembered.Folder;
+            open.PersonsOwn = remembered.Attached;
         }
 
         _log.Write(LogKinds.Info, handle, $"console session continued after: {remembered.Closed ?? RestartedReason}");
@@ -1085,11 +1158,17 @@ public sealed class ConsoleSessionManager(
         lock (open.Gate)
         {
             if (open.Forgotten) return;
-            _memory.Save(open.Handle, new RememberedConsole(open.SessionId, sequence, open.LastAcpSessionId, _clock.GetUtcNow(), Closed: open.ClosedReason));
+            _memory.Save(open.Handle, Remembered(open, sequence) with { Closed = open.ClosedReason });
         }
     }
 
-    /// <summary>Restart (replaced) and a close from the board end the console for good: a later restart must not continue it.</summary>
+    private RememberedConsole Remembered(OpenConsole open, long sequence) =>
+        new(open.SessionId, sequence, open.LastAcpSessionId, _clock.GetUtcNow(), Folder: open.Folder, Attached: open.PersonsOwn);
+
+    /// <summary>
+    /// Restart (replaced) and a close from the board end the console: a later restart of the client must not continue it by
+    /// itself. CB-1945: a person can (<see cref="ContinueAsync"/>).
+    /// </summary>
     private void Forget(OpenConsole open)
     {
         lock (open.Gate) open.Forgotten = true;
@@ -1239,7 +1318,7 @@ public sealed class ConsoleSessionManager(
 
         var cfg = _config.Current;
         var local = cfg.Agents.GetValueOrDefault(handle);
-        var workDir = local?.WorkDir is { Length: > 0 } dir && Directory.Exists(dir) ? dir : null;
+        var workDir = WorkDirOf(handle);
         // CB-2176: a headless Kilo console session gets auto-approve on before its ACP process starts (default on;
         // agents.<handle>.kiloAutoApprove = false opts out). Only the agent's own work folder is written: never the
         // temp fallback, where every Kilo run started under %TEMP% would pick the config up.
@@ -1337,6 +1416,7 @@ public sealed class ConsoleSessionManager(
         var mcp = new AcpMcpServer("coordboard", _host.McpUrl, new Dictionary<string, string> { ["Authorization"] = $"Bearer {token}" });
         string? resume;
         string? lostReason;
+        bool onlyThat;
         lock (open.Gate)
         {
             if (open.Closed)
@@ -1348,6 +1428,7 @@ public sealed class ConsoleSessionManager(
             open.Lease = lease; // from here on a close ends it, also while it starts
             resume = open.LastAcpSessionId;
             lostReason = open.LostReason;
+            onlyThat = open.OnlyThat && resume is not null;
         }
 
         if (lostReason is not null) open.Uploader.Enqueue("session.reopening", new { after = lostReason });
@@ -1356,8 +1437,9 @@ public sealed class ConsoleSessionManager(
         AcpOpenResult opened = default!;
         for (var attempt = 1; attempt <= OpenAttempts; attempt++)
         {
-            opened = await lease.OpenAsync(_ => acp.OpenAsync(command, workDir ?? Path.GetTempPath(), stop.Token, [mcp],
-                (request, tokenCt) => DecidePermissionAsync(handle, open, workDir, request, tokenCt), mode: mode, resumeSessionId: resume)).ConfigureAwait(false);
+            opened = await lease.OpenAsync(_ => onlyThat
+                ? acp.ReopenAsync(command, workDir ?? Path.GetTempPath(), resume!, stop.Token, [mcp], Decide, mode)
+                : acp.OpenAsync(command, workDir ?? Path.GetTempPath(), stop.Token, [mcp], Decide, mode: mode, resumeSessionId: resume)).ConfigureAwait(false);
             if (opened.Ok || lease.Ending.IsCancellationRequested || attempt == OpenAttempts || !IsTransient(opened.Failure?.Failure)) break;
             // A slow cold start (npx, a first run) or an agent that died during the handshake: one more try after a pause.
             _log.Write(LogKinds.Info, handle, $"console session not opened ({opened.Failure?.Failure}); trying again");
@@ -1399,6 +1481,13 @@ public sealed class ConsoleSessionManager(
         if (opened.Session is not { } session)
         {
             var detail = opened.Failure?.Detail ?? "the ACP session could not be opened";
+            if (opened.Failure?.Failure == AcpFailure.NotResumed)
+            {
+                // CB-1945: the program's own words name its conversation, and that id stays on this computer.
+                _log.Write(LogKinds.Error, handle, $"conversation not opened again: {Short(detail)}");
+                detail = "the agent's program could not open that conversation again";
+            }
+
             open.OpenError = Short(detail);
             if (ReportAuthRequired(open, opened.Failure)) _log.Write(LogKinds.Error, handle, "console session refused: the agent app is signed out");
             // Its own kind, so the page shows a failed open (and what sending a prompt does next), not a generic error.
@@ -1441,10 +1530,13 @@ public sealed class ConsoleSessionManager(
         {
             open.LastAcpSessionId = session.SessionId;
             open.LostReason = null;
+            open.OnlyThat = false; // from here on a lost session goes on as any other
+            open.Folder = workDir;
+            if (!session.Resumed) open.PersonsOwn = false;
             open.Steps.Forget(); // CB-3484: a new process has no background agents
         }
 
-        open.Uploader.Enqueue("session.started", new { agent = session.Agent, acp = command.Executable, mcpPassed = session.McpPassed, resumed = session.Resumed });
+        open.Uploader.Enqueue("session.started", new { agent = session.Agent, acp = command.Executable, mcpPassed = session.McpPassed, resumed = session.Resumed, canReopen = session.CanReopen && !open.PersonsOwn });
         if (lostReason is not null)
         {
             open.Uploader.Enqueue("session.reconnected", new { resumed = session.Resumed, after = lostReason });
@@ -1458,6 +1550,8 @@ public sealed class ConsoleSessionManager(
             : $"console session reopened ({session.Agent ?? command.Executable}; {(session.Resumed ? "conversation resumed" : "new conversation")}) after: {lostReason}");
         _ = WatchSessionAsync(handle, open, session);
         return true;
+
+        Task<bool> Decide(AcpPermissionRequest request, CancellationToken stopped) => DecidePermissionAsync(handle, open, workDir, request, stopped);
     }
 
     /// <summary>A stable code for a close reason, so the page can word it in the reader's language.</summary>
@@ -1844,7 +1938,7 @@ public sealed class ConsoleSessionManager(
             // CB-2525: before the board hears of the turn, so a client that dies in it knows at its next start.
             if (!open.Forgotten)
             {
-                _memory.TurnStarted(open.Handle, new RememberedConsole(open.SessionId, open.Uploader.LastSequence, open.LastAcpSessionId, _clock.GetUtcNow()));
+                _memory.TurnStarted(open.Handle, Remembered(open, open.Uploader.LastSequence));
             }
         }
 

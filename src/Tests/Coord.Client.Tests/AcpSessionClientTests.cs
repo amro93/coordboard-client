@@ -42,6 +42,41 @@ public sealed class AcpSessionClientTests
         agent.Disposed.ShouldBeTrue();
     }
 
+    [Theory]
+    [InlineData(true, "old", null)]
+    [InlineData(true, "gone", AcpFailure.NotResumed)]
+    [InlineData(false, "old", AcpFailure.NotResumed)]
+    public async Task CB1945_an_earlier_conversation_is_opened_again_or_nothing_is(bool loads, string conversation, AcpFailure? failure)
+    {
+        var agent = new FakeAgentTransport(FakeAgentTransport.Mode.Normal) { LoadsSessions = loads };
+        var client = new AcpSessionClient(new FakeFactory(agent), Fast(), NullLogger<AcpSessionClient>.Instance);
+
+        var opened = await client.ReopenAsync(Agent, "/work", conversation);
+
+        opened.Failure?.Failure.ShouldBe(failure);
+        agent.Methods.ShouldNotContain("session/new");
+        if (failure is not null)
+        {
+            opened.Session.ShouldBeNull();
+            agent.Disposed.ShouldBeTrue("the agent it started ends with it");
+            return;
+        }
+
+        await using var session = opened.Session!;
+        (session.SessionId, session.Resumed, session.CanReopen).ShouldBe(("old", true, true));
+    }
+
+    [Fact]
+    public async Task CB1945_after_a_lost_connection_a_conversation_the_agent_no_longer_has_becomes_a_new_one_as_before()
+    {
+        var agent = new FakeAgentTransport(FakeAgentTransport.Mode.Normal) { LoadsSessions = true };
+        var client = new AcpSessionClient(new FakeFactory(agent), Fast(), NullLogger<AcpSessionClient>.Instance);
+
+        await using var session = (await client.OpenAsync(Agent, "/work", resumeSessionId: "gone")).Session!;
+
+        (session.SessionId, session.Resumed).ShouldBe(("s1", false));
+    }
+
     [Fact]
     public async Task CB1758_a_picture_and_a_text_go_as_an_image_block_and_an_embedded_resource()
     {
@@ -795,6 +830,9 @@ public sealed class AcpSessionClientTests
         /// <summary>CB-1758: the promptCapabilities it answers at initialize (JSON), and the blocks of the last prompt.</summary>
         public string? PromptCapabilities { get; init; }
 
+        /// <summary>CB-1945: it can open an earlier session again (loadSession); it knows the session "old" and refuses any other.</summary>
+        public bool LoadsSessions { get; init; }
+
         public JsonElement? Prompted { get; private set; }
 
         public event EventHandler<AcpTransportMessageReceivedEventArgs>? MessageReceived;
@@ -877,8 +915,12 @@ public sealed class AcpSessionClientTests
                     ProtocolAsked = root.GetProperty("params").GetProperty("protocolVersion").GetInt32();
                     if (mode == Mode.InitError) Reply(id, error: """{"code":-32603,"message":"init refused"}""");
                     else Reply(id, "{\"protocolVersion\":" + (mode == Mode.Protocol2 ? 2 : 1) + ",\"agentCapabilities\":"
-                        + (mode == Mode.HttpMcp ? "{\"mcpCapabilities\":{\"http\":true,\"sse\":true}}" : PromptCapabilities is { } can ? "{\"promptCapabilities\":" + can + "}" : "{}")
+                        + (mode == Mode.HttpMcp ? "{\"mcpCapabilities\":{\"http\":true,\"sse\":true}}" : PromptCapabilities is { } can ? "{\"promptCapabilities\":" + can + "}" : LoadsSessions ? "{\"loadSession\":true}" : "{}")
                         + ",\"authMethods\":[],\"agentInfo\":{\"name\":\"fake\",\"version\":\"1.0\"}}");
+                    break;
+                case "session/load":
+                    if (root.GetProperty("params").GetProperty("sessionId").GetString() == "old") Reply(id, "{}");
+                    else Reply(id, error: """{"code":-32602,"message":"no such session"}""");
                     break;
                 case "session/new":
                     SessionCwd = root.GetProperty("params").GetProperty("cwd").GetString();

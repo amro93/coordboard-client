@@ -1756,6 +1756,119 @@ public sealed class ConsoleSessionTests
 
     #endregion
 
+    #region CB-1945: a person goes on with an earlier conversation
+
+    /// <summary>Two consoles after each other: the first was replaced, as New conversation does.</summary>
+    private static async Task<(Guid First, Guid Second, long LastOfFirst)> TalkTwiceAsync(HostHarness h, ConsoleSessionManager manager, ConsoleSessionMemory memory)
+    {
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        (await manager.OpenAsync(Handle, first)).Status.ShouldBe("done");
+        (await manager.PromptAsync(Handle, first, "remember PELICAN", "po")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        await HostHarness.Eventually(() => memory.Get(Handle, h.Clock.GetUtcNow()) is { AcpSessionId: "s1" });
+        (await manager.OpenAsync(Handle, second)).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => memory.Get(Handle, h.Clock.GetUtcNow())?.ConsoleSessionId == second);
+        return (first, second, h.Api.ConsoleUploads.Where(u => u.Session == first).SelectMany(u => u.Request.Events).Max(e => e.Sequence));
+    }
+
+    [Fact]
+    public async Task CB1945_an_earlier_conversation_goes_on_under_its_own_id_and_the_open_one_makes_way()
+    {
+        var memory = new ConsoleSessionMemory(null);
+        var (h, manager, acp) = Make(memory: memory);
+        using var host = h;
+        var (first, second, last) = await TalkTwiceAsync(h, manager, memory);
+        var openedSecond = acp.Session!;
+
+        (await manager.ContinueAsync(Handle, first, last)).ShouldBe(new ConsoleOutcome("done", "conversation continued"));
+
+        openedSecond.Disposed.ShouldBeTrue("one conversation is live at a time");
+        acp.Resumes.ShouldBe([null, null, "s1"]);
+        (await manager.ContinueAsync(Handle, first, last)).Status.ShouldBe("done");
+        acp.Resumes.Count.ShouldBe(3, "it is open already");
+        List<ConsoleEventUpload> New() => [.. h.Api.ConsoleUploads.Where(u => u.Session == first).SelectMany(u => u.Request.Events).Where(e => e.Sequence > last)];
+        await HostHarness.Eventually(() => New().Any(e => e.Kind == "session.reconnected"));
+        New().Min(e => e.Sequence).ShouldBeGreaterThan(last + ConsoleSessionManager.AdoptSequenceGap - 1);
+        New().ShouldNotContain(e => e.Kind.EndsWith("_chunk"), "what was said before is on the board already");
+        New().Single(e => e.Kind == "session.started").Data.GetProperty("resumed").GetBoolean().ShouldBeTrue();
+
+        // The second one is an earlier one now, and can be gone on with in turn.
+        (await manager.ContinueAsync(Handle, second, null)).Status.ShouldBe("done");
+        acp.Resumes[^1].ShouldBe("s2");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB1945_a_conversation_the_agent_no_longer_has_is_refused_and_no_new_one_takes_its_place()
+    {
+        var memory = new ConsoleSessionMemory(null);
+        var (h, manager, acp) = Make(memory: memory);
+        using var host = h;
+        var (first, _, last) = await TalkTwiceAsync(h, manager, memory);
+        acp.Forgets = true;
+
+        var outcome = await manager.ContinueAsync(Handle, first, last);
+
+        outcome.Status.ShouldBe("failed");
+        outcome.Detail.ShouldBe("the agent's program could not open that conversation again");
+        acp.Resumes.Count.ShouldBe(3, "the agent's own no is not asked for twice");
+        acp.Session!.Disposed.ShouldBeTrue();
+        manager.IsOpen(Handle).ShouldBeFalse();
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.open_failed" && e.Data.GetProperty("failure").GetString() == "NotResumed"));
+    }
+
+    [Fact]
+    public async Task CB1945_what_is_known_to_fail_leaves_the_open_conversation_alone()
+    {
+        var memory = new ConsoleSessionMemory(null);
+        var (h, manager, acp) = Make(memory: memory);
+        using var host = h;
+        var (first, second, last) = await TalkTwiceAsync(h, manager, memory);
+
+        (await manager.ContinueAsync(Handle, Guid.NewGuid(), null)).Detail.ShouldBe("this computer does not have that conversation any more");
+        h.Config.Update(c => c.Agents[Handle].WorkDir = Directory.CreateTempSubdirectory("cb1945-").FullName);
+        (await manager.ContinueAsync(Handle, first, last)).Detail.ShouldContain("another work folder");
+
+        acp.Resumes.Count.ShouldBe(2);
+        manager.IsOpen(Handle).ShouldBeTrue();
+        memory.Get(Handle, h.Clock.GetUtcNow())!.ConsoleSessionId.ShouldBe(second);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public void CB1945_the_file_of_today_is_read_and_keeps_thirty_earlier_conversations_for_seven_days()
+    {
+        var file = MemoryFile();
+        var (old, at) = (Guid.NewGuid(), HostHarness.Start);
+        File.WriteAllText(file, JsonSerializer.Serialize(new Dictionary<string, object> { [Handle] = new { consoleSessionId = old, lastSequence = 7, acpSessionId = "s-old", savedAt = at } }));
+
+        var ids = Enumerable.Range(0, ConsoleSessionMemory.EarlierMax + 1).Select(_ => Guid.NewGuid()).ToList();
+        var memory = new ConsoleSessionMemory(file);
+        memory.Save(Handle, new RememberedConsole(ids[0], 1, "s0", at.AddMinutes(1)));
+        new ConsoleSessionMemory(file).Find(Handle, old, at)!.ShouldSatisfyAllConditions(r => r.AcpSessionId.ShouldBe("s-old"), r => r.LastSequence.ShouldBe(7));
+        for (var i = 1; i < ids.Count; i++) memory.Save(Handle, new RememberedConsole(ids[i], 1, $"s{i}", at.AddMinutes(1 + i)));
+
+        var reread = new ConsoleSessionMemory(file);
+        reread.Get(Handle, at)!.ConsoleSessionId.ShouldBe(ids[^1], "the present one is where an older client looks for it");
+        reread.Find(Handle, old, at).ShouldBeNull("the thirty before the present one are kept");
+        reread.Find(Handle, ids[0], at).ShouldNotBeNull();
+        reread.Find(Handle, ids[0], at + ConsoleSessionMemory.EarlierAge + TimeSpan.FromMinutes(2)).ShouldBeNull();
+        reread.Unfinished().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void CB1945_a_conversation_a_person_started_in_their_own_window_is_not_kept()
+    {
+        var memory = new ConsoleSessionMemory(null);
+        var own = Guid.NewGuid();
+        memory.Save(Handle, new RememberedConsole(own, 1, "theirs", HostHarness.Start, Attached: true));
+        memory.Save(Handle, new RememberedConsole(Guid.NewGuid(), 1, "s1", HostHarness.Start));
+
+        memory.Find(Handle, own, HostHarness.Start).ShouldBeNull();
+    }
+
+    #endregion
+
     #region CB-2525: the board always hears that a turn ended
 
     private static readonly HttpRequestException Away = new("the board can't be reached");
@@ -2521,6 +2634,9 @@ public sealed class ConsoleSessionTests
         /// <summary>The session each open asked to resume (null: a new one).</summary>
         public List<string?> Resumes { get; } = [];
 
+        /// <summary>CB-1945: it no longer has the conversations it is asked for, and opens new ones.</summary>
+        public bool Forgets { get; set; }
+
         /// <summary>CB-3616: the mode each open asked for (null: the agent's own).</summary>
         public List<string?> AskedModes { get; } = [];
 
@@ -2543,7 +2659,7 @@ public sealed class ConsoleSessionTests
             }
 
             Permissions = permissions;
-            Session = new FakeSession(WaitForCancel, resumeSessionId ?? $"s{n}") { Models = Models, RefuseModel = RefuseModel, Modes = Modes, Commands = Commands, RefuseMode = RefuseMode, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null, RefusePrompt = RefusePrompt };
+            Session = new FakeSession(WaitForCancel, Forgets || resumeSessionId is null ? $"s{n}" : resumeSessionId) { Models = Models, RefuseModel = RefuseModel, Modes = Modes, Commands = Commands, RefuseMode = RefuseMode, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null && !Forgets, RefusePrompt = RefusePrompt };
             return Task.FromResult(new AcpOpenResult(Session, null));
         }
 

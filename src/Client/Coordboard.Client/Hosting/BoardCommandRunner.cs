@@ -322,10 +322,14 @@ public sealed class BoardCommandRunner(
             {
                 case "console.open":
                     if (c.ConsoleSessionId is not { } openId) return new("refused", "console.open needs the console session id");
-                    // CB-2080: choice "attach" reopens the agent's existing hand-started session; no choice (or "new") opens a new one.
-                    var opened = string.Equals(c.Choice, "attach", StringComparison.OrdinalIgnoreCase)
-                        ? await console.AttachAsync(h!, openId, ConsoleAfterSequence(c.Text), ct).ConfigureAwait(false)
-                        : await console.OpenAsync(h!, openId, ct).ConfigureAwait(false);
+                    // CB-2080: choice "attach" reopens the agent's existing hand-started session; CB-1945: "continue" goes on with an
+                    // earlier conversation of the console; no choice (or "new") opens a new one.
+                    var opened = c.Choice?.ToLowerInvariant() switch
+                    {
+                        "attach" => await console.AttachAsync(h!, openId, ConsoleAfterSequence(c.Text), ct).ConfigureAwait(false),
+                        "continue" => await console.ContinueAsync(h!, openId, ConsoleAfterSequence(c.Text), ct).ConfigureAwait(false),
+                        _ => await console.OpenAsync(h!, openId, ct).ConfigureAwait(false),
+                    };
                     return new(opened.Status, opened.Detail);
                 case "console.prompt":
                     IReadOnlyList<LocalPromptFile> attached = [];
@@ -426,7 +430,7 @@ public sealed class BoardCommandRunner(
         }
     }
 
-    /// <summary>CB-2080: the board's last stored console sequence carried in console.open's text, or null when absent.</summary>
+    /// <summary>CB-2080, CB-1945: the board's last stored console sequence carried in console.open's text, or null when absent.</summary>
     private static long? ConsoleAfterSequence(string? text) =>
         long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var sequence) && sequence >= 0 ? sequence : null;
 }

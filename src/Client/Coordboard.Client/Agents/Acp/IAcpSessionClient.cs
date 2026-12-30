@@ -21,6 +21,19 @@ public interface IAcpSessionClient
     Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
         Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null, string? resumeSessionId = null);
 
+    /// <summary>
+    /// CB-1945: as <see cref="OpenAsync"/>, but only with the conversation <paramref name="sessionId"/>: when the agent can't open
+    /// it, this fails with <see cref="AcpFailure.NotResumed"/>, and no new one takes its place.
+    /// </summary>
+    async Task<AcpOpenResult> ReopenAsync(AcpAgentCommand agent, string folder, string sessionId, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
+        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null)
+    {
+        var opened = await OpenAsync(agent, folder, ct, mcpServers, permissions, mode, sessionId).ConfigureAwait(false);
+        if (opened.Session is not { Resumed: false } other) return opened;
+        var gone = await other.EndAsync(TimeSpan.Zero).ConfigureAwait(false);
+        return new AcpOpenResult(null, AcpDelivery.Failed(AcpFailure.NotResumed, "the agent opened a new conversation", other.Agent)) { Left = gone ? null : other };
+    }
+
     /// <summary>Opens a session, sends one prompt, waits for its stop reason and closes the session (the agent stops).</summary>
     Task<AcpDelivery> DeliverAsync(AcpAgentCommand agent, string folder, string text, CancellationToken ct = default);
 }
@@ -66,6 +79,9 @@ public interface IAcpSession : IAsyncDisposable
 
     /// <summary>True when the session was resumed with <c>session/load</c> instead of opened new.</summary>
     bool Resumed => false;
+
+    /// <summary>CB-1945: the agent says that it can open an earlier conversation again (its <c>loadSession</c> capability).</summary>
+    bool CanReopen => false;
 
     /// <summary>
     /// Completes when the session can take no more prompts: the agent exited or closed its output, sent a frame that is not
