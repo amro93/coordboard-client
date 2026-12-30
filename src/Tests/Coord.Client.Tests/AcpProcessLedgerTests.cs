@@ -14,6 +14,7 @@ namespace Coord.Client.Tests;
 public sealed class AcpProcessLedgerTests : IDisposable
 {
     private const string GoneClient = "2147483646@1";
+    private const int NextClient = 2147483644;
 
     private readonly string _dir = Directory.CreateTempSubdirectory("cb1971-").FullName;
     private readonly ActivityLog _log = new(TimeProvider.System);
@@ -75,7 +76,14 @@ public sealed class AcpProcessLedgerTests : IDisposable
         return new AcpProcessRow(process.Id, id.Started, id.Program, "CB", "kilo-dev", null, GoneClient);
     }
 
-    private AcpProcessLedger NewClient() => new(_store, _log);
+    /// <summary>The client that runs here: the test process, which starts the agents.</summary>
+    private AcpProcessLedger ThisClient() => new(_store, _log);
+
+    /// <summary>
+    /// A client that starts later. Not the test process: that is the parent of the agents here, and a client spares what it started
+    /// (CB-4053). A real one is never the parent of what an earlier client left, so its number is one that no process has.
+    /// </summary>
+    private AcpProcessLedger NewClient() => new(_store, _log, $"{NextClient}@1", NextClient);
 
     [Fact]
     public async Task What_a_client_that_is_gone_left_with_two_sessions_running_is_ended_with_its_children()
@@ -321,7 +329,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
     [Fact]
     public async Task An_agent_is_on_the_list_from_its_start_until_its_end()
     {
-        using var agent = Agent(NewClient(), "", "kilo-dev");
+        using var agent = Agent(ThisClient(), "", "kilo-dev");
         var row = _store.LoadAcpProcesses().ShouldHaveSingleItem();
         (row.Project, row.Handle, row.RunId is null).ShouldBe(("CB", "kilo-dev", false));
         row.Client.ShouldBe(ProcessIdentity.Of(Environment.ProcessId)!.Key);
@@ -334,14 +342,14 @@ public sealed class AcpProcessLedgerTests : IDisposable
     [Fact]
     public async Task An_agent_that_is_only_disposed_goes_off_the_list_too()
     {
-        var agent = Agent(NewClient(), "child", "kilo-dev");
+        var agent = Agent(ThisClient(), "child", "kilo-dev");
         await HostHarness.Eventually(() => Pids().Length == 2);
 
         agent.Dispose();
 
         await HostHarness.Eventually(() => !Pids().Any(Runs));
         // Its processes may have needed a moment longer than the dispose looks: then the next client takes the row off.
-        await new AcpProcessLedger(_store, _log, "2147483645@1").ReapAsync();
+        await NewClient().ReapAsync();
         _store.LoadAcpProcesses().Where(r => Runs(r.Pid)).ShouldBeEmpty();
     }
 
@@ -364,7 +372,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
     [Fact]
     public async Task An_agent_belongs_to_the_client()
     {
-        using var agent = Agent(NewClient(), "", "kilo-dev");
+        using var agent = Agent(ThisClient(), "", "kilo-dev");
         await HostHarness.Eventually(() => Pids().Length == 1);
         var pid = Pids()[0];
 
