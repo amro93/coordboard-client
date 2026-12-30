@@ -345,7 +345,9 @@ public sealed partial class AgentReportBuilder
         }
 
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
-            null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
+            // CB-2783: a session started by hand goes on beside an open console: the board keeps showing it (not an ACP bridge's own session).
+            null, null, acpBridge ? null : attached?.AttachedAt,
+            McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
             status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a), byHand,
             StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text);
     }

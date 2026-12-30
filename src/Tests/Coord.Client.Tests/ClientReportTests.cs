@@ -297,6 +297,7 @@ public sealed class ClientReportTests : IDisposable
         var r = Reports(h).Build(h.Host.Find("muse-builder")!);
 
         r.Mode.ShouldBe(AgentModes.ClientRun);
+        r.AttachedAt.ShouldBeNull("CB-2783: the bridge's own session is no session started by hand");
     }
 
     [Theory]
