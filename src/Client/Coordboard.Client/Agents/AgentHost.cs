@@ -3048,7 +3048,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         cfg.Agents.TryGetValue(a.Handle, out var local);
         var app = local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App;
-        var commandLine = local?.Acp ?? DefaultAdapters.DefaultAcp(app);
+        var commandLine = DefaultAdapters.AcpOf(local, app);
         if (AcpClient is not { } acp
             || string.Equals(commandLine?.Trim(), global::Coordboard.Client.Agents.Acp.AcpRegistry.None, StringComparison.OrdinalIgnoreCase) // CB-1202: MCP-only
             || global::Coordboard.Client.Agents.Acp.AcpAgentCommand.Parse(commandLine, local?.AcpEnv) is not { } command)

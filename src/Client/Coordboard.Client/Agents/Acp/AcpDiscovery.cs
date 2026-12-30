@@ -7,8 +7,8 @@ using Coordboard.Client.Server;
 namespace Coordboard.Client.Agents.Acp;
 
 /// <summary>
-/// CB-1202: which ACP server command each agent app has (the spikes CB-1206 and CB-1661 checked these). An app with no entry
-/// is MCP-only. A per-agent <c>acp</c> command in client.json (CB-1204, with its <c>acpEnv</c>) replaces the entry ("none" makes
+/// CB-1202: which ACP server command an agent has: its app's (<see cref="AgentAppProfile.AcpCommand"/>, CB-4193). An app with none
+/// is MCP-only. A per-agent <c>acp</c> command in client.json (CB-1204, with its <c>acpEnv</c>) replaces it ("none" makes
 /// the agent MCP-only).
 /// </summary>
 public static class AcpRegistry
@@ -20,13 +20,6 @@ public static class AcpRegistry
 
     /// <summary>CB-2205: the npm package's executable that gives Claude Code an ACP server.</summary>
     public const string ClaudeAdapter = "claude-agent-acp";
-
-    private static readonly Dictionary<string, AcpAgentCommand> Known = new(StringComparer.Ordinal)
-    {
-        ["kilo-code"] = new("kilo", ["acp"]),
-        ["antigravity"] = new("agy", ["acp"]),
-        ["claude-code"] = new(ClaudeAdapter, []),
-    };
 
     /// <summary>The ACP command for the agent, or null with the reason it is MCP-only.</summary>
     public static (AcpAgentCommand? Command, string? Reason) For(string? app, string? overrideCommand,
@@ -40,8 +33,8 @@ public static class AcpRegistry
         }
 
         var key = DefaultAdapters.NormalizeApp(app ?? "");
-        return Known.TryGetValue(key, out var cmd)
-            ? (WithClaudeExecutable(environment is null ? cmd : cmd with { Environment = environment }), null)
+        return AcpAgentCommand.Parse(AgentAppCatalog.Default.Find(key)?.AcpCommand, environment) is { } cmd
+            ? (WithClaudeExecutable(cmd), null)
             : (null, $"no ACP command known for {(key.Length == 0 ? "this app" : key)}");
     }
 

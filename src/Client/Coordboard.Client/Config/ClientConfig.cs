@@ -659,6 +659,13 @@ public static class DefaultAdapters
         Agents.AgentAppCatalog.Default.Find(app)?.DefaultAcpCommand;
 
     /// <summary>
+    /// CB-4193: the ACP command line the agent's wakes use: its own <see cref="AgentLocalConfig.Acp"/> ("none" turns ACP off),
+    /// else the app's default; null when its wakes run the app's CLI.
+    /// </summary>
+    public static string? AcpOf(AgentLocalConfig? local, string? app) =>
+        string.IsNullOrWhiteSpace(local?.Acp) ? DefaultAcp(app) : local.Acp;
+
+    /// <summary>
     /// The ACP mode an app starts in when no <see cref="AgentLocalConfig.AcpMode"/> is configured. Goose defaults to
     /// <c>approve</c> so every tool call becomes a board approval_request instead of running unattended.
     /// </summary>
