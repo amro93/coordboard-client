@@ -1788,7 +1788,7 @@ public sealed class ConsoleSessionTests
         await HostHarness.Eventually(() => memory.Get(Handle, h.Clock.GetUtcNow()) is { AcpSessionId: "s1" });
         (await manager.OpenAsync(Handle, second)).Status.ShouldBe("done");
         await HostHarness.Eventually(() => memory.Get(Handle, h.Clock.GetUtcNow())?.ConsoleSessionId == second);
-        return (first, second, h.Api.ConsoleUploads.Where(u => u.Session == first).SelectMany(u => u.Request.Events).Max(e => e.Sequence));
+        lock (h.Api.ConsoleUploads) return (first, second, h.Api.ConsoleUploads.Where(u => u.Session == first).SelectMany(u => u.Request.Events).Max(e => e.Sequence));
     }
 
     [Fact]
@@ -1806,7 +1806,12 @@ public sealed class ConsoleSessionTests
         acp.Resumes.ShouldBe([null, null, "s1"]);
         (await manager.ContinueAsync(Handle, first, last)).Status.ShouldBe("done");
         acp.Resumes.Count.ShouldBe(3, "it is open already");
-        List<ConsoleEventUpload> New() => [.. h.Api.ConsoleUploads.Where(u => u.Session == first).SelectMany(u => u.Request.Events).Where(e => e.Sequence > last)];
+        List<ConsoleEventUpload> New()
+        {
+            // The client uploads meanwhile: without the lock "Collection was modified" (CB-4193).
+            lock (h.Api.ConsoleUploads) return [.. h.Api.ConsoleUploads.Where(u => u.Session == first).SelectMany(u => u.Request.Events).Where(e => e.Sequence > last)];
+        }
+
         await HostHarness.Eventually(() => New().Any(e => e.Kind == "session.reconnected"));
         New().Min(e => e.Sequence).ShouldBeGreaterThan(last + ConsoleSessionManager.AdoptSequenceGap - 1);
         New().ShouldNotContain(e => e.Kind.EndsWith("_chunk"), "what was said before is on the board already");
