@@ -78,6 +78,38 @@ test("CB-2707: after the restart the page shows by itself that the client is upd
   await expect(row(page).locator("> *")).toHaveCount(1);
 });
 
+test("CB-4201: the offer links to its notes, and the question names the release's warning", async ({ page }) => {
+  await client(page);
+  let news: Record<string, unknown> = {
+    notes: "https://github.com/amro93/coordboard-client/releases/tag/v10.0.0",
+    warning: "Please read first: what an agent may do.\nLinux: do not press Update.",
+  };
+  let posts = 0;
+  page.on("request", (r) => { if (r.method() === "POST" && r.url().endsWith("/api/local/update")) posts++; });
+  await page.route(/\/api\/local\/update\/available(\?.*)?$/, (route) =>
+    route.fulfill({ json: { current: "1.4.2", latest: { ...latest, ...news }, updateAvailable: true, updating: false, lastUpdate: null, error: null } }));
+  await page.goto("/#/devices");
+  const link = row(page).getByRole("link", { name: "What is new" });
+  await expect(link).toHaveAttribute("href", "https://github.com/amro93/coordboard-client/releases/tag/v10.0.0");
+  await expect(link).toHaveAttribute("target", "_blank");
+  await page.getByTestId("build-update-button").click();
+  await expect(question(page).getByTestId("confirm-warning").locator("p")).toHaveText(["Please read first: what an agent may do.", "Linux: do not press Update."]);
+  await expect(question(page)).toHaveAccessibleDescription(/^Please read first.*do not press Update\..*The client stops/);
+  await page.getByTestId("confirm-cancel").click();
+  expect(posts).toBe(0);
+
+  // A version without notes, and an address that is none: no link and no empty box; the offer is as before.
+  for (news of [{}, { notes: null, warning: null }, { notes: "javascript:alert(1)", warning: "" }]) {
+    await page.reload();
+    await expect(row(page)).toContainText("Update available: 10.0.0+bbbbbbb");
+    await expect(page.getByTestId("build-update-notes")).toHaveCount(0);
+    await page.getByTestId("build-update-button").click();
+    await expect(question(page)).toBeVisible();
+    await expect(page.getByTestId("confirm-warning")).toHaveCount(0);
+    await page.getByTestId("confirm-cancel").click();
+  }
+});
+
 test("CB-2707: a rollback is said with its reason, and Update can be pressed again", async ({ page }) => {
   await page.clock.install();
   const now = await client(page);

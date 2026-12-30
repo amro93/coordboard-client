@@ -94,6 +94,11 @@ export function BuildUpdate({ version, lastUpdate }: { version: string | null; l
       ) : offered ? (
         <div className="flex flex-wrap items-center gap-2">
           <span>{t("build.updateAvailable", { version: offered.version })}</span>
+          {offered.notes?.startsWith("https://") && (
+            <a className="underline" href={offered.notes} target="_blank" rel="noreferrer" data-testid="build-update-notes">
+              {t("build.whatIsNew")}
+            </a>
+          )}
           <Button hint={t("hint.update")} onClick={() => setAsking(true)} data-testid="build-update-button">{t("build.updateButton")}</Button>
         </div>
       ) : justUpdated ? null : data?.latest ? (
@@ -105,6 +110,7 @@ export function BuildUpdate({ version, lastUpdate }: { version: string | null; l
         <ConfirmDialog
           title={t("build.updateConfirmTitle", { version: offered.version })}
           body={t("build.updateConfirm")}
+          warning={offered.warning}
           confirmLabel={t("build.updateButton")}
           variant="primary"
           onConfirm={() => {

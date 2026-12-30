@@ -554,6 +554,7 @@
   "build.updateHint": "The board offers no client build to update to. To update by hand, stop the client and run the installer again.",
   "build.updateChecking": "Checking the board for a newer build…",
   "build.updateAvailable": "Update available: {{version}}",
+  "build.whatIsNew": "What is new",
   "build.updateButton": "Update",
   "build.updateConfirmTitle": "Update the client to {{version}}?",
   "build.updateConfirm": "The client stops and the new build starts in a new window; its agents come back on the same conversations. If the new build does not start, this build comes back.",

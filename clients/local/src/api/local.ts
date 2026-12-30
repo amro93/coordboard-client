@@ -79,7 +79,7 @@ export type ClientUpdateOutcome = {
   from: string; to: string; outcome: "updated" | "rolled_back"; reason: string | null; at: string; reported: boolean;
 };
 /** CB-728: the board's newest client build for this machine. */
-export type ClientBuildManifest = { version: string; file: string; size: number; sha256: string; os?: string | null };
+export type ClientBuildManifest = { version: string; file: string; size: number; sha256: string; os?: string | null; notes?: string | null; warning?: string | null };
 export type ClientUpdateAvailability = {
   current: string | null; latest: ClientBuildManifest | null; updateAvailable: boolean; updating: boolean;
   lastUpdate: ClientUpdateOutcome | null; error: string | null;
