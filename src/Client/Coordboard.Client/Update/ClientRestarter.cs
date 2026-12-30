@@ -18,12 +18,16 @@ public sealed class ClientRestarter(IUpdateLauncher launcher, ClientUpdateContex
     /// <summary>How long the helper waits for the client to stop before it gives up (the client drains its agents first).</summary>
     public static readonly TimeSpan StopTimeout = TimeSpan.FromMinutes(10);
 
+    /// <summary>CB-4183: why a restart would leave this computer without a working client; null when it can be done.</summary>
+    public string? Problem => context.CannotBeFollowed;
+
     /// <summary>Starts the helper and asks this client to stop; returns at once (the stop follows after a short delay).</summary>
     /// <param name="exePath">The client's exe; null: this process's.</param>
     /// <param name="withoutPortOption">CB-3462: leave a <c>--port N</c> of the first start out, so the client starts on the
     /// port client.json has now (the option would save its old number again).</param>
     public void Restart(string? exePath = null, bool withoutPortOption = false)
     {
+        if (Problem is { } problem) throw new InvalidOperationException(problem);
         var exe = exePath ?? Environment.ProcessPath ?? throw new InvalidOperationException("the client's own exe is not known");
         // CB-3462: a --port that no longer is the saved port was overruled later (settings page, setup, an edit): any
         // restart, the board's too, starts on the saved one instead of putting the old number back.
