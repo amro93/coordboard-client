@@ -718,18 +718,24 @@ public sealed class ConsoleSessionManager(
 
     public async Task<ConsoleOutcome> CancelAsync(string handle, CancellationToken ct = default)
     {
-        var open = Find(handle);
-        if (open is null) return new ConsoleOutcome("refused", "there is no open console session");
-        CancellationTokenSource? turn;
-        List<QueuedPrompt> dropped;
+        // CB-2782: a run the board started needs no console session: a person who only looks at the console can stop it too.
+        if (Find(handle) is not { } open) return await StopOwnRunAsync(handle, "there is no open console session", ct).ConfigureAwait(false);
+        CancellationTokenSource? turn = null;
+        List<QueuedPrompt> dropped = [];
+        bool closed;
         lock (open.Gate)
         {
-            if (open.Closed) return new ConsoleOutcome("refused", "the console session is closed");
-            dropped = open.Queue.ToList();
-            open.Queue.Clear();
-            open.QueueReason = null;
-            turn = open.TurnCts;
+            closed = open.Closed;
+            if (!closed)
+            {
+                dropped = open.Queue.ToList();
+                open.Queue.Clear();
+                open.QueueReason = null;
+                turn = open.TurnCts;
+            }
         }
+
+        if (closed) return await StopOwnRunAsync(handle, "the console session is closed", ct).ConfigureAwait(false);
 
         // CB-2672: a prompt Stop drops is lost, not cancelled by the person: the page keeps its bubble, marks it Lost with
         // the reason and offers Send again (prompt.lost, as on session close).
@@ -755,15 +761,24 @@ public sealed class ConsoleSessionManager(
             return new ConsoleOutcome("done", "the running turn was stopped");
         }
 
-        // CB-2672: no console turn is running, but the agent may have a run that started before the console was opened
-        // (a wake, or a run from the board). Stop ends it the same way Stop & take over does (CB-2309), recorded as
-        // stopped by a person. A session started by hand in a terminal is never ended from the console.
+        return await StopOwnRunAsync(handle, null, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// CB-2672: no console turn is running, but the agent may have a run that started before the console was opened (a wake, or
+    /// a run from the board). Stop ends it the same way Stop &amp; take over does (CB-2309), recorded as stopped by a person. A
+    /// session started by hand in a terminal is never ended from the console. With no run either, the answer is
+    /// <paramref name="noConsole"/> when the console has no open session (CB-2782).
+    /// </summary>
+    private async Task<ConsoleOutcome> StopOwnRunAsync(string handle, string? noConsole, CancellationToken ct)
+    {
         var outcome = await _host.TakeOverRunAsync(handle, "stopped by a person from the console", ct).ConfigureAwait(false);
         return outcome switch
         {
             RunTakeover.Stopped => new ConsoleOutcome("done", "the agent's run was stopped"),
             RunTakeover.Stopping => new ConsoleOutcome("done", "the agent's run was told to stop"),
             RunTakeover.AttachedByHand => new ConsoleOutcome("refused", "a session started by hand is attached to this agent: end it where it was started"),
+            _ when noConsole is not null => new ConsoleOutcome("refused", noConsole),
             _ => new ConsoleOutcome("done", "no turn was running"),
         };
     }

@@ -413,6 +413,45 @@ public sealed class ConsoleSessionTests
         await manager.CloseAsync(Handle, "test");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // an earlier conversation of the console was closed
+    public async Task Stop_ends_a_run_of_the_board_while_the_console_has_no_session(bool closedBefore)
+    {
+        // CB-2782: the person only opened the console page and typed nothing, so this computer has no console session.
+        var (h, manager, _) = Make();
+        using var host = h;
+        if (closedBefore)
+        {
+            (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+            await manager.CloseAsync(Handle, "test");
+        }
+
+        var (wake, process) = await h.StartRunAsync(Handle);
+
+        (await manager.CancelAsync(Handle)).Status.ShouldBe("done");
+
+        process.Killed.ShouldBeTrue();
+        (await wake.Run!).Result.ShouldBe(RunResults.TakenOver);
+        var again = await manager.CancelAsync(Handle);
+        (again.Status, again.Detail).ShouldBe(("refused", "there is no open console session"));
+    }
+
+    [Fact]
+    public async Task Stop_without_a_console_session_never_ends_a_session_started_by_hand()
+    {
+        // CB-2782
+        var (h, manager, _) = Make();
+        using var host = h;
+        await h.Host.AttachAsync(Handle, 200);
+
+        var stopped = await manager.CancelAsync(Handle);
+
+        stopped.Status.ShouldBe("refused");
+        stopped.Detail.ShouldContain("started by hand");
+        h.Host.AttachedFor(Handle).ShouldNotBeNull();
+    }
+
     [Fact]
     public async Task Stop_never_ends_a_session_started_by_hand_in_a_terminal()
     {
