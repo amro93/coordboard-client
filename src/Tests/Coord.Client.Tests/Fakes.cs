@@ -1135,6 +1135,12 @@ public sealed class HostHarness : IDisposable
         return await wake.Run!;
     }
 
+    /// <summary>
+    /// CB-3826: waits for the end of a run the client started itself (a timer, a queued wake), which hands the test no task. The
+    /// fake process can end before the wake that started it is through, and until then the client queues the next wake.
+    /// </summary>
+    public Task EndedAsync(string handle = "claude-web-1") => Eventually(() => !Host.IsWakeRunning(handle));
+
     public static async Task Eventually(Func<bool> condition, int timeoutMs = 5000)
     {
         var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
