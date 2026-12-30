@@ -16,13 +16,15 @@ public static class StatusCommand
 {
     public const int RunsShown = 10;
 
-    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error, CancellationToken ct = default)
+    public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error, CancellationToken ct = default,
+        ICredentialVault? credentials = null)
     {
+        credentials ??= CredentialVault.ForCurrentOs();
         var port = config.LocalPort;
-        var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
+        var secret = await credentials.GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false);
         if (secret is null)
         {
-            await error.WriteLineAsync(LocalClientMessage.NotRunning(port)).ConfigureAwait(false);
+            await error.WriteLineAsync(await LocalClientMessage.NoKeyAsync(port, credentials: credentials, ct: ct).ConfigureAwait(false)).ConfigureAwait(false);
             return LocalClientMessage.ExitCode;
         }
 

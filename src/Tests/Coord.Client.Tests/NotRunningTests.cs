@@ -59,6 +59,100 @@ public sealed class NotRunningTests : IDisposable
         output.ToString().ShouldBeEmpty();
     }
 
+    /// <summary>CB-2708: a terminal that can't open the keyring reads no key, whether the client runs or not.</summary>
+    [Theory]
+    [InlineData("status", "")]
+    [InlineData("doctor", " (the doctor runs inside it)")]
+    public async Task Without_the_key_a_command_says_not_running_only_when_nothing_listens(string command, string why)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var client = AnswerAsClientAsync(listener, stop.Token);
+
+        var (code, running) = await WithoutKeyAsync(command, port, ct);
+
+        code.ShouldBe(3);
+        running.ShouldStartWith($"coordboard-client is running on port {port}, but its key can't be read from the keyring (in-memory) in this terminal.");
+        running.ShouldNotContain("not running");
+        running.ShouldNotContain("start it first");
+        if (OperatingSystem.IsLinux()) running.ShouldContain("grep ^DBUS_SESSION_BUS_ADDRESS=");
+
+        await stop.CancelAsync();
+        await client;
+        listener.Stop();
+        (code, var stopped) = await WithoutKeyAsync(command, port, ct);
+
+        code.ShouldBe(3);
+        stopped.ShouldBe($"coordboard-client is not running on port {port}: start it first{why}.");
+    }
+
+    [Fact]
+    public async Task Without_the_key_the_message_fits_the_system_and_what_listens()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var client = AnswerAsClientAsync(listener, stop.Token);
+
+        (await LocalClientMessage.NoKeyAsync(port, credentials: CredentialVault.InMemory(), linux: true, ct: ct)).ShouldContain(LocalClientMessage.TakeBus);
+        LocalClientMessage.TakeBus.ShouldBe(@"export $(tr '\0' '\n' < /proc/$(pgrep -o -x coordboard-clie)/environ | grep ^DBUS_SESSION_BUS_ADDRESS=)");
+        var elsewhere = await LocalClientMessage.NoKeyAsync(port, credentials: CredentialVault.InMemory(), linux: false, ct: ct);
+        elsewhere.ShouldContain("Unlock the keyring");
+        elsewhere.ShouldNotContain("DBUS");
+
+        await stop.CancelAsync();
+        await client;
+        using var other = new CancellationTokenSource();
+        var program = AnswerAsync(listener, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi", other.Token);
+        (await LocalClientMessage.NoKeyAsync(port, credentials: CredentialVault.InMemory(), ct: ct))
+            .ShouldStartWith($"something listens on port {port} but does not answer as coordboard-client");
+        await other.CancelAsync();
+        await program;
+    }
+
+    private async Task<(int Code, string Error)> WithoutKeyAsync(string command, int port, CancellationToken ct)
+    {
+        var config = new ConfigStore(Path.Combine(_root, "client.json"));
+        config.Update(c => c.Port = port);
+        var output = new StringWriter();
+        var error = new StringWriter();
+        var code = command == "status"
+            ? await StatusCommand.ExecuteAsync([], config, output, error, ct, CredentialVault.InMemory())
+            : await Coordboard.Client.Doctor.DoctorCommand.ExecuteAsync([], config, output, error, ct, CredentialVault.InMemory());
+        output.ToString().ShouldBeEmpty();
+        return (code, error.ToString().Trim());
+    }
+
+    /// <summary>What the running client answers a caller without its secret.</summary>
+    private static Task AnswerAsClientAsync(TcpListener listener, CancellationToken ct)
+    {
+        const string Body = "Open the sign-in link the client printed at start.";
+        return AnswerAsync(listener, $"HTTP/1.1 401 Unauthorized\r\nContent-Length: {Body.Length}\r\nConnection: close\r\n\r\n{Body}", ct);
+    }
+
+    private static async Task AnswerAsync(TcpListener listener, string response, CancellationToken ct)
+    {
+        try
+        {
+            while (true)
+            {
+                using var caller = await listener.AcceptTcpClientAsync(ct);
+                var stream = caller.GetStream();
+                _ = await stream.ReadAsync(new byte[4096], ct);
+                await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(response), ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The test stops this client.
+        }
+    }
+
     [Fact]
     public async Task A_client_that_answers_with_an_error_is_not_called_not_running()
     {

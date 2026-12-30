@@ -32,7 +32,7 @@ public static class ConnectCommand
         var port = config.LocalPort;
         if (await vault.GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false) is not { } secret)
         {
-            await error.WriteLineAsync(LocalClientMessage.NotRunning(port)).ConfigureAwait(false);
+            await error.WriteLineAsync(await LocalClientMessage.NoKeyAsync(port, credentials: vault, ct: ct).ConfigureAwait(false)).ConfigureAwait(false);
             return LocalClientMessage.ExitCode;
         }
 

@@ -20,7 +20,7 @@ public static class AcpCheckCommand
         var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {
-            await error.WriteLineAsync(LocalClientMessage.NotRunning(port)).ConfigureAwait(false);
+            await error.WriteLineAsync(await LocalClientMessage.NoKeyAsync(port, ct: ct).ConfigureAwait(false)).ConfigureAwait(false);
             return LocalClientMessage.ExitCode;
         }
 

@@ -210,7 +210,7 @@ public static class CardCommandsCommand
         if (localApi is null)
         {
             var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port), ct).ConfigureAwait(false);
-            if (secret is null) return (null, LocalClientMessage.NotRunning(port));
+            if (secret is null) return (null, await LocalClientMessage.NoKeyAsync(port, ct: ct).ConfigureAwait(false));
             localApi = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}"), Timeout = TimeSpan.FromSeconds(60) };
             localApi.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, secret);
         }

@@ -30,7 +30,7 @@ public static class UpdateCommand
         var secret = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(port)).ConfigureAwait(false);
         if (secret is null)
         {
-            await error.WriteLineAsync(LocalClientMessage.NotRunning(port, Why)).ConfigureAwait(false);
+            await error.WriteLineAsync(await LocalClientMessage.NoKeyAsync(port, Why).ConfigureAwait(false)).ConfigureAwait(false);
             return LocalClientMessage.ExitCode;
         }
 

@@ -1,4 +1,6 @@
 using System.Globalization;
+using Coordboard.Client.Security;
+using Coordboard.Client.Setup;
 
 namespace Coordboard.Client;
 
@@ -15,6 +17,34 @@ public static class LocalClientMessage
     /// <param name="why">What the command needs the running client for; null: nothing to add.</param>
     public static string NotRunning(int port, string? why = null) =>
         $"coordboard-client is not running on port {port.ToString(CultureInfo.InvariantCulture)}: start it first{(why is null ? "" : $" ({why})")}.";
+
+    /// <summary>
+    /// CB-2708: the line for a command that found no CLI secret. A client that stopped has removed it, but it is also missing
+    /// in a terminal that can't open the keyring (over ssh, in cron, with docker exec) while the client runs, so the port is
+    /// asked first: <see cref="NotRunning"/> only when nothing listens there.
+    /// </summary>
+    public static async Task<string> NoKeyAsync(int port, string? why = null, ICredentialVault? credentials = null, bool? linux = null, CancellationToken ct = default)
+    {
+        if (await PortOption.IsCoordboardClientAsync(port, ct).ConfigureAwait(false))
+        {
+            return KeyNotReadable(port, (credentials ?? CredentialVault.ForCurrentOs()).StoreName, linux ?? OperatingSystem.IsLinux());
+        }
+
+        return PortOption.IsFree(port)
+            ? NotRunning(port, why)
+            : $"something listens on port {port.ToString(CultureInfo.InvariantCulture)} but does not answer as coordboard-client: if the client is just starting, try again in a moment; else another program uses the port.";
+    }
+
+    /// <summary>The client runs, this terminal can't read its key: what to do instead of starting a second client.</summary>
+    private static string KeyNotReadable(int port, string store, bool linux) =>
+        $"coordboard-client is running on port {port.ToString(CultureInfo.InvariantCulture)}, but its key can't be read from the keyring ({store}) in this terminal. Do not start a second client. "
+        + (linux
+            ? $"Take over the message bus of the running client, then run the command again:{Environment.NewLine}  {TakeBus}{Environment.NewLine}"
+              + "If that does not help, unlock the keyring, and use the account the client runs under."
+            : "Unlock the keyring, and use the account the client runs under, then run the command again.");
+
+    /// <summary>The same line as in the user guide. The kernel cuts a process name to 15 characters.</summary>
+    internal const string TakeBus = "export $(tr '\\0' '\\n' < /proc/$(pgrep -o -x coordboard-clie)/environ | grep ^DBUS_SESSION_BUS_ADDRESS=)";
 
     /// <summary>Whether a call to the running client failed on the way, so <see cref="NoAnswer"/> says why.</summary>
     public static bool IsNoAnswer(Exception e, CancellationToken ct = default) =>
