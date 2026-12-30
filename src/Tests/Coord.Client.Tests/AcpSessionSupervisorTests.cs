@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Globalization;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Agents.AgentConsole;
@@ -36,9 +35,7 @@ public sealed class AcpSessionSupervisorTests : IDisposable
         }
     }
 
-    private int[] Pids() => File.Exists(PidFile)
-        ? [.. File.ReadAllLines(PidFile).Where(l => l.Length > 0).Select(l => int.Parse(l, CultureInfo.InvariantCulture))]
-        : [];
+    private int[] Pids() => FakeAgentPids.Read(PidFile);
 
     private int[] Alive() => [.. Pids().Where(IsFakeAgent)];
 
