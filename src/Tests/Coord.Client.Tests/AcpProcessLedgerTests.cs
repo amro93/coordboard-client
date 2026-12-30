@@ -65,17 +65,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
         return transport;
     }
 
-    private int[] Pids()
-    {
-        try
-        {
-            return File.Exists(PidFile) ? [.. File.ReadAllLines(PidFile).Where(l => l.Length > 0).Select(l => int.Parse(l, CultureInfo.InvariantCulture))] : [];
-        }
-        catch (IOException)
-        {
-            return []; // one of them is writing
-        }
-    }
+    private int[] Pids() => FakeAgentPids.Read(PidFile);
 
     private static bool Runs(int pid) => ProcessIdentity.Of(pid) is not null;
 
