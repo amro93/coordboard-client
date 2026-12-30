@@ -239,6 +239,20 @@ public sealed class ConfigStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// CB-2966: this store's file as another program must be told it (<c>--config</c>), or null when that program finds it by
+    /// itself. A file named by COORDBOARD_CLIENT_CONFIG counts as an own one: a new terminal window may not have that variable.
+    /// </summary>
+    public string? OwnFilePath
+    {
+        get
+        {
+            if (_path is null) return null;
+            var full = System.IO.Path.GetFullPath(_path);
+            return string.Equals(full, System.IO.Path.GetFullPath(UserPath()), StringComparison.Ordinal) ? null : full;
+        }
+    }
+
     public static string DefaultPath()
     {
         var env = Environment.GetEnvironmentVariable("COORDBOARD_CLIENT_CONFIG");
@@ -247,6 +261,11 @@ public sealed class ConfigStore : IDisposable
             return env;
         }
 
+        return UserPath();
+    }
+
+    private static string UserPath()
+    {
         var root = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.Create);
         return System.IO.Path.Combine(root, "coordboard", "client.json");
     }

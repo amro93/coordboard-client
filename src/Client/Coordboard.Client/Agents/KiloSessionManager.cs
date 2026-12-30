@@ -43,7 +43,13 @@ public interface IKiloProcessLauncher
 
     int StartServe(string kiloExe, int port, string workDir, string password, string? clientBinDir);
     Task<bool> WaitServeReadyAsync(int port, CancellationToken ct);
-    int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password);
+
+    /// <summary>
+    /// Opens the window. CB-2966: <paramref name="configPath"/> is this client's settings file when it isn't the default one, and
+    /// <paramref name="reportFile"/> the file the window's command tells how it went (<see cref="KiloWindowReport"/>).
+    /// </summary>
+    int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password,
+        string? configPath = null, string? reportFile = null);
 }
 
 public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
@@ -143,7 +149,8 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
         return false;
     }
 
-    public int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password)
+    public int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password,
+        string? configPath = null, string? reportFile = null)
     {
         // Prefer running `coordboard-client kilo-session <handle> --attach <port>` inside a visible terminal
         // so the server password stays in the OS credential store (never on any command line) and uses the running client build (CB-693).
@@ -155,6 +162,10 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                 attachArgs.Add("--session");
                 attachArgs.Add(conversationId);
             }
+
+            // CB-2966: without it the window's command reads the default client.json, which may not exist or be another client's.
+            if (!string.IsNullOrWhiteSpace(configPath)) attachArgs.AddRange(["--config", configPath]);
+            if (!string.IsNullOrWhiteSpace(reportFile)) attachArgs.AddRange([KiloWindowReport.Option, reportFile]);
 
             if (_host == ConsoleHost.Windows)
             {
@@ -260,6 +271,11 @@ public sealed class KiloSessionManager(
             : null;
 
     public static readonly TimeSpan DirectStartHold = TimeSpan.FromMinutes(2);
+
+    /// <summary>CB-2966: how long a new window has to say that Kilo starts in it, and how long it must stay then to count as open.</summary>
+    internal TimeSpan WindowReportWait { get; set; } = TimeSpan.FromSeconds(10);
+
+    internal TimeSpan WindowStays { get; set; } = TimeSpan.FromMilliseconds(1500);
 
     private readonly IKiloProcessLauncher _launcher = launcher ?? new RealKiloProcessLauncher();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new(StringComparer.OrdinalIgnoreCase);
@@ -387,12 +403,13 @@ public sealed class KiloSessionManager(
                 var conversation = await LatestConversationAsync(port, password, workDir, ct).ConfigureAwait(false);
                 try
                 {
-                    _launcher.StartAttachTab(handle, port, workDir, conversation, ResolveClientExe(), kiloExe, password);
+                    await OpenTabAsync(handle, port, workDir, conversation, ResolveClientExe(), kiloExe, password, ct).ConfigureAwait(false);
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    return new(handle, KiloSessionOutcomes.Failed,
-                        $"could not open a window on {handle}'s Kilo session: {e.Message}. Run by hand: {ManualAttachCommand(handle, port, conversation)}", port, conversation);
+                    var why = $"could not open a window on {handle}'s Kilo session: {e.Message}. Run by hand: {ManualAttachCommand(handle, port, conversation)}";
+                    log.Write(LogKinds.Error, handle, $"kilo-session: {why}");
+                    return new(handle, KiloSessionOutcomes.Failed, why, port, conversation);
                 }
 
                 log.Write(LogKinds.Info, handle, "kilo-session: window opened on the live session");
@@ -727,7 +744,7 @@ public sealed class KiloSessionManager(
 
         try
         {
-            _launcher.StartAttachTab(handle, port.Value, workDir, conversation, clientExe, kiloExe, password);
+            await OpenTabAsync(handle, port.Value, workDir, conversation, clientExe, kiloExe, password, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -766,6 +783,26 @@ public sealed class KiloSessionManager(
         // CB-721 slice 3: the agent runs — any fallback failure is over.
         ClearFallbackFailure(agent);
         return new(handle, outcome, detail, port, conversation);
+    }
+
+    /// <summary>
+    /// CB-2966: opens the window and waits until its command says that Kilo started and stayed. Throws with the reason when the
+    /// command ended at once; before, that window closed and the board was told it had opened.
+    /// </summary>
+    private async Task OpenTabAsync(string handle, int port, string workDir, string? conversation, string? clientExe, string kiloExe, string password, CancellationToken ct)
+    {
+        // Only the client's own command reports; Kilo started directly (no client program known) can't.
+        using var report = clientExe is not null && File.Exists(clientExe) ? KiloWindowReport.Create() : null;
+        _launcher.StartAttachTab(handle, port, workDir, conversation, clientExe, kiloExe, password, config.OwnFilePath, report?.FilePath);
+        if (report is null) return;
+        var (ended, silent) = await report.WaitAsync(WindowReportWait, WindowStays, ct).ConfigureAwait(false);
+        if (ended is not null) throw new InvalidOperationException($"the window closed at once: {ended}");
+        if (silent)
+        {
+            // A slow computer, or a program that waits for a yes in the new window: not known to have failed.
+            log.Write(LogKinds.Error, handle,
+                $"kilo-session: the new window has not said within {WindowReportWait.TotalSeconds:0} s that Kilo started in it; if no window is there, run by hand: {ManualAttachCommand(handle, port, conversation)}");
+        }
     }
 
     /// <summary>CB-1589: a successful start/restart clears the stale push failure and probes the new session at once.</summary>
@@ -1231,9 +1268,12 @@ public sealed class KiloSessionManager(
         return null;
     }
 
-    private static string ManualStartCommand(string handle) => $"coordboard-client kilo-session {handle}";
+    /// <summary>CB-2966: a command for a person names this client's settings file too, when it isn't the default one.</summary>
+    private string ConfigOption() => config.OwnFilePath is { } own ? $" --config \"{own}\"" : "";
 
-    private static string ManualAttachCommand(string handle, int port, string? conversationId) =>
+    private string ManualStartCommand(string handle) => $"coordboard-client kilo-session {handle}{ConfigOption()}";
+
+    private string ManualAttachCommand(string handle, int port, string? conversationId) =>
         $"coordboard-client kilo-session {handle} --attach {port.ToString(CultureInfo.InvariantCulture)}"
-        + (string.IsNullOrWhiteSpace(conversationId) ? "" : $" --session {conversationId}");
+        + (string.IsNullOrWhiteSpace(conversationId) ? "" : $" --session {conversationId}") + ConfigOption();
 }
