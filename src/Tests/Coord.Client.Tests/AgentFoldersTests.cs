@@ -1669,6 +1669,78 @@ public sealed class AgentFoldersTests : IDisposable
         woken.ShouldBeEmpty();
     }
 
+    [Theory]
+    [InlineData("a folder")]
+    [InlineData("{ not json")]
+    public async Task CB3432_a_folder_that_could_not_be_linked_stays_a_finding_until_it_can_be_and_then_wakes_its_agent_once(string inTheWay)
+    {
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        var file = Path.Combine(own, "opencode.json");
+        if (inTheWay == "a folder") Directory.CreateDirectory(file);
+        else File.WriteAllText(file, inTheWay);
+        var config = Config(withBuilder: false);
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
+        var git = new GitCli();
+        git.Run(own, "init").ShouldNotBeNull();
+        var folders = new AgentFolders(config, git, Exe, null, null, _clock, userHome: Path.Combine(_root, "home"));
+        var woken = new List<string>();
+        folders.Repaired = woken.Add;
+        var problem = (await folders.EnsureAsync(Agent, "opencode")).Problem.ShouldNotBeNull();
+        folders.HealthFindings().ShouldHaveSingleItem().Evidence.ShouldBe(problem);
+        folders.HealthFindings().ShouldHaveSingleItem("it stays, minute after minute");
+        woken.ShouldBeEmpty();
+
+        if (inTheWay == "a folder") Directory.Delete(file);
+        else File.Delete(file);
+
+        folders.HealthFindings().ShouldBeEmpty();
+        folders.HealthFindings().ShouldBeEmpty();
+        woken.ShouldBe([Agent], "once");
+        File.Exists(file).ShouldBeFalse("the look changes nothing; the agent's wake writes the link");
+        (await folders.EnsureAsync(Agent, "opencode")).Folder.ShouldBe(own);
+        WorkFolderCheck.BoardLink("opencode", own, "CB").Linked.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task CB3432_a_link_that_fails_for_a_reason_the_look_does_not_know_wakes_nobody()
+    {
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        var config = Config(withBuilder: false);
+        config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
+        var git = new GitCli();
+        git.Run(own, "init").ShouldNotBeNull();
+        var exclude = Path.Combine(own, ".git", "info", "exclude");
+        File.Delete(exclude);
+        Directory.CreateDirectory(exclude); // the last step of a link: its file is written, git can't be told to leave it out
+        var folders = new AgentFolders(config, git, Exe, null, null, _clock, userHome: Path.Combine(_root, "home"));
+        (await folders.EnsureAsync(Agent, "opencode")).Problem.ShouldNotBeNull().ShouldStartWith("linking ");
+        File.Delete(Path.Combine(own, "opencode.json")); // not linked, and the file could be written
+        var woken = new List<string>();
+        folders.Repaired = woken.Add;
+
+        folders.HealthFindings().ShouldHaveSingleItem();
+        folders.HealthFindings().ShouldHaveSingleItem();
+
+        woken.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void CB3432_the_look_at_the_link_files_sees_a_file_in_a_folders_place_and_a_folder_without_write_access()
+    {
+        var own = Path.Combine(_root, "own");
+        Directory.CreateDirectory(own);
+        var settings = Path.Combine(own, ".claude", "settings.local.json");
+        WorkFolderCheck.CanWriteLink([settings]).ShouldBeTrue("link makes the folder in between");
+        Directory.EnumerateFileSystemEntries(own).ShouldBeEmpty("nothing is made by looking");
+        WorkFolderCheck.CanWriteLink([settings], _ => false).ShouldBeFalse();
+
+        File.WriteAllText(Path.Combine(own, ".claude"), "");
+
+        WorkFolderCheck.CanWriteLink([settings]).ShouldBeFalse();
+    }
+
     [Fact]
     public async Task A_refused_folder_is_said_once_per_reason_and_judged_by_the_boards_app_when_client_json_names_none()
     {
