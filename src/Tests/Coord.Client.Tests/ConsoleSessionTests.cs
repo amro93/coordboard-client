@@ -342,6 +342,26 @@ public sealed class ConsoleSessionTests
         h.Host.AttachedRuns().ShouldHaveSingleItem();
     }
 
+    [Fact]
+    public async Task CB2783_the_report_names_the_hand_started_session_beside_an_open_console_until_it_ends()
+    {
+        var (h, manager, _) = Make();
+        using var host = h;
+        var builder = new AgentReportBuilder(h.Host, h.Config, new PlainProbe(), h.Clock);
+        AgentReport Report() => builder.Build(h.Host.Find(Handle)!);
+        await h.Host.AttachAsync(Handle, 4242, via: AttachVia.Mcp, command: "coordboard-client mcp " + Handle);
+        var since = Report().AttachedAt.ShouldNotBeNull();
+
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        Report().Mode.ShouldBe(AgentModes.ClientRun);
+        Report().AttachedAt.ShouldBe(since, "the terminal session goes on beside the console");
+
+        await h.Host.DetachAsync(h.Host.AttachedFor(Handle)!.RunId, 0);
+        Report().Mode.ShouldBe(AgentModes.ClientRun);
+        Report().AttachedAt.ShouldBeNull("the terminal session has ended; only the console is left");
+        await manager.CloseAsync(Handle, "test");
+    }
+
     private sealed class PlainProbe : IWorkspaceProbe
     {
         public WorkspaceFacts Probe(string dir) => new(true, null, null);
