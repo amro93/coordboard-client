@@ -372,6 +372,9 @@ public sealed class KiloServeSession : IAcpSession
         }
     }
 
+    private string Scoped(string path) =>
+        _target.WorkDir is null ? path : $"{path}?directory={Uri.EscapeDataString(_target.WorkDir)}";
+
     /// <summary>Waits until the live conversation is idle, so the prompt's turn is the next one to close and not one running in the window.</summary>
     private async Task WaitIdleAsync(CancellationToken ct)
     {
@@ -379,7 +382,7 @@ public sealed class KiloServeSession : IAcpSession
         {
             try
             {
-                using var res = await _http.GetAsync("/session/status", ct).ConfigureAwait(false);
+                using var res = await _http.GetAsync(Scoped("/session/status"), ct).ConfigureAwait(false);
                 if (!res.IsSuccessStatusCode) return;
                 using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                 var busy = doc.RootElement.ValueKind == JsonValueKind.Object
@@ -403,7 +406,7 @@ public sealed class KiloServeSession : IAcpSession
         {
             try
             {
-                using var res = await _events.GetAsync("/event", HttpCompletionOption.ResponseHeadersRead, stop).ConfigureAwait(false);
+                using var res = await _events.GetAsync(Scoped("/event"), HttpCompletionOption.ResponseHeadersRead, stop).ConfigureAwait(false);
                 if (!res.IsSuccessStatusCode)
                 {
                     if (res.StatusCode == HttpStatusCode.Unauthorized)
