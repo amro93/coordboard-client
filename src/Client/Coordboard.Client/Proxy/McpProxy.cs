@@ -665,7 +665,7 @@ public sealed class McpProxy(
             {
                 jsonrpc = "2.0",
                 id = loopCall.Value.Id,
-                error = new { code = -32000, message = $"Loop detected: {loopCall.Value.Tool} was called {LoopDetector.Threshold} times with the same arguments in this run. The run is stopped; end your turn." },
+                error = new { code = -32000, message = LoopDetector.Refusal(loopCall.Value.Tool) },
             }));
             var loopCached = new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], loopBytes);
             await WriteCachedResponseAsync(ctx, loopCached, session.SessionId, ct);
@@ -1009,7 +1009,7 @@ public sealed class McpProxy(
             {
                 jsonrpc = "2.0",
                 id = loopCall.Value.Id,
-                error = new { code = -32000, message = $"Loop detected: {loopCall.Value.Tool} was called {LoopDetector.ThresholdFor(loopCall.Value.Tool)} times with the same arguments within {LoopDetector.Window.TotalMinutes:0} minutes. Stop repeating it: change what you do, or end your turn (the board wakes you when something new arrives)." },
+                error = new { code = -32000, message = LoopDetector.Refusal(loopCall.Value.Tool) },
             }), ct);
             return null;
         }
@@ -1242,7 +1242,7 @@ public sealed class McpProxy(
 
                 if (looping)
                 {
-                    log.Write(LogKinds.Loop, binding.Handle, $"loop: {tool} called {LoopDetector.ThresholdFor(tool)}× with the same arguments within {LoopDetector.Window.TotalMinutes:0} min");
+                    log.Write(LogKinds.Loop, binding.Handle, LoopDetector.Reason(tool));
                     JsonElement? id = call.TryGetProperty("id", out var idEl) ? idEl.Clone() : null;
                     return (id, tool);
                 }

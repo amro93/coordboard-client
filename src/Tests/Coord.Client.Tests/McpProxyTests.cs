@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Coordboard.Client;
 using Coordboard.Client.Config;
 using Coordboard.Client.Hosting;
@@ -197,6 +198,21 @@ public sealed class McpProxyTests
         var text = ResponseText(fifth);
         text.ShouldContain("\"id\":5");
         text.ShouldContain("Loop detected");
+    }
+
+    [Theory]
+    [InlineData("task_get", 12)]
+    [InlineData("task_update", 5)]
+    public async Task CB4207_a_loop_is_named_with_the_number_of_calls_for_its_tool(string tool, int calls)
+    {
+        var rig = new Rig();
+        for (var i = 1; i < calls; i++) ResponseText(await rig.SendAsync(Call(tool, "{}", i), bearer: rig.Token)).ShouldNotContain("Loop detected");
+
+        using var answer = JsonDocument.Parse(ResponseText(await rig.SendAsync(Call(tool, "{}", calls), bearer: rig.Token)));
+        answer.RootElement.GetProperty("error").GetProperty("message").GetString().ShouldBe(
+            $"Loop detected: {tool} was called {calls} times with the same arguments within 2 minutes. " +
+            "Stop repeating it: change what you do, or end your turn (the board wakes you when something new arrives).");
+        LoopDetector.Reason(tool).ShouldBe($"loop: {tool} called {calls}× with the same arguments within 2 min");
     }
 
     [Fact]

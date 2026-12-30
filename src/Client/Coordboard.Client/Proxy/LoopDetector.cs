@@ -53,6 +53,15 @@ public sealed class LoopDetector(TimeProvider? clock = null, ISessionRegistry? s
 
     public static int ThresholdFor(string toolName) => ReadTools.Contains(toolName) ? ReadThreshold : Threshold;
 
+    /// <summary>CB-4207: what the agent is told, whichever way it calls the board: the number that counts for this tool.</summary>
+    public static string Refusal(string toolName) =>
+        $"Loop detected: {toolName} was called {ThresholdFor(toolName)} times with the same arguments within {Window.TotalMinutes:0} minutes. " +
+        "Stop repeating it: change what you do, or end your turn (the board wakes you when something new arrives).";
+
+    /// <summary>CB-4207: the same in short, for the activity log and as the reason a run was stopped.</summary>
+    public static string Reason(string toolName) =>
+        $"loop: {toolName} called {ThresholdFor(toolName)}× with the same arguments within {Window.TotalMinutes:0} min";
+
     /// <summary>Registers the run's loop handler; disposing forgets the run's counters.</summary>
     public IDisposable Register(Guid runId, Action<string> onLoop)
     {

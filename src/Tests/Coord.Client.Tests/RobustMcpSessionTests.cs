@@ -518,6 +518,26 @@ public sealed class RobustMcpSessionTests : IAsyncLifetime
         sent.ShouldBe(9);
     }
 
+    [Theory]
+    [InlineData("task_get", 12)]
+    [InlineData("board_done", 5)]
+    public async Task CB4207_a_loop_in_an_http_session_is_named_with_the_number_of_calls_for_its_tool(string tool, int calls)
+    {
+        var sid = await InitSessionAsync();
+        async Task<string> Call(int id)
+        {
+            var r = await _client.SendAsync(PostMcp($$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"tools/call","params":{"name":"{{{tool}}}","arguments":{"id":7} } }""", sid));
+            return await r.Content.ReadAsStringAsync();
+        }
+
+        for (var i = 1; i < calls; i++) (await Call(i)).ShouldNotContain("Loop detected");
+
+        using var answer = JsonDocument.Parse(await Call(calls));
+        answer.RootElement.GetProperty("error").GetProperty("message").GetString().ShouldBe(
+            $"Loop detected: {tool} was called {calls} times with the same arguments within 2 minutes. " +
+            "Stop repeating it: change what you do, or end your turn (the board wakes you when something new arrives).");
+    }
+
     [Fact]
     public async Task Stdio_shim_retries_transient_drops_and_tracks_Last_Event_ID()
     {

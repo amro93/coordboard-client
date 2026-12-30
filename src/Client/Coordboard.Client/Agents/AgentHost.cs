@@ -1421,7 +1421,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         var mcpUrl = supervised ? BoardMcpUrl(cfg.ServerUri!, project) : McpUrl;
         using var leaseCts = new CancellationTokenSource();
         Task? lease = null;
-        var loopReg = _loops.Register(run.RunId, tool => StopRun(a, run.RunId, RunResults.Loop, $"loop: {tool} called {LoopDetector.Threshold}× with the same arguments"));
+        var loopReg = _loops.Register(run.RunId, tool => StopRun(a, run.RunId, RunResults.Loop, LoopDetector.Reason(tool)));
         // CB-1969: all that belongs to the run, dropped at its one end below.
         _sessions.Register(
             new SessionEntry(run.RunId, supervised ? SessionKind.SupervisedClaim : SessionKind.Run, project, a.Handle, run.StartedAt, null),
