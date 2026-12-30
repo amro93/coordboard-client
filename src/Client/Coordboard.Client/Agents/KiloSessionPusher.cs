@@ -96,6 +96,10 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
         public DateTimeOffset CompactedAt;
         public string? FullSession; // CB-2018: the full conversation last reported with auto compact off, and when
         public DateTimeOffset FullAt;
+        public string? FailingCard; // CB-3166: the card and the conversation whose failed turns are being resumed
+        public string? FailingSession;
+        public int Resumes; // how many "continue" prompts were tried for them
+        public bool Errored; // reported errored: no more prompts until a turn ends well or the card changes
     }
 
     /// <summary>CB-2017: the same note is shown once in this time, so repeated pushes don't fill the window.</summary>
@@ -274,7 +278,7 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
 
     /// <summary>
     /// CB-644: watch the session's events for a turn that ended on a provider/network error while the agent has a card
-    /// in progress, and resume it after 1/2/5 min (at most three tries); if none starts, report the agent as errored.
+    /// in progress, and resume it after 1/2/5 min; when three resumes did not help, report the agent as errored.
     /// One watcher per handle, with its own stop: pausing, retiring or removing the agent ends only that stream.
     /// </summary>
     public void StopWatches()
@@ -310,7 +314,8 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
         Func<CancellationToken, Task<bool>>? isActive = null,
         Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit = null,
         Func<string, string?, CancellationToken, Task>? reportCompacted = null,
-        Func<string, string?, CancellationToken, Task>? reportContextFull = null)
+        Func<string, string?, CancellationToken, Task>? reportContextFull = null,
+        Func<string, string?, CancellationToken, Task>? reportNotReplaced = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         var run = _watches.GetOrAdd(target.Handle, _ => new WatchRun());
@@ -324,7 +329,7 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
             run.Cts?.Dispose();
             var cts = CancellationTokenSource.CreateLinkedTokenSource(_watchStop.Token);
             run.Cts = cts;
-            run.Task = Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, isActive, reportLimit, reportCompacted, reportContextFull, run, cts), CancellationToken.None);
+            run.Task = Task.Run(() => WatchLoopAsync(target, cardInProgress, reportError, reportContextRestart, isActive, reportLimit, reportCompacted, reportContextFull, reportNotReplaced, run, cts), CancellationToken.None);
             // The previous loop removes its entry when it ends; a watcher restarted from that run puts it back.
             _watches[target.Handle] = run;
         }
@@ -334,7 +339,8 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
         Func<string, string, CancellationToken, Task> reportError,
         Func<string, string?, CancellationToken, Task>? reportContextRestart, Func<CancellationToken, Task<bool>>? isActive,
         Func<string?, string, DateTimeOffset, CancellationToken, Task>? reportLimit, Func<string, string?, CancellationToken, Task>? reportCompacted,
-        Func<string, string?, CancellationToken, Task>? reportContextFull, WatchRun run, CancellationTokenSource cts)
+        Func<string, string?, CancellationToken, Task>? reportContextFull, Func<string, string?, CancellationToken, Task>? reportNotReplaced,
+        WatchRun run, CancellationTokenSource cts)
     {
         var stop = cts.Token;
         string? lastFailure = null;
@@ -367,11 +373,20 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
                     while (await reader.ReadLineAsync(stop).ConfigureAwait(false) is { } line)
                     {
                         if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                        var data = line[5..].Trim();
+                        if (EndedWell(data) is { } good)
+                        {
+                            // CB-3166: the resumed turn worked: the next failure starts again at the first pause.
+                            if (good == run.FailingSession) run.FailingCard = run.FailingSession = null;
+                            continue;
+                        }
+
                         // MUST 1: only the session-level end of a turn, never a tool/message part that carries an error.
-                        if (!TrySessionError(line[5..].Trim(), out var sessionId, out var error, out var key)) continue;
-                        // MUST 3: one resume cycle per failure.
-                        if (key == lastFailure) continue;
-                        lastFailure = key;
+                        if (!TrySessionError(data, out var sessionId, out var error, out var eventId)) continue;
+                        // MUST 3: one resume per failure. CB-3166: only the event id says that it is the same one: a
+                        // provider that is down gives every turn the same text.
+                        if (eventId is not null && eventId == lastFailure) continue;
+                        lastFailure = eventId;
                         var session = await LatestConversationAsync(http, t, stop).ConfigureAwait(false);
                         if (session is null || (sessionId is not null && sessionId != session.Id)) continue;
                         var card = await cardInProgress(stop).ConfigureAwait(false);
@@ -437,7 +452,6 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
                                         await compacted(done, card, stop).ConfigureAwait(false);
                                     }
 
-                                    lastFailure = key;
                                     continue;
                                 }
 
@@ -453,47 +467,32 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
                                 await FollowAsync(http, t, fresh, FreshBanner(card, "the previous one was full"), stop).ConfigureAwait(false);
                                 await TryPromptToAsync(http, t, fresh, ContextResetPrompt(card, t.WorkDir), stop, startConversation: true).ConfigureAwait(false);
                                 log.Write(LogKinds.Wake, t.Handle, $"kilo session: {reason}; fresh conversation {fresh} started");
-                            }
-                            else
-                            {
-                                log.Write(LogKinds.Error, t.Handle, $"kilo session: {reason}; could not start a fresh conversation");
+                                if (reportContextRestart is { } report)
+                                {
+                                    await report(reason, card, stop).ConfigureAwait(false);
+                                }
+
+                                continue;
                             }
 
-                            if (reportContextRestart is { } report)
+                            // CB-3166: Kilo refused a new conversation: the board hears that, not that one was started; once
+                            // per grace period, as every push into the full conversation fails the same way.
+                            log.Write(LogKinds.Error, t.Handle, $"kilo session: {reason}; could not start a fresh conversation");
+                            if (reportNotReplaced is { } stuck
+                                && (run.FullSession != session.Id || clock.GetUtcNow() - run.FullAt >= CompactGrace))
                             {
-                                await report(reason, card, stop).ConfigureAwait(false);
+                                run.FullSession = session.Id;
+                                run.FullAt = clock.GetUtcNow();
+                                await stuck(reason, card, stop).ConfigureAwait(false);
                             }
 
-                            lastFailure = key;
                             continue;
                         }
 
                         if (card is null) continue;
-                        var resumed = false;
-                        foreach (var delay in RetryDelays)
+                        if (!await ResumeAsync(http, t, run, new FailedTurn(card, session.Id, sessionId, error), reportError, isActive, stop).ConfigureAwait(false))
                         {
-                            await Task.Delay(delay, clock, stop).ConfigureAwait(false);
-                            // CB-644: a pause during the retry wait must not post the continue prompt.
-                            if (!await ActiveAsync(isActive, stop).ConfigureAwait(false))
-                            {
-                                log.Write(LogKinds.Wake, t.Handle, "kilo session watch: the agent was paused or retired during a retry; no resume");
-                                return;
-                            }
-
-                            var latest = await LatestConversationAsync(http, t, stop).ConfigureAwait(false);
-                            if (latest is null || (sessionId is not null && sessionId != latest.Id)) { resumed = true; break; }
-                            // MUST 2: the person/Kilo may have continued it; only an idle session gets a prompt.
-                            if (await BusyAsync(http, latest.Id, stop).ConfigureAwait(false)) { resumed = true; break; }
-                            if (await TryPromptAsync(http, t, $"continue {card}: your last turn failed with {Short(error)}", stop).ConfigureAwait(false))
-                            {
-                                resumed = true;
-                                break;
-                            }
-                        }
-                        if (!resumed)
-                        {
-                            log.Write(LogKinds.Error, t.Handle, $"kilo session: the turn on {card} failed with {Short(error)} and three resumes did not start; reporting errored");
-                            await reportError(card, error, stop).ConfigureAwait(false);
+                            return;
                         }
                     }
                 }
@@ -526,6 +525,59 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
 
             cts.Dispose();
         }
+    }
+
+    /// <summary>CB-3166: a turn that ended on an error: the card, the conversation, the one the event named (may be null) and the error.</summary>
+    private sealed record FailedTurn(string Card, string Session, string? Named, string Error);
+
+    /// <summary>
+    /// CB-644/CB-3166: resumes a failed turn after the next pause. Kilo accepts a prompt also when the model provider is
+    /// down, and the new turn then fails the same way: so the resumes are counted over the failures of one card in one
+    /// conversation, and once they are used up the agent is reported errored, once, and prompted no more. A turn that ends
+    /// well, another card or another conversation starts the count again. False when the agent was paused or retired.
+    /// </summary>
+    private async Task<bool> ResumeAsync(HttpClient http, KiloSessionTarget t, WatchRun run, FailedTurn failed,
+        Func<string, string, CancellationToken, Task> reportError, Func<CancellationToken, Task<bool>>? isActive, CancellationToken stop)
+    {
+        if (run.FailingCard != failed.Card || run.FailingSession != failed.Session)
+        {
+            run.FailingCard = failed.Card;
+            run.FailingSession = failed.Session;
+            run.Resumes = 0;
+            run.Errored = false;
+        }
+
+        while (run.Resumes < RetryDelays.Count)
+        {
+            await Task.Delay(RetryDelays[run.Resumes], clock, stop).ConfigureAwait(false);
+            // CB-644: a pause during the retry wait must not post the continue prompt.
+            if (!await ActiveAsync(isActive, stop).ConfigureAwait(false))
+            {
+                log.Write(LogKinds.Wake, t.Handle, "kilo session watch: the agent was paused or retired during a retry; no resume");
+                return false;
+            }
+
+            var latest = await LatestConversationAsync(http, t, stop).ConfigureAwait(false);
+            if (latest is null || (failed.Named is not null && failed.Named != latest.Id)) return true;
+            // MUST 2: the person/Kilo may have continued it; only an idle session gets a prompt.
+            if (await BusyAsync(http, latest.Id, stop).ConfigureAwait(false)) return true;
+            run.Resumes++;
+            if (await TryPromptAsync(http, t, $"continue {failed.Card}: your last turn failed with {Short(failed.Error)}", stop).ConfigureAwait(false))
+            {
+                return true; // whether the turn it starts goes well shows in the next events
+            }
+        }
+
+        if (run.Errored)
+        {
+            log.Write(LogKinds.Wake, t.Handle, $"kilo session: the turn on {failed.Card} failed again with {Short(failed.Error)}; already reported errored, no resume");
+            return true;
+        }
+
+        run.Errored = true;
+        log.Write(LogKinds.Error, t.Handle, $"kilo session: the turn on {failed.Card} failed with {Short(failed.Error)} and {run.Resumes} resumes did not help; reporting errored");
+        await reportError(failed.Card, failed.Error, stop).ConfigureAwait(false);
+        return true;
     }
 
     /// <summary>CB-644: the caller's pause/retire check, or true when it gave none (tests and older callers).</summary>
@@ -565,10 +617,33 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
         }
     }
 
-    /// <summary>CB-644: a session.error event (not a tool/message part error), with its session and a stable key.</summary>
-    internal static bool TrySessionError(string data, out string? sessionId, out string error, out string key)
+    /// <summary>CB-3166: the conversation whose turn ended without an error (session.turn.close, completed), or null.</summary>
+    internal static string? EndedWell(string data)
     {
-        sessionId = null; error = ""; key = "";
+        if (!data.Contains("session.turn.close", StringComparison.Ordinal)) return null; // most events are message parts
+        try
+        {
+            using var doc = JsonDocument.Parse(data);
+            return doc.RootElement is { ValueKind: JsonValueKind.Object } root
+                && Text(root, "type") == "session.turn.close"
+                && root.TryGetProperty("properties", out var props) && props.ValueKind == JsonValueKind.Object
+                && Text(props, "reason") == "completed"
+                    ? Text(props, "sessionID")
+                    : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        static string? Text(JsonElement o, string name) =>
+            o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    }
+
+    /// <summary>CB-644: a session.error event (not a tool/message part error), with its session and its event id, if it has one.</summary>
+    internal static bool TrySessionError(string data, out string? sessionId, out string error, out string? eventId)
+    {
+        sessionId = null; error = ""; eventId = null;
         try
         {
             using var doc = JsonDocument.Parse(data);
@@ -586,9 +661,7 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
             {
                 error = "session error";
             }
-            var id = root.TryGetProperty("id", out var rid) && rid.ValueKind == JsonValueKind.String ? rid.GetString() : null;
-            var time = root.TryGetProperty("time", out var rt) && rt.ValueKind == JsonValueKind.Number ? rt.GetRawText() : null;
-            key = $"{sessionId}|{id ?? time ?? data}";
+            eventId = root.TryGetProperty("id", out var rid) && rid.ValueKind == JsonValueKind.String ? rid.GetString() : null;
             return true;
         }
         catch (JsonException)

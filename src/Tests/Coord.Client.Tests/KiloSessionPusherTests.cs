@@ -1313,4 +1313,125 @@ public sealed class KiloSessionPusherTests
         reported.ShouldBeTrue();
         kilo.Prompts.Count.ShouldBe(3);
     }
+
+    /// <summary>
+    /// CB-3166: a clock that ends every wait at once and keeps its length; the 5 s before the watch reads the events
+    /// again never end, so a test's events come once.
+    /// </summary>
+    private sealed class QuickClock : TimeProvider
+    {
+        public ConcurrentQueue<TimeSpan> Waits { get; } = new();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (dueTime == TimeSpan.FromSeconds(5)) return base.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            if (dueTime > TimeSpan.Zero) Waits.Enqueue(dueTime);
+            return base.CreateTimer(callback, state, TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private static (KiloSessionPusher Pusher, FakeKilo Kilo, QuickClock Clock) MakeQuick()
+    {
+        var store = CredentialVault.InMemory();
+        store.SetStringAsync(Key, "pw-1").GetAwaiter().GetResult();
+        var kilo = new FakeKilo();
+        var clock = new QuickClock();
+        return (new KiloSessionPusher(store, new ActivityLog(TimeProvider.System), clock, kilo), kilo, clock);
+    }
+
+    private static string Failure(string error, string? id = null) =>
+        "data: {\"type\":\"session.error\"," + (id is null ? "" : "\"id\":\"" + id + "\",")
+        + "\"properties\":{\"sessionID\":\"ses_1\",\"error\":{\"message\":\"" + error + "\"}}}\n\n";
+
+    private static string TurnClosed(string reason) =>
+        "data: {\"type\":\"session.turn.close\",\"properties\":{\"sessionID\":\"ses_1\",\"reason\":\"" + reason + "\"}}\n\n";
+
+    [Fact]
+    public async Task CB3166_resumed_turns_that_all_fail_stop_after_three_and_report_the_agent_errored_once()
+    {
+        var (pusher, kilo, clock) = MakeQuick();
+        // The first failure and the three resumed turns; two more fail later (a board push starts a turn too).
+        kilo.Event = string.Concat(Enumerable.Range(1, 6).Select(i => Failure("Unable to connect", $"evt-{i}") + TurnClosed("error")));
+        var errored = new ConcurrentQueue<string>();
+
+        pusher.Watch(Target, _ => Task.FromResult<string?>("CB-1"), (card, error, _) => { errored.Enqueue($"{card}: {error}"); return Task.CompletedTask; });
+        await WaitFor(() => !errored.IsEmpty);
+        await Task.Delay(150);
+
+        clock.Waits.ShouldBe([TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)]);
+        kilo.Prompts.Count.ShouldBe(3);
+        kilo.Prompts.ShouldAllBe(p => p.Contains("continue CB-1", StringComparison.Ordinal));
+        errored.ShouldBe(["CB-1: Unable to connect"]);
+    }
+
+    [Fact]
+    public async Task CB3166_a_second_failure_with_the_same_text_and_no_event_id_counts()
+    {
+        var (pusher, kilo, clock) = MakeQuick();
+        kilo.Event = Failure("Unable to connect") + Failure("Unable to connect");
+
+        pusher.Watch(Target, _ => Task.FromResult<string?>("CB-1"), (_, _, _) => Task.CompletedTask);
+        await WaitFor(() => kilo.Prompts.Count == 2);
+
+        clock.Waits.ShouldBe([TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)]);
+    }
+
+    [Fact]
+    public async Task CB3166_a_turn_that_ends_well_starts_the_count_again()
+    {
+        var (pusher, kilo, clock) = MakeQuick();
+        kilo.Event = Failure("Unable to connect", "evt-1") + TurnClosed("error") + TurnClosed("completed")
+                     + Failure("Unable to connect", "evt-2") + Failure("Unable to connect", "evt-3") + Failure("Unable to connect", "evt-4");
+        var errored = false;
+
+        pusher.Watch(Target, _ => Task.FromResult<string?>("CB-1"), (_, _, _) => { errored = true; return Task.CompletedTask; });
+        await WaitFor(() => kilo.Prompts.Count == 4);
+        await Task.Delay(100);
+
+        clock.Waits.ShouldBe([TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)]);
+        errored.ShouldBeFalse("only two resumes after the good turn had failed");
+    }
+
+    [Fact]
+    public async Task CB3166_another_card_starts_the_count_again()
+    {
+        var (pusher, kilo, clock) = MakeQuick();
+        kilo.Event = Failure("Unable to connect", "evt-1") + Failure("Unable to connect", "evt-2") + Failure("Unable to connect", "evt-3");
+        var asked = 0;
+
+        pusher.Watch(Target, _ => Task.FromResult<string?>(Interlocked.Increment(ref asked) <= 2 ? "CB-1" : "CB-2"), (_, _, _) => Task.CompletedTask);
+        await WaitFor(() => kilo.Prompts.Count == 3);
+
+        clock.Waits.ShouldBe([TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1)]);
+    }
+
+    [Fact]
+    public async Task CB3166_a_full_conversation_that_cannot_be_replaced_is_reported_as_that()
+    {
+        using var h = new HostHarness(cfg => cfg.Agents["kilo-dev"] = new AgentLocalConfig { KiloSessionPort = 47800, AttachedOnly = true, WorkDir = @"D:\work\kilo-dev" });
+        h.AddAgent("kilo-dev");
+        var (pusher, kilo, _) = MakeQuick();
+        pusher.SetConversation(Target.Handle, "fresh");
+        h.Host.SessionPusher = pusher;
+        kilo.CreateStatus = HttpStatusCode.InternalServerError;
+        kilo.Event = Failure("prompt is too long: 1048999 tokens > 1048576 maximum", "evt-1") + Failure("prompt is too long: 1048999 tokens > 1048576 maximum", "evt-2");
+
+        h.Host.SubscribeKiloSessions();
+        await WaitFor(() => Statuses(h).Count > 0);
+        await Task.Delay(100);
+
+        var status = Statuses(h).ShouldHaveSingleItem();
+        status.ShouldContain("could not be replaced");
+        status.ShouldNotContain("a fresh conversation was started");
+        kilo.Created.ShouldBe(0);
+        kilo.Prompts.ShouldBeEmpty();
+    }
+
+    private static List<string> Statuses(HostHarness h)
+    {
+        lock (h.Api.ToolCalls)
+        {
+            return [.. h.Api.ToolCalls.Where(c => c.Item1 == "board_status").Select(c => System.Text.Json.JsonSerializer.SerializeToElement(c.Item2).GetProperty("text").GetString()!)];
+        }
+    }
 }

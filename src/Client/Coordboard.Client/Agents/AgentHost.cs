@@ -3217,7 +3217,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             _ => Task.FromResult(WatchActive(kilo.Handle)),
             (card, error, until, c) => ReportSessionLimitAsync(kilo.Handle, kilo.WorkDir, card, error, until, c),
             (text, card, c) => ReportCompactedAsync(kilo.Handle, text, card, c),
-            (reason, card, c) => ReportContextFullAsync(kilo.Handle, reason, card, c));
+            (reason, card, c) => ReportContextFullAsync(kilo.Handle, reason, card, c),
+            (reason, card, c) => ReportNotReplacedAsync(kilo.Handle, reason, card, c));
 
     /// <summary>
     /// CB-767: the agent's own app session (a Kilo session) hit the provider's usage limit. Like a headless run's limit:
@@ -3552,6 +3553,22 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
+    /// <summary>CB-3166: tell the board a conversation is full and Kilo refused to start another one.</summary>
+    private async Task ReportNotReplacedAsync(string handle, string reason, string? card, CancellationToken ct)
+    {
+        try
+        {
+            var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
+            var text = reason.Length <= 200 ? reason : reason[..200];
+            await _api.CallToolAsync(token, _config.Current.Project!, "board_status",
+                new { text = $"context full{(card is null ? "" : $" on {card}")}: {text}; the conversation could not be replaced: start a new one in Kilo, or restart the agent's session" }, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _log.Write(LogKinds.Error, handle, $"report full context failed: {e.Message}");
+        }
+    }
+
     /// <summary>CB-754: tell the board the agent's conversation was compacted (its status line and run history show it).</summary>
     private async Task ReportCompactedAsync(string handle, string text, string? card, CancellationToken ct)
     {
@@ -3568,7 +3585,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
-    /// <summary>CB-644: tell the board the session is errored after three resumes did not start.</summary>
+    /// <summary>CB-644: tell the board the session is errored after three resumes did not help.</summary>
     private async Task ReportErroredAsync(string handle, string card, string error, CancellationToken ct)
     {
         var text = error.Length <= 200 ? error : error[..200];
