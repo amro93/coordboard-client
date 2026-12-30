@@ -1,4 +1,5 @@
 using Coordboard.Client.Agents;
+using Coordboard.Client.Config;
 using Coordboard.Client.Server;
 
 namespace Coord.Client.Tests;
@@ -154,5 +155,104 @@ public sealed class FalseLimitTests
 
         h.Host.SyncAgents([Info(id, Agent, null), Info(h.Host.Find("kilo-web")!.ParticipantId, "kilo-web", null)]);
         h.Host.View(h.Host.Find("kilo-web")!).StatusDetail.ShouldBeNull();
+    }
+
+    private const string Other = "kilo-web";
+
+    /// <summary>CB-4101: one agent's limit pauses the app, and a message for the other one is turned away.</summary>
+    private static async Task<Guid> TurnedAwayAsync(HostHarness h)
+    {
+        var id = h.AddAgent(Agent);
+        h.AddAgent(Other);
+        await h.RunOnceAsync(1, TimeSpan.FromSeconds(5), Agent, "Error: usage limit reached, try again in 2 hours");
+        await HostHarness.Eventually(() => h.Host.Find(Agent)!.LimitTakenAt is not null);
+        (await h.Host.WakeAsync(Other, "push message")).Outcome.ShouldBe(WakeOutcome.SlotsBusy);
+        h.Host.View(h.Host.Find(Other)!).StatusDetail!.ShouldContain("work is waiting for this agent");
+        h.Clock.Advance(TimeSpan.FromSeconds(15));
+        return id;
+    }
+
+    [Fact]
+    public async Task An_agent_the_pause_turned_away_runs_at_once_when_the_board_clears_the_other_ones_limit()
+    {
+        using var h = TextApp();
+        var id = await TurnedAwayAsync(h);
+
+        h.Host.SyncAgents([Info(id, Agent, null), Info(h.Host.Find(Other)!.ParticipantId, Other, null)]);
+
+        await HostHarness.Eventually(() => h.Host.Find(Other)!.Running); // the clock stands still: not its timer
+        h.Host.Find(Other)!.NextWakeAt.ShouldBeNull();
+        h.Host.View(h.Host.Find(Other)!).Status.ShouldBe("working");
+    }
+
+    [Fact]
+    public async Task An_agent_the_pause_turned_away_waits_for_the_new_end_when_the_board_shortens_the_limit()
+    {
+        using var h = TextApp();
+        var id = await TurnedAwayAsync(h);
+        var end = h.Clock.GetUtcNow().AddMinutes(30);
+
+        h.Host.SyncAgents([Info(id, Agent, end), Info(h.Host.Find(Other)!.ParticipantId, Other, null)]);
+
+        await HostHarness.Eventually(() => h.Host.Find(Other)!.NextWakeAt == end);
+        var view = h.Host.View(h.Host.Find(Other)!);
+        view.Status.ShouldBe("waiting");
+        view.StatusDetail!.ShouldContain($"until {end:u}");
+        h.Clock.Advance(TimeSpan.FromMinutes(30));
+        await HostHarness.Eventually(() => h.Host.Find(Other)!.Running);
+    }
+
+    [Fact]
+    public async Task An_agent_nothing_waits_for_is_not_started_when_the_pause_ends()
+    {
+        using var h = TextApp();
+        var id = await TurnedAwayAsync(h);
+        h.AddAgent("kilo-free");
+
+        h.Host.SyncAgents([Info(id, Agent, null), Info(h.Host.Find(Other)!.ParticipantId, Other, null), Info(h.Host.Find("kilo-free")!.ParticipantId, "kilo-free", null)]);
+
+        await HostHarness.Eventually(() => h.Host.Find(Other)!.Running);
+        h.Host.Find("kilo-free")!.LastWakeAt.ShouldBeNull();
+        h.Host.View(h.Host.Find("kilo-free")!).Status.ShouldBe("idle");
+    }
+
+    [Fact]
+    public async Task An_agent_of_another_project_on_this_computer_runs_too_when_the_limit_is_cleared()
+    {
+        var shared = new MachineSlots(new ConfigStore(null, new ClientConfig()), new Microsoft.Extensions.Time.Testing.FakeTimeProvider(HostHarness.Start));
+        using var bim = new HostHarness(cfg => cfg.Adapters["fake"].Parser = "text", slots: shared);
+        using var cb2 = new HostHarness(cfg => cfg.Project = "CB2", slots: shared);
+        var id = bim.AddAgent(Agent);
+        cb2.AddAgent(Other);
+        await bim.RunOnceAsync(1, TimeSpan.FromSeconds(5), Agent, "Error: usage limit reached, try again in 2 hours");
+        await HostHarness.Eventually(() => bim.Host.Find(Agent)!.LimitTakenAt is not null);
+        (await cb2.Host.WakeAsync(Other, "push message")).Outcome.ShouldBe(WakeOutcome.SlotsBusy);
+
+        bim.Host.SyncAgents([Info(id, Agent, null)]);
+
+        await HostHarness.Eventually(() => cb2.Host.Find(Other)!.Running);
+    }
+
+    [Fact]
+    public async Task An_agent_whose_work_waits_for_a_run_slot_is_not_shown_as_idle()
+    {
+        using var h = new HostHarness(cfg => cfg.RunSlots["fake"] = 1);
+        h.AddAgent(Agent);
+        h.AddAgent(Other);
+        var (_, running) = await h.StartRunAsync(Agent);
+        h.Host.View(h.Host.Find(Other)!).Status.ShouldBe("idle");
+        (await h.Host.WakeAsync(Other, "push message")).Outcome.ShouldBe(WakeOutcome.SlotsBusy);
+
+        var view = h.Host.View(h.Host.Find(Other)!);
+        view.Status.ShouldBe("waiting");
+        view.StatusDetail!.ShouldContain("run slots of this machine are taken");
+        var report = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, Path.GetTempPath()).Build(h.Host.Find(Other)!);
+        report.Status.ShouldBe("waiting"); // the board says so too
+        report.StatusReason!.ShouldContain("work is waiting for this agent");
+
+        running.ExitWith(0);
+        await HostHarness.Eventually(() => h.Slots.Running().Count == 0);
+        h.Clock.Advance(MachineSlots.Retry);
+        await HostHarness.Eventually(() => h.Host.Find(Other)!.Running);
     }
 }

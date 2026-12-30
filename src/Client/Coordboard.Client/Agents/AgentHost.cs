@@ -203,6 +203,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         _alertEvents = alertEvents ?? new Hosting.SupervisorAlertEvents(clock);
         _supervisorMetrics = supervisorMetrics ?? new Hosting.SupervisorMetrics(_alertEvents);
         _slots = slots ?? new MachineSlots(config, clock, _supervisorMetrics);
+        _slots.Eased += WakeTurnedAway;
         _leftovers = leftovers ?? new WorktreeLeftovers(new GitCli());
         _workspace = workspace ?? new GitWorkspaceProbe();
         _worktrees = worktrees;
@@ -661,12 +662,18 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         _metrics?.Record(Hosting.MetricSeries.Wakes, handle);
         if (await NeedsFolderAsync(handle, a, ct).ConfigureAwait(false))
         {
+            lock (a.Gate)
+            {
+                a.TurnedAway = null;
+            }
+
             return new WakeResult(WakeOutcome.NeedsFolder);
         }
 
         var now = _clock.GetUtcNow();
         lock (a.Gate)
         {
+            a.TurnedAway = null; // set again below when it is still so
             if (a.Retired)
             {
                 return new WakeResult(WakeOutcome.Retired);
@@ -749,6 +756,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 _log.Write(LogKinds.Wake, handle, $"waits: {why}; tries again at {retryAt:HH:mm:ss} UTC ({reason})");
                 _metrics?.Record(Hosting.MetricSeries.SlotRefusals, handle);
                 ScheduleWake(a, retryAt, why);
+                a.TurnedAway = why;
                 return new WakeResult(WakeOutcome.SlotsBusy);
             }
 
@@ -790,6 +798,25 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             {
                 _ = WakeAsync(a.Handle, "queued wake");
             }
+        }
+    }
+
+    /// <summary>
+    /// CB-4101: the pause of <paramref name="app"/> on this computer ended early or got shorter: the agents it turned away are
+    /// tried again now, not at the old end. One that still can't start is turned away again, until the new end.
+    /// </summary>
+    private void WakeTurnedAway(string app)
+    {
+        foreach (var a in _agents.Values.Where(x => string.Equals(ProviderOf(x), app, StringComparison.OrdinalIgnoreCase)))
+        {
+            lock (a.Gate)
+            {
+                if (a.TurnedAway is null) continue;
+                a.WakeTimer?.Dispose(); // it was set for the old end
+                a.NextWakeAt = null;
+            }
+
+            _ = WakeAsync(a.Handle, $"the pause of {app} on this computer was ended or shortened");
         }
     }
 
@@ -4151,17 +4178,31 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     /// <summary>
     /// CB-3925: why the client starts no run for this agent although it has no limit of its own: its app is paused on this
-    /// computer. Null when it isn't, or when the agent works in a session of its own, which the pause doesn't hold.
+    /// computer. CB-4101: or a wake found no free run slot, so its work waits. Null when neither is so, or when the agent works in
+    /// a session of its own, which takes no slot.
     /// </summary>
-    public string? AppPaused(AgentState a) =>
-        _slots.PausedUntil(ProviderOf(a)) is { } until && AttachedFor(a.Handle) is null && !IsAttachedOnly(a.Handle) && KiloSession(a.Handle) is null
-            ? $"{ProviderOf(a)} is paused on this computer until {until:u} (a usage limit or a failed sign-in)"
-            : null;
+    public string? HeldUp(AgentState a)
+    {
+        if (AttachedFor(a.Handle) is not null || IsAttachedOnly(a.Handle) || KiloSession(a.Handle) is not null) return null;
+        string? turnedAway;
+        lock (a.Gate)
+        {
+            turnedAway = a.TurnedAway;
+        }
+
+        if (_slots.PausedUntil(ProviderOf(a)) is { } until)
+        {
+            return $"{ProviderOf(a)} is paused on this computer until {until:u} (a usage limit or a failed sign-in)"
+                   + (turnedAway is null ? "" : "; work is waiting for this agent");
+        }
+
+        return turnedAway is null ? null : $"work is waiting for this agent: {turnedAway}";
+    }
 
     public AgentView View(AgentState a)
     {
         var now = _clock.GetUtcNow();
-        var appPaused = AppPaused(a);
+        var heldUp = HeldUp(a);
         lock (a.Gate)
         {
             var (status, detail) = a switch
@@ -4174,7 +4215,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 _ when a.BackoffUntil > now => ("waiting", $"back-off until {a.BackoffUntil:HH:mm:ss}"),
                 { Retired: true } => ("idle", "retired"),
                 { WaitingForSessionSince: { } since } => ("no session", $"messages waiting since {since:HH:mm:ss}: attach a session"),
-                _ when appPaused is not null => ("waiting", appPaused),
+                _ when heldUp is not null => ("waiting", heldUp),
                 _ => ("idle", null),
             };
             var today = now.UtcDateTime.Date;
@@ -4671,6 +4712,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     public void Dispose()
     {
         _reportRetryCts.Cancel();
+        _slots.Eased -= WakeTurnedAway; // the slots outlive one project's host
         foreach (var a in _agents.Values)
         {
             a.WakeTimer?.Dispose();
