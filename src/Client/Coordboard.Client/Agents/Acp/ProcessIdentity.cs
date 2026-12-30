@@ -13,6 +13,9 @@ internal sealed record ProcessIdentity(int Pid, string Started, string Program)
     /// <summary>The number and the start as one text.</summary>
     public string Key => $"{Pid.ToString(CultureInfo.InvariantCulture)}@{Started}";
 
+    /// <summary>What Linux puts behind the name of a program whose file was removed or replaced while it runs.</summary>
+    private const string Deleted = " (deleted)";
+
     private static readonly Lazy<string> Boot = new(() =>
     {
         try
@@ -37,6 +40,24 @@ internal sealed record ProcessIdentity(int Pid, string Started, string Program)
 
         return new ProcessIdentity(pid, count, ProgramOf(pid));
     }
+
+    /// <summary>
+    /// CB-4053: whether it is the process that was written down: the same number, start and program. A program whose file was replaced
+    /// meanwhile, as an update of the agent app does, is still the same one. An unknown program is never the same.
+    /// </summary>
+    public bool Is(int pid, string started, string program)
+    {
+        var known = Named(program);
+        return Pid == pid && Started == started && known.Length > 0 && Named(Program) == known;
+    }
+
+    private static string Named(string program) =>
+        Directory.Exists("/proc") && program.EndsWith(Deleted, StringComparison.Ordinal) ? program[..^Deleted.Length] : program;
+
+    /// <summary>CB-4053, Linux: the count in a <see cref="Started"/> of this boot; null for one of an earlier boot, of which nothing runs any more.</summary>
+    internal static long? CountOfThisBoot(string started) =>
+        Boot.Value.Length > 0 && started.StartsWith($"{Boot.Value}/", StringComparison.Ordinal)
+        && long.TryParse(started.AsSpan(Boot.Value.Length + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var count) ? count : null;
 
     private static string ProgramOf(int pid)
     {

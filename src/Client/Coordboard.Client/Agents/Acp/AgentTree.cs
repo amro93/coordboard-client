@@ -18,12 +18,61 @@ internal sealed class AgentTree
     private readonly Lock _gate = new();
     private readonly Dictionary<int, long> _members = [];
     private readonly int _root;
+    private readonly IReadOnlyCollection<int> _clients;
+    private readonly HashSet<int> _above = [];
 
-    public AgentTree(int root)
+    /// <param name="root">The agent.</param>
+    /// <param name="clients">
+    /// CB-4053: the clients that run now, the caller first. An agent's shell may have started one. They, what they started and what
+    /// the caller was started by are never in the tree.
+    /// </param>
+    public AgentTree(int root, IReadOnlyCollection<int>? clients = null)
+        : this(root, Started(root) ?? 0, clients ?? [])
+    {
+    }
+
+    /// <summary>CB-4053: the tree of an agent that has ended itself: its process group, and what that started. <paramref name="started"/> is the agent's own start.</summary>
+    public AgentTree(int root, long started, IReadOnlyCollection<int> clients)
     {
         _root = root;
-        _members[root] = Started(root) ?? 0;
+        _clients = clients;
+        _members[root] = started;
+        if (clients.Count > 0)
+        {
+            foreach (var pid in Line(clients.First(), Parents(out _))) _above.Add(pid);
+        }
+
         Look();
+    }
+
+    /// <summary>CB-4053: whether the process is a client, was started by one, or is one the caller was started by: it is not ended.</summary>
+    public bool Spares(int pid) => _clients.Count > 0 && Spares(pid, Parents(out _));
+
+    private bool Spares(int pid, Dictionary<int, int> parents) =>
+        _clients.Count > 0 && (_above.Contains(pid) || Line(pid, parents).Any(_clients.Contains));
+
+    /// <summary>The process, its parent, and theirs. A parent that started later only has the number of the real one.</summary>
+    private static List<int> Line(int pid, Dictionary<int, int> parents)
+    {
+        var line = new List<int> { pid };
+        while (parents.TryGetValue(pid, out var parent) && parent > 0 && !line.Contains(parent)
+            && Started(parent) is { } above && Started(pid) is { } below && above <= below)
+        {
+            line.Add(parent);
+            pid = parent;
+        }
+
+        return line;
+    }
+
+    /// <summary>
+    /// CB-4053: who runs in the process group with this number and started at <paramref name="since"/> or later. Linux only: elsewhere
+    /// the groups are not seen, and this is empty.
+    /// </summary>
+    internal static IReadOnlyList<int> GroupOf(int group, long since)
+    {
+        Parents(out var groups);
+        return [.. groups.Where(g => g.Value == group && Started(g.Key) >= since).Select(g => g.Key).Order()];
     }
 
     /// <summary>The processes of the tree that still run.</summary>
@@ -82,7 +131,8 @@ internal sealed class AgentTree
             {
                 foreach (var (pid, group) in groups)
                 {
-                    if (group == _root && !_members.ContainsKey(pid) && Started(pid) is { } started && started >= _members[_root]) _members[pid] = started;
+                    if (group == _root && !_members.ContainsKey(pid) && Started(pid) is { } started && started >= _members[_root]
+                        && !Spares(pid, parents)) _members[pid] = started;
                 }
             }
 
@@ -93,7 +143,7 @@ internal sealed class AgentTree
                 {
                     if (_members.ContainsKey(pid) || !_members.TryGetValue(parent, out var since)) continue;
                     if (parents.ContainsKey(parent) && Started(parent) is { } now && now != since) continue; // the parent's id is another process now
-                    if (Started(pid) is not { } started || started < since) continue;
+                    if (Started(pid) is not { } started || started < since || Spares(pid, parents)) continue;
                     _members[pid] = started;
                     found = true;
                 }

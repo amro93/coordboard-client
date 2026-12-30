@@ -14,6 +14,7 @@ namespace Coord.Client.Tests;
 public sealed class AcpProcessLedgerTests : IDisposable
 {
     private const string GoneClient = "2147483646@1";
+    private const int NextClient = 2147483644;
 
     private readonly string _dir = Directory.CreateTempSubdirectory("cb1971-").FullName;
     private readonly ActivityLog _log = new(TimeProvider.System);
@@ -75,7 +76,14 @@ public sealed class AcpProcessLedgerTests : IDisposable
         return new AcpProcessRow(process.Id, id.Started, id.Program, "CB", "kilo-dev", null, GoneClient);
     }
 
-    private AcpProcessLedger NewClient() => new(_store, _log);
+    /// <summary>The client that runs here: the test process, which starts the agents.</summary>
+    private AcpProcessLedger ThisClient() => new(_store, _log);
+
+    /// <summary>
+    /// A client that starts later. Not the test process: that is the parent of the agents here, and a client spares what it started
+    /// (CB-4053). A real one is never the parent of what an earlier client left, so its number is one that no process has.
+    /// </summary>
+    private AcpProcessLedger NewClient() => new(_store, _log, $"{NextClient}@1", NextClient);
 
     [Fact]
     public async Task What_a_client_that_is_gone_left_with_two_sessions_running_is_ended_with_its_children()
@@ -145,6 +153,165 @@ public sealed class AcpProcessLedgerTests : IDisposable
         await NewClient().ReapAsync();
 
         Runs(other.Id).ShouldBeTrue();
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+        var line = _log.Snapshot().ShouldHaveSingleItem(); // CB-4053: a row that goes while its process runs is said
+        line.Message.ShouldContain($"process {other.Id}");
+        line.Message.ShouldContain("it is left running");
+    }
+
+    /// <summary>CB-4053: process groups and replaced files are seen on Linux only, and setsid makes the group.</summary>
+    private static bool SeesGroups => Directory.Exists("/proc") && GracefulStop.SetSid() is not null;
+
+    private static async Task EndAloneAsync(int pid)
+    {
+        using var process = Process.GetProcessById(pid);
+        process.Kill();
+        await HostHarness.Eventually(() => !Runs(pid));
+    }
+
+    [Fact]
+    public async Task A_child_that_outlived_its_agent_is_ended()
+    {
+        if (!SeesGroups) return;
+        using var agent = Agent(new AcpProcessLedger(_store, _log, GoneClient), "child", "kilo-dev");
+        await HostHarness.Eventually(() => Pids().Length == 2);
+        var root = _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid;
+        var child = Pids().Single(p => p != root);
+        await EndAloneAsync(root);
+        Runs(child).ShouldBeTrue();
+
+        await NewClient().ReapAsync();
+
+        Runs(child).ShouldBeFalse();
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+        var line = _log.Snapshot().ShouldHaveSingleItem();
+        line.Agent.ShouldBe("kilo-dev");
+        line.Message.ShouldStartWith($"ended process {child}, started by ");
+    }
+
+    [Fact]
+    public async Task A_group_that_does_not_carry_the_clients_mark_is_named_and_not_touched()
+    {
+        if (!SeesGroups) return;
+        // Another program that got the number: it leads a group of its own, and has ended while its child runs.
+        var start = new ProcessStartInfo(GracefulStop.SetSid()!, ["dotnet", FakeAgent, "acp"]) { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true };
+        start.Environment["FAKE_ACP"] = "child";
+        start.Environment["FAKE_PIDS"] = PidFile;
+        start.Environment[AcpProcessLedger.StartedBy] = "2147483645@1"; // not the client of the row
+        var stranger = Process.Start(start)!;
+        _started.Add(stranger);
+        await HostHarness.Eventually(() => Pids().Length == 2);
+        var child = Pids().Single(p => p != stranger.Id);
+        try
+        {
+            _store.SaveAcpProcess(RowOf(stranger));
+            await EndAloneAsync(stranger.Id);
+
+            await NewClient().ReapAsync();
+
+            Runs(child).ShouldBeTrue();
+            _store.LoadAcpProcesses().ShouldBeEmpty();
+            _log.Snapshot().ShouldHaveSingleItem().Message.ShouldStartWith($"process {child} may be left from ");
+        }
+        finally
+        {
+            await EndAloneAsync(child);
+        }
+    }
+
+    /// <summary>An agent of a client that is gone, with two programs it started; the second one stands for a client.</summary>
+    private async Task<(StdioAcpTransport Agent, int Root, int Other, int Client)> AgentWithAClientAsync()
+    {
+        var command = new AcpAgentCommand("sh", ["-c", "sleep 600 & sleep 600 & wait"], null) { Owner = new AcpProcessOwner("CB", "kilo-dev", Guid.NewGuid()) };
+        var agent = new StdioAcpTransport(command, _dir, new AcpOptions(), NullLogger.Instance, new AcpProcessLedger(_store, _log, GoneClient));
+        agent.Start();
+        var root = _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid;
+        await HostHarness.Eventually(() => AgentTree.GroupOf(root, 0).Count(p => ProcessIdentity.Of(p)?.Program.Contains("sh", StringComparison.Ordinal) == false) == 2);
+        // It answers nothing, so what it has become since setsid is written here.
+        _store.SaveAcpProcess(_store.LoadAcpProcesses().Single() with { Program = ProcessIdentity.Of(root)!.Program });
+        var children = AgentTree.GroupOf(root, 0).Where(p => p != root).ToList();
+        return (agent, root, children[0], children[1]);
+    }
+
+    [Fact]
+    public async Task A_client_that_the_ended_agents_shell_started_does_not_end_itself()
+    {
+        if (!SeesGroups) return;
+        var (agent, root, other, self) = await AgentWithAClientAsync();
+        using var ends = agent;
+        await EndAloneAsync(root);
+        try
+        {
+            await new AcpProcessLedger(_store, _log, ProcessIdentity.Of(self)!.Key, self).ReapAsync();
+
+            Runs(self).ShouldBeTrue();
+            Runs(other).ShouldBeFalse("the rest of the group is the agent's");
+            _store.LoadAcpProcesses().ShouldBeEmpty("the next start has nothing to repeat");
+            _log.Snapshot().ShouldContain(e => e.Message.StartsWith($"left running: process {self} ", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await EndAloneAsync(self);
+        }
+    }
+
+    [Fact]
+    public async Task A_client_does_not_end_the_agent_it_was_started_from()
+    {
+        if (!SeesGroups) return;
+        var (agent, root, other, self) = await AgentWithAClientAsync();
+        using var ends = agent;
+
+        await new AcpProcessLedger(_store, _log, ProcessIdentity.Of(self)!.Key, self).ReapAsync();
+
+        new[] { root, other, self }.ShouldAllBe(p => Runs(p));
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+        _log.Snapshot().ShouldHaveSingleItem().Message.ShouldEndWith("this client was started from it");
+    }
+
+    [Fact]
+    public async Task Another_client_that_still_runs_is_not_ended_with_the_agent_that_started_it()
+    {
+        if (!SeesGroups) return;
+        var (agent, root, other, second) = await AgentWithAClientAsync();
+        using var ends = agent;
+        var its = Endless();
+        _store.SaveAcpProcess(RowOf(its) with { Client = ProcessIdentity.Of(second)!.Key });
+        await EndAloneAsync(root);
+        try
+        {
+            await NewClient().ReapAsync();
+
+            Runs(second).ShouldBeTrue();
+            Runs(its.Id).ShouldBeTrue();
+            Runs(other).ShouldBeFalse();
+            _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid.ShouldBe(its.Id);
+        }
+        finally
+        {
+            await EndAloneAsync(second);
+        }
+    }
+
+    [Fact]
+    public async Task An_agent_whose_program_file_was_replaced_is_ended()
+    {
+        if (!Directory.Exists("/proc") || !File.Exists("/bin/sleep")) return;
+        // It keeps its name: where sleep is one of many in a single program (Ubuntu 26.04), a copy with another name ends at once.
+        var app = Path.Combine(_dir, "sleep");
+        File.Copy("/bin/sleep", app);
+        var agent = Process.Start(new ProcessStartInfo(app, ["600"]) { UseShellExecute = false })!;
+        _started.Add(agent);
+        await HostHarness.Eventually(() => ProcessIdentity.Of(agent.Id)?.Program == app);
+        _store.SaveAcpProcess(RowOf(agent));
+        File.Delete(app);
+        File.Copy("/bin/sleep", app);
+        ProcessIdentity.Of(agent.Id)!.Program.ShouldBe($"{app} (deleted)");
+
+        await NewClient().ReapAsync();
+
+        Runs(agent.Id).ShouldBeFalse();
+        _store.LoadAcpProcesses().ShouldBeEmpty();
     }
 
     [Fact]
@@ -163,7 +330,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
     [Fact]
     public async Task An_agent_is_on_the_list_from_its_start_until_its_end()
     {
-        using var agent = Agent(NewClient(), "", "kilo-dev");
+        using var agent = Agent(ThisClient(), "", "kilo-dev");
         var row = _store.LoadAcpProcesses().ShouldHaveSingleItem();
         (row.Project, row.Handle, row.RunId is null).ShouldBe(("CB", "kilo-dev", false));
         row.Client.ShouldBe(ProcessIdentity.Of(Environment.ProcessId)!.Key);
@@ -176,14 +343,14 @@ public sealed class AcpProcessLedgerTests : IDisposable
     [Fact]
     public async Task An_agent_that_is_only_disposed_goes_off_the_list_too()
     {
-        var agent = Agent(NewClient(), "child", "kilo-dev");
+        var agent = Agent(ThisClient(), "child", "kilo-dev");
         await HostHarness.Eventually(() => Pids().Length == 2);
 
         agent.Dispose();
 
         await HostHarness.Eventually(() => !Pids().Any(Runs));
         // Its processes may have needed a moment longer than the dispose looks: then the next client takes the row off.
-        await new AcpProcessLedger(_store, _log, "2147483645@1").ReapAsync();
+        await NewClient().ReapAsync();
         _store.LoadAcpProcesses().Where(r => Runs(r.Pid)).ShouldBeEmpty();
     }
 
@@ -206,7 +373,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
     [Fact]
     public async Task An_agent_belongs_to_the_client()
     {
-        using var agent = Agent(NewClient(), "", "kilo-dev");
+        using var agent = Agent(ThisClient(), "", "kilo-dev");
         await HostHarness.Eventually(() => Pids().Length == 1);
         var pid = Pids()[0];
 

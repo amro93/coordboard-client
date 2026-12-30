@@ -117,6 +117,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         psi.CreateNoWindow = true;
         // CB-1204: the agent's configured environment (e.g. CLAUDE_CODE_EXECUTABLE), on top of the client's.
         foreach (var (name, value) in _agent.Environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
+        if (_ledger is { Client.Length: > 0 }) psi.Environment[AcpProcessLedger.StartedBy] = _ledger.Client; // CB-4053
         try
         {
             _proc = Process.Start(psi) ?? throw new AcpStartException(AcpFailure.StartFailed, $"'{_agent}' did not start");
