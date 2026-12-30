@@ -74,6 +74,9 @@ public sealed class AcpProcessLedgerTests : IDisposable
 
     private int[] Pids() => FakeAgentPids.Read(PidFile);
 
+    /// <summary>CB-4271: until the fake agents and their children run. Each is a dotnet start, which a busy machine takes seconds for.</summary>
+    private Task StartedAsync(int processes) => HostHarness.Eventually(() => Pids().Length == processes, 30_000);
+
     private static bool Runs(int pid) => ProcessIdentity.Of(pid) is not null;
 
     private AcpProcessRow RowOf(Process process)
@@ -97,7 +100,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
         var crashed = new AcpProcessLedger(_store, _log, GoneClient);
         using var first = Agent(crashed, "deaf,child", "kilo-dev");
         using var second = Agent(crashed, "deaf,child", "claude-dev");
-        await HostHarness.Eventually(() => Pids().Length == 4);
+        await StartedAsync(4);
         _store.LoadAcpProcesses().Select(r => r.Handle).ShouldBe(["kilo-dev", "claude-dev"], ignoreOrder: true);
         var all = Pids();
         // The first answer writes the program again: not Windows, for the process became another one after its start; Windows, for it
@@ -181,7 +184,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
     {
         if (!SeesGroups) return;
         using var agent = Agent(new AcpProcessLedger(_store, _log, GoneClient), "child", "kilo-dev");
-        await HostHarness.Eventually(() => Pids().Length == 2);
+        await StartedAsync(2);
         var root = _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid;
         var child = Pids().Single(p => p != root);
         await EndAloneAsync(root);
@@ -207,7 +210,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
         start.Environment[AcpProcessLedger.StartedBy] = "2147483645@1"; // not the client of the row
         var stranger = Process.Start(start)!;
         _started.Add(stranger);
-        await HostHarness.Eventually(() => Pids().Length == 2);
+        await StartedAsync(2);
         var child = Pids().Single(p => p != stranger.Id);
         try
         {
@@ -351,7 +354,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
     public async Task An_agent_that_is_only_disposed_goes_off_the_list_too()
     {
         var agent = Agent(ThisClient(), "child", "kilo-dev");
-        await HostHarness.Eventually(() => Pids().Length == 2);
+        await StartedAsync(2);
 
         agent.Dispose();
 
@@ -390,7 +393,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
         var stranger = Endless(); // the same program, started by nobody of ours
         // It has said nothing yet, so on Linux the list still has the program it was started with (setsid).
         using var run = Run(new AcpProcessLedger(_store, _log, GoneClient), "deaf,child", Owner);
-        await HostHarness.Eventually(() => Pids().Length == 2);
+        await StartedAsync(2);
         var all = Pids();
         _store.LoadAcpProcesses().ShouldHaveSingleItem().Handle.ShouldBe("kilo-dev");
         await HostHarness.Eventually(() => _store.LoadAcpProcesses().Single().Program.Length > 0, 30_000); // Windows may name it a moment later
@@ -425,7 +428,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
     {
         if (!SeesGroups) return;
         using var run = Run(new AcpProcessLedger(_store, _log, GoneClient), "child", Owner);
-        await HostHarness.Eventually(() => Pids().Length == 2);
+        await StartedAsync(2);
         var root = _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid;
         var child = Pids().Single(p => p != root);
         run.CloseInput();
@@ -545,7 +548,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
     public async Task A_program_that_is_no_agent_is_not_on_the_list()
     {
         using var run = Run(ThisClient(), "", owner: null);
-        await HostHarness.Eventually(() => Pids().Length == 1);
+        await StartedAsync(1);
         _store.LoadAcpProcesses().ShouldBeEmpty();
         run.CloseInput();
         await run.Exit.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
@@ -555,7 +558,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
     public async Task An_agent_belongs_to_the_client()
     {
         using var agent = Agent(ThisClient(), "", "kilo-dev");
-        await HostHarness.Eventually(() => Pids().Length == 1);
+        await StartedAsync(1);
         var pid = Pids()[0];
 
         if (OperatingSystem.IsWindows())
