@@ -74,6 +74,36 @@ public sealed class NoBoardToolsTests
         Posts(h).Count.ShouldBe(2);
     }
 
+    private const string NotFound = "Error: MCP tool mcp__coordboard__approval_request (passed via --permission-prompt-tool) not found. Available MCP tools: ";
+    private const string TooLate = "the board's tools did not come in the time Claude Code waits for them at the start";
+
+    [Theory]
+    [InlineData(NotFound + "none", TooLate)]
+    [InlineData(NotFound + "mcp__claude_ai_Docs__read", TooLate)]
+    [InlineData(NotFound + "mcp__coordboard__board_inbox, mcp__coordboard__board_done", "the board's tool list has no approval_request, the tool Claude Code asks for permissions with (check the agent's roles and access rules on the board)")]
+    [InlineData("Error: MCP tool mcp__other__ask (passed via --permission-prompt-tool) not found.", null)]
+    [InlineData("{\"type\":\"user\",\"text\":\"" + NotFound + "\"}", null)] // an agent that reads about it
+    public void A_run_that_ended_without_its_permission_tool_says_why(string line, string? missing)
+    {
+        var usage = new RunUsage();
+        OutputParsers.ParseClaudeStreamJson(Init("""[{"name":"coordboard","status":"pending"}]"""), usage);
+        OutputParsers.ParseClaudeStreamJson(line, usage);
+        usage.BoardToolsMissing.ShouldBe(missing);
+    }
+
+    [Fact]
+    public async Task CB1259_tools_that_come_too_late_wait_for_the_next_try_and_are_reported_also_after_a_minute()
+    {
+        using var h = new HostHarness();
+        h.AddAgent();
+        var run = await h.RunOnceAsync(1, TimeSpan.FromSeconds(95), Agent, Init("""[{"name":"coordboard","status":"pending"}]"""), NotFound + "none");
+
+        run.Result.ShouldBe(RunResults.Error);
+        run.Error.ShouldBe($"{AgentHost.NoBoardToolsReason}: {TooLate}");
+        h.Host.Find(Agent)!.BackoffUntil.ShouldBe(h.Clock.GetUtcNow().AddMinutes(1));
+        Posts(h).Single().ShouldContain("did not come in the time");
+    }
+
     [Fact]
     public async Task A_run_with_the_board_tools_is_not_stopped()
     {
