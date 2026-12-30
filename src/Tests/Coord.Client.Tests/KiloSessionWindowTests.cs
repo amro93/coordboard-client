@@ -207,7 +207,8 @@ public sealed class KiloSessionWindowTests
         public string? CheckVisibleConsole(string workDir) => ConsoleError;
         public int StartServe(string kiloExe, int port, string workDir, string password, string? clientBinDir) => 5000 + ++ServesStarted;
         public Task<bool> WaitServeReadyAsync(int port, CancellationToken ct) => Task.FromResult(true);
-        public int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password) =>
+        public int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password,
+            string? configPath = null, string? reportFile = null, string? project = null) =>
             throw TabException ?? new VisibleConsoleUnavailableException(ConsoleError ?? "no desktop session");
     }
 
@@ -299,4 +300,202 @@ public sealed class KiloSessionWindowTests
         res.Detail.ShouldContain("no terminal emulator");
         res.Detail.ShouldContain("coordboard-client kilo-session kilo-1 --attach 47800 --session ses_123");
     }
+
+    #region CB-2966: the window's command gets this client's settings file and says how it went
+
+    /// <summary>The words behind the client's program, however the terminal takes them.</summary>
+    [Theory]
+    [InlineData(ConsoleHost.Linux, "/usr/bin/xfce4-terminal", "xfce4-terminal")]
+    [InlineData(ConsoleHost.Windows, "/usr/bin/wt", "wt")]
+    public void The_windows_command_names_the_settings_file_only_when_it_is_an_own_one(ConsoleHost host, string terminal, string installed)
+    {
+        var started = new List<ProcessStartInfo>();
+        var launcher = new RealKiloProcessLauncher(host, X11, Installed(installed), psi => { started.Add(psi); return 1; }, path => path == ClientExe);
+
+        launcher.StartAttachTab("kilo-1", 47800, WorkDir, "ses_1", ClientExe, KiloExe, "pw");
+        launcher.StartAttachTab("kilo-1", 47800, WorkDir, "ses_1", ClientExe, KiloExe, "pw", "/home/me/my c/client.json", "/tmp/w/window.txt", "TWO");
+
+        started.ShouldAllBe(psi => psi.FileName == terminal);
+        string[] plain = ["kilo-session", "kilo-1", "--attach", "47800", "--session", "ses_1"];
+        started[0].ArgumentList.SkipWhile(a => a != ClientExe).Skip(1).ShouldBe(plain);
+        started[1].ArgumentList.SkipWhile(a => a != ClientExe).Skip(1)
+            .ShouldBe([.. plain, "--project", "TWO", "--config", "/home/me/my c/client.json", "--window-report", "/tmp/w/window.txt"]);
+    }
+
+    [Fact]
+    public void Windows_without_wt_quotes_the_settings_file_in_the_one_line_it_starts()
+    {
+        var started = new List<ProcessStartInfo>();
+        var launcher = new RealKiloProcessLauncher(ConsoleHost.Windows, Env(), _ => null, psi => { started.Add(psi); return 1; }, _ => true);
+
+        launcher.StartAttachTab("kilo-1", 47800, @"D:\Repos\cb", null, @"C:\client\coordboard-client.exe", @"C:\tools\kilo.exe", "pw", @"D:\my c\client.json");
+
+        started.ShouldHaveSingleItem().Arguments.ShouldBe("kilo-session kilo-1 --attach 47800 --config \"D:\\my c\\client.json\"");
+    }
+
+    [Fact]
+    public void A_store_names_its_file_to_other_programs_only_when_they_would_not_find_it()
+    {
+        var root = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.Create);
+        new ConfigStore(Path.Combine(root, "coordboard", "client.json"), new ClientConfig()).OwnFilePath.ShouldBeNull();
+        new ConfigStore(null, new ClientConfig()).OwnFilePath.ShouldBeNull();
+        var own = Path.Combine(Path.GetTempPath(), "cb-2966", "client.json");
+        new ConfigStore(own, new ClientConfig()).OwnFilePath.ShouldBe(Path.GetFullPath(own));
+    }
+
+    /// <summary>Opens a window whose command writes <paramref name="says"/> to its report.</summary>
+    private sealed class ReportingLauncher(Action<string?> says) : IKiloProcessLauncher
+    {
+        public List<(string? Config, string? Report, string? Project)> Tabs { get; } = [];
+        public bool IsPortInUse(int port) => false;
+        public string? FindExe(string command) => command == "kilo" ? KiloExe : null;
+        public int StartServe(string kiloExe, int port, string workDir, string password, string? clientBinDir) => 5001;
+        public Task<bool> WaitServeReadyAsync(int port, CancellationToken ct) => Task.FromResult(true);
+        public int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password,
+            string? configPath = null, string? reportFile = null, string? project = null)
+        {
+            Tabs.Add((configPath, reportFile, project));
+            says(reportFile);
+            return 6001;
+        }
+    }
+
+    private const string NoProject = "client has no project configured";
+
+    private static async Task<(KiloSessionActionResult Result, ReportingLauncher Launcher, RecordingProcesses Processes, string Config, string Log)> OpenAsync(
+        bool live, bool restart, Action<string?> says, bool further = false)
+    {
+        var dir = Directory.CreateTempSubdirectory("cb-2966-").FullName;
+        var exe = Path.Combine(dir, "coordboard-client");
+        await File.WriteAllTextAsync(exe, "");
+        var workDir = Directory.CreateDirectory(Path.Combine(dir, "work")).FullName;
+        using var h = new HostHarness(c => c.Agents["kilo-1"] = new AgentLocalConfig { App = "kilo", WorkDir = workDir, KiloSessionPort = live ? 47800 : null });
+        h.AddAgent("kilo-1", app: "kilo");
+        var creds = CredentialVault.InMemory();
+        if (live) await creds.SetStringAsync(CredentialKeys.KiloSessionPassword(further ? "TWO" : "BIM", "kilo-1"), "pw");
+        var staleMs = HostHarness.Start.AddMinutes(-10).ToUnixTimeMilliseconds();
+        var http = new StubHttp(req => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(req.RequestUri!.AbsolutePath == "/session"
+                ? JsonSerializer.Serialize(new[] { new { id = "ses_1", time = new { updated = staleMs } } }) : "{}", Encoding.UTF8, "application/json"),
+        });
+        var config = Path.Combine(dir, "own.json");
+        var launcher = new ReportingLauncher(says);
+        var processes = new RecordingProcesses();
+        var store = new ConfigStore(config, h.Config.Current);
+        if (further)
+        {
+            // The agent belongs to the client's second project; the first one has none of that name.
+            store = new ConfigStore(config, new ClientConfig
+            {
+                Server = "https://board.test", Project = "ONE",
+                Projects = [new EnrolmentConfig { Server = "https://board.test", Project = "TWO", Agents = h.Config.Current.Agents }],
+            });
+            store = store.ForEnrolment(store.Current.Projects[0].Key);
+        }
+
+        var mgr = new KiloSessionManager(store, h.Host, creds, processes, new KiloSessionPusher(creds, h.Log, h.Clock, http), h.Clock, h.Log, launcher, http, exe)
+        {
+            WindowReportWait = TimeSpan.FromMilliseconds(300),
+            WindowStays = TimeSpan.FromMilliseconds(300),
+        };
+        var result = restart ? await mgr.StartOrRestartAsync("kilo-1", restart: true) : await mgr.OpenWindowAsync("kilo-1");
+        return (result, launcher, processes, config, string.Join('\n', h.Log.Snapshot(_ => true, 100).Select(e => e.Message)));
+    }
+
+    [Theory]
+    [InlineData(true, false)] // one more window on a live session
+    [InlineData(false, false)] // Open window starts the session first
+    [InlineData(true, true)] // Restart
+    public async Task A_window_that_closes_at_once_is_not_done_and_the_log_says_why(bool live, bool restart)
+    {
+        var (result, launcher, processes, config, log) = await OpenAsync(live, restart, file => KiloWindowReport.Ended(file, NoProject));
+
+        result.Outcome.ShouldBe(KiloSessionOutcomes.Failed);
+        result.Detail.ShouldContain($"the window closed at once: {NoProject}");
+        result.Detail.ShouldContain($"--config \"{config}\""); // the command to run by hand has it too
+        log.ShouldContain(NoProject);
+        var tab = launcher.Tabs.ShouldHaveSingleItem();
+        tab.Config.ShouldBe(config);
+        tab.Project.ShouldBeNull("a command means the client's first project without naming it");
+        Directory.Exists(Path.GetDirectoryName(tab.Report)).ShouldBeFalse("the report's folder is taken away");
+        processes.KilledPids.Contains(5001).ShouldBe(!live || restart, "a session that ran before goes on; one started for this window ends");
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task The_window_of_a_further_projects_agent_names_that_project(bool live, bool restart)
+    {
+        // Without it the command looks for the first project's session password, ends, and takes the session just started with it.
+        var (result, launcher, processes, _, _) = await OpenAsync(live, restart, KiloWindowReport.Opened, further: true);
+
+        result.Outcome.ShouldBe(restart ? KiloSessionOutcomes.Restarted : live ? KiloSessionOutcomes.AlreadyRunning : KiloSessionOutcomes.Started, result.Detail);
+        launcher.Tabs.ShouldHaveSingleItem().Project.ShouldBe("TWO");
+        processes.KilledPids.ShouldNotContain(5001);
+
+        var (failed, _, _, _, _) = await OpenAsync(live, restart, file => KiloWindowReport.Ended(file, "why"), further: true);
+        failed.Detail.ShouldContain(" --project TWO --config "); // the command to run by hand
+    }
+
+    [Fact]
+    public async Task The_windows_command_reads_the_agent_of_the_project_it_is_given()
+    {
+        // The first project has an agent of the same name with a session of its own; the second one's has none.
+        var store = new ConfigStore(null, new ClientConfig
+        {
+            Server = "https://board.test", Project = "ONE",
+            Agents = { ["kilo-1"] = new AgentLocalConfig { App = "kilo", WorkDir = WorkDir, KiloSessionPort = 47801 } },
+            Projects = [new EnrolmentConfig { Server = "https://board.test", Project = "TWO" }],
+        });
+        var error = new StringWriter();
+
+        (await KiloSessionCommand.ExecuteAsync(["kilo-1", "--attach", "--project", "TWO", "--kilo", "kilo"], store, TextWriter.Null, error)).ShouldBe(2);
+        error.ToString().ShouldContain("no Kilo session is registered for kilo-1");
+
+        error = new StringWriter();
+        (await KiloSessionCommand.ExecuteAsync(["kilo-1", "--attach", "47800", "--project", "THREE", "--kilo", "kilo"], store, TextWriter.Null, error)).ShouldBe(2);
+        error.ToString().ShouldContain("this client does not serve project THREE");
+    }
+
+    [Fact]
+    public async Task Kilo_that_starts_and_ends_at_once_is_not_done_either()
+    {
+        var (result, _, _, _, _) = await OpenAsync(live: true, restart: false, file =>
+        {
+            KiloWindowReport.Opened(file);
+            KiloWindowReport.Ended(file, "Kilo ended (exit 1)");
+        });
+
+        result.Outcome.ShouldBe(KiloSessionOutcomes.Failed);
+        result.Detail.ShouldContain("Kilo ended (exit 1)");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // a slow terminal, or an older client program behind the window: not known to have failed
+    public async Task A_window_that_stays_is_done_and_one_that_says_nothing_leaves_a_line_in_the_log(bool speaks)
+    {
+        var (result, _, _, _, log) = await OpenAsync(live: true, restart: false, file => { if (speaks) KiloWindowReport.Opened(file); });
+
+        result.Outcome.ShouldBe(KiloSessionOutcomes.AlreadyRunning);
+        log.Contains("has not said within", StringComparison.Ordinal).ShouldBe(!speaks);
+    }
+
+    [Fact]
+    public async Task The_windows_command_reports_why_it_ends()
+    {
+        using var report = KiloWindowReport.Create().ShouldNotBeNull();
+        var error = new StringWriter();
+
+        var code = await KiloSessionCommand.ExecuteAsync(["kilo-1", "--attach", "47800", "--kilo", "kilo", "--window-report", report.FilePath],
+            new ConfigStore(null, new ClientConfig()), TextWriter.Null, error);
+
+        code.ShouldBe(2);
+        error.ToString().ShouldContain(NoProject);
+        (await report.WaitAsync(TimeSpan.FromSeconds(5), TimeSpan.Zero, CancellationToken.None)).ShouldBe((NoProject, false));
+    }
+
+    #endregion
 }

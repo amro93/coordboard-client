@@ -115,35 +115,52 @@ public static class KiloSessionCommand
         // store). CB-1584: without a port it takes the session's port registered in client.json.
         if (args.Contains("--attach", StringComparer.Ordinal))
         {
-            var (attachPort, attachError) = AttachPort(args, config.Current.Agents.GetValueOrDefault(handle)?.KiloSessionPort, handle);
+            // CB-2966: a window the client opened tells it when it ends at once, and why.
+            var report = Option(args, KiloWindowReport.Option);
+            async Task<int> RefuseAsync(string why)
+            {
+                await error.WriteLineAsync(why).ConfigureAwait(false);
+                KiloWindowReport.Ended(report, why);
+                return 2;
+            }
+
+            // The agent as its own project sees it: the first project may have one of the same name, with another folder and port.
+            ConfigStore own;
+            try
+            {
+                own = new AgentAddress(project, handle).StoreIn(config);
+            }
+            catch (InvalidOperationException e)
+            {
+                return await RefuseAsync(e.Message).ConfigureAwait(false);
+            }
+
+            var agent = own.Current.Agents.GetValueOrDefault(handle);
+            var (attachPort, attachError) = AttachPort(args, agent?.KiloSessionPort, handle);
             if (attachError is not null)
             {
-                await error.WriteLineAsync(attachError).ConfigureAwait(false);
-                return 2;
+                return await RefuseAsync(attachError).ConfigureAwait(false);
             }
 
             var kiloExe = Option(args, "--kilo") ?? CommandResolver.TryFind("kilo");
             if (kiloExe is null)
             {
-                await error.WriteLineAsync("kilo is not installed (or not on PATH)").ConfigureAwait(false);
-                return 2;
+                return await RefuseAsync("kilo is not installed (or not on PATH)").ConfigureAwait(false);
             }
 
-            var projectKey = project ?? config.Current.Project;
+            var projectKey = own.Current.Project;
             if (string.IsNullOrWhiteSpace(projectKey))
             {
-                await error.WriteLineAsync("client has no project configured").ConfigureAwait(false);
-                return 2;
+                return await RefuseAsync("client has no project configured").ConfigureAwait(false);
             }
 
             var pw = await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.KiloSessionPassword(projectKey, handle), ct).ConfigureAwait(false);
             if (string.IsNullOrEmpty(pw))
             {
-                await error.WriteLineAsync($"kilo-session {handle}: no session password found in credential store").ConfigureAwait(false);
-                return 2;
+                return await RefuseAsync($"kilo-session {handle}: no session password found in credential store").ConfigureAwait(false);
             }
 
-            var workDir = config.Current.Agents.GetValueOrDefault(handle)?.WorkDir;
+            var workDir = agent?.WorkDir;
             var attachDir = string.IsNullOrWhiteSpace(workDir) ? Environment.CurrentDirectory : workDir;
             var attachUrl = $"http://127.0.0.1:{attachPort.ToString(CultureInfo.InvariantCulture)}";
             // CB-1584: no --session: the conversation the board pushes to (the folder's latest), else Kilo starts a new one.
@@ -151,9 +168,18 @@ public static class KiloSessionCommand
             string[] attachArgs = string.IsNullOrWhiteSpace(sessionId)
                 ? ["attach", attachUrl, "--dir", attachDir]
                 : ["attach", attachUrl, "--dir", attachDir, "--session", sessionId];
-            using var attachTui = Start(kiloExe, attachArgs, attachDir, pw, redirect: false);
-            var attachStatus = await attachTui.WaitForExitStatusAsync(ct).ConfigureAwait(false);
-            return attachStatus.ExitCode;
+            try
+            {
+                using var attachTui = Start(kiloExe, attachArgs, attachDir, pw, redirect: false);
+                KiloWindowReport.Opened(report);
+                var attachStatus = await attachTui.WaitForExitStatusAsync(ct).ConfigureAwait(false);
+                KiloWindowReport.Ended(report, $"Kilo ended (exit {attachStatus.ExitCode.ToString(CultureInfo.InvariantCulture)})");
+                return attachStatus.ExitCode;
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+            {
+                return await RefuseAsync($"kilo-session {handle}: could not start Kilo: {e.Message}").ConfigureAwait(false);
+            }
         }
 
         var port = DefaultPort;
