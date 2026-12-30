@@ -178,7 +178,7 @@ public sealed class AdapterFactory(ConfigStore config, IOutputParserRegistry? pa
 /// Adapter driven by a command template from <c>client.json</c> (or the built-in defaults). The
 /// local token and MCP URL are passed as <c>COORDBOARD_AGENT_TOKEN</c> / <c>COORDBOARD_MCP_URL</c>.
 /// </summary>
-public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputParserRegistry? parsers = null) : IAgentAdapter
+public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputParserRegistry? parsers = null, bool? windows = null) : IAgentAdapter
 {
     public string App { get; } = app;
 
@@ -209,7 +209,7 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         {
             ["{sessionId}"] = ctx.SessionId.ToString(),
             ["{cliSessionId}"] = ctx.CliSessionId ?? "",
-            ["{prompt}"] = ctx.Prompt,
+            [PromptPlace] = ctx.Prompt,
             ["{model}"] = ctx.Model ?? "",
             ["{handle}"] = ctx.Handle,
             ["{project}"] = ctx.Project,
@@ -219,7 +219,8 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         var needsCliSession = template.ResumeArgs.Any(a => a.Contains("{cliSessionId}", StringComparison.Ordinal));
         var canResume = !ctx.FreshSession && template.ResumeArgs.Count > 0 && (!needsCliSession || !string.IsNullOrWhiteSpace(ctx.CliSessionId));
         var argTemplate = canResume ? template.ResumeArgs : template.FreshArgs;
-        var args = argTemplate.Select(a => Fill(a, values)).ToList();
+        var promptOnInput = PromptGoesToInput(argTemplate);
+        var args = argTemplate.Where(a => !promptOnInput || a != PromptPlace).Select(a => Fill(a, values)).ToList();
         // CB-1254: an unsupervised run uses the folder's .mcp.json; a folder without the board server gets it inline too,
         // or the run has no board tools and no approval_request (its permission-prompt tool) and fails at once. CB-3461: so does
         // one in a folder linked for another agent, or it would join the board as that one.
@@ -279,7 +280,7 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
             env["TRACEPARENT"] = ctx.TraceParent;
         }
 
-        var stdin = string.Equals(template.PromptVia, "stdin", StringComparison.OrdinalIgnoreCase) ? ctx.Prompt : null;
+        var stdin = promptOnInput || string.Equals(template.PromptVia, "stdin", StringComparison.OrdinalIgnoreCase) ? ctx.Prompt : null;
         // CB-2351: a run that waits for a background command takes the board's messages meanwhile.
         var takesMessages = stdin is not null && string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase) && CanStreamInput(args);
         if (takesMessages)
@@ -292,6 +293,24 @@ public sealed class TemplateAdapter(string app, AdapterConfig template, IOutputP
         var chosen = string.Equals(App, "claude-code", StringComparison.OrdinalIgnoreCase) ? ctx.Claude : null;
         return new ProcessSpec(chosen?.Program ?? template.Command, chosen?.Before(args) ?? args, ctx.WorkDir, env, stdin, takesMessages);
     }
+
+    private const string PromptPlace = "{prompt}";
+
+    /// <summary>
+    /// CB-3066: the apps that read their whole task from standard input when the command line has none, tried with several
+    /// lines: Kilo Code 7.8.40 and OpenCode 2.6.4. Any other app keeps it as an argument, which a batch file then refuses.
+    /// </summary>
+    private static readonly string[] ReadsTaskFromInput = ["kilo-code", "opencode"];
+
+    /// <summary>
+    /// CB-3066: a batch file can't take the task as an argument (<see cref="SafeStart"/>). Judged by the file that is really
+    /// started and at every run, so it also holds for a client.json that has the task among its arguments.
+    /// </summary>
+    private bool PromptGoesToInput(List<string> argTemplate) =>
+        (windows ?? OperatingSystem.IsWindows())
+        && argTemplate.Contains(PromptPlace)
+        && ReadsTaskFromInput.Contains(App, StringComparer.OrdinalIgnoreCase)
+        && SafeStart.IsBatchFile(CommandResolver.Resolve(template.Command));
 
     /// <summary>CB-2351: Claude Code takes streamed input only in print mode with streamed output; a command line with its own input format is left alone.</summary>
     private static bool CanStreamInput(List<string> args)

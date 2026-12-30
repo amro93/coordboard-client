@@ -31,6 +31,7 @@ namespace Coordboard.FakeAgent;
 /// <c>fake-agent verify</c> is a test command for the verify gate: exit 1 when the folder holds the FAKE_TESTS_FAIL marker.
 /// <c>fake-agent echo-args ...</c> prints its arguments as a JSON array and exits 7 (CB-2635).
 /// With <c>FAKE_ECHO_ARGS=1</c> it does the same for any arguments, so a start can be compared with what the page showed (CB-3619).
+/// With <c>FAKE_ECHO_INPUT=1</c> it prints its arguments and all of its standard input as one JSON object and exits 0 (CB-3066).
 /// <c>fake-agent acp</c> speaks ACP over stdin and stdout until its input ends (CB-1970). <c>FAKE_ACP</c> adds: <c>child</c>, a
 /// process of its own that never ends; <c>deaf</c>, it answers no prompt and no cancel and stays when its input ends. Each process
 /// adds a line with its id to the file <c>FAKE_PIDS</c> names.
@@ -56,6 +57,13 @@ public static class Program
         {
             Console.WriteLine(JsonSerializer.Serialize(args));
             return 7;
+        }
+
+        if (Environment.GetEnvironmentVariable("FAKE_ECHO_INPUT") == "1")
+        {
+            using var input = new StreamReader(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
+            Console.WriteLine(JsonSerializer.Serialize(new { args, input = input.ReadToEnd() }));
+            return 0;
         }
 
         if (args.Length > 0 && args[0] == "acp") return Acp();

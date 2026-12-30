@@ -48,7 +48,7 @@ public sealed class StdioAcpTransportFactory(AcpOptions options, ILogger<StdioAc
 /// <summary>
 /// CB-1207: ACP v1 over a child process's stdin/stdout. Hardened per the CB-1528 review (CB-1206 spike): stderr is drained from
 /// the start (a chatty agent never fills the pipe), a failed kill of the process tree is logged, a second dispose is a no-op,
-/// and a Windows npm <c>.cmd</c> shim (claude-agent-acp) starts through <c>cmd /c</c>.
+/// and a Windows npm <c>.cmd</c> shim (claude-agent-acp) starts through <see cref="SafeStart"/> (CB-3066).
 /// </summary>
 public sealed class StdioAcpTransport : IAcpProcessTransport
 {
@@ -97,32 +97,24 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         ObjectDisposedException.ThrowIf(_disposed == 1, this);
         var resolved = ResolveExecutable(_agent.Executable)
             ?? throw new AcpStartException(AcpFailure.NotInstalled, $"'{_agent.Executable}' is not installed on this computer (not found on PATH)");
-        var shim = OperatingSystem.IsWindows()
-            && (resolved.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || resolved.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
         // CB-1971: as the leader of its own process group, so that whatever it starts can be found and ended with it. A file that
         // can't be run is started as it is: the system then says why, where setsid would only fail.
         var setsid = CanRun(resolved) ? GracefulStop.SetSid() : null;
-        var psi = new ProcessStartInfo(shim ? "cmd.exe" : setsid ?? resolved)
+        ProcessStartInfo psi;
+        try
         {
-            WorkingDirectory = _folder,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            InheritedHandles = [],
-        };
-        if (shim)
-        {
-            psi.ArgumentList.Add("/c");
-            psi.ArgumentList.Add(resolved);
+            psi = SafeStart.For(resolved, _agent.Arguments, setsid);
         }
-        else if (setsid is not null)
+        catch (StartRefusedException ex)
         {
-            psi.ArgumentList.Add(resolved);
+            throw new AcpStartException(AcpFailure.StartFailed, $"'{_agent.Executable}' was not started: {ex.Message}", ex);
         }
 
-        foreach (var a in _agent.Arguments) psi.ArgumentList.Add(a);
+        psi.WorkingDirectory = _folder;
+        psi.RedirectStandardInput = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.CreateNoWindow = true;
         // CB-1204: the agent's configured environment (e.g. CLAUDE_CODE_EXECUTABLE), on top of the client's.
         foreach (var (name, value) in _agent.Environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
         try

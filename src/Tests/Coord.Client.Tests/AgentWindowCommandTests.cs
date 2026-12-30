@@ -162,7 +162,7 @@ public sealed class AgentWindowCommandTests : IDisposable
     [InlineData("a\nb")]
     [InlineData("a\rb")]
     public void A_line_break_can_not_go_through_a_batch_file_and_is_refused(string argument) =>
-        Should.Throw<ArgumentException>(() => AgentWindowCommand.StartInfo(FileIn("claude.cmd"), [argument], _ => null));
+        Should.Throw<StartRefusedException>(() => AgentWindowCommand.StartInfo(FileIn("claude.cmd"), [argument], _ => null));
 
     private async Task<(int Exit, string Output, string Error)> RunAsync(string[] args)
     {

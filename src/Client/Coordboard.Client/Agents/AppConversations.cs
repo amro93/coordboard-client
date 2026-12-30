@@ -150,22 +150,13 @@ public sealed class AppConversationLocator
 
     private static async Task<string?> RunAsync(string fileName, IReadOnlyList<string> args, string workDir, CancellationToken ct)
     {
-        var psi = new ProcessStartInfo(fileName)
-        {
-            WorkingDirectory = workDir,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            InheritedHandles = [],
-        };
-        foreach (var a in args)
-        {
-            psi.ArgumentList.Add(a);
-        }
-
         try
         {
+            var psi = SafeStart.For(fileName, args);
+            psi.WorkingDirectory = workDir;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.CreateNoWindow = true;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
             try

@@ -286,12 +286,10 @@ public static class KiloSessionCommand
     /// <summary>The password goes to kilo through its environment only (KILO_SERVER_PASSWORD), never on a command line.</summary>
     private static Process Start(string kilo, string[] args, string dir, string password, bool redirect)
     {
-        var psi = new ProcessStartInfo(kilo) { WorkingDirectory = dir, UseShellExecute = false, RedirectStandardOutput = redirect, RedirectStandardError = redirect, InheritedHandles = [] };
-        foreach (var a in args)
-        {
-            psi.ArgumentList.Add(a);
-        }
-
+        var psi = SafeStart.For(kilo, args);
+        psi.WorkingDirectory = dir;
+        psi.RedirectStandardOutput = redirect;
+        psi.RedirectStandardError = redirect;
         psi.Environment["KILO_SERVER_PASSWORD"] = password;
         psi.Environment["KILO_SERVER_USERNAME"] = "kilo";
         var p = Process.Start(psi)!;
