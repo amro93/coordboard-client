@@ -14,6 +14,24 @@ public sealed record AgentAddress(string? Project, string Handle)
         return slash > 0 && slash < v.Length - 1 ? new AgentAddress(v[..slash], v[(slash + 1)..]) : new AgentAddress(null, v);
     }
 
+    /// <summary>
+    /// CB-4318: the agent a command names, as <c>PROJECT/handle</c> or as a handle with <c>--project KEY</c>. Null without a
+    /// name; <paramref name="problem"/> says it when the two name different projects.
+    /// </summary>
+    public static AgentAddress? From(string? name, string? project, out string? problem)
+    {
+        problem = null;
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        var address = Parse(name);
+        if (string.IsNullOrWhiteSpace(project)) return address;
+        if (address.Project is not null && !string.Equals(address.Project, project, StringComparison.OrdinalIgnoreCase))
+        {
+            problem = $"{address} is an agent of project {address.Project}, but --project says {project}: name one project";
+        }
+
+        return address with { Project = address.Project ?? project };
+    }
+
     /// <summary>"/projects/{key}" when a project is named (the client serves every project there, the first one too), else "".</summary>
     public string Prefix => Project is null ? "" : "/projects/" + Uri.EscapeDataString(Project);
 

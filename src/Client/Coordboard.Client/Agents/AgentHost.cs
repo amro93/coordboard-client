@@ -3761,7 +3761,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                         throw new InvalidOperationException(
                             $"Agent '{handle}' is being run headless by this client: {(going?.Card is { } c ? $"card {c}, " : "")}since {going?.StartedAt:u}. " +
                             "To stop that run and take the agent over here, add --takeover --force (or pause the agent on this device first). " +
-                            $"Its runs: coordboard-client status {handle}");
+                            $"Its runs: coordboard-client status {FolderOwner.Address(handle, _config.Current)}");
                     }
 
                     headless = own;

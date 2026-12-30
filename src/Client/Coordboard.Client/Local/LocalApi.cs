@@ -35,11 +35,12 @@ public sealed record InboxesDto(DateTimeOffset At, IReadOnlyList<InboxAgentDto> 
 /// </summary>
 public static partial class LocalApiNotices
 {
-    public static string? ForAgent(bool attachedOnly, string? project, string handle) => attachedOnly
+    /// <summary>CB-528; <paramref name="address"/>: how the CLI names the agent (PROJECT/handle for a further project, CB-4318), null = the handle.</summary>
+    public static string? ForAgent(bool attachedOnly, string? project, string handle, string? address = null) => attachedOnly
         ? null
         : $"{handle} is an agent this client runs headless{(project is null ? "" : $" in project {project}")}: while this session is attached the client starts no run for it, " +
           "but once it ends, board pushes start headless runs again, which this chat doesn't see. " +
-          $"See them with `coordboard-client status {handle}` or on the Connected client page.";
+          $"See them with `coordboard-client status {address ?? handle}` or on the Connected client page.";
 }
 
 /// <summary>
@@ -165,7 +166,7 @@ public static class LocalApi
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private static string? AttachNotice(AgentHost host, ConfigStore config, string handle) =>
-        LocalApiNotices.ForAgent(host.IsAttachedOnly(handle), config.Current.Project, handle);
+        LocalApiNotices.ForAgent(host.IsAttachedOnly(handle), config.Current.Project, handle, FolderOwner.Address(handle, config.Current));
 
     public static void Map(WebApplication app)
     {

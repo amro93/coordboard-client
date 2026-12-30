@@ -161,7 +161,8 @@ switch (command)
             coordboard-client remove --project KEY stop serving a project added with --add: its keys and agents are
                                                    deleted on this machine, the other projects keep running
             coordboard-client enroll ...           the same as connect
-            An agent of another project is named PROJECT/handle in run, mcp and link; doctor takes --project KEY.
+            An agent of another project is named PROJECT/handle in run, mcp, link, status and doctor restart;
+            doctor and status also take --project KEY.
             coordboard-client run <handle> [--takeover [--force]] -- <command> [args]
                                                    start an agent by hand with COORDBOARD_AGENT_TOKEN / COORDBOARD_MCP_URL set
             coordboard-client link <handle> --app claude|kilo|antigravity|codex|opencode|goose [--folder DIR] [--force]
@@ -225,11 +226,12 @@ switch (command)
                                                    each verified; everything else is only reported
             coordboard-client doctor --fix --yes   also run the fixes that ask first (stray board servers in
                                                    Antigravity's global MCP config; a .bak copy is kept)
-            coordboard-client doctor restart <handle> [--yes] [--pid N]
+            coordboard-client doctor restart <handle | PROJECT/handle> [--project KEY] [--yes] [--pid N]
                                                    stop the agent's app and start it again on the same conversation
                                                    (claude --resume / kilo --session), then check it attached; without
                                                    --yes it only says what it would do
-            coordboard-client status [<handle>]    how each agent runs here (headless or attached), its run now and its last runs
+            coordboard-client status [<handle | PROJECT/handle>] [--project KEY]
+                                                   how each agent runs here (headless or attached), its run now and its last runs
             coordboard-client alerts [--all] [--json]
                                               the supervisor alerts R1-R10 with their runbook links (exit 1 when one fires)
             coordboard-client update               update the running client from the board's build: it checks the

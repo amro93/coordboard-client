@@ -4,6 +4,7 @@ using System.Text.Json;
 using Coordboard.Client;
 using Coordboard.Client.Agents;
 using Coordboard.Client.Config;
+using Coordboard.Client.Doctor;
 using Coordboard.Client.Hosting;
 using Coordboard.Client.Local;
 using Coordboard.Client.Proxy;
@@ -189,6 +190,102 @@ public sealed class MultiProjectTests : IAsyncLifetime
             foreach (var f in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
             Directory.Delete(folder, recursive: true);
         }
+    }
+
+    private HttpClient Cli()
+    {
+        var http = _app.GetTestClient();
+        http.BaseAddress = new Uri("http://127.0.0.1:7788");
+        http.DefaultRequestHeaders.Add(LocalAdmin.CliHeader, "cli-secret");
+        return http;
+    }
+
+    private async Task<(int Code, string Said)> RestartAsync(params string[] args)
+    {
+        using var http = Cli(); // the command changes its timeout
+        var said = new StringWriter();
+        var code = await DoctorCommand.RunAsync(http, ["restart", .. args], said, said, TestContext.Current.CancellationToken);
+        return (code, said.ToString().Trim());
+    }
+
+    /// <summary>CB-4318: only CB2's agent has a work folder here, so a refusal says which of the two agents was asked.</summary>
+    private const string Cb2Answered = "(codex) can't be resumed", BimAnswered = "claude-web-1 has no work folder";
+
+    private void GiveCb2sAgentAnApp() =>
+        Cb2.GetRequiredService<ConfigStore>().Update(c => c.Agents["claude-web-1"] = new AgentLocalConfig { App = "codex", WorkDir = Path.GetTempPath() });
+
+    [Theory]
+    [InlineData("doctor restart CB2/claude-web-1:", Cb2Answered, "CB2/claude-web-1")]
+    [InlineData("doctor restart CB2/claude-web-1:", Cb2Answered, "CB2/claude-web-1", "--yes")]
+    [InlineData("doctor restart CB2/claude-web-1:", Cb2Answered, "CB2/claude-web-1", "--project", "cb2")]
+    [InlineData("doctor restart CB2/claude-web-1:", Cb2Answered, "claude-web-1", "--project", "CB2")]
+    [InlineData("doctor restart CB2/claude-web-1:", Cb2Answered, "--project", "CB2", "--pid", "12", "claude-web-1")]
+    [InlineData("doctor restart claude-web-1:", BimAnswered, "claude-web-1")]
+    [InlineData("doctor restart BIM/claude-web-1:", BimAnswered, "BIM/claude-web-1")]
+    [InlineData("doctor restart NOPE/claude-web-1:", "does not serve project NOPE", "NOPE/claude-web-1")]
+    [InlineData("name one project", "--project says BIM", "CB2/claude-web-1", "--project", "BIM")]
+    public async Task Doctor_restart_reaches_the_agent_of_the_named_project(string named, string answer, params string[] args)
+    {
+        GiveCb2sAgentAnApp();
+
+        var (code, said) = await RestartAsync(args);
+
+        code.ShouldBe(1);
+        said.ShouldContain(named);
+        said.ShouldContain(answer);
+        said.ShouldNotContain("%2F");
+    }
+
+    [Fact]
+    public async Task Every_restart_the_second_projects_doctor_advises_works_as_it_stands()
+    {
+        GiveCb2sAgentAnApp();
+        var now = HostHarness.Start;
+        var waiting = new AgentState("claude-web-1") { WaitingForSessionSince = now.AddMinutes(-11) };
+        var gaveUp = new AgentState("claude-web-1") { FallbackFailedAt = now, FallbackFailureDetail = "no answer" };
+        DoctorContext Context(ConfigStore config, AgentState agent) =>
+            new(now, config.Current, null, [agent.Handle], [agent], [], "ok", "ok", SystemSnapshot.Empty, _ => null, _ => null);
+
+        foreach (var (config, answer) in new[] { (Cb2.GetRequiredService<ConfigStore>(), Cb2Answered), (_config, BimAnswered) })
+        {
+            DoctorFinding[] findings = [.. DoctorChecks.WaitingForSession(Context(config, waiting)), .. DoctorChecks.FallbackFailed(Context(config, gaveUp))];
+            findings.Length.ShouldBe(2);
+            foreach (var f in findings)
+            {
+                const string command = "coordboard-client doctor restart ";
+                var args = f.Fix[(f.Fix.IndexOf(command, StringComparison.Ordinal) + command.Length)..].TrimEnd('.').Split(' ');
+                args.ShouldContain("--yes");
+                (await RestartAsync(args)).Said.ShouldContain(answer, customMessage: f.Fix);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Status_answers_for_the_agent_of_the_named_project()
+    {
+        await AttachAsync("/projects/CB2"); // by hand, in CB2 only
+        using var http = Cli();
+        async Task<(int Code, string Said)> Status(params string[] args)
+        {
+            var said = new StringWriter();
+            return (await StatusCommand.RunAsync(http, args, _config.Current, said, said, TestContext.Current.CancellationToken), said.ToString());
+        }
+
+        foreach (var args in new string[][] { ["CB2/claude-web-1"], ["claude-web-1", "--project", "CB2"], ["--project", "CB2"] })
+        {
+            var (code, said) = await Status(args);
+            code.ShouldBe(0, said);
+            said.ShouldContain("project CB2 on https://board2.test");
+            said.ShouldContain("CB2/claude-web-1: a session attached by hand");
+        }
+
+        var first = (await Status("claude-web-1")).Said;
+        first.ShouldContain("project BIM on https://board.test");
+        first.ShouldContain("claude-web-1: run headless");
+        (await Status("CB2/nobody")).Said.ShouldContain("CB2/nobody: not homed on this device");
+        var unknown = await Status("NOPE/claude-web-1");
+        unknown.Code.ShouldBe(1);
+        unknown.Said.ShouldContain("does not serve project NOPE");
     }
 
     private async Task<HttpResponseMessage> McpAttachAsync(string prefix, string handle, int pid, string? cwd = null, int? launcherPid = null)

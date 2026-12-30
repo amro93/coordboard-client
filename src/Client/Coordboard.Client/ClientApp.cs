@@ -448,7 +448,7 @@ public static class ClientApp
             if (enrolments.ServicesOf(key) is not { } services)
             {
                 ctx.Response.StatusCode = StatusCodes.Status404NotFound;
-                await ctx.Response.WriteAsJsonAsync(new { status = 404, detail = $"This client does not serve project {key}." });
+                await ctx.Response.WriteAsJsonAsync(new { status = 404, detail = $"{LocalClientMessage.NotServed} {key}." });
                 return;
             }
 
