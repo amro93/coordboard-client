@@ -7,20 +7,22 @@ import { useDialog } from "@/lib/use-dialog";
  * keyboard inside it, closes on Escape and returns the focus, and the safe choice starts focused.
  * CB-3459: every question of the page uses it, never the browser's own box: `title`, `body` and `confirmLabel` say
  * what happens where it is not an agent's running session. */
-export function ConfirmDialog({ action, title, body, confirmLabel, warning, variant = "danger", onConfirm, onCancel }: {
+export function ConfirmDialog({ action, title, body, confirmLabel, warning, also, variant = "danger", onConfirm, onCancel }: {
   onConfirm: () => void; onCancel: () => void; variant?: "primary" | "danger";
   /** What must be read before the yes; each line is a paragraph (CB-4201). */
   warning?: string | null;
-} & ({ action: string; title?: undefined; body?: string; confirmLabel?: undefined } | { action?: undefined; title: string; body: string; confirmLabel: string })) {
+  /** A second yes that does more, beside the first (CB-3132). */
+  also?: { label: string; onConfirm: () => void };
+} & ({ action: string; title?: undefined; body?: string; confirmLabel?: string } | { action?: undefined; title: string; body: string; confirmLabel: string })) {
   const { t } = useTranslation();
   const ref = useDialog<HTMLDivElement>(onCancel);
   const titleId = useId();
   // A double click is one yes. The time, not a flag: a dialog that stays open after a failure can be tried again.
   const lastYes = useRef(-Infinity);
-  const yes = () => {
+  const yes = (run: () => void) => {
     if (performance.now() - lastYes.current < 500) return;
     lastYes.current = performance.now();
-    onConfirm();
+    run();
   };
   const bodyId = useId();
   const warningId = useId();
@@ -43,9 +45,10 @@ export function ConfirmDialog({ action, title, body, confirmLabel, warning, vari
           </div>
         )}
         <p id={bodyId} className="mt-1 text-[12.5px] text-muted-foreground">{body ?? t("drawer.confirmBody")}</p>
-        <div className="mt-4 flex justify-end gap-2">
+        <div className="mt-4 flex flex-wrap justify-end gap-2">
           <Button onClick={onCancel} data-autofocus data-testid="confirm-cancel">{t("drawer.cancel")}</Button>
-          <Button variant={variant} onClick={yes} data-testid="confirm-yes">{confirmLabel ?? t("drawer.confirm")}</Button>
+          {also && <Button variant={variant} onClick={() => yes(also.onConfirm)} data-testid="confirm-also">{also.label}</Button>}
+          <Button variant={variant} onClick={() => yes(onConfirm)} data-testid="confirm-yes">{confirmLabel ?? t("drawer.confirm")}</Button>
         </div>
       </div>
     </div>
