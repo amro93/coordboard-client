@@ -70,12 +70,12 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
     /// <summary>The arguments as one line for a person or the board: secrets hidden, added instructions left out.</summary>
     public string Line() => AppProcesses.JoinArgs([.. Args.Select(a => Claude.ClaudeStartArgs.Show(a))]);
 
-    /// <summary>Writes the window's settings, when it needs any.</summary>
+    /// <summary>Writes the window's settings, when it needs any; a file that holds them already is left alone (CB-4195: the page writes them too).</summary>
     public void Write()
     {
         foreach (var (path, text) in new[] { (File, Content), (Settings?.Path, Settings?.Content) })
         {
-            if (path is null) continue;
+            if (path is null || (System.IO.File.Exists(path) && System.IO.File.ReadAllText(path) == text)) continue;
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             System.IO.File.WriteAllText(path, text);
         }
