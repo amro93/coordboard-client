@@ -25,7 +25,6 @@ public sealed class AgentFoldersTests : IDisposable
     private readonly string _repo;
     private readonly string _builder;
     private readonly FakeGit _git = new();
-    private readonly FakeServerApi _api = new();
     private readonly FakeTimeProvider _clock = new(HostHarness.Start);
 
     public AgentFoldersTests()
@@ -70,10 +69,7 @@ public sealed class AgentFoldersTests : IDisposable
         });
 
     private AgentFolders Folders(ConfigStore config, ActivityLog? log = null) =>
-        new(config, _git, Exe, null, _api, new FakeDeviceTokens(), log, _clock, userHome: Path.Combine(_root, "home"));
-
-    private List<(string Tool, object Args)> Notices() =>
-        [.. _api.ToolCalls.Where(c => c.Tool == "board_post" && JsonSerializer.Serialize(c.Args).Contains("\"priority\":\"info\"", StringComparison.Ordinal))];
+        new(config, _git, Exe, null, log, _clock, userHome: Path.Combine(_root, "home"));
 
     [Fact]
     public async Task An_agent_with_no_folder_gets_a_worktree_next_to_the_other_agents_folders_linked_and_recorded()
@@ -100,7 +96,7 @@ public sealed class AgentFoldersTests : IDisposable
     }
 
     [Fact]
-    public async Task The_set_up_is_logged_once_and_posted_as_one_notice_on_the_agent()
+    public async Task The_set_up_is_logged_once()
     {
         BuilderInRepo();
         var config = Config();
@@ -112,9 +108,6 @@ public sealed class AgentFoldersTests : IDisposable
 
         again.Created.ShouldBeFalse("the second call finds the recorded folder");
         var expected = $"set up a work folder for @{Agent} on amro-G3-3590: {Path.Combine(_projects, "coordboard-" + Agent)}";
-        var notice = JsonSerializer.Serialize(Notices().ShouldHaveSingleItem().Args);
-        notice.ShouldContain($"\"to\":\"{Agent}\"");
-        notice.ShouldContain(JsonSerializer.Serialize(expected)[1..^1]);
         log.Snapshot(e => e.Agent == Agent).ShouldHaveSingleItem().Message.ShouldBe(expected);
     }
 
@@ -185,7 +178,6 @@ public sealed class AgentFoldersTests : IDisposable
         _git.CallsOf("worktree").ShouldBeEmpty();
         AgentLink.FolderLinksBoard(own).ShouldBeTrue("the missing board link is written");
         Directory.EnumerateFileSystemEntries(own).Select(Path.GetFileName).Order().ShouldBe([".claude", ".mcp.json"]);
-        Notices().ShouldBeEmpty();
     }
 
     // ---- CB-3633: a recorded folder that was deleted comes back without a wake ----
@@ -224,7 +216,7 @@ public sealed class AgentFoldersTests : IDisposable
             cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" };
         });
         h.AddAgent(Agent, app: "claude-code");
-        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
         var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
 
         for (var minute = 0; minute < 10; minute++)
@@ -264,7 +256,7 @@ public sealed class AgentFoldersTests : IDisposable
             c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" };
             c.Agents["claude-paused"] = new AgentLocalConfig { WorkDir = gone, App = "claude-code" };
         });
-        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
         (await h.Host.WakeAsync(Agent, "test")).Outcome.ShouldBe(WakeOutcome.NeedsFolder);
         var calls = _git.Calls.Count;
 
@@ -291,7 +283,7 @@ public sealed class AgentFoldersTests : IDisposable
         AgentLink.Link("claude", Agent, own, Exe, null);
         h.AddAgent(Agent, app: "claude-code");
         h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
-        h.Host.Folders = new AgentFolders(h.Config, git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        h.Host.Folders = new AgentFolders(h.Config, git, Exe, null, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
         return (git, own);
     }
 
@@ -452,7 +444,7 @@ public sealed class AgentFoldersTests : IDisposable
         using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
         _git.AddRepo(_repo, _builder);
         h.AddAgent(Agent, app: "claude-code");
-        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
         var given = Path.Combine(_projects, "typed-by-hand");
         Directory.CreateDirectory(given);
         File.WriteAllText(Path.Combine(given, "notes.txt"), "mine");
@@ -479,7 +471,7 @@ public sealed class AgentFoldersTests : IDisposable
         File.WriteAllText(Path.Combine(own, "notes.txt"), "mine");
         h.AddAgent(Agent, app: "claude-code");
         h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
-        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
         var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
         var before = reports.StatusSignature();
 
@@ -512,7 +504,7 @@ public sealed class AgentFoldersTests : IDisposable
             cfg.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" };
         });
         h.AddAgent(Agent, app: "claude-code");
-        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
         return (h, own, refused);
     }
 
@@ -740,7 +732,7 @@ public sealed class AgentFoldersTests : IDisposable
         two.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
         AgentLink.Link("claude-code", Agent, own, Exe, path);
 
-        var folders = new AgentFolders(two, _git, Exe, path, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        var folders = new AgentFolders(two, _git, Exe, path, null, _clock, userHome: Path.Combine(_root, "home"));
         (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
 
         LinkedAs(own).ShouldBe($"TWO/{Agent}");
@@ -1097,7 +1089,7 @@ public sealed class AgentFoldersTests : IDisposable
     {
         var (config, own) = Recorded();
         _git.AddRepo(_repo, _builder, own);
-        var folders = new AgentFolders(config, _git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, Path.Combine(_root, "home"), canWrite: _ => false);
+        var folders = new AgentFolders(config, _git, Exe, null, null, _clock, Path.Combine(_root, "home"), canWrite: _ => false);
 
         var refused = await folders.EnsureAsync(Agent, "claude-code");
 
@@ -1133,7 +1125,7 @@ public sealed class AgentFoldersTests : IDisposable
     }
 
     [Fact]
-    public async Task A_refused_folder_is_one_finding_and_one_log_line_no_message_and_a_changed_folder_is_checked_at_once()
+    public async Task A_refused_folder_is_one_finding_and_one_log_line_and_a_changed_folder_is_checked_at_once()
     {
         var (config, own) = Recorded();
         File.WriteAllText(Path.Combine(own, "notes.txt"), "not a repository");
@@ -1147,7 +1139,6 @@ public sealed class AgentFoldersTests : IDisposable
 
         // CB-3386: the board tells the agent's sponsor from the finding. A message of the client's own needed a permission
         // its device does not have, and an agent that can't run would not have read it.
-        _api.ToolCalls.ShouldNotContain(c => c.Tool == "board_post");
         folders.HealthFindings().ShouldHaveSingleItem().Evidence.ShouldContain("is not a git repository or worktree");
         log.Snapshot(e => e.Agent == Agent && e.Kind == LogKinds.Error).ShouldHaveSingleItem("logged once per reason, not per wake");
 
@@ -1217,7 +1208,6 @@ public sealed class AgentFoldersTests : IDisposable
         made.Problem.ShouldNotBeNull();
         Directory.Exists(Path.Combine(_projects, "coordboard-" + Agent)).ShouldBeFalse();
         config.Current.Agents.ContainsKey(Agent).ShouldBeFalse("client.json is not written");
-        Notices().ShouldBeEmpty();
         var finding = folders.HealthFindings().ShouldHaveSingleItem();
         finding.Agent.ShouldBe(Agent);
         finding.Title.ShouldBe($"@{Agent} needs a work folder on amro-G3-3590");
@@ -1273,7 +1263,7 @@ public sealed class AgentFoldersTests : IDisposable
         BuilderInRepo();
         _git.FailWorktreeAdd = true;
         h.AddAgent(Agent, app: "claude-code");
-        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Log, h.Clock);
 
         var first = await h.Host.WakeAsync(Agent, "test");
         var second = await h.Host.WakeAsync(Agent, "test");
@@ -1296,7 +1286,7 @@ public sealed class AgentFoldersTests : IDisposable
         _git.AddRepo(_repo, _builder);
         h.AddAgent(Agent, app: "claude-code");
         h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = _repo, App = "claude-code" });
-        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Log, h.Clock);
 
         var first = await h.Host.WakeAsync(Agent, "test");
         var checks = _git.CallsOf("worktree", "list").Count();
@@ -1331,7 +1321,7 @@ public sealed class AgentFoldersTests : IDisposable
         _git.AddRepo(_repo, _builder, own);
         h.AddAgent(Agent, app: "claude-code");
         h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
-        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Log, h.Clock);
 
         var (_, process) = await h.StartRunAsync(Agent);
 
@@ -1376,7 +1366,7 @@ public sealed class AgentFoldersTests : IDisposable
         using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
         BuilderInRepo();
         h.AddAgent(Agent, app: "claude-code");
-        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        h.Host.Folders = new AgentFolders(h.Config, _git, Exe, null, h.Log, h.Clock);
 
         var (_, process) = await h.StartRunAsync(Agent);
 
@@ -1607,7 +1597,7 @@ public sealed class AgentFoldersTests : IDisposable
         using var h = new HostHarness();
         h.AddAgent("coord-client-1", app: "opencode");
         var git = new GitCli();
-        h.Host.Folders = new AgentFolders(h.Config, git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: home);
+        h.Host.Folders = new AgentFolders(h.Config, git, Exe, null, h.Log, h.Clock, userHome: home);
 
         var (_, process) = await h.StartRunAsync("coord-client-1");
 
@@ -1629,7 +1619,7 @@ public sealed class AgentFoldersTests : IDisposable
         var config = Config(withBuilder: false);
         config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
         var git = new GitCli();
-        var folders = new AgentFolders(config, git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        var folders = new AgentFolders(config, git, Exe, null, null, _clock, userHome: Path.Combine(_root, "home"));
         (await folders.EnsureAsync(Agent, "opencode")).Problem.ShouldNotBeNull();
 
         git.Run(own, "init").ShouldNotBeNull();
@@ -1647,7 +1637,7 @@ public sealed class AgentFoldersTests : IDisposable
         h.AddAgent(Agent, app: "opencode");
         h.Config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
         var git = new GitCli();
-        h.Host.Folders = new AgentFolders(h.Config, git, Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        h.Host.Folders = new AgentFolders(h.Config, git, Exe, null, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
         h.Api.Claims.Enqueue(FakeServerApi.Batch("f1", "CB-1", 1));
         (await h.Host.WakeAsync(Agent, "push")).Outcome.ShouldBe(WakeOutcome.NeedsFolder);
         h.Host.Folders.HealthFindings().ShouldHaveSingleItem("the doctor's run while it is still refused");
@@ -1669,7 +1659,7 @@ public sealed class AgentFoldersTests : IDisposable
         config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
         var git = new GitCli();
         git.Run(own, "init").ShouldNotBeNull();
-        var folders = new AgentFolders(config, git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        var folders = new AgentFolders(config, git, Exe, null, null, _clock, userHome: Path.Combine(_root, "home"));
         var woken = new List<string>();
         folders.Repaired = woken.Add;
         (await folders.EnsureAsync(Agent, "opencode")).Problem.ShouldNotBeNull().ShouldStartWith("linking ");
@@ -1692,7 +1682,7 @@ public sealed class AgentFoldersTests : IDisposable
         AgentLink.Link("opencode", Agent, own, Exe, otherConfig); // not Claude Code, which is taken when no app is named
         var config = Config(withBuilder: false);
         config.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own });
-        var folders = new AgentFolders(config, git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        var folders = new AgentFolders(config, git, Exe, null, null, _clock, userHome: Path.Combine(_root, "home"));
         var said = new List<string>();
         var woken = new List<string>();
         folders.Refused += said.Add;
@@ -1715,7 +1705,7 @@ public sealed class AgentFoldersTests : IDisposable
         // CB-3444: connected on a computer with no AI app, so the folder is made for "other", which has no link to write.
         var config = Config(withBuilder: false);
         var git = new GitCli();
-        var folders = new AgentFolders(config, git, Exe, null, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        var folders = new AgentFolders(config, git, Exe, null, null, _clock, userHome: Path.Combine(_root, "home"));
         var own = (await folders.EnsureAsync(Agent, "other")).Folder.ShouldNotBeNull();
         (await folders.EnsureAsync(Agent, "other")).Folder.ShouldBe(own);
         WorkFolderCheck.BoardLink(app, own, "CB").Linked.ShouldBeFalse();
@@ -1734,7 +1724,7 @@ public sealed class AgentFoldersTests : IDisposable
         using var h = new HostHarness();
         h.AddAgent(agent, app: "opencode");
         h.Config.Update(c => c.Agents[agent] = new AgentLocalConfig { App = "other" });
-        h.Host.Folders = new AgentFolders(h.Config, new GitCli(), Exe, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
+        h.Host.Folders = new AgentFolders(h.Config, new GitCli(), Exe, null, h.Log, h.Clock, userHome: Path.Combine(_root, "home"));
         await h.Host.EnsureWorkFolderAsync(agent);
         var own = (await h.Host.EnsureWorkFolderAsync(agent)).Folder.ShouldNotBeNull();
         File.Exists(Path.Combine(own, "opencode.json")).ShouldBeFalse();

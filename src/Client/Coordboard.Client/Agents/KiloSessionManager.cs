@@ -479,7 +479,8 @@ public sealed class KiloSessionManager(
         }
 
         var kiloCommand = DefaultAdapters.Resolve(config.Current, "kilo-code").Command;
-        var expectedCommand = string.IsNullOrWhiteSpace(kiloCommand) ? "kilo" : kiloCommand;
+        // CB-4169: the command's name, also when client.json has a path: a recipe is compared by name.
+        var expectedCommand = string.IsNullOrWhiteSpace(kiloCommand) ? "kilo" : Path.GetFileNameWithoutExtension(kiloCommand);
         var usedRecipe = false;
         var recipeNote = "";
         string? recipeText = null;
@@ -745,26 +746,21 @@ public sealed class KiloSessionManager(
                      (conversation is null ? "" : $" (conversation {conversation})") +
                      recipeNote;
 
-        // CB-721 slice 2: the session runs on a recipe from an answer — save it back to the board entry, so the next
-        // failure needs no one. When the board refuses the save, keep the recipe locally and ask the helper in the
-        // thread to save it on the agent's page.
+        // CB-721 slice 2: the session runs on a recipe from an answer: keep it for the next failure and say so in the
+        // thread. CB-4169: the client can't save it on the board: only the person who answers for this computer may (CB-1463).
         if (replyRecipe && replyAsk is { } saveAsk)
         {
-            var saved = await host.TrySaveRunRecipeAsync(handle, replyCommand!, ct).ConfigureAwait(false);
             lock (agent.Gate)
             {
                 agent.FallbackAskMessage = null;
                 agent.FallbackAskRecipient = null;
-                agent.FallbackRecipeCommand = saved ? null : replyCommand;
+                agent.FallbackRecipeCommand = replyCommand;
                 agent.FallbackRecipeArgs = null;
             }
 
-            if (!saved)
-            {
-                await host.ReplyToAskAsync(saveAsk, handle,
-                    $"Tried it — {handle} is running with command: {replyCommand} (run as serve on the client's own port). Please save that run recipe on the agent's page: the client could not save it back to the board itself.",
-                    ct).ConfigureAwait(false);
-            }
+            await host.ReplyToAskAsync(saveAsk, handle,
+                $"Tried it: {handle} is running with command: {replyCommand} (run as serve on the client's own port). The client keeps it until it restarts. To keep it for good, the person who answers for this computer saves it as the run recipe on the agent's page.",
+                ct).ConfigureAwait(false);
         }
 
         // CB-721 slice 3: the agent runs — any fallback failure is over.
@@ -832,6 +828,12 @@ public sealed class KiloSessionManager(
 
         foreach (var reply in AgentStartAsk.FindReplies(thread, askNumber).Reverse())
         {
+            // CB-4169: the client writes there as the agent itself, how a recipe went: no answer to its own question.
+            if (string.Equals(reply.Sender, agent.Handle, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (!AgentStartAsk.IsTrustedReplySender(reply.Sender, agent.FallbackAskRecipient, participants))
             {
                 log.Write(LogKinds.Error, agent.Handle,
@@ -846,6 +848,11 @@ public sealed class KiloSessionManager(
             }
 
             var (argsValid, argsReason) = AgentStartAsk.ValidateReplyArgs(args);
+            if (argsValid && AgentStartAsk.CheckReplyCommand(command) is { } pathReason)
+            {
+                (argsValid, argsReason) = (false, pathReason);
+            }
+
             if (!argsValid)
             {
                 log.Write(LogKinds.Error, agent.Handle,

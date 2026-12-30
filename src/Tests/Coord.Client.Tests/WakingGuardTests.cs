@@ -745,7 +745,7 @@ public sealed class WakingGuardTests
         var first = Task.Run(() => h.Host.WakeAsync(Agent, "push"));
         await claimStarted.Task;
         await HostHarness.Eventually(() => h.Host.Find(Agent)!.Waking);
-        (await h.Host.SendMessageAsync(Agent, "Check the cache first")).ShouldBeTrue();
+        h.Host.SendMessage(Agent, "Check the cache first").ShouldBeTrue();
         h.Host.Pause(Agent).ShouldBeTrue();
         claimGate.SetResult();
 

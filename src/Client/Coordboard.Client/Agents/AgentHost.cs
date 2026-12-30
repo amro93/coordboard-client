@@ -2489,26 +2489,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
         return true;
     }
 
-    /// <summary>CB-582: for a supervised run the message waits for the next turn; an assist session gets it in its board inbox.</summary>
-    public async Task<bool> SendMessageAsync(string handle, string message, CancellationToken ct = default)
+    /// <summary>
+    /// CB-582: the operator's message waits for the agent's next turn. CB-4169: for every agent: neither this computer nor the
+    /// agent itself may post it to the agent's inbox (a computer has no right to any board tool, an agent can't write to itself).
+    /// </summary>
+    public bool SendMessage(string handle, string message)
     {
         if (!_agents.TryGetValue(handle, out var a) || string.IsNullOrWhiteSpace(message)) return false;
-        if (_config.Current.Agents.TryGetValue(handle, out var local) && !local.Supervised)
-        {
-            try
-            {
-                var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
-                await _api.CallToolAsync(token, _config.Current.Project!, "board_post",
-                    new { to = handle, title = "Message from the operator", body = message.Trim(), priority = "normal" }, ct).ConfigureAwait(false);
-                _log.Write(LogKinds.Info, handle, "operator message posted to the agent's inbox");
-                return true;
-            }
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                _log.Write(LogKinds.Error, handle, $"operator message to the board failed: {e.Message}");
-            }
-        }
-
         lock (a.Gate)
         {
             a.OperatorNote = message.Trim();
@@ -2520,7 +2507,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     /// <summary>
     /// CB-721 slice 2: asks a connected agent how to run an agent this client cannot start. The ask goes to the
-    /// scrum-master role (the monitor), else the PM, with what was tried, the exact error and this machine. Returns
+    /// scrum-master role (the monitor), else the PM, else a person (<see cref="AgentStartAsk.PickRecipient"/>), with what was
+    /// tried, the exact error and this machine. It goes out as the agent it is about (CB-4169, as CB-1259's report). Returns
     /// whether the ask was posted (CB-721 rework round 3: a post whose answer carries no message number is still
     /// posted); the ask time, number and recipient are kept on the agent, for the one-ask-per-hour guard and the reply check.
     /// Best effort: a failed post is logged, never thrown.
@@ -2535,11 +2523,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         // CB-721 rework round 3: the recipient comes from the board's list of the project's agents (every device),
         // not from the agents homed here, which rarely hold scrum_master.
-        var recipient = AgentStartAsk.PickRecipient(await ReadBoardParticipantsAsync(handle, ct).ConfigureAwait(false) ?? []);
+        var recipient = AgentStartAsk.PickRecipient(await ReadBoardParticipantsAsync(handle, ct).ConfigureAwait(false) ?? [], handle);
         var (title, body) = AgentStartAsk.BuildAsk(handle, Environment.MachineName, tried, error, expectedCommand);
         try
         {
-            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
             var result = await _api.CallToolAsync(token, _config.Current.Project!, "board_post",
                 new { to = recipient, title, body, priority = "normal" }, ct).ConfigureAwait(false);
             var number = AgentStartAsk.TryParseMessageNumber(result);
@@ -2548,8 +2536,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.FallbackAskedAt = _clock.GetUtcNow();
                 a.FallbackAskMessage = number;
                 // CB-721 rework round 2: remember which role the ask went to, so a reply is only trusted
-                // from a holder of that role, a project manager, or a person.
-                a.FallbackAskRecipient = recipient["role:".Length..];
+                // from a holder of that role, a project manager, or a person. None when it went to people (CB-4169).
+                a.FallbackAskRecipient = recipient.StartsWith("role:", StringComparison.Ordinal) ? recipient["role:".Length..] : null;
             }
 
             _log.Write(LogKinds.Info, handle,
@@ -2568,17 +2556,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>
     /// CB-721 rework round 3: the project's participants as the board lists them (the <c>agents</c> tool): every
     /// agent of every device and every person, with kind and roles. Null when the read fails, so a caller that
-    /// decides trust from it trusts no one.
+    /// decides trust from it trusts no one. Read as the agent <paramref name="handle"/> (CB-4169).
     /// </summary>
-    public Task<IReadOnlyList<AgentStartAsk.BoardParticipant>?> ReadBoardParticipantsAsync(string handle,
-        CancellationToken ct = default) => ReadBoardParticipantsAsync(handle, _deviceTokens.GetAsync, ct);
-
-    private async Task<IReadOnlyList<AgentStartAsk.BoardParticipant>?> ReadBoardParticipantsAsync(string handle,
-        Func<CancellationToken, Task<string>> bearer, CancellationToken ct)
+    public async Task<IReadOnlyList<AgentStartAsk.BoardParticipant>?> ReadBoardParticipantsAsync(string handle,
+        CancellationToken ct = default)
     {
         try
         {
-            var token = await bearer(ct).ConfigureAwait(false);
+            var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
             var text = await _api.CallToolAsync(token, _config.Current.Project!, "agents", new { }, ct).ConfigureAwait(false);
             return AgentStartAsk.ParseParticipants(text);
         }
@@ -2624,7 +2609,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         run is { Result: RunResults.Error, Error: { } error } && error.StartsWith(NoBoardToolsReason, StringComparison.Ordinal);
 
     /// <summary>
-    /// CB-1261: tells the board once (the scrum master, else the project manager) that this agent's runs start without the
+    /// CB-1261: tells the board once (the scrum master, else the project manager, else a person: CB-4169) that this agent's runs start without the
     /// board's tools, with the reason, the machine and the next try; again only after a run has ended well. Best effort:
     /// a failed post is logged and tried at the next such run. It goes out with the agent's own token (CB-1259): the
     /// computer's has no right to any board tool.
@@ -2638,7 +2623,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         var recipient = AgentStartAsk.PickRecipient(
-            await ReadBoardParticipantsAsync(a.Handle, c => ReportTokenAsync(a.Handle, c), CancellationToken.None).ConfigureAwait(false) ?? []);
+            await ReadBoardParticipantsAsync(a.Handle, CancellationToken.None).ConfigureAwait(false) ?? [], a.Handle);
         var title = $"{a.Handle} runs without the board's tools on {Environment.MachineName}";
         var body = $"{a.Handle} ({app}) on {Environment.MachineName} started a run without the board's tools: {missing}. " +
                    "Every board call of such a run fails, so the client stopped it" +
@@ -2668,7 +2653,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     {
         try
         {
-            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
             return await _api.CallToolAsync(token, _config.Current.Project!, "board_thread",
                 new { id = messageNumber.ToString(System.Globalization.CultureInfo.InvariantCulture) }, ct).ConfigureAwait(false);
         }
@@ -2685,7 +2670,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     {
         try
         {
-            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
+            var token = await ReportTokenAsync(handle, ct).ConfigureAwait(false);
             await _api.CallToolAsync(token, _config.Current.Project!, "board_reply",
                 new { id = messageNumber.ToString(System.Globalization.CultureInfo.InvariantCulture), body }, ct).ConfigureAwait(false);
             return true;
@@ -2694,34 +2679,6 @@ var readOnly = a.Card?.PlanRequired ?? false;
         {
             _log.Write(LogKinds.Error, handle,
                 $"replying in the run-recipe ask thread #{messageNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)} failed: {e.Message}");
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// CB-721 slice 2: saves a working run recipe back to the board entry (agent_save), so the next failure needs no
-    /// one. Best effort: the client calls it with its device token like the other board posts, and the board may
-    /// refuse it (agent_save is a TeamAdmin tool); the caller keeps the recipe locally and tells the helper in the
-    /// ask thread when the save fails.
-    /// </summary>
-    public async Task<bool> TrySaveRunRecipeAsync(string handle, string command, CancellationToken ct = default)
-    {
-        if (!_agents.TryGetValue(handle, out _))
-        {
-            return false;
-        }
-
-        try
-        {
-            var token = await _deviceTokens.GetAsync(ct).ConfigureAwait(false);
-            await _api.CallToolAsync(token, _config.Current.Project!, "agent_save",
-                new { handle, run_command = command, run_args = "" }, ct).ConfigureAwait(false);
-            _log.Write(LogKinds.Info, handle, $"saved the working run recipe back to the board ({command}, run as serve)");
-            return true;
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            _log.Write(LogKinds.Error, handle, $"saving the working run recipe back to the board failed: {e.Message}");
             return false;
         }
     }

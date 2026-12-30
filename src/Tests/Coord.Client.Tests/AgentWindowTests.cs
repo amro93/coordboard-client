@@ -603,7 +603,7 @@ public sealed class AgentWindowTests : IDisposable
         using var h = new HostHarness(null, _store);
         h.AddAgent(Agent, app: "claude-code");
         h.Host.IsOwnerAlive = (_, _) => true;
-        h.Host.Folders = new AgentFolders(h.Config, new FakeGit(), Client, null, h.Api, h.DeviceTokens, h.Log, h.Clock, userHome: _root);
+        h.Host.Folders = new AgentFolders(h.Config, new FakeGit(), Client, null, h.Log, h.Clock, userHome: _root);
         var windows = new FakeWindows();
         Attaches(h, windows);
 

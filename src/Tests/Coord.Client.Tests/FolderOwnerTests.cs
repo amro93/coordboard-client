@@ -106,7 +106,7 @@ public sealed class FolderOwnerTests : IDisposable
     {
         var git = new FakeGit();
         git.Repos[_workDir] = (_workDir, Path.Combine(_root, "main", ".git"));
-        return new AgentFolders(h.Config, git, Client, null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+        return new AgentFolders(h.Config, git, Client, null, h.Log, h.Clock);
     }
 
     /// <summary>Like the real Claude Code: the server of <c>--mcp-config</c> wins over the folder's of the same name. Joins as whom it names.</summary>

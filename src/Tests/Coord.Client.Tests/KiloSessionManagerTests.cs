@@ -700,6 +700,7 @@ public sealed class KiloSessionManagerTests
 
         res.Outcome.ShouldBe(KiloSessionOutcomes.Failed);
         h.Api.ToolCalls.Where(c => c.Tool == "board_post").ShouldHaveSingleItem().Args.ToString()!.ShouldContain("to = role:scrum_master");
+        AsTheAgent(h, "agents", "board_post");
     }
 
     [Fact]
@@ -719,7 +720,7 @@ public sealed class KiloSessionManagerTests
     }
 
     [Fact]
-    public async Task Start_uses_reply_recipe_from_pending_ask_and_saves_it_back()
+    public async Task Start_uses_reply_recipe_from_pending_ask_and_keeps_it()
     {
         var http = new FakeKiloHttp(req =>
         {
@@ -734,6 +735,7 @@ public sealed class KiloSessionManagerTests
         var dir = h.Config.Current.Agents["kilo-1"].WorkDir!;
         var recipeExe = Path.Combine(dir, "kilo");
         File.WriteAllText(recipeExe, "fake kilo");
+        using var installed = Installed(recipeExe);
         var agent = h.Host.Find("kilo-1")!;
         agent.FallbackAskedAt = h.Clock.GetUtcNow();
         agent.FallbackAskMessage = 12345;
@@ -742,20 +744,21 @@ public sealed class KiloSessionManagerTests
             ? $"""
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-                #12346 cb-monitor -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800
+                #12346 admin -> coordboard-client: Re: How to run kilo-1? | command: kilo
+                | args: serve --port 47800
                 """
             : tool == "agents" ? BoardAgents : $"{tool}: ok";
 
         var res = await mgr.StartOrRestartAsync("kilo-1", restart: false);
 
         res.Outcome.ShouldBe(KiloSessionOutcomes.Started);
-        res.Detail.ShouldContain("(recipe from cb-monitor)");
+        res.Detail.ShouldContain("(recipe from admin)");
         launcher.ServesExe.ShouldHaveSingleItem().ShouldBe(recipeExe);
         h.Api.ToolCalls.ShouldContain(c => c.Tool == "board_thread");
-        h.Api.ToolCalls.ShouldContain(c => c.Tool == "agent_save");
+        h.Api.ToolCalls.ShouldNotContain(c => c.Tool == "agent_save"); // only the person who answers for the computer may (CB-1463)
         agent.FallbackAskMessage.ShouldBeNull();
-        agent.FallbackRecipeCommand.ShouldBeNull();
+        agent.FallbackRecipeCommand.ShouldBe("kilo");
+        AsTheAgent(h, "board_thread", "agents", "board_reply");
     }
 
     [Fact]
@@ -775,6 +778,7 @@ public sealed class KiloSessionManagerTests
         var dir = h.Config.Current.Agents["kilo-1"].WorkDir!;
         var recipeExe = Path.Combine(dir, "kilo");
         File.WriteAllText(recipeExe, "fake kilo");
+        using var installed = Installed(recipeExe);
         var agent = h.Host.Find("kilo-1")!;
         agent.FallbackAskedAt = h.Clock.GetUtcNow();
         agent.FallbackAskMessage = 12345;
@@ -783,8 +787,8 @@ public sealed class KiloSessionManagerTests
             ? $"""
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-                #12346 kilo-dev -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800
+                #12346 kilo-dev -> coordboard-client: Re: How to run kilo-1? | command: kilo
+                | args: serve --port 47800
                 """
             : tool == "agents" ? BoardAgents : $"{tool}: ok";
 
@@ -797,6 +801,15 @@ public sealed class KiloSessionManagerTests
         agent.FallbackAskMessage.ShouldBe(12345);
     }
 
+    /// <summary>CB-4169: these tools were called, each with the agent's own token, and none with the computer's.</summary>
+    private static void AsTheAgent(HostHarness h, params string[] tools)
+    {
+        h.Api.RefusedToolCalls.ShouldBeEmpty();
+        var calls = h.Api.ToolCallsWithAuth.Where(c => tools.Contains(c.Tool)).ToList();
+        calls.Select(c => c.Tool).Distinct().ShouldBe(tools, ignoreOrder: true);
+        calls.ShouldAllBe(c => c.Bearer.StartsWith("agent-jwt-kilo-1-", StringComparison.Ordinal));
+    }
+
     /// <summary>CB-721 rework round 3: the board's <c>agents</c> answer: a person, the scrum master and two builders,
     /// none of them homed on this device (only kilo-1 is, plus kilo-dev where a test adds it).</summary>
     private const string BoardAgents = """
@@ -806,11 +819,82 @@ public sealed class KiloSessionManagerTests
         kilo-dev [agent, kilo-code] active: kilo-dev; roles builder_fullstack; free
         """;
 
-    private static string ReplyThread(string sender, string recipeExe) => $"""
+    private static string ReplyThread(string sender, string command) => $"""
         Thread #12345 (2 messages)
         #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-        #12346 {sender} -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
+        #12346 {sender} -> coordboard-client: Re: How to run kilo-1? | command: {command}
         """;
+
+    /// <summary>CB-4169: until disposed, <c>kilo</c> is installed at <paramref name="exe"/> for this test only.</summary>
+    private static IDisposable Installed(string exe)
+    {
+        var scope = CommandResolver.Isolate();
+        CommandResolver.SetConfigured("kilo", exe);
+        return scope;
+    }
+
+    [Fact]
+    public async Task CB4169_a_reply_names_the_command_when_the_path_in_client_json_is_gone()
+    {
+        var http = new FakeKiloHttp(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/session/status") return JsonResp(new Dictionary<string, object>());
+            if (path == "/session") return JsonResp(new[] { new { id = "ses_123", time = new { updated = 1000L } } });
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        var gone = Path.Combine(Path.GetTempPath(), "cb-gone-" + Guid.NewGuid().ToString("N"), "kilo");
+        var (h, mgr, _, launcher, _) = Create(http, c => c.Adapters["kilo-code"] = new AdapterConfig { Command = gone });
+        using var _ = h;
+        var recipeExe = Path.Combine(h.Config.Current.Agents["kilo-1"].WorkDir!, "kilo");
+        File.WriteAllText(recipeExe, "fake kilo");
+        using var installed = Installed(recipeExe);
+        var agent = h.Host.Find("kilo-1")!;
+        agent.FallbackAskedAt = h.Clock.GetUtcNow();
+        agent.FallbackAskMessage = 12345;
+        agent.FallbackAskRecipient = "scrum_master";
+        h.Api.ToolAnswer = (tool, _) => tool switch
+        {
+            "board_thread" => ReplyThread("cb-monitor", "kilo"), // the asked role may name the command
+            "agents" => BoardAgents,
+            _ => $"{tool}: ok",
+        };
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: false);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Started);
+        launcher.ServesExe.ShouldHaveSingleItem().ShouldBe(recipeExe);
+    }
+
+    [Theory]
+    [InlineData("admin")] // a person
+    [InlineData("cb-monitor")] // the asked role
+    public async Task CB4169_a_path_in_a_reply_is_never_started(string sender)
+    {
+        var http = new FakeKiloHttp(req => new HttpResponseMessage(HttpStatusCode.NotFound));
+        var (h, mgr, _, launcher, _) = Create(http);
+        using var _ = h;
+        launcher.KiloPath = null;
+        var recipeExe = Path.Combine(h.Config.Current.Agents["kilo-1"].WorkDir!, "kilo");
+        File.WriteAllText(recipeExe, "fake kilo"); // it is there and has the right name: only the path rule stops it
+        var agent = h.Host.Find("kilo-1")!;
+        agent.FallbackAskedAt = h.Clock.GetUtcNow();
+        agent.FallbackAskMessage = 12345;
+        agent.FallbackAskRecipient = "scrum_master";
+        h.Api.ToolAnswer = (tool, _) => tool switch
+        {
+            "board_thread" => ReplyThread(sender, recipeExe),
+            "agents" => BoardAgents,
+            _ => $"{tool}: ok",
+        };
+
+        var res = await mgr.StartOrRestartAsync("kilo-1", restart: false);
+
+        res.Outcome.ShouldBe(KiloSessionOutcomes.Failed);
+        launcher.ServesStarted.ShouldBeEmpty();
+        agent.FallbackAskMessage.ShouldBe(12345);
+        agent.FallbackRecipeCommand.ShouldBeNull();
+    }
 
     [Theory]
     [InlineData("claude-costs")] // an agent of another device, not homed here: the old local-list rule took it for a person
@@ -823,13 +907,14 @@ public sealed class KiloSessionManagerTests
         launcher.KiloPath = null;
         var recipeExe = Path.Combine(h.Config.Current.Agents["kilo-1"].WorkDir!, "kilo");
         File.WriteAllText(recipeExe, "fake kilo");
+        using var installed = Installed(recipeExe);
         var agent = h.Host.Find("kilo-1")!;
         agent.FallbackAskedAt = h.Clock.GetUtcNow();
         agent.FallbackAskMessage = 12345;
         agent.FallbackAskRecipient = "scrum_master";
         h.Api.ToolAnswer = (tool, _) => tool switch
         {
-            "board_thread" => ReplyThread(sender, recipeExe),
+            "board_thread" => ReplyThread(sender, "kilo"),
             "agents" => BoardAgents,
             _ => $"{tool}: ok",
         };
@@ -851,13 +936,14 @@ public sealed class KiloSessionManagerTests
         launcher.KiloPath = null;
         var recipeExe = Path.Combine(h.Config.Current.Agents["kilo-1"].WorkDir!, "kilo");
         File.WriteAllText(recipeExe, "fake kilo");
+        using var installed = Installed(recipeExe);
         var agent = h.Host.Find("kilo-1")!;
         agent.FallbackAskedAt = h.Clock.GetUtcNow();
         agent.FallbackAskMessage = 12345;
         agent.FallbackAskRecipient = "scrum_master";
         h.Api.ToolAnswer = (tool, _) => tool switch
         {
-            "board_thread" => ReplyThread("cb-monitor", recipeExe),
+            "board_thread" => ReplyThread("cb-monitor", "kilo"),
             "agents" => throw new InvalidOperationException("agents: unavailable"),
             _ => $"{tool}: ok",
         };
@@ -870,7 +956,7 @@ public sealed class KiloSessionManagerTests
     }
 
     [Fact]
-    public async Task Start_takes_a_reply_recipe_from_a_person_and_runs_it_as_serve_on_its_own_port_saving_the_command_only()
+    public async Task Start_takes_a_reply_recipe_from_a_person_and_runs_it_as_serve_on_its_own_port_keeping_the_command_only()
     {
         var http = new FakeKiloHttp(req =>
         {
@@ -884,13 +970,14 @@ public sealed class KiloSessionManagerTests
         launcher.KiloPath = null;
         var recipeExe = Path.Combine(h.Config.Current.Agents["kilo-1"].WorkDir!, "kilo");
         File.WriteAllText(recipeExe, "fake kilo");
+        using var installed = Installed(recipeExe);
         var agent = h.Host.Find("kilo-1")!;
         agent.FallbackAskedAt = h.Clock.GetUtcNow();
         agent.FallbackAskMessage = 12345;
         agent.FallbackAskRecipient = "scrum_master";
         h.Api.ToolAnswer = (tool, _) => tool switch
         {
-            "board_thread" => ReplyThread("admin", recipeExe) + "\nargs: serve --port 47800",
+            "board_thread" => ReplyThread("admin", "kilo") + "\n| args: serve --port 47800",
             "agents" => BoardAgents,
             _ => $"{tool}: ok",
         };
@@ -901,9 +988,8 @@ public sealed class KiloSessionManagerTests
         res.Detail.ShouldContain("(recipe from admin)");
         launcher.ServesExe.ShouldHaveSingleItem().ShouldBe(recipeExe);
         launcher.ServesStarted.ShouldHaveSingleItem().Port.ShouldBe(res.Port!.Value); // its own port, never the reply's --port
-        var save = h.Api.ToolCalls.Single(c => c.Tool == "agent_save").Args.ToString()!;
-        save.ShouldContain($"run_command = {recipeExe}");
-        save.ShouldContain("run_args =  }");
+        agent.FallbackRecipeCommand.ShouldBe("kilo");
+        agent.FallbackRecipeArgs.ShouldBeNull();
     }
 
     [Fact]
@@ -922,6 +1008,7 @@ public sealed class KiloSessionManagerTests
         var dir = h.Config.Current.Agents["kilo-1"].WorkDir!;
         var recipeExe = Path.Combine(dir, "kilo");
         File.WriteAllText(recipeExe, "fake kilo");
+        using var installed = Installed(recipeExe);
         var agent = h.Host.Find("kilo-1")!;
         agent.FallbackAskedAt = h.Clock.GetUtcNow();
         agent.FallbackAskMessage = 12345;
@@ -930,8 +1017,8 @@ public sealed class KiloSessionManagerTests
             ? $"""
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-                #12346 cb-monitor -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800; rm -rf /
+                #12346 admin -> coordboard-client: Re: How to run kilo-1? | command: kilo
+                | args: serve --port 47800; rm -rf /
                 """
             : tool == "agents" ? BoardAgents : $"{tool}: ok";
 
@@ -945,7 +1032,7 @@ public sealed class KiloSessionManagerTests
     }
 
     [Fact]
-    public async Task Start_keeps_learned_recipe_and_tells_helper_when_save_back_fails()
+    public async Task Start_keeps_learned_recipe_and_tells_the_helper_who_can_save_it()
     {
         var http = new FakeKiloHttp(req =>
         {
@@ -960,6 +1047,7 @@ public sealed class KiloSessionManagerTests
         var dir = h.Config.Current.Agents["kilo-1"].WorkDir!;
         var recipeExe = Path.Combine(dir, "kilo");
         File.WriteAllText(recipeExe, "fake kilo");
+        using var installed = Installed(recipeExe);
         var agent = h.Host.Find("kilo-1")!;
         agent.FallbackAskedAt = h.Clock.GetUtcNow();
         agent.FallbackAskMessage = 12345;
@@ -969,11 +1057,10 @@ public sealed class KiloSessionManagerTests
             "board_thread" => $"""
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-                #12346 cb-monitor -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800
+                #12346 admin -> coordboard-client: Re: How to run kilo-1? | command: kilo
+                | args: serve --port 47800
                 """,
             "agents" => BoardAgents,
-            "agent_save" => throw new InvalidOperationException("agent_save: forbidden"),
             _ => $"{tool}: ok",
         };
 
@@ -981,9 +1068,9 @@ public sealed class KiloSessionManagerTests
 
         res.Outcome.ShouldBe(KiloSessionOutcomes.Started);
         agent.FallbackAskMessage.ShouldBeNull();
-        agent.FallbackRecipeCommand.ShouldBe(recipeExe);
+        agent.FallbackRecipeCommand.ShouldBe("kilo");
         agent.FallbackRecipeArgs.ShouldBeNull(); // CB-721 rework round 3: a recipe is the command only
-        h.Api.ToolCalls.ShouldContain(c => c.Tool == "board_reply");
+        h.Api.ToolCalls.Single(c => c.Tool == "board_reply").Args.ToString()!.ShouldContain("the person who answers for this computer");
     }
 
     [Fact]
@@ -1077,6 +1164,7 @@ public sealed class KiloSessionManagerTests
         var dir = h.Config.Current.Agents["kilo-1"].WorkDir!;
         var recipeExe = Path.Combine(dir, "kilo");
         File.WriteAllText(recipeExe, "fake kilo");
+        using var installed = Installed(recipeExe);
         var agent = h.Host.Find("kilo-1")!;
         agent.FallbackAskedAt = h.Clock.GetUtcNow();
         agent.FallbackAskMessage = 12345;
@@ -1085,8 +1173,8 @@ public sealed class KiloSessionManagerTests
             ? $"""
                 Thread #12345 (2 messages)
                 #12345 coordboard-client -> role:scrum_master: How to run kilo-1? | The client cannot start kilo-1.
-                #12346 cb-monitor -> coordboard-client: Re: How to run kilo-1? | command: {recipeExe}
-                args: serve --port 47800
+                #12346 admin -> coordboard-client: Re: How to run kilo-1? | command: kilo
+                | args: serve --port 47800
                 """
             : tool == "agents" ? BoardAgents : $"{tool}: ok";
 
@@ -1096,7 +1184,7 @@ public sealed class KiloSessionManagerTests
         res.Detail.ShouldContain("did not answer");
         res.Detail.ShouldContain("recipe from the answer failed too");
         agent.FallbackFailedAt.ShouldBe(h.Clock.GetUtcNow());
-        agent.FallbackFailureDetail!.ShouldContain(recipeExe);
+        agent.FallbackFailureDetail!.ShouldContain("command: kilo");
         agent.FallbackFailureDetail!.ShouldContain("did not answer");
         agent.FallbackAskMessage.ShouldBeNull();
         h.Api.ToolCalls.ShouldContain(c => c.Tool == "board_reply");

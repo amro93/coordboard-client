@@ -28,7 +28,7 @@ public sealed record AgentFolderResult(string? Folder, string? Problem, bool Cre
 /// is made a worktree first, and one with other files in it is refused, before the first run;</item>
 /// <item>it is linked to the board the way <c>coordboard-client link --folder</c> does (<see cref="AgentLink.Link"/>), and
 /// <c>agents.&lt;handle&gt;.workDir</c> and <c>app</c> are recorded through the config writer;</item>
-/// <item>one client log line and one board notice to the agent say so.</item>
+/// <item>one client log line says so.</item>
 /// </list>
 /// A failure (git missing, no permission) leaves nothing half-written: what this call made is removed again, and the agent
 /// gets one health finding (sent by the doctor) that says how to fix it by hand. The finding goes once the agent has a
@@ -40,8 +40,6 @@ public sealed class AgentFolders(
     IGitCommands git,
     string? clientExe = null,
     string? configPath = null,
-    IServerApi? api = null,
-    IDeviceTokenSource? deviceTokens = null,
     ActivityLog? log = null,
     TimeProvider? clock = null,
     string? userHome = null,
@@ -164,17 +162,16 @@ public sealed class AgentFolders(
             _gate.Release();
         }
 
-        await SaidAsync(handle, result, ct).ConfigureAwait(false);
+        Said(handle, result);
         return result;
     }
 
-    private async Task SaidAsync(string handle, AgentFolderResult result, CancellationToken ct)
+    // CB-4169: no message on the board: this computer may not send one, an agent can't write to itself, and it starts in the folder.
+    private void Said(string handle, AgentFolderResult result)
     {
         if (result.Folder is not null)
         {
-            var text = $"set up a work folder for @{handle} on {Device}: {result.Folder}";
-            log?.Write(LogKinds.Info, handle, text);
-            await NoticeAsync(handle, text, ct).ConfigureAwait(false);
+            log?.Write(LogKinds.Info, handle, $"set up a work folder for @{handle} on {Device}: {result.Folder}");
         }
     }
 
@@ -200,7 +197,7 @@ public sealed class AgentFolders(
                 _gate.Release();
             }
 
-            await SaidAsync(handle, result, ct).ConfigureAwait(false);
+            Said(handle, result);
         }
 
         if (waited && result.Folder is not null)
@@ -828,24 +825,6 @@ public sealed class AgentFolders(
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // best effort: the rest of the undo still runs
-        }
-    }
-
-    private async Task NoticeAsync(string handle, string text, CancellationToken ct)
-    {
-        if (api is null || deviceTokens is null || config.Current.Project is not { } project)
-        {
-            return;
-        }
-
-        try
-        {
-            var token = await deviceTokens.GetAsync(ct).ConfigureAwait(false);
-            await api.CallToolAsync(token, project, "board_post", new { to = handle, title = text.Length > 200 ? text[..200] : text, body = text, priority = "info" }, ct).ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            log?.Write(LogKinds.Error, handle, $"the work-folder notice to the board failed: {e.Message}");
         }
     }
 
