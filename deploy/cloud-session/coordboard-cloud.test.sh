@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CB-3682, CB-3676, CB-3844, CB-4183: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
+# CB-3682, CB-3676, CB-3844, CB-4183, CB-4329: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
 # The script finds "its" client by process name, so the test runs in a process space of its own (unshare, as root): it can
 # never see or stop a real client of this machine. Where that isn't possible it refuses to run.
 set -euo pipefail
@@ -168,8 +168,40 @@ no_connect_left() { ! pgrep -f "$work/connect.sh" > /dev/null; }
 # The server's health check must not leave the machine.
 board="http://127.0.0.1:$releases_port"
 
-# --- an empty machine
+# --- CB-4329: a person's own computer: it stops before it downloads or changes anything, and says where to go instead
 release 1.2.1 answers
+stopped() { # stopped <what it is called> <script> <arguments>
+  local what="$1"; shift
+  refute "$what: $2 stops" cloud "$@"
+  expect "$what: it says what the script is for" said "only for a Claude Code cloud session (claude.ai/code) or a Linux container, and this is $what:"
+  expect "$what: it names the normal install page" said "https://coordboard.com/setup-guide"
+  expect "$what: in one line" test "$(wc -l < "$work/out")" = 1
+  expect "$what: nothing is downloaded" test ! -s "$work/downloads"
+  expect "$what: nothing is put there" test ! -e "$home/.local"
+  expect "$what: no package is installed" test ! -s "$calls"
+}
+fresh
+for system in MINGW64_NT-10.0-26100 MSYS_NT-10.0-26100 CYGWIN_NT-10.0-26100 Darwin; do
+  tool uname "[ \"\$*\" != -s ] || { echo $system; exit; }; exec $(command -v uname) \"\$@\""
+  case "$system" in Darwin) name="a Mac";; *) name=Windows;; esac
+  stopped "$name" "$here/coordboard-cloud.sh" up --server "$board" --project acme
+done
+rm "$tools/uname"
+mkdir -p "$work/own"
+printf '#!/bin/bash\nsleep 600 & trap "kill %%1; exit" TERM; wait\n' > "$work/own/coordboard-client"; chmod +x "$work/own/coordboard-client"
+env HOME="$home" "$work/own/coordboard-client" serve > /dev/null 2>&1 < /dev/null &
+own=$!
+sleep 1
+stopped "a computer where another coordboard-client runs" "$here/coordboard-cloud.sh" up --server "$board" --project acme
+stopped "a computer where another coordboard-client runs" "$here/coordboard-cloud.sh" update
+expect "the computer's own client runs on" kill -0 "$own"
+kill "$own"
+fresh
+mkdir -p "$home/.config/systemd/user"
+printf '[Service]\nExecStart=%%h/.local/bin/keep-coordboard-client.sh\n' > "$home/.config/systemd/user/coordboard-client.service"
+stopped "a computer whose coordboard-client is a systemd service" "$here/coordboard-cloud.sh" up --server "$board" --project acme
+
+# --- an empty machine: a container without the Claude cloud's variables ("cloud" passes none on)
 fresh
 expect "an empty machine: up ends well" cloud "$here/coordboard-cloud.sh" up --server "$board" --project acme
 expect "the published client is installed" test "$(version)" = "1.2.1+abcdef0"
@@ -278,6 +310,7 @@ expect "and signin --wait ends well after the approval" cloud "$kept" signin --w
 waits=
 expect "and says that the agents are kept" said "Ready: signed in again"
 refute "not that there is no agent" said "no agent yet"
+refute "it offers no repository to link" said "--from"
 refute "another project is refused" cloud "$kept" up --server "$board" --project OTHER
 expect "and the first one stays" grep -q '"project": "ACME"' "$home/.config/coordboard/client.json"
 
