@@ -145,6 +145,90 @@ public sealed class AcpProcessLedgerTests : IDisposable
         await NewClient().ReapAsync();
 
         Runs(other.Id).ShouldBeTrue();
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+        var line = _log.Snapshot().ShouldHaveSingleItem(); // CB-4053: a row that goes while its process runs is said
+        line.Message.ShouldContain($"process {other.Id}");
+        line.Message.ShouldContain("it is left running");
+    }
+
+    /// <summary>CB-4053: process groups and replaced files are seen on Linux only, and setsid makes the group.</summary>
+    private static bool SeesGroups => Directory.Exists("/proc") && GracefulStop.SetSid() is not null;
+
+    private static async Task EndAloneAsync(int pid)
+    {
+        using var process = Process.GetProcessById(pid);
+        process.Kill();
+        await HostHarness.Eventually(() => !Runs(pid));
+    }
+
+    [Fact]
+    public async Task A_child_that_outlived_its_agent_is_ended()
+    {
+        if (!SeesGroups) return;
+        using var agent = Agent(new AcpProcessLedger(_store, _log, GoneClient), "child", "kilo-dev");
+        await HostHarness.Eventually(() => Pids().Length == 2);
+        var root = _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid;
+        var child = Pids().Single(p => p != root);
+        await EndAloneAsync(root);
+        Runs(child).ShouldBeTrue();
+
+        await NewClient().ReapAsync();
+
+        Runs(child).ShouldBeFalse();
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+        var line = _log.Snapshot().ShouldHaveSingleItem();
+        line.Agent.ShouldBe("kilo-dev");
+        line.Message.ShouldStartWith($"ended process {child}, started by ");
+    }
+
+    [Fact]
+    public async Task A_group_that_does_not_carry_the_clients_mark_is_named_and_not_touched()
+    {
+        if (!SeesGroups) return;
+        // Another program that got the number: it leads a group of its own, and has ended while its child runs.
+        var start = new ProcessStartInfo(GracefulStop.SetSid()!, ["dotnet", FakeAgent, "acp"]) { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true };
+        start.Environment["FAKE_ACP"] = "child";
+        start.Environment["FAKE_PIDS"] = PidFile;
+        start.Environment[AcpProcessLedger.StartedBy] = "2147483645@1"; // not the client of the row
+        var stranger = Process.Start(start)!;
+        _started.Add(stranger);
+        await HostHarness.Eventually(() => Pids().Length == 2);
+        var child = Pids().Single(p => p != stranger.Id);
+        try
+        {
+            _store.SaveAcpProcess(RowOf(stranger));
+            await EndAloneAsync(stranger.Id);
+
+            await NewClient().ReapAsync();
+
+            Runs(child).ShouldBeTrue();
+            _store.LoadAcpProcesses().ShouldBeEmpty();
+            _log.Snapshot().ShouldHaveSingleItem().Message.ShouldStartWith($"process {child} may be left from ");
+        }
+        finally
+        {
+            await EndAloneAsync(child);
+        }
+    }
+
+    [Fact]
+    public async Task An_agent_whose_program_file_was_replaced_is_ended()
+    {
+        if (!Directory.Exists("/proc") || !File.Exists("/bin/sleep")) return;
+        var app = Path.Combine(_dir, "agent-app");
+        File.Copy("/bin/sleep", app);
+        var agent = Process.Start(new ProcessStartInfo(app, ["600"]) { UseShellExecute = false })!;
+        _started.Add(agent);
+        await HostHarness.Eventually(() => ProcessIdentity.Of(agent.Id)?.Program == app);
+        _store.SaveAcpProcess(RowOf(agent));
+        File.Delete(app);
+        File.Copy("/bin/sleep", app);
+        ProcessIdentity.Of(agent.Id)!.Program.ShouldBe($"{app} (deleted)");
+
+        await NewClient().ReapAsync();
+
+        Runs(agent.Id).ShouldBeFalse();
+        _store.LoadAcpProcesses().ShouldBeEmpty();
     }
 
     [Fact]

@@ -26,6 +26,24 @@ internal sealed class AgentTree
         Look();
     }
 
+    /// <summary>CB-4053: the tree of an agent that has ended itself: its process group, and what that started. <paramref name="started"/> is the agent's own start.</summary>
+    public AgentTree(int root, long started)
+    {
+        _root = root;
+        _members[root] = started;
+        Look();
+    }
+
+    /// <summary>
+    /// CB-4053: who runs in the process group with this number and started at <paramref name="since"/> or later. Linux only: elsewhere
+    /// the groups are not seen, and this is empty.
+    /// </summary>
+    internal static IReadOnlyList<int> GroupOf(int group, long since)
+    {
+        Parents(out var groups);
+        return [.. groups.Where(g => g.Value == group && Started(g.Key) >= since).Select(g => g.Key).Order()];
+    }
+
     /// <summary>The processes of the tree that still run.</summary>
     public IReadOnlyList<int> Running()
     {
