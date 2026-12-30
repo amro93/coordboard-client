@@ -143,6 +143,85 @@ public sealed class WorktreeLeftoversTests : IDisposable
         Git("rev-parse", "HEAD").ShouldBe(head);
     }
 
+    private void Put(string path, string text)
+    {
+        var full = Path.Combine(_dir, path);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        File.WriteAllText(full, text);
+    }
+
+    [Theory]
+    [InlineData(".claude/settings.local.json", "{\"permissions\":{\"allow\":[\"Bash(git status)\"]}}")]
+    [InlineData(".claude/settings.local.json.before-20261228-142231", "{}")]
+    [InlineData(".mcp.json", "{\"mcpServers\":{\"coordboard\":{}}}")]
+    [InlineData("kilo.json", "{\"model\":\"a/b\"}")]
+    [InlineData("opencode.json", "{\"mcp\":{\"coordboard\":{}}}")]
+    [InlineData(".gemini/settings.json", "{\"mcpServers\":{\"coordboard\":{}}}")]
+    [InlineData(".codex/config.toml", "[mcp_servers.coordboard]\n")]
+    public void A_file_the_client_wrote_itself_is_no_leftover_of_a_run(string path, string text)
+    {
+        // CB-3708: a new agent's first run was told to look at the command rules, asked for a command to do so and stood 2 minutes.
+        Put(path, text);
+        new WorktreeLeftovers(_git).Keep(_dir, null, null, null).ShouldBeNull("on the trunk, where a new project's folder is");
+
+        Git("switch", "-q", "-c", "agent/claude-web-1");
+        var head = Git("rev-parse", "HEAD");
+        new WorktreeLeftovers(_git).Keep(_dir, "CB-12", Guid.NewGuid(), "stopped").ShouldBeNull();
+        Git("rev-parse", "HEAD").ShouldBe(head);
+        File.Exists(Path.Combine(_dir, path)).ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Work_and_a_secret_beside_the_clients_own_file_are_kept_and_named_as_before()
+    {
+        Git("switch", "-q", "-c", "agent/claude-web-1");
+        Put(".claude/settings.local.json", "{}");
+        Put(".env", "KEY=1\n");
+
+        var secret = new WorktreeLeftovers(_git).Keep(_dir, "CB-12", Guid.NewGuid(), "stopped");
+        secret.ShouldNotBeNull();
+        secret.Commit.ShouldBeNull();
+        secret.Skipped.ShouldBe([".claude/settings.local.json", ".env"], ignoreOrder: true);
+
+        Dirty();
+        var work = new WorktreeLeftovers(_git).Keep(_dir, "CB-12", Guid.NewGuid(), "stopped");
+        work.ShouldNotBeNull();
+        work.Commit.ShouldNotBeNull();
+        work.Files.ShouldBe(["a.txt", "new.txt"], ignoreOrder: true);
+        work.Skipped.ShouldBe([".claude/settings.local.json", ".env"], ignoreOrder: true);
+    }
+
+    [Fact]
+    public void An_app_setting_without_the_board_server_or_one_the_repository_tracks_is_work()
+    {
+        // These names also belong to the project; the client's own copy is untracked and names the board server.
+        Put("opencode.json", "{\"mcp\":{\"coordboard\":{}}}");
+        Git("add", "-A");
+        Git("commit", "-q", "-m", "setting");
+        Git("switch", "-q", "-c", "agent/claude-web-1");
+        Put("opencode.json", "{\"mcp\":{\"coordboard\":{\"enabled\":true}}}");
+        Put(".gemini/settings.json", "{\"theme\":\"dark\"}");
+
+        var left = new WorktreeLeftovers(_git).Keep(_dir, "CB-12", Guid.NewGuid(), "stopped");
+
+        left.ShouldNotBeNull();
+        left.Commit.ShouldNotBeNull();
+        left.Files.ShouldBe(["opencode.json", ".gemini/settings.json"], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task The_first_run_of_a_new_agent_is_not_told_of_a_stopped_run()
+    {
+        Put(".claude/settings.local.json", "{\"permissions\":{\"allow\":[\"Bash(git status)\"]}}");
+        using var h = new HostHarness(cfg => cfg.Agents["claude-web-1"] = new AgentLocalConfig { WorkDir = _dir, App = "fake" });
+        h.AddAgent();
+
+        var (_, process) = await h.StartRunAsync();
+
+        h.Api.Wips.ShouldBeEmpty();
+        (process.Spec.StdIn ?? string.Join(' ', process.Spec.Args)).ShouldNotContain("A previous run stopped");
+    }
+
     [Theory]
     [InlineData(".mcp.json", true)]
     [InlineData(".mcp.json.bak-before-77823bd", true)]
