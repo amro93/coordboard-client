@@ -80,7 +80,7 @@ test("an action the client refuses shows its reason", async ({ page }) => {
 
 test("stop, kill and interrupt are disabled while the agent is idle; send message is always available", async ({ page }) => {
   await mockConsole(page);
-  const idle = { ...state, agents: [{ ...state.agents[0], status: "idle" }] };
+  const idle = { ...state, agents: [{ ...state.agents[0], status: "idle", runningRunId: null }] };
   await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: idle }));
   await page.goto("/#/agents");
   await page.getByRole("button", { name: "dev-agent" }).click();
@@ -91,11 +91,90 @@ test("stop, kill and interrupt are disabled while the agent is idle; send messag
   await expect(drawer.getByTestId("action-send-message")).toBeEnabled();
 });
 
+// CB-3132: a pause and a usage limit change the status at once, while the turn under way goes on.
+for (const [status, detail] of [["paused", "paused on this device"], ["at limit", "until 2026-12-30 21:00:00Z"]]) {
+  test(`an agent whose status is "${status}" can be stopped while its run goes on, and not after it`, async ({ page }) => {
+    await mockConsole(page);
+    let agent = { ...state.agents[0], status, statusDetail: detail } as Record<string, unknown>;
+    await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: { ...state, agents: [agent] } }));
+    let stopped = 0;
+    await page.route(/\/api\/local\/agents\/dev-agent\/stop(\?.*)?$/, (route) => {
+      stopped++;
+      agent = { ...agent, runningRunId: null };
+      return route.fulfill({ json: { ok: true, result: "stopped" } });
+    });
+    await page.goto("/#/agents");
+    await page.getByRole("button", { name: "dev-agent" }).click();
+    const drawer = page.getByTestId("agent-drawer");
+    const buttons = ["action-stop", "action-kill", "action-interrupt"].map((id) => drawer.getByTestId(id));
+    for (const button of buttons) await expect(button).toBeEnabled();
+
+    await buttons[0].click();
+    await page.getByTestId("confirm-yes").click();
+
+    await expect(drawer.getByTestId("action-result")).toHaveText("stopped");
+    expect(stopped).toBe(1);
+    for (const button of buttons) await expect(button).toBeDisabled();
+  });
+}
+
+test("without a run nothing can be stopped, whatever the status says", async ({ page }) => {
+  await mockConsole(page);
+  let status = "waiting";
+  await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: { ...state, agents: [{ ...state.agents[0], status, runningRunId: null }] } }));
+  for (status of ["waiting", "paused", "at limit"]) {
+    await page.goto("/#/agents");
+    await page.reload();
+    await page.getByRole("button", { name: "dev-agent" }).click();
+    for (const id of ["action-stop", "action-kill", "action-interrupt"]) await expect(page.getByTestId(id)).toBeDisabled();
+  }
+});
+
+test("Pause says that the turn under way goes on, and can end it too", async ({ page }) => {
+  await mockConsole(page);
+  let agent = { ...state.agents[0] } as Record<string, unknown>;
+  await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: { ...state, agents: [agent] } }));
+  const calls: string[] = [];
+  await page.route(/\/api\/local\/agents\/dev-agent\/(pause|resume|stop)(\?.*)?$/, (route) => {
+    const action = route.request().url().split("?")[0].split("/").pop()!;
+    calls.push(action);
+    agent = action === "stop" ? { ...agent, runningRunId: null } : { ...agent, status: action === "pause" ? "paused" : "working" };
+    return route.fulfill({ json: { ok: true, result: action } });
+  });
+  await page.goto("/#/agents");
+  await page.getByRole("button", { name: "dev-agent" }).click();
+  const drawer = page.getByTestId("agent-drawer");
+  const question = page.getByRole("dialog", { name: "Pause?" });
+
+  // Only pausing: the run goes on and can still be stopped.
+  await drawer.getByTestId("action-pause").click();
+  await expect(question).toContainText("The turn it is working on goes on until it ends.");
+  await expect(page.getByTestId("confirm-yes")).toHaveText("Only pause");
+  await page.getByTestId("confirm-yes").click();
+  await expect(drawer.getByTestId("action-resume")).toBeEnabled();
+  await expect(drawer.getByTestId("action-stop")).toBeEnabled();
+  expect(calls).toEqual(["pause"]);
+
+  // Both, the pause first.
+  await drawer.getByTestId("action-resume").click();
+  await drawer.getByTestId("action-pause").click();
+  await question.getByRole("button", { name: "Pause and stop" }).click();
+  await expect(drawer.getByTestId("action-result")).toHaveText("stop");
+  expect(calls).toEqual(["pause", "resume", "pause", "stop"]);
+
+  // Nothing is running: the question offers no stop.
+  await drawer.getByTestId("action-resume").click();
+  await drawer.getByTestId("action-pause").click();
+  await expect(question).toContainText("The agent gets no more wakes on this computer until you press Resume.");
+  await expect(question).not.toContainText("goes on until it ends");
+  await expect(page.getByTestId("confirm-also")).toHaveCount(0);
+});
+
 test("CB-720: Kilo agent shows Start Kilo session and calls /kilo-session/start", async ({ page }) => {
   await mockConsole(page);
   const kilo = {
     ...state,
-    agents: [{ ...state.agents[0], app: "kilo", status: "no session", sessionId: null }],
+    agents: [{ ...state.agents[0], app: "kilo", status: "no session", sessionId: null, runningRunId: null }],
   };
   await page.route(/\/api\/local\/state(\?.*)?$/, (route) => route.fulfill({ json: kilo }));
   let called = false;
