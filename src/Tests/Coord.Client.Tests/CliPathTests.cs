@@ -66,6 +66,27 @@ public sealed class CliPathTests
         status.Source.ShouldBe("PATH");
     }
 
+    [Theory]
+    [InlineData("2.1.120", "2.1.332")]
+    [InlineData("0.179.0", "1.2.0")]
+    public async Task CB3279_the_newest_detected_install_is_used(string older, string newer)
+    {
+        using var scope = CommandResolver.Isolate();
+        var runner = new Runner(spec =>
+        {
+            var p = new FakeProcess(spec);
+            p.Emit(spec.FileName == "/newer/claude" ? newer : older);
+            p.ExitWith(0);
+            return p;
+        });
+        var registry = new AgentCliRegistry([new ClaudeCodeCli()], runner, _ => null, installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>(
+            [new("/older/claude", "npm global"), new("/newer/claude", "desktop app")]));
+
+        var status = (await registry.CheckAllAsync()).Single(s => s.Name == "claude-code");
+
+        (status.Path, status.Version).ShouldBe(("/newer/claude", newer));
+    }
+
     [Fact]
     public async Task CB3387_an_app_installed_after_the_start_is_found_without_a_restart()
     {

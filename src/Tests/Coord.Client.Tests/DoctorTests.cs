@@ -104,6 +104,8 @@ public sealed class DoctorTests
         f.Evidence.ShouldContain("last board call");
         f.Evidence.ShouldContain("(240 min ago;");
         f.Fix.ShouldContain("move the connection to the newest one (pid 9100)");
+        f.Fix.ShouldContain("reload its MCP servers (Claude Code: /mcp)");
+        f.Fix.ShouldContain("No button does this"); // CB-3279
         f.FixKind.ShouldBe(FixKinds.Confirm);
     }
 

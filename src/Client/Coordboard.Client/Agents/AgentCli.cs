@@ -1471,7 +1471,7 @@ public sealed class AgentCliRegistry
 
         var chosen = checkedCandidates.FirstOrDefault(c => c.Runs && c.Source == "setting")
             ?? checkedCandidates.FirstOrDefault(c => c.Runs && c.Source == "PATH")
-            ?? checkedCandidates.Where(c => c.Runs).OrderByDescending(c => VersionRank(c.Version)).FirstOrDefault();
+            ?? checkedCandidates.Where(c => c.Runs).OrderByDescending(c => CliInstallCatalog.ParseVersion(c.Version)).FirstOrDefault();
 
         if (chosen is null)
         {
@@ -1533,7 +1533,7 @@ public sealed class AgentCliRegistry
 
         var chosen = checkedCandidates.FirstOrDefault(c => c.Runs && c.Source == "setting")
             ?? checkedCandidates.FirstOrDefault(c => c.Runs && c.Source == "PATH")
-            ?? checkedCandidates.Where(c => c.Runs).OrderByDescending(c => VersionRank(c.Version)).FirstOrDefault();
+            ?? checkedCandidates.Where(c => c.Runs).OrderByDescending(c => CliInstallCatalog.ParseVersion(c.Version)).FirstOrDefault();
         if (chosen is null)
         {
             CommandResolver.SetConfigured(recipe.Command, null);
@@ -1550,12 +1550,6 @@ public sealed class AgentCliRegistry
             Reason: null, Source: usedSource, Candidates: used);
     }
 
-    private static int VersionRank(string? version)
-    {
-        if (version is null) return 0;
-        var match = System.Text.RegularExpressions.Regex.Match(version, @"\d+(?:\.\d+)+");
-        return Version.TryParse(match.Value, out var v) ? (v.Major * 10000) + (v.Minor * 100) + Math.Min(v.Build, 99) : 0;
-    }
     /// <summary>CB-655: validate a path the user set (a wrong one is refused with the --version error, never saved).</summary>
     public async Task<CliStatus> CheckAsync(string name, string path, CancellationToken ct = default)
     {

@@ -438,8 +438,9 @@ public static class DoctorChecks
             };
             var fix = owner is { } held && held != newest.Pid
                 ? $"End the session you don't use (pid {Pid(held)} holds the connection), or move the connection to the newest one (pid {Pid(newest.Pid)}): "
-                  + "in that session reload its MCP servers (Claude Code: /mcp) and it takes the agent over (CB-331)."
-                : "Close the sessions you don't use; one app session per agent keeps its board tools in the session you type in.";
+                  + "in that session reload its MCP servers (Claude Code: /mcp) and it takes the agent over (CB-331). No button does this; Restart ends the app."
+                : "Close the sessions you don't use; one app session per agent keeps its board tools in the session you type in. "
+                  + "A session without the board tools gets them when you reload its MCP servers in the app (Claude Code: /mcp); no button does this.";
             yield return new($"app-sessions:{handle}", "app-sessions", handle, Severities.Medium,
                 $"{handle} has {apps.Count} app sessions on this device",
                 $"{sessions}; {holder}", fix, FixKinds.Confirm, "CB-397");
