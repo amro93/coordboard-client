@@ -196,6 +196,18 @@ test("closing with unsaved changes asks first, also with Escape", async ({ page 
   await expect(page.getByTestId("agent-drawer")).toBeVisible();
 });
 
+test("CB-4059: an Escape in the same moment as a change asks too", async ({ page }) => {
+  await open(page, { chosen: { effort: "low" } });
+  await openOptions(page);
+  await page.getByLabel("--effort").evaluate((el: HTMLSelectElement) => {
+    el.value = "high";
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  await expect(page.getByRole("dialog", { name: "Close without saving?" })).toBeVisible();
+  await expect(dialog(page)).toBeVisible();
+});
+
 test("only a Claude Code agent has start options", async ({ page }) => {
   await open(page, { app: "kilo" });
   await expect(page.getByTestId("action-send-message")).toBeVisible();

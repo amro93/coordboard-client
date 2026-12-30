@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
@@ -76,7 +76,8 @@ function Editor({ handle, state, onDirty }: { handle: string; state: ClaudeOptio
   const [message, setMessage] = useState("");
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
-  useEffect(() => onDirty(dirty), [dirty, onDirty]);
+  // CB-4059: in the same step as the change. An effect comes a moment later, and an Escape before it closed without asking.
+  useLayoutEffect(() => onDirty(dirty), [dirty, onDirty]);
 
   // A field that appears takes the focus; one that goes gives it to the search.
   useEffect(() => {
