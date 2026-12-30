@@ -82,7 +82,7 @@ public sealed class RunSettingsApplier(ConfigStore config, ActivityLog log, stri
                     }
 
                     // CB-1583: the board server and its tool permission must be there even when only the model was set.
-                    if (AgentLink.EnsureKiloBoardServer(kiloJson, _clientExe, handle, _configPath))
+                    if (AgentLink.EnsureKiloBoardServer(kiloJson, _clientExe, FolderOwner.Address(handle, config.Current), _configPath))
                     {
                         changed.Add("kilo.json board server coordboard");
                     }

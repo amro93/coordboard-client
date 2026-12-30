@@ -210,7 +210,7 @@ public static class KiloSessionCommand
                 {
                     var kiloJson = Path.Combine(dir, "kilo.json");
                     AgentLink.EnsureKiloBoardServer(kiloJson,
-                        Environment.ProcessPath ?? "coordboard-client", handle, config.FilePath);
+                        Environment.ProcessPath ?? "coordboard-client", prefix.Length == 0 ? handle : new AgentAddress(project, handle).ToString(), config.FilePath);
                     // CB-2176: never write auto-approve into the current-directory fallback, only the agent's work folder.
                     if (realWorkDir)
                     {

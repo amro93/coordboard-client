@@ -96,8 +96,8 @@ public sealed class AgentFolders(
     public static string LinkApp(string? app) => AgentAppCatalog.Default.LinkArgument(app);
 
     /// <summary>The Open window refusal for an agent with no work folder on this computer (CB-1254 acceptance 1).</summary>
-    public static string NoFolderRefusal(string handle, string? app) =>
-        $"@{handle} has no work folder on this computer: set it up on this computer's local page, or run coordboard-client link {handle} --app {LinkApp(app)} --folder DIR";
+    public static string NoFolderRefusal(string handle, string? app, ClientConfig cfg) =>
+        $"@{handle} has no work folder on this computer: set it up on this computer's local page, or run coordboard-client link {FolderOwner.Address(handle, cfg)} --app {LinkApp(app)} --folder DIR";
 
     /// <summary>How a person gives the agent a folder by hand: the command, or the local page.</summary>
     public static string FixHint(string handle, string? app) =>
@@ -218,7 +218,7 @@ public sealed class AgentFolders(
                      && FolderProblem(h, w, config.Current) is null
                      && !(StillNoWorktree(h, w) && WorkFolderCheck.CanBecomeAWorktree(git, w)) // CB-3608: only the next try can tell
                      && !StillNotLinked(h, w)
-                     && WorkFolderCheck.BoardLink(AppOf(h), w, config.Current.Project, configPath).OtherProject is null
+                     && OtherProject(h, AppOf(h), w) is null
                      && !(FolderOwner.Other(h, AppOf(h), w, config.Current.Project, configPath, _apps) is { } other && AtHome(other))).ToList())
         {
             // given a folder by hand (link, the local page), or its folder repaired: the finding goes
@@ -237,7 +237,7 @@ public sealed class AgentFolders(
         [
             .. _problems.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => new DoctorFinding(
                 $"agent-needs-work-folder:{p.Key}", FindingCheck, p.Key, Severities.High,
-                FindingTitle(p.Key, device), p.Value.Problem, FixHint(p.Key, p.Value.App), FixKinds.Manual)),
+                FindingTitle(p.Key, device), p.Value.Problem, FixHint(FolderOwner.Address(p.Key, config.Current), p.Value.App), FixKinds.Manual)),
         ];
     }
 
@@ -265,7 +265,7 @@ public sealed class AgentFolders(
 
         // An empty name, or a good folder of the agent's own from before (its branch is checked out there, so no second worktree could be).
         bool CanTake(string f) => IsMissingOrEmpty(f)
-            || (FolderProblem(handle, f, cfg) is null && WorkFolderCheck.BoardLink(app, f, cfg.Project, configPath).OtherProject is null
+            || (FolderProblem(handle, f, cfg) is null && OtherProject(handle, app, f) is null
                 && FolderOwner.Other(handle, app, f, cfg.Project, configPath, _apps) is null);
 
         // CB-3608: a folder already there is judged now as the next wake judges it, not taken for one run and refused after it.
@@ -291,7 +291,7 @@ public sealed class AgentFolders(
             if (_apps.For(app).Linkable)
             {
                 Snapshot([.. _apps.LinkedFiles(app, folder)], undo);
-                AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
+                AgentLink.Link(app, FolderOwner.Address(handle, cfg), folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
                     headlessRules: Setup.HeadlessPermissions.RulesIfApproved(config.Current), replacedRules: Setup.WorkRules.WrittenBefore(config.Current));
             }
 
@@ -359,7 +359,7 @@ public sealed class AgentFolders(
         var cfg = config.Current;
         var app = cfg.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } recorded ? recorded : p.App;
         return !WorkFolderCheck.BoardLink(app, folder, cfg.Project, configPath).Linked || LacksRules(app, folder, cfg)
-            || FolderOwner.Other(handle, app, folder, cfg.Project, configPath, _apps) is not null;
+            || FolderOwner.Other(handle, app, folder, cfg.Project, configPath, _apps) is not null || FolderOwner.LacksProject(handle, app, folder, config, _apps);
     }
 
     /// <summary>CB-3635: the list has its yes, but a Claude agent's folder has none of its rules: the agent could not work there.</summary>
@@ -385,7 +385,7 @@ public sealed class AgentFolders(
     private string? NoWorktreeProblem(string handle, string app, string folder, ClientConfig cfg)
     {
         if (!WorkFolderCheck.CanBecomeAWorktree(git, folder)
-            || WorkFolderCheck.BoardLink(app, folder, cfg.Project, configPath).OtherProject is not null // refused by LinkProblem, untouched
+            || OtherProject(handle, app, folder) is not null // refused by LinkProblem, untouched
             || (FolderOwner.Other(handle, app, folder, cfg.Project, configPath, _apps) is { } other && AtHome(other)))
         {
             return null;
@@ -474,6 +474,11 @@ public sealed class AgentFolders(
         }
     }
 
+    /// <summary>The other project the folder is linked for; null: this one's, or not linked.</summary>
+    private string? OtherProject(string handle, string? app, string folder) =>
+        FolderOwner.LacksProject(handle, app, folder, config, _apps) ? null // CB-4040: this agent's own link, repaired by LinkProblem
+            : WorkFolderCheck.BoardLink(app, folder, config.Current.Project, configPath).OtherProject;
+
     /// <summary>
     /// CB-1576 check 3: a folder linked for another project is refused and left as it is; one with no board link is linked
     /// the way CB-1254 links a folder it sets up (Claude Code and Kilo Code; Antigravity's setting is machine-wide).
@@ -481,7 +486,7 @@ public sealed class AgentFolders(
     private string? LinkProblem(string handle, string app, string folder, ClientConfig cfg)
     {
         var link = WorkFolderCheck.BoardLink(app, folder, cfg.Project, configPath);
-        if (link.OtherProject is { } other)
+        if (OtherProject(handle, app, folder) is { } other)
         {
             return WorkFolderCheck.OtherProjectLink(folder, other, cfg.Project);
         }
@@ -509,7 +514,7 @@ public sealed class AgentFolders(
                 return null;
             }
 
-            AgentLink.Link(app, handle, folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
+            AgentLink.Link(app, FolderOwner.Address(handle, cfg), folder, clientExe ?? Environment.ProcessPath ?? "coordboard-client", configPath,
                 headlessRules: rules, replacedRules: Setup.WorkRules.WrittenBefore(config.Current));
             log?.Write(LogKinds.Info, handle, $"linked @{handle}'s work folder {folder} to the board on {Device} (it had no board link)");
             return null;

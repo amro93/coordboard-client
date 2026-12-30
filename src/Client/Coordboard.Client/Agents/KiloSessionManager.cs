@@ -655,7 +655,7 @@ public sealed class KiloSessionManager(
             try
             {
                 var kiloJson = Path.Combine(workDir, "kilo.json");
-                if (AgentLink.EnsureKiloBoardServer(kiloJson, clientExe ?? Environment.ProcessPath ?? "coordboard-client", handle, config.FilePath))
+                if (AgentLink.EnsureKiloBoardServer(kiloJson, clientExe ?? Environment.ProcessPath ?? "coordboard-client", FolderOwner.Address(handle, config.Current), config.FilePath))
                 {
                     log.Write(LogKinds.Info, handle, $"kilo-session: added the board server to {kiloJson}");
                 }

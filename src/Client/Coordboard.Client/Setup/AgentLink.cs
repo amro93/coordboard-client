@@ -325,7 +325,8 @@ public static class AgentLink
                 Write(Path.Combine(folder, ".claude", "settings.local.json"), ClaudeEnableServer);
                 if (headlessRules is not null)
                 {
-                    HeadlessPermissions.Apply(folder, headlessRules, sponsorApproved: true, handle, replacedRules);
+                    // CB-4040: its push rule names its branch, agent/<handle>-…, never the project.
+                    HeadlessPermissions.Apply(folder, headlessRules, sponsorApproved: true, AgentAddress.Parse(handle).Handle, replacedRules);
                 }
 
                 ExcludeFromGit(folder, "/.mcp.json");

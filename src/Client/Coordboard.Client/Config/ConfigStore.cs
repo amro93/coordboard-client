@@ -120,6 +120,9 @@ public sealed class ConfigStore : IDisposable
     /// <summary>The key of the project this view shows; null for the machine's own store (the first project).</summary>
     public string? EnrolmentKey => _enrolment;
 
+    /// <summary>The machine's own config (the first project), also from the view of a further one.</summary>
+    public ClientConfig Machine => (_machine ?? this).Current;
+
     /// <summary>The view of entry <paramref name="key"/>, or null when client.json no longer has it.</summary>
     public static ClientConfig? Compose(ClientConfig machine, string key)
     {

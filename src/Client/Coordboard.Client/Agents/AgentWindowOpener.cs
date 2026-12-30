@@ -149,7 +149,7 @@ public sealed class AgentWindowOpener(
 
         if (folder is null || !Directory.Exists(folder))
         {
-            return new(Refused, AgentFolders.NoFolderRefusal(handle, "claude-code"));
+            return new(Refused, AgentFolders.NoFolderRefusal(handle, "claude-code", config.Current));
         }
 
         // CB-3461: a folder linked for another agent is linked again, or refused while that agent works here.
@@ -250,7 +250,7 @@ public sealed class AgentWindowOpener(
     {
         if (workDir is null || !Directory.Exists(workDir))
         {
-            return new(Refused, AgentFolders.NoFolderRefusal(handle, "antigravity"));
+            return new(Refused, AgentFolders.NoFolderRefusal(handle, "antigravity", config.Current));
         }
 
         // CB-1577: the desktop app first (a GUI, opened detached on the folder); else the CLI, which a Linux install puts

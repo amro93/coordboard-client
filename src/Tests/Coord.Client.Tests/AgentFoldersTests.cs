@@ -597,6 +597,96 @@ public sealed class AgentFoldersTests : IDisposable
         File.ReadAllText(Path.Combine(own, ".mcp.json")).ShouldBe(link, "a link without the project would join the first project");
     }
 
+    /// <summary>A client of project ONE that serves project TWO as well.</summary>
+    private static (ConfigStore First, ConfigStore Further) TwoProjects(string? path = null)
+    {
+        var config = new ClientConfig
+        {
+            Server = "https://board.test", Project = "ONE",
+            Projects = [new EnrolmentConfig { Server = "https://board.test", Project = "TWO" }],
+        };
+        var first = path is null ? new ConfigStore(null, config) : new ConfigStore(path);
+        if (path is not null)
+        {
+            first.Update(c => (c.Server, c.Project, c.Projects) = (config.Server, config.Project, config.Projects));
+        }
+
+        return (first, first.ForEnrolment(first.Current.Projects[0].Key));
+    }
+
+    /// <summary>The agent the folder's link starts the board server for.</summary>
+    private static string LinkedAs(string folder) =>
+        System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(folder, ".mcp.json")))!["mcpServers"]!["coordboard"]!["args"]![1]!.GetValue<string>();
+
+    [Theory] // without the project a session there would join project ONE
+    [InlineData(false, Agent)]
+    [InlineData(true, "TWO/" + Agent)]
+    public async Task CB4040_a_made_folder_and_one_without_a_link_name_the_project_of_an_agent_of_a_further_one(bool further, string expected)
+    {
+        _git.AddRepo(_repo, _builder);
+        var (one, two) = TwoProjects();
+        var config = further ? two : one;
+        config.Update(c => c.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
+        SayYes(config);
+
+        var made = (await Folders(config).EnsureAsync(Agent, "claude-code")).Folder.ShouldNotBeNull();
+        LinkedAs(made).ShouldBe(expected);
+        File.ReadAllText(Path.Combine(made, ".claude", "settings.local.json"))
+            .ShouldContain($"git push origin agent/{Agent}-", customMessage: "its branches carry no project");
+
+        _git.AddRepo(_repo, _builder, made);
+        File.Delete(Path.Combine(made, ".mcp.json"));
+        (await Folders(config).EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(made);
+        LinkedAs(made).ShouldBe(expected);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the link names this client's own client.json, whose first project is ONE
+    public async Task CB4040_a_folder_linked_without_the_project_before_is_linked_again(bool ownFile)
+    {
+        var path = ownFile ? Path.Combine(_root, "client", "client.json") : null;
+        var (_, two) = TwoProjects(path);
+        var own = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(own);
+        _git.AddRepo(_repo, _builder, own);
+        two.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        AgentLink.Link("claude-code", Agent, own, Exe, path);
+
+        var folders = new AgentFolders(two, _git, Exe, path, _api, new FakeDeviceTokens(), null, _clock, userHome: Path.Combine(_root, "home"));
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+
+        LinkedAs(own).ShouldBe($"TWO/{Agent}");
+        (await folders.EnsureAsync(Agent, "claude-code")).Folder.ShouldBe(own);
+        folders.HealthFindings().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void CB4040_the_hint_to_link_a_folder_by_hand_names_the_project_too()
+    {
+        var (one, two) = TwoProjects();
+        AgentFolders.NoFolderRefusal(Agent, "claude-code", two.Current).ShouldContain($"coordboard-client link TWO/{Agent} --app claude");
+        AgentFolders.NoFolderRefusal(Agent, "claude-code", one.Current).ShouldContain($"coordboard-client link {Agent} --app claude");
+    }
+
+    [Fact]
+    public async Task CB4040_a_link_without_the_project_stays_when_it_is_the_first_projects_agent_or_another_clients()
+    {
+        var (one, two) = TwoProjects();
+        var own = Path.Combine(_projects, "coordboard-" + Agent);
+        Directory.CreateDirectory(own);
+        _git.AddRepo(_repo, _builder, own);
+        two.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        AgentLink.Link("claude-code", Agent, own, Exe, Path.Combine(_root, "other-client.json"));
+        await Folders(two).EnsureAsync(Agent, "claude-code");
+        LinkedAs(own).ShouldBe(Agent, "another client's");
+
+        AgentLink.Link("claude-code", Agent, own, Exe, null);
+        one.Update(c => c.Agents[Agent] = new AgentLocalConfig { WorkDir = own, App = "claude-code" });
+        await Folders(two).EnsureAsync(Agent, "claude-code");
+        LinkedAs(own).ShouldBe(Agent, "the agent of the same name in project ONE works in this folder");
+    }
+
     [Fact]
     public async Task CB3635_a_folder_with_a_broken_settings_file_is_refused_with_the_reason_and_names_start()
     {

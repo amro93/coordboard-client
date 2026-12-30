@@ -36,10 +36,11 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
         string? file = null;
         string? content = null;
         var cfg = config.Current;
-        if (clientExe is not null || chosen?.StrictMcp == true || !AgentLink.FolderLinksWindow(folder) || !FolderOwner.ClaudeJoinsAs(handle, folder, cfg.Project))
+        if (clientExe is not null || chosen?.StrictMcp == true || !AgentLink.FolderLinksWindow(folder) || !FolderOwner.ClaudeJoinsAs(handle, folder, cfg.Project)
+            || FolderOwner.LacksProject(handle, "claude-code", folder, config))
         {
             // CB-342: an agent of a further project is named PROJECT/handle, or it would attach in the first project.
-            var address = cfg.EnrolmentKey is null ? handle : new AgentAddress(cfg.Project, handle).ToString();
+            var address = FolderOwner.Address(handle, cfg);
             if (clientExe is null)
             {
                 refusal = $"a Claude Code window can't join the board from {folder}: the folder has no board link that works in a window, and this client " +
