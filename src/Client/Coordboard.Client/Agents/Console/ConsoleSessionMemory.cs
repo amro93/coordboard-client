@@ -7,10 +7,11 @@ namespace Coordboard.Client.Agents.AgentConsole;
 /// What the client remembers of an agent's console across a restart: its id, the last event number used, the ACP session.
 /// CB-2525: also whether a turn is open (<paramref name="TurnOpen"/>) and the end events the board has not accepted yet
 /// (<paramref name="Unsent"/>), so the board always hears that a turn ended. CB-1974: <paramref name="Closed"/> is why the client
-/// closed the console by itself.
+/// closed the console by itself. CB-1945: <paramref name="Folder"/> is where the agent worked, and <paramref name="Attached"/>
+/// says that the conversation is one a person had started in their own window, which the console never opens again.
 /// </summary>
 public sealed record RememberedConsole(Guid ConsoleSessionId, long LastSequence, string? AcpSessionId, DateTimeOffset SavedAt = default,
-    bool TurnOpen = false, IReadOnlyList<ConsoleEventUpload>? Unsent = null, string? Closed = null);
+    bool TurnOpen = false, IReadOnlyList<ConsoleEventUpload>? Unsent = null, string? Closed = null, string? Folder = null, bool Attached = false);
 
 /// <summary>
 /// Keeps each agent's console session (<see cref="RememberedConsole"/>) in <c>console-sessions.json</c> beside client.json, so
@@ -18,6 +19,8 @@ public sealed record RememberedConsole(Guid ConsoleSessionId, long LastSequence,
 /// next prompt instead of starting both again. Without a config file (tests) it only remembers in memory. A busy file is tried
 /// again for a short time; a file that stays unreadable is read again on the next call, and a change that cannot be written yet
 /// is written by a later call (CB-2796). A corrupt file is treated as empty: the console then starts fresh, as it did before.
+/// CB-1945: the consoles before it stay in the same file under a name of their own (<see cref="EarlierKey"/>), so a person can
+/// go on with one. An older client reads the file as before and leaves those entries alone.
 /// </summary>
 public sealed class ConsoleSessionMemory
 {
@@ -69,6 +72,51 @@ public sealed class ConsoleSessionMemory
         }
     }
 
+    /// <summary>CB-1945: this many consoles before the present one are kept for each agent, each for <see cref="EarlierAge"/> after its last use.</summary>
+    public const int EarlierMax = 30;
+
+    /// <summary>As long as the board keeps what was said in them.</summary>
+    public static readonly TimeSpan EarlierAge = TimeSpan.FromDays(7);
+
+    /// <summary>A handle has no '#', so no agent has this name.</summary>
+    private static string EarlierKey(string handle, Guid consoleSessionId) => $"{handle}#{consoleSessionId:N}";
+
+    /// <summary>CB-1945: the console <paramref name="consoleSessionId"/>, the present one or one before it; null when it is not known (any more).</summary>
+    public RememberedConsole? Find(string handle, Guid consoleSessionId, DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            var entries = Synced();
+            var found = entries.GetValueOrDefault(handle) is { } present && present.ConsoleSessionId == consoleSessionId
+                ? present
+                : entries.GetValueOrDefault(EarlierKey(handle, consoleSessionId));
+            return found is not null && now - found.SavedAt <= EarlierAge ? found : null;
+        }
+    }
+
+    /// <summary>
+    /// CB-1945: <paramref name="next"/> takes the place of the agent's present console (null: none does), which goes to the ones
+    /// before it. One without a conversation, or with a person's own, is not kept: there is nothing to go on with.
+    /// </summary>
+    private static void Replace(Dictionary<string, RememberedConsole> entries, string handle, RememberedConsole? next)
+    {
+        if (entries.GetValueOrDefault(handle) is { AcpSessionId.Length: > 0, Attached: false } before && before.ConsoleSessionId != next?.ConsoleSessionId)
+        {
+            entries[EarlierKey(handle, before.ConsoleSessionId)] = before with { TurnOpen = false, Unsent = null };
+            var earlier = entries.Where(kv => kv.Key.StartsWith(handle + "#", StringComparison.OrdinalIgnoreCase)).OrderByDescending(kv => kv.Value.SavedAt).ToList();
+            foreach (var (key, _) in earlier.Where((kv, i) => i >= EarlierMax || earlier[0].Value.SavedAt - kv.Value.SavedAt > EarlierAge)) entries.Remove(key);
+        }
+
+        if (next is null)
+        {
+            entries.Remove(handle);
+            return;
+        }
+
+        entries[handle] = next;
+        entries.Remove(EarlierKey(handle, next.ConsoleSessionId));
+    }
+
     public void Save(string handle, RememberedConsole console)
     {
         lock (_gate)
@@ -82,18 +130,23 @@ public sealed class ConsoleSessionMemory
 
             if (known is not null && known with { SavedAt = default } == console with { SavedAt = default }
                 && console.SavedAt - known.SavedAt < TimeSpan.FromMinutes(5)) return;
-            entries[handle] = console;
+            Replace(entries, handle, console);
             Write(entries);
         }
     }
 
-    /// <summary>Forgets <paramref name="handle"/>'s console, only if it is still <paramref name="consoleSessionId"/> (a newer one stays).</summary>
+    /// <summary>
+    /// <paramref name="handle"/>'s console is over, only if it is still <paramref name="consoleSessionId"/> (a newer one stays):
+    /// nothing goes on with it by itself. CB-1945: a person still can, for <see cref="EarlierAge"/>.
+    /// </summary>
     public void Forget(string handle, Guid consoleSessionId)
     {
         lock (_gate)
         {
             var entries = Load();
-            if (entries.TryGetValue(handle, out var known) && known.ConsoleSessionId == consoleSessionId && entries.Remove(handle)) Write(entries);
+            if (!entries.TryGetValue(handle, out var known) || known.ConsoleSessionId != consoleSessionId) return;
+            Replace(entries, handle, null);
+            Write(entries);
         }
     }
 
@@ -105,12 +158,12 @@ public sealed class ConsoleSessionMemory
             var entries = Load();
             var known = entries.GetValueOrDefault(handle);
             if (known?.ConsoleSessionId != console.ConsoleSessionId) known = null;
-            entries[handle] = console with
+            Replace(entries, handle, console with
             {
                 TurnOpen = true,
                 Unsent = known?.Unsent,
                 LastSequence = Math.Max(known?.LastSequence ?? 0, console.LastSequence),
-            };
+            });
             Write(entries);
         }
     }

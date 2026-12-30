@@ -80,6 +80,9 @@ public enum AcpFailure
 
     /// <summary>The caller cancelled.</summary>
     Cancelled,
+
+    /// <summary>CB-1945: the agent can't open the earlier conversation it was asked for, and no new one was opened instead.</summary>
+    NotResumed,
 }
 
 /// <summary>

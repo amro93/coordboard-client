@@ -14,8 +14,20 @@ namespace Coordboard.Client.Agents.Acp;
 /// </summary>
 public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions options, ILogger<AcpSessionClient> logger) : IAcpSessionClient
 {
-    public async Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
-        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null, string? resumeSessionId = null)
+    public Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
+        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null, string? resumeSessionId = null) =>
+        OpenAsync(agent, folder, mcpServers, permissions, mode, resumeSessionId, onlyThat: false, ct);
+
+    /// <summary>CB-1945: only the conversation <paramref name="sessionId"/>, or a failure.</summary>
+    public Task<AcpOpenResult> ReopenAsync(AcpAgentCommand agent, string folder, string sessionId, CancellationToken ct = default, IReadOnlyList<AcpMcpServer>? mcpServers = null,
+        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null, string? mode = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+        return OpenAsync(agent, folder, mcpServers, permissions, mode, sessionId, onlyThat: true, ct);
+    }
+
+    private async Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, IReadOnlyList<AcpMcpServer>? mcpServers,
+        Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions, string? mode, string? resumeSessionId, bool onlyThat, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(agent);
         IAcpProcessTransport transport;
@@ -31,7 +43,7 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
         }
 
         var session = new AcpSession(agent, transport, options, logger, permissions);
-        var opened = await session.OpenAsync(folder, mcpServers ?? [], mode, resumeSessionId, ct).ConfigureAwait(false);
+        var opened = await session.OpenAsync(folder, mcpServers ?? [], mode, resumeSessionId, onlyThat, ct).ConfigureAwait(false);
         if (opened is not null)
         {
             var gone = await session.EndAsync(TimeSpan.Zero).ConfigureAwait(false); // CB-1970: gone before the next try starts one
@@ -460,11 +472,14 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
 
         public bool Resumed { get; private set; }
 
+        public bool CanReopen { get; private set; }
+
         /// <summary>
         /// initialize (v1), session/load of <paramref name="resumeSessionId"/> when the agent can load sessions (else, or when
         /// the load fails, session/new), then the requested session mode; null when all passed, else the failure.
+        /// CB-1945: with <paramref name="onlyThat"/> a conversation that can't be loaded is a failure, and no new one is opened.
         /// </summary>
-        public async Task<AcpDelivery?> OpenAsync(string folder, IReadOnlyList<AcpMcpServer> mcpServers, string? mode, string? resumeSessionId, CancellationToken ct)
+        public async Task<AcpDelivery?> OpenAsync(string folder, IReadOnlyList<AcpMcpServer> mcpServers, string? mode, string? resumeSessionId, bool onlyThat, CancellationToken ct)
         {
             var (init, failed) = await StepAsync(
                 t => _client.InitializeAsync(new InitializeParams
@@ -503,7 +518,9 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                     Headers = [.. s.Headers.Select(h => new SalmonEgg.Acp.Mcp.McpHttpHeader { Name = h.Key, Value = h.Value })],
                 }).ToList()
                 : [];
-            if (!string.IsNullOrWhiteSpace(resumeSessionId) && init.AgentCapabilities?.SupportsSessionLoading == true)
+            CanReopen = init.AgentCapabilities?.SupportsSessionLoading == true;
+            if (onlyThat && !CanReopen) return AcpDelivery.Failed(AcpFailure.NotResumed, "this agent can't open an earlier conversation again", Agent);
+            if (!string.IsNullOrWhiteSpace(resumeSessionId) && CanReopen)
             {
                 var (loaded, loadFailed) = await StepAsync(
                     t => _client.LoadSessionAsync(new SessionLoadParams { SessionId = resumeSessionId, Cwd = folder, McpServers = servers }, t),
@@ -513,6 +530,11 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                     SessionId = resumeSessionId;
                     Resumed = true;
                     Modes = ModesFromState(loaded?.Modes);
+                }
+                else if (onlyThat)
+                {
+                    // A slow or dying agent may do it at the next try; its own "no" stands.
+                    return loadFailed.Failure is AcpFailure.Handshake ? loadFailed with { Failure = AcpFailure.NotResumed } : loadFailed;
                 }
                 else
                 {
