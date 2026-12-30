@@ -89,6 +89,72 @@ public sealed class AcpUsageTests
         usage.ShouldContain(u => u.InputTokens == 899000 && u.OutputTokens == 1000 && u.ContextTokens == null);
     }
 
+    private const string Context80K =
+        """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":80000,"size":1048576}}}""";
+
+    private const string Compacted =
+        """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}""";
+
+    private const string Total900K =
+        """{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"totalTokens":900000,"inputTokens":899000,"outputTokens":1000}}}""";
+
+    /// <summary>The contexts that a session reports over one prompt per turn.</summary>
+    private static async Task<long[]> ContextsAsync(List<string> first, params List<string>[] more)
+    {
+        var client = new AcpSessionClient(new FakeFactory(new ReplayGooseTransport(first, more)), Fast(), NullLogger<AcpSessionClient>.Instance);
+        var opened = await client.OpenAsync(new AcpAgentCommand("fake", ["acp"]), "/work");
+        opened.Ok.ShouldBeTrue(opened.Failure?.Detail);
+        await using var session = opened.Session!;
+        var events = new ConcurrentQueue<AcpSessionEvent>();
+        session.TurnEvent += events.Enqueue;
+        for (var turn = 0; turn <= more.Length; turn++) await session.PromptAsync("count");
+        return [.. events.OfType<AcpUsageEvent>().Where(u => u.ContextTokens is not null).Select(u => u.ContextTokens!.Value)];
+    }
+
+    [Fact]
+    public async Task CB2645_the_total_of_a_turn_that_ends_after_a_compaction_is_not_the_context()
+    {
+        (await ContextsAsync([Context80K, Compacted, Total900K])).ShouldBe([80000L, 0L]);
+        (await ContextsAsync([Compacted, Total900K])).ShouldBeEmpty(); // nothing known before it: still not the total
+    }
+
+    [Fact]
+    public async Task CB2645_an_app_without_usage_update_gets_its_context_from_the_total()
+    {
+        (await ContextsAsync([Total900K], [Total900K])).ShouldBe([900000L, 900000L]);
+    }
+
+    [Fact]
+    public async Task CB2645_after_a_cancelled_turn_the_next_total_is_still_not_the_context()
+    {
+        const string Cancelled = """{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}""";
+
+        (await ContextsAsync([Context80K, Cancelled], [Total900K], [Total900K])).ShouldBe([80000L]);
+    }
+
+    [Theory]
+    [InlineData(80_000)]
+    [InlineData(310_000)] // past twice the limit: without the compaction the next wake starts fresh
+    public async Task CB2645_the_wake_after_a_compaction_continues_the_session(long before)
+    {
+        using var h = new HostHarness(c =>
+        {
+            c.ContextLimitTokens = 150_000;
+            c.Adapters["fake"].CanCompact = true;
+        });
+        h.AddAgent();
+        var first = await h.RunOnceAsync(0, TimeSpan.FromMinutes(20), "claude-web-1",
+            "{\"acp\":{\"usage\":{\"contextTokens\":" + before + "}}}",
+            """{"acp":{"usage":{"contextTokens":0}}}""",
+            """{"acp":{"usage":{"inputTokens":899000,"outputTokens":1000}}}""");
+        first.ContextTokens.ShouldBeNull();
+
+        var second = await h.RunOnceAsync(0, TimeSpan.FromMinutes(1));
+
+        second.FreshSession.ShouldBeFalse();
+        second.SessionId.ShouldBe(first.SessionId);
+    }
+
     [Fact]
     public async Task ACP_turn_lines_fill_RunUsage_like_headless_output()
     {
@@ -208,8 +274,7 @@ public sealed class AcpUsageTests
     /// <summary>Replays the captured Goose turn: update notifications then the prompt response result (id 4).</summary>
     private sealed class ReplayGooseTransport : IAcpProcessTransport
     {
-        private readonly string[] _updates;
-        private readonly string _promptResult;
+        private readonly Queue<(string[] Updates, string Result)> _turns = new();
         private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public ReplayGooseTransport(string fixture)
@@ -217,12 +282,17 @@ public sealed class AcpUsageTests
         {
         }
 
-        public ReplayGooseTransport(List<string> lines)
+        /// <param name="lines">The first prompt's updates and its response.</param>
+        /// <param name="more">The same for each further prompt.</param>
+        public ReplayGooseTransport(List<string> lines, params List<string>[] more)
         {
-            _updates = [.. lines.Where(l => l.Contains("\"session/update\"", StringComparison.Ordinal))];
-            var response = lines.Single(l => l.Contains("\"id\":4", StringComparison.Ordinal));
-            using var doc = JsonDocument.Parse(response);
-            _promptResult = doc.RootElement.GetProperty("result").GetRawText();
+            foreach (var turn in more.Prepend(lines))
+            {
+                var response = turn.Single(l => l.Contains("\"id\":4", StringComparison.Ordinal));
+                using var doc = JsonDocument.Parse(response);
+                _turns.Enqueue(([.. turn.Where(l => l.Contains("\"session/update\"", StringComparison.Ordinal))],
+                    doc.RootElement.GetProperty("result").GetRawText()));
+            }
         }
 
         public event EventHandler<AcpTransportMessageReceivedEventArgs>? MessageReceived;
@@ -267,10 +337,11 @@ public sealed class AcpUsageTests
                     Raw($"{{\"jsonrpc\":\"2.0\",\"id\":{id?.GetRawText()},\"result\":{{\"sessionId\":\"20261219_15\"}}}}");
                     break;
                 case "session/prompt":
+                    var (updates, result) = _turns.Dequeue();
                     _ = Task.Run(() =>
                     {
-                        foreach (var update in _updates) Raw(update);
-                        Raw($"{{\"jsonrpc\":\"2.0\",\"id\":{id?.GetRawText()},\"result\":{_promptResult}}}");
+                        foreach (var update in updates) Raw(update);
+                        Raw($"{{\"jsonrpc\":\"2.0\",\"id\":{id?.GetRawText()},\"result\":{result}}}");
                     }, CancellationToken.None);
                     break;
             }

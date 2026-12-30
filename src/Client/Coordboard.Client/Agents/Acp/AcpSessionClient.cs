@@ -112,8 +112,14 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
 
         public event Action<AcpSessionEvent>? TurnEvent;
 
-        /// <summary>CB-2293: a usage_update with the context came in this turn; the prompt response's total then leaves it alone.</summary>
-        private bool _contextFromUpdate;
+        /// <summary>
+        /// CB-2293, CB-2645: this app reports its context in usage_update, so the total in a prompt response is never taken for
+        /// it. Kept for the whole session: a turn that was cancelled, failed or only compacted changes nothing about the app.
+        /// </summary>
+        private bool _reportsContext;
+
+        /// <summary>CB-2645: the last usage_update named a context, so a 0 after it means the app compacted the conversation.</summary>
+        private bool _hasContext;
 
         private void Emit(AcpSessionEvent ev)
         {
@@ -157,9 +163,13 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                         cost = (decimal)c.Amount;
                     }
 
-                    if (u.Used > 0) _contextFromUpdate = true;
+                    // CB-2645: after a compaction Claude Code's adapter reports 0 until the next model call. A 0 before any
+                    // context (Goose, when a session opens) says nothing yet.
+                    var compacted = u.Used == 0 && _hasContext;
+                    _reportsContext = true;
+                    _hasContext = u.Used > 0;
                     Emit(new AcpUsageEvent(
-                        ContextTokens: u.Used > 0 ? (long)u.Used : null,
+                        ContextTokens: u.Used > 0 || compacted ? (long)u.Used : null,
                         ContextLimit: u.Size > 0 ? (long)u.Size : null,
                         CostUsd: cost));
                     break;
@@ -193,10 +203,9 @@ public sealed class AcpSessionClient(IAcpTransportFactory transports, AcpOptions
                 var output = LongOrNull(u, "outputTokens", "output_tokens");
                 var total = LongOrNull(u, "totalTokens", "total_tokens")
                     ?? (input is not null ? input + (output ?? 0) : null);
-                // CB-2293: the prompt response's total is the sum of the turn, not the context. Where the app reported the
-                // context in usage_update this turn, that stays the context; otherwise (Goose without usage_update) it is the total.
-                var context = _contextFromUpdate ? null : total;
-                _contextFromUpdate = false;
+                // CB-2293: the prompt response's total is the sum of the turn, not the context. Where the app reports the
+                // context in usage_update, that stays the context; otherwise (Goose without usage_update) it is the total.
+                var context = _reportsContext ? null : total;
                 if (input is not null || output is not null || context is not null)
                 {
                     Emit(new AcpUsageEvent(InputTokens: input, OutputTokens: output, ContextTokens: context));

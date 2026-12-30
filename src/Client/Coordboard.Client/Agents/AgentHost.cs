@@ -2122,9 +2122,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 RecordConversation(a, usage.ExternalSessionId);
             }
 
-            if (usage.ContextTokens is not null)
+            if (usage.ContextTokens is not null || usage.ContextCompacted)
             {
-                a.LastContextTokens = usage.ContextTokens;
+                a.LastContextTokens = usage.ContextTokens; // CB-2645: unknown after a compaction, so size starts nothing fresh
             }
 
             if (!string.IsNullOrWhiteSpace(usage.LastText))

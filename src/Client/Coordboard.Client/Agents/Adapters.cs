@@ -41,6 +41,9 @@ public sealed class RunUsage
 {
     public long? ContextTokens { get; set; }
 
+    /// <summary>CB-2645: the app compacted the conversation and named no new size since: any size known before is out of date.</summary>
+    public bool ContextCompacted { get; set; }
+
     public long? TokensIn { get; set; }
 
     public long? TokensOut { get; set; }
@@ -960,7 +963,12 @@ public static partial class OutputParsers
         if (acp.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
         {
             var context = LongOrNull(u, "contextTokens");
-            if (context is > 0) usage.ContextTokens = context;
+            if (context is { } size)
+            {
+                usage.ContextTokens = size > 0 ? size : null;
+                usage.ContextCompacted = size == 0;
+            }
+
             var input = LongOrNull(u, "inputTokens");
             if (input is not null) usage.TokensIn = input;
             var output = LongOrNull(u, "outputTokens");

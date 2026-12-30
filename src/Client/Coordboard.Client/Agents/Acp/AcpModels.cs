@@ -108,7 +108,8 @@ public sealed record AcpTextEvent(string Text) : AcpSessionEvent;
 
 /// <summary>
 /// Usage: the standard ACP <c>usage_update</c> (context tokens used and window size, cost) and/or the prompt response's
-/// usage extension (<c>inputTokens</c>/<c>outputTokens</c>/<c>totalTokens</c>, as Goose 1.64 sends).
+/// usage extension (<c>inputTokens</c>/<c>outputTokens</c>/<c>totalTokens</c>, as Goose 1.64 sends). A context of 0 means
+/// that the app compacted the conversation and its new size is not known yet (CB-2645).
 /// </summary>
 public sealed record AcpUsageEvent(
     long? ContextTokens = null,
