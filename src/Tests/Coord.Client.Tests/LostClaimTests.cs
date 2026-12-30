@@ -11,9 +11,19 @@ namespace Coord.Client.Tests;
 /// CB-2973: the board books an agent's messages when it answers a claim. A start that breaks off after that must not leave them
 /// marked as read with nobody working on them, and must not have them worked on twice.
 /// </summary>
-public sealed class LostClaimTests
+public sealed class LostClaimTests : IDisposable
 {
     private const string Agent = "claude-web-1";
+
+    private readonly string _dir = Directory.CreateTempSubdirectory("lost-claim").FullName;
+
+    /// <summary>A state database on disk: the one in memory keeps no agents.</summary>
+    private AgentStateStore Store(string name) => new(Path.Combine(_dir, name));
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch { /* best effort */ }
+    }
 
     private static readonly ClaimResponse Nothing = new([], null, "fp-open", null, false);
 
@@ -132,7 +142,7 @@ public sealed class LostClaimTests
     public async Task A_client_that_ends_between_the_claim_and_the_run_hands_the_messages_to_the_run_after_its_next_start()
     {
         SavedAgents? onDisk = null;
-        var store = AgentStateStore.InMemory();
+        using (var store = Store("before.db"))
         using (var before = new HostHarness(store: store))
         {
             before.AddAgent();
@@ -152,7 +162,7 @@ public sealed class LostClaimTests
     public async Task A_client_that_ends_during_the_claim_hands_the_messages_to_the_run_after_its_next_start()
     {
         SavedAgents? onDisk = null;
-        var store = AgentStateStore.InMemory();
+        using (var store = Store("before.db"))
         using (var before = new HostHarness(store: store))
         {
             before.AddAgent();
@@ -168,9 +178,9 @@ public sealed class LostClaimTests
     }
 
     /// <summary>A client starts with the saved state; the board gives nothing new, because #5 counts as read there.</summary>
-    private static async Task RunsOnceAfterRestart(SavedAgents saved, IReadOnlyList<ReceiptStateDto> receipts)
+    private async Task RunsOnceAfterRestart(SavedAgents saved, IReadOnlyList<ReceiptStateDto> receipts)
     {
-        var store = AgentStateStore.InMemory();
+        using var store = Store("after.db");
         store.Save("BIM", saved);
         using var after = new HostHarness(store: store);
         after.AddAgent();
