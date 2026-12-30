@@ -103,6 +103,8 @@ public sealed class WorkRulesServiceTests : IDisposable
         var line = Line("push_own");
         line.State.ShouldBe("failed");
         line.Reason.ShouldNotBeNull().ShouldContain(reason);
+        line.Reason.Contains("link <handle> --from REPO_DIR", StringComparison.Ordinal).ShouldBe(!remote);
+        line.Reason.Length.ShouldBeLessThanOrEqualTo(300, "the board cuts the rest off");
     }
 
     [Fact]

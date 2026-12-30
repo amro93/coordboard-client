@@ -506,9 +506,39 @@ expect "and the agent is linked there" grep -qx "cloud-1 in $folder" "$work/link
 expect "again: nothing to do, and it links" cloud "$kept" link cloud-1 --from "$repo"
 mkdir -p "$home/projects/acme-cloud-2"; echo mine > "$home/projects/acme-cloud-2/notes"; : > "$work/links"
 refute "a folder with somebody's files is not used" cloud "$kept" link cloud-2 --from "$repo"
-expect "the message says why" said "has files but no repository"
+expect "the message says why" said "has files and is not connected to a repository"
 expect "the files stay" test "$(cat "$home/projects/acme-cloud-2/notes")" = mine
 expect "and nothing was linked" test ! -s "$work/links"
+# As the client makes it at the first sign-in: a repository of its own for the project, and the agent's work copy of it with the link's files.
+started="$home/projects/acme"
+"$real_git" init -q -b main "$started"
+"$real_git" -C "$started" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "coordboard: workspace created"
+echo .mcp.json >> "$started/.git/info/exclude"
+made() {
+  local at="$home/projects/acme-$1"
+  "$real_git" -C "$started" worktree add -q -b "agent/$1-home" "$at"
+  echo '{}' > "$at/.mcp.json"; mkdir "$at/.claude"; echo '{"answered":true}' > "$at/.claude/settings.local.json" # git shows this one as a new file
+}
+origin_of() { "$real_git" -C "$home/projects/acme-$1" remote get-url origin 2>/dev/null; }
+made cloud-3
+expect "link --from with the folder the client made ends well" cloud "$kept" link cloud-3 --from "$repo"
+expect "it is a work copy of the repository now" test "$(origin_of cloud-3)" = https://git.test/acme.git
+expect "on the agent's branch" test "$("$real_git" -C "$home/projects/acme-cloud-3" branch --show-current)" = agent/cloud-3
+expect "what was answered to Claude Code there is kept" grep -q answered "$home/projects/acme-cloud-3/.claude/settings.local.json"
+expect "and the agent is linked there" grep -qx "cloud-3 in $home/projects/acme-cloud-3" "$work/links"
+expect "nothing is left beside it" test ! -e "$home/projects/acme-cloud-3.new"
+made cloud-4; echo mine > "$home/projects/acme-cloud-4/notes"; : > "$work/links"
+refute "with somebody's file in it, it stays" cloud "$kept" link cloud-4 --from "$repo"
+expect "the message says so" said "has files of its own"
+expect "the file stays" test "$(cat "$home/projects/acme-cloud-4/notes")" = mine
+expect "nothing is left beside it" test ! -e "$home/projects/acme-cloud-4.new"
+expect "and nothing was linked" test ! -s "$work/links"
+made cloud-5; "$real_git" -C "$home/projects/acme-cloud-5" -c user.name=t -c user.email=t@t commit -q --allow-empty -m work
+refute "with a commit of the agent, it stays" cloud "$kept" link cloud-5 --from "$repo"
+expect "the commit is still there" test "$("$real_git" -C "$home/projects/acme-cloud-5" log -1 --format=%s)" = work
+made cloud-6; "$real_git" -C "$repo" worktree add -q -b agent/cloud-6 "$work/elsewhere"
+refute "when git can't make the new one" cloud "$kept" link cloud-6 --from "$repo"
+expect "the old one is as it was" test -f "$home/projects/acme-cloud-6/.mcp.json"
 forbid
 
 [ "$failed" = 0 ] && echo "all checks passed" || { echo "some checks FAILED"; exit 1; }
