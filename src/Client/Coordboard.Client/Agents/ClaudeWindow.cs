@@ -85,7 +85,7 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
     /// Why the window opened at <paramref name="since"/> is not on the board, from what this device can see: the client refused
     /// its board connection, the connection runs but did not attach, the window closed, or Claude Code waits in it.
     /// </summary>
-    public static async Task<string> WhyNotAttachedAsync(AgentHost host, IAppProcesses processes, string handle, int windowPid, DateTimeOffset since,
+    public static async Task<string> WhyNotAttachedAsync(AgentHost host, IAppProcesses processes, string handle, ClientConfig config, int windowPid, DateTimeOffset since,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(host);
@@ -112,8 +112,7 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
 
         // Process start times are rounded on some systems: a little slack.
         var connection = snapshot.Processes.FirstOrDefault(p => (p.StartedAt is not { } at || at >= since.AddSeconds(-2))
-            && ClientProcess.From(p) is { Mode: "mcp", Handle: { } name }
-            && string.Equals(AgentAddress.Parse(name).Handle, handle, StringComparison.OrdinalIgnoreCase));
+            && ClientProcess.From(p) is { Mode: "mcp", Address: { } agent } && agent.Means(handle, config));
         if (connection is not null)
         {
             return $"its board connection runs (coordboard-client mcp, pid {connection.Pid}) but did not reach the client; /mcp in that window shows its state";

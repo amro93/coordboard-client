@@ -42,5 +42,17 @@ public sealed record AgentAddress(string? Project, string Handle)
         return store.ForEnrolment(e.Key);
     }
 
+    /// <summary>
+    /// CB-3503: this address, read from a running process or a setting, is <paramref name="handle"/> of the project that
+    /// <paramref name="config"/> shows. Without a project it means the client's first one, so an agent of a further project is
+    /// only meant when its project is named; the same handle in another project is another agent.
+    /// </summary>
+    public bool Means(string handle, ClientConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        return string.Equals(Handle, handle, StringComparison.OrdinalIgnoreCase)
+               && (Project is null ? config.EnrolmentKey is null : string.Equals(Project, config.Project, StringComparison.OrdinalIgnoreCase));
+    }
+
     public override string ToString() => Project is null ? Handle : $"{Project}/{Handle}";
 }

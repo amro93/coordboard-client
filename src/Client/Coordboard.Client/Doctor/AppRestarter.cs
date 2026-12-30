@@ -398,7 +398,7 @@ public sealed class AppRestarter(
         var args = window?.Args ?? AppConversationLocator.ResumeArgs(t.App, conversation);
         var line = $"{exe} {window?.Line() ?? AppProcesses.JoinArgs(args)} (in {t.WorkDir})";
         var snapshot = await processes.SnapshotAsync(ct).ConfigureAwait(false);
-        var apps = AppProcessesOf(snapshot, handle, exe, out var unidentified);
+        var apps = AppProcessesOf(snapshot, handle, exe, config.Current, out var unidentified);
         ProcessInfo? old;
         if (pid is { } wanted)
         {
@@ -504,7 +504,7 @@ public sealed class AppRestarter(
 
         var why = window is null
             ? $"check the app's MCP setting (coordboard-client link {FolderOwner.Address(handle, config.Current)})"
-            : await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, newPid, startedAt, ct).ConfigureAwait(false);
+            : await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, config.Current, newPid, startedAt, ct).ConfigureAwait(false);
         return new(handle, RestartOutcomes.NotVerified,
             $"started pid {newPid} on conversation {conversation}, but its board connection did not attach in time: {why}",
             t.App, conversation, old?.Pid, newPid, line);
@@ -525,25 +525,27 @@ public sealed class AppRestarter(
     /// <summary>
     /// The agent's running app processes: the app above each <c>coordboard-client mcp &lt;handle&gt;</c> it started (the
     /// nearest ancestor named like the app, else the nearest non-shell one when it is a script runtime that runs the app:
-    /// node, bun or deno, as npm's <c>claude.cmd</c>), and the app under a <c>run &lt;handle&gt;</c> wrapper. Public for tests.
+    /// node, bun or deno, as npm's <c>claude.cmd</c>), and the app under a <c>run &lt;handle&gt;</c> wrapper. The agent is the
+    /// one of the project <paramref name="config"/> shows (CB-3503): one with the same name in another project is never its
+    /// app. Public for tests.
     /// </summary>
-    public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe) =>
-        AppProcessesOf(snapshot, handle, exe, out _);
+    public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe, ClientConfig config) =>
+        AppProcessesOf(snapshot, handle, exe, config, out _);
 
     /// <summary>
-    /// As <see cref="AppProcessesOf(SystemSnapshot, string, string)"/>; <paramref name="unidentified"/> gets the nearest
+    /// As <see cref="AppProcessesOf(SystemSnapshot, string, string, ClientConfig)"/>; <paramref name="unidentified"/> gets the nearest
     /// non-shell ancestor of each board connection whose app could not be identified (no app-named ancestor and not a script
     /// runtime, e.g. an IDE host such as Code.exe). Those are never stopped unless named with --pid: stopping a host's
     /// process tree is irreversible.
     /// </summary>
-    public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe, out IReadOnlyList<ProcessInfo> unidentified)
+    public static IReadOnlyList<ProcessInfo> AppProcessesOf(SystemSnapshot snapshot, string handle, string exe, ClientConfig config, out IReadOnlyList<ProcessInfo> unidentified)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         var appName = PortablePath.FileNameWithoutExtension(exe);
         var found = new Dictionary<int, ProcessInfo>();
         var unknown = new Dictionary<int, ProcessInfo>();
         var clients = snapshot.Processes.Select(p => (Process: p, Client: ClientProcess.From(p)))
-            .Where(x => x.Client is not null && string.Equals(x.Client.Handle, handle, StringComparison.OrdinalIgnoreCase))
+            .Where(x => x.Client?.Address?.Means(handle, config) == true)
             .ToList();
 
         foreach (var (mcp, _) in clients.Where(x => x.Client!.Mode == "mcp"))

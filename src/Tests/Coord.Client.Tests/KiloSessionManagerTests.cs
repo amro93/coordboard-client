@@ -259,11 +259,16 @@ public sealed class KiloSessionManagerTests
             new ProcessInfo(102, 0, "kilo", "kilo attach http://127.0.0.1:47801", null),
             new ProcessInfo(103, 0, "coordboard-client", "coordboard-client mcp kilo-1", null),
             new ProcessInfo(104, 0, "coordboard-client", "coordboard-client mcp kilo-2", null),
+            new ProcessInfo(106, 0, "coordboard-client", "coordboard-client mcp BIM/kilo-1", null), // the same agent, with its project
+            new ProcessInfo(107, 0, "coordboard-client", "coordboard-client mcp CB2/kilo-1", null), // CB-3503: another project's agent
+            new ProcessInfo(108, 0, "node", "node ask.js mcp \n then", null), // no name after the word
         ], new Dictionary<int, IReadOnlyList<int>>());
 
         var res = await mgr.StartOrRestartAsync("kilo-1", restart: true);
 
         res.Outcome.ShouldBe(KiloSessionOutcomes.Restarted);
+        procs.KilledPids.ShouldContain(106);
+        procs.KilledPids.ShouldNotContain(107);
         procs.KilledPids.ShouldContain(101);
         procs.KilledPids.ShouldContain(102);
         procs.KilledPids.ShouldContain(103);
