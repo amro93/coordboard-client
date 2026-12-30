@@ -687,18 +687,9 @@ public sealed class McpProxy(
             return refusalCached;
         }
 
-        if (handover is not null && HandoverOf(body) is { } ho
-            && handover.Check(binding.Handle, ho.Card, ho.Note) is { } unpushed)
+        if (UnpushedHandover(binding, body) is { } unpushed)
         {
-            // CB-1262: a hand-over whose commits are not on GitHub is answered here; the board never sees it.
-            log.Write(LogKinds.Proxy, binding.Handle, $"task_update to code_review refused locally: {ho.Card} not pushed");
-            var unpushedBytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
-            {
-                jsonrpc = "2.0",
-                id = ho.Id,
-                result = new { content = new[] { new { type = "text", text = unpushed } }, isError = true },
-            }));
-            var unpushedCached = new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], unpushedBytes);
+            var unpushedCached = new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], unpushed);
             await WriteCachedResponseAsync(ctx, unpushedCached, session.SessionId, ct);
             return unpushedCached;
         }
@@ -1030,19 +1021,11 @@ public sealed class McpProxy(
             return null;
         }
 
-        if (handover is not null && HandoverOf(body) is { } ho
-            && handover.Check(binding.Handle, ho.Card, ho.Note) is { } unpushed)
+        if (UnpushedHandover(binding, body) is { } unpushed)
         {
-            // CB-1262: a hand-over whose commits are not on GitHub is answered here; the board never sees it.
-            log.Write(LogKinds.Proxy, binding.Handle, $"task_update to code_review refused locally: {ho.Card} not pushed");
             ctx.Response.StatusCode = StatusCodes.Status200OK;
             ctx.Response.ContentType = "application/json";
-            await ctx.Response.WriteAsync(JsonSerializer.Serialize(new
-            {
-                jsonrpc = "2.0",
-                id = ho.Id,
-                result = new { content = new[] { new { type = "text", text = unpushed } }, isError = true },
-            }), ct);
+            await ctx.Response.Body.WriteAsync(unpushed, ct);
             return null;
         }
 
@@ -1144,34 +1127,98 @@ public sealed class McpProxy(
         return string.IsNullOrWhiteSpace(header) ? null : header.Trim();
     }
 
+    /// <summary>One call that hands cards over: its id and place in the body, the tool, the cards as written and the note.</summary>
+    internal sealed record HandoverCall(int At, JsonElement? Id, string Tool, string? Card, string? Note);
+
     /// <summary>
-    /// CB-1262: a single tools/call of task_update that hands a card to code review (status code_review): its id, the card
-    /// (key or card) and the note, else null.
+    /// CB-1262, CB-2933: the answer to a hand-over whose commits are not on GitHub, or null to send the body on. The board
+    /// never sees the call. Nothing of a batch is sent when one of its calls is refused: the others are told so.
     /// </summary>
-    internal static (JsonElement? Id, string? Card, string? Note)? HandoverOf(byte[] body)
+    private byte[]? UnpushedHandover(AgentBinding binding, byte[] body)
     {
+        if (handover is null) return null;
+        var told = host?.Find(binding.Handle)?.HandoverStatuses;
+        var refused = new Dictionary<int, (HandoverCall Call, string Text)>();
+        foreach (var call in HandoversOf(body, s => Agents.HandoverPreflight.IsHandover(s, told)))
+        {
+            if (handover.Check(binding.Handle, call.Card, call.Note, call.Tool) is { } text) refused[call.At] = (call, text);
+        }
+
+        if (refused.Count == 0) return null;
+        foreach (var (call, _) in refused.Values)
+        {
+            log.Write(LogKinds.Proxy, binding.Handle, $"{call.Tool}: hand-over refused locally: {call.Card} not pushed");
+        }
+
+        static object Refusal(HandoverCall call, string text) => new
+        {
+            jsonrpc = "2.0",
+            id = call.Id,
+            result = new { content = new[] { new { type = "text", text } }, isError = true },
+        };
+
+        using var doc = JsonDocument.Parse(body);
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+        {
+            var (call, text) = refused[0];
+            return JsonSerializer.SerializeToUtf8Bytes(Refusal(call, text));
+        }
+
+        var cards = string.Join(", ", refused.Values.Select(r => r.Call.Card ?? "the card"));
+        var answers = new List<object>();
+        var at = -1;
+        foreach (var call in doc.RootElement.EnumerateArray())
+        {
+            at++;
+            if (call.ValueKind != JsonValueKind.Object || !call.TryGetProperty("id", out var id) || id.ValueKind == JsonValueKind.Null) continue;
+            answers.Add(refused.TryGetValue(at, out var r)
+                ? Refusal(r.Call, r.Text)
+                : new { jsonrpc = "2.0", id, error = new { code = -32000, message = $"Not sent: the hand-over of {cards} in the same batch was refused. Send this call again." } });
+        }
+
+        return JsonSerializer.SerializeToUtf8Bytes(answers);
+    }
+
+    /// <summary>
+    /// CB-1262, CB-2933: the calls of a body (one call or a batch) that hand cards over: task_update or task_bulk with a status
+    /// that <paramref name="isHandover"/> knows.
+    /// </summary>
+    internal static List<HandoverCall> HandoversOf(byte[] body, Func<string, bool> isHandover)
+    {
+        var found = new List<HandoverCall>();
         try
         {
             using var doc = JsonDocument.Parse(body);
-            var call = doc.RootElement;
-            if (call.ValueKind != JsonValueKind.Object
-                || !call.TryGetProperty("method", out var m) || m.GetString() != "tools/call"
-                || !call.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object
-                || !p.TryGetProperty("name", out var n) || n.GetString() != "task_update"
-                || !p.TryGetProperty("arguments", out var a) || a.ValueKind != JsonValueKind.Object
-                || !a.TryGetProperty("status", out var st) || st.ValueKind != JsonValueKind.String
-                || !string.Equals(st.GetString(), "code_review", StringComparison.OrdinalIgnoreCase))
+            var calls = doc.RootElement.ValueKind == JsonValueKind.Array ? doc.RootElement.EnumerateArray().ToList() : [doc.RootElement];
+            for (var i = 0; i < calls.Count; i++)
             {
-                return null;
-            }
+                var call = calls[i];
+                if (call.ValueKind != JsonValueKind.Object
+                    || !call.TryGetProperty("method", out var m) || m.ValueKind != JsonValueKind.String || m.GetString() != "tools/call"
+                    || !call.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object
+                    || Text(p, "name") is not ("task_update" or "task_bulk") || Text(p, "name") is not { } tool
+                    || !p.TryGetProperty("arguments", out var a) || a.ValueKind != JsonValueKind.Object
+                    || Text(a, "status") is not { } status || !isHandover(status))
+                {
+                    continue;
+                }
 
-            static string? S(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-            return (call.TryGetProperty("id", out var id) ? id.Clone() : null, S(a, "key") ?? S(a, "card"), S(a, "note"));
+                var card = tool == "task_bulk" ? Cards(a) : Text(a, "key") ?? Text(a, "card");
+                found.Add(new HandoverCall(i, call.TryGetProperty("id", out var id) ? id.Clone() : null, tool, card, Text(a, "note")));
+            }
         }
         catch (JsonException)
         {
-            return null;
+            // not JSON: forward as-is, the server answers
         }
+
+        return found;
+
+        static string? Text(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+        static string? Cards(JsonElement a) => !a.TryGetProperty("keys", out var keys) ? null
+            : keys.ValueKind == JsonValueKind.Array ? string.Join(", ", keys.EnumerateArray().Select(k => k.ToString()))
+            : keys.ToString();
     }
 
     /// <summary>A single tools/call of merge_claim: its id and the card argument (card or key), else null.</summary>

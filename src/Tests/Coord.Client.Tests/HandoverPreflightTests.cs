@@ -14,7 +14,7 @@ namespace Coord.Client.Tests;
 /// CB-1262 (retro action of CB-1171, decisions #94/#95): an agent's hand-over to code review goes through only when the
 /// commits its note names are on GitHub (origin), so the review and the merge never wait on the builder's device.
 /// </summary>
-public sealed class HandoverPreflightTests
+public sealed partial class HandoverPreflightTests
 {
     private const string Repo = @"D:\Repos\coordboard-worktrees\claude-bell-cb1";
     private const string Pushed = "4a4d481c";
@@ -45,7 +45,10 @@ public sealed class HandoverPreflightTests
 
         public bool IsOnTrunk(string dir, string hash, string trunkRef) => false;
 
-        public string? Branch(string dir) => "agent/claude-bell-cb1";
+        /// <summary>The branch the folder stands on.</summary>
+        public string? Current { get; set; } = "agent/claude-bell-cb1";
+
+        public string? Branch(string dir) => Current;
 
         public bool? IsOnRemote(string dir, string hash) => hash switch
         {
@@ -260,6 +263,169 @@ public sealed class HandoverPreflightTests
         calls.ShouldBe(1);
         await Send(proxy, token, Update(9, "todo", Unpushed));          // not a hand-over
         calls.ShouldBe(2);
+    }
+
+    // ---- CB-2933: every way to hand a card over is checked, and the push line names a branch of the agent's own ----
+
+    [Theory]
+    [InlineData("code_review", true)]
+    [InlineData("review", true)]
+    [InlineData("handed", true)]
+    [InlineData("Code review", true)]
+    [InlineData(" code-review ", true)]
+    [InlineData("todo", false)]
+    [InlineData("done", false)]
+    [InlineData("ready_to_merge", false)]
+    public void An_older_board_that_names_no_statuses_still_has_the_known_hand_over_names(string status, bool handover) =>
+        HandoverPreflight.IsHandover(status, null).ShouldBe(handover);
+
+    [Fact]
+    public void The_boards_own_list_decides_when_it_sends_one()
+    {
+        HandoverPreflight.IsHandover("Peer check", ["peer_check"]).ShouldBeTrue();
+        HandoverPreflight.IsHandover("code_review", ["peer_check"]).ShouldBeFalse();
+        HandoverPreflight.IsHandover("code_review", []).ShouldBeFalse(); // a process without a hand-over
+    }
+
+    [Fact]
+    public void The_push_line_never_names_another_agents_branch()
+    {
+        var elsewhere = new FakeProbe { Current = "agent/other-1-elsewhere" };
+        elsewhere.Locals["agent/other-1-elsewhere"] = Unpushed;
+
+        var refusal = Preflight(elsewhere).Check("claude-bell", "CB-1", $"Hand-over: {Unpushed}").ShouldNotBeNull();
+        refusal.ShouldContain("(git push origin agent/claude-bell-cb1;"); // the agent's own branch that has the commit
+        refusal.ShouldNotContain("other-1");
+
+        elsewhere.Locals.Remove("agent/claude-bell-cb1"); // on no branch of its own
+        refusal = Preflight(elsewhere).Check("claude-bell", "CB-1", $"Hand-over: {Unpushed}").ShouldNotBeNull();
+        refusal.ShouldContain("(git push origin <your agent/claude-bell-... branch>;");
+        refusal.ShouldNotContain("other-1");
+    }
+
+    [Fact]
+    public void The_push_line_prefers_the_branch_the_folder_stands_on()
+    {
+        var probe = new FakeProbe { Current = "agent/claude-bell-cb1-r2" };
+        probe.Locals["agent/claude-bell-cb1-r2"] = Unpushed;
+        Preflight(probe).Check("claude-bell", "CB-1", $"Hand-over: {Unpushed}").ShouldNotBeNull().ShouldContain("(git push origin agent/claude-bell-cb1-r2;");
+    }
+
+    private static string Call(int id, string tool, object arguments) =>
+        System.Text.Json.JsonSerializer.Serialize(new { jsonrpc = "2.0", id, method = "tools/call", @params = new { name = tool, arguments } });
+
+    [Theory]
+    [InlineData("review")]
+    [InlineData("handed")]
+    [InlineData("Code review")]
+    [InlineData("code-review")]
+    public async Task Every_spelling_of_the_review_status_is_checked(string status)
+    {
+        var (proxy, token, sent) = Proxy();
+        var refused = await Send(proxy, token, Call(7, "task_update", new { key = "CB-1", status, note = "Hand-over: " + Unpushed }));
+        refused.ShouldContain("not on GitHub (origin) yet");
+        sent.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_bulk_hand_over_is_checked_and_names_its_cards()
+    {
+        var (proxy, token, sent) = Proxy();
+        var refused = await Send(proxy, token, Call(7, "task_bulk", new { keys = new[] { "CB-1", "CB-2" }, status = "code_review", note = "Hand-over: " + Unpushed }));
+        refused.ShouldContain("CB-1, CB-2: commit " + Unpushed + " is not on GitHub (origin) yet");
+        refused.ShouldContain("task_bulk was not sent.");
+        sent.ShouldBeEmpty();
+
+        await Send(proxy, token, Call(8, "task_bulk", new { keys = new[] { "CB-1" }, status = "todo", note = "after " + Unpushed }));
+        sent.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task A_batch_with_an_unpushed_hand_over_is_not_sent_and_every_call_is_answered()
+    {
+        var (proxy, token, sent) = Proxy();
+        var note = Call(1, "task_update", new { key = "CB-3", note = "progress" });
+        var handover = Call(2, "task_update", new { card = "CB-1", status = "code_review", note = "Hand-over: " + Unpushed });
+
+        using var answer = System.Text.Json.JsonDocument.Parse(await Send(proxy, token, $"[{note},{handover}]"));
+        sent.ShouldBeEmpty();
+        var answers = answer.RootElement.EnumerateArray().ToList();
+        answers.Select(a => a.GetProperty("id").GetInt32()).ShouldBe([1, 2]);
+        answers[0].GetProperty("error").GetProperty("message").GetString().ShouldBe("Not sent: the hand-over of CB-1 in the same batch was refused. Send this call again.");
+        answers[1].GetProperty("result").GetProperty("isError").GetBoolean().ShouldBeTrue();
+
+        await Send(proxy, token, $"[{note}]");
+        sent.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task The_statuses_the_board_names_for_the_project_are_checked()
+    {
+        // Code review off: the hand-over goes to ready_to_merge, and code_review is no status of the project.
+        using var h = new HostHarness(cfg => cfg.Agents["claude-bell"] = new AgentLocalConfig { WorkDir = Repo });
+        var id = h.AddAgent("claude-bell");
+        void Listed(IReadOnlyList<string>? statuses) =>
+            h.Host.SyncAgents([new Coordboard.Client.Server.AgentInfo(id, "claude-bell", null, "claude-code", null, null, false, false, null, HandoverStatuses: statuses)]);
+        var (proxy, token, sent) = Proxy(h);
+        string Update(int n, string status) => Call(n, "task_update", new { key = "CB-1", status, note = "Hand-over: " + Unpushed });
+
+        Listed(["ready_to_merge"]);
+        (await Send(proxy, token, Update(1, "Ready to merge"))).ShouldContain("not on GitHub (origin) yet");
+        sent.ShouldBeEmpty();
+
+        Listed(["code_review", "handed", "review"]); // switched on again on the board
+        await Send(proxy, token, Update(2, "ready_to_merge"));
+        sent.Count.ShouldBe(1);
+        (await Send(proxy, token, Update(3, "handed"))).ShouldContain("not on GitHub (origin) yet");
+
+        Listed(null); // an older board
+        (await Send(proxy, token, Update(4, "code_review"))).ShouldContain("not on GitHub (origin) yet");
+        sent.Count.ShouldBe(1);
+    }
+
+    /// <summary>A proxy with the check, a token for claude-bell and the list of what reached the board.</summary>
+    private static (McpProxy Proxy, string Token, List<int> Sent) Proxy(HostHarness? h = null)
+    {
+        var sent = new List<int>();
+        var handler = new Handler(() =>
+        {
+            sent.Add(sent.Count + 1);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"jsonrpc":"2.0","id":1,"result":{}}""", Encoding.UTF8, "application/json") };
+        });
+        var config = h?.Config ?? Config();
+        var tokens = h?.LocalTokens ?? new LocalTokenRegistry();
+        var log = new ActivityLog(new FakeTimeProvider());
+        var proxy = new McpProxy(new HttpClient(handler), config, tokens, new FakeAgentTokens(), new LoopDetector(), log, host: h?.Host,
+            handover: new HandoverPreflight(config, new FakeProbe(), log));
+        return (proxy, tokens.Issue(new AgentBinding("CB", "claude-bell", Guid.NewGuid(), Guid.NewGuid())), sent);
+    }
+
+    [Fact]
+    public void The_proxy_names_no_card_status()
+    {
+        // A status name written into the proxy knows one process only; the names come from the board (HandoverPreflight.IsHandover).
+        var folder = Path.Combine(RepositoryRoot(), "src", "Client", "Coordboard.Client", "Proxy");
+        Directory.EnumerateFiles(folder, "*.cs").ShouldNotBeEmpty();
+        var hits = Directory.EnumerateFiles(folder, "*.cs")
+            .SelectMany(f => File.ReadLines(f).Select((text, i) => (File: Path.GetFileName(f), Line: i + 1, Text: text)))
+            .Where(l => StatusLiteral().IsMatch(l.Text))
+            .Select(l => $"{l.File}:{l.Line}: {l.Text.Trim()}").ToList();
+        hits.ShouldBeEmpty();
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex("""
+        "(backlog|todo|doing|review|handed|rework|merging|merged|live|done|verified|blocked|held)"|\b(code_review|ready_to_merge)\b
+        """, System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.IgnorePatternWhitespace)]
+    private static partial System.Text.RegularExpressions.Regex StatusLiteral();
+
+    private static string RepositoryRoot()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            if (Directory.Exists(Path.Combine(dir.FullName, "src", "Client", "Coordboard.Client"))) return dir.FullName;
+        }
+
+        throw new DirectoryNotFoundException("no repository above " + AppContext.BaseDirectory);
     }
 
     [Fact]

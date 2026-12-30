@@ -293,6 +293,9 @@ public sealed class AgentState(string handle)
     /// <summary>CB-3615: the board's last word on how this Claude Code agent starts: bypass, or (anything else) with checks. Asked again before every start.</summary>
     public string? StartMode { get; set; }
 
+    /// <summary>CB-2933: the status names that hand a card over in the agent's project, as the board lists them; null from an older board.</summary>
+    public IReadOnlyList<string>? HandoverStatuses { get; set; }
+
     /// <summary>CB-2018: the board's auto compact setting: off never starts a fresh session because the context got long.</summary>
     public bool AutoCompact { get; set; } = true;
 
