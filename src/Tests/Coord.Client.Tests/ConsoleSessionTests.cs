@@ -245,6 +245,58 @@ public sealed class ConsoleSessionTests
         acp.Opens.ShouldBeEmpty();
     }
 
+    private static List<string> KindsOf(FakeServerApi api, Guid session)
+    {
+        lock (api.ConsoleUploads)
+        {
+            return [.. api.ConsoleUploads.Where(u => u.Session == session).SelectMany(u => u.Request.Events).OrderBy(e => e.Sequence).Select(e => e.Kind)];
+        }
+    }
+
+    [Fact]
+    public async Task CB4048_fifty_restarts_during_a_turn_give_fifty_ends_each_before_its_close()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true);
+        using var host = h;
+        for (var i = 1; i <= 50; i++)
+        {
+            var session = Guid.NewGuid();
+            (await manager.OpenAsync(Handle, session)).Status.ShouldBe("done");
+            await manager.PromptAsync(Handle, null, "a long one", "alice");
+            await acp.Session!.PromptSeen;
+
+            await manager.CloseAsync(Handle, "closed from the board");
+
+            await HostHarness.Eventually(() => KindsOf(h.Api, session).Contains("session.closed"));
+            KindsOf(h.Api, session).Where(k => k is "turn.started" or "turn.ended" or "session.closed")
+                .ShouldBe(["turn.started", "turn.ended", "session.closed"], $"restart {i}");
+        }
+    }
+
+    [Fact]
+    public async Task CB4048_a_close_writes_the_end_of_a_turn_that_does_not_react_and_the_turn_adds_no_second_one()
+    {
+        var (h, manager, acp) = Make(waitForCancel: true);
+        using var host = h;
+        var session = Guid.NewGuid();
+        await manager.OpenAsync(Handle, session);
+        var agent = acp.Session!;
+        agent.IgnoreCancel = true;
+        agent.Deaf = true;
+        await manager.PromptAsync(Handle, null, "a long one", "alice");
+        await agent.PromptSeen;
+
+        await manager.CloseAsync(Handle, "client stopped").WaitAsync(TimeSpan.FromSeconds(20));
+
+        agent.Disposed.ShouldBeTrue();
+        agent.DieInTurn("killed"); // only now the turn comes back
+        await HostHarness.Eventually(() => KindsOf(h.Api, session).Contains("session.closed"));
+        KindsOf(h.Api, session).Where(k => k is "turn.started" or "turn.ended" or "session.closed").ShouldBe(["turn.started", "turn.ended", "session.closed"]);
+        var end = Last(h.Api, "turn.ended").Data;
+        end.GetProperty("ok").GetBoolean().ShouldBeFalse();
+        end.GetProperty("error").GetString().ShouldBe("Cancelled");
+    }
+
     [Fact]
     public async Task CB1943_a_signed_out_agent_app_reports_auth_required_with_the_app()
     {
@@ -2697,6 +2749,9 @@ public sealed class ConsoleSessionTests
         /// <summary>CB-3484: the agent takes the cancel but never ends its turn.</summary>
         public bool IgnoreCancel { get; set; }
 
+        /// <summary>CB-4048: a prompt doesn't come back when its caller gives up either.</summary>
+        public bool Deaf { get; set; }
+
         public bool Disposed { get; private set; }
 
         /// <summary>CB-3069: when set, closing the session ends with it.</summary>
@@ -2781,7 +2836,7 @@ public sealed class ConsoleSessionTests
             _promptSeen.TrySetResult();
             if (RefusePrompt is not null) return AcpDelivery.Failed(AcpFailure.Refused, RefusePrompt);
             if (!waitForCancel) return AcpDelivery.Delivered("end_turn", "fake/1.0");
-            using var reg = ct.Register(() => _cancelled.TrySetResult(AcpDelivery.Failed(AcpFailure.Cancelled, "cancelled")));
+            using var reg = ct.Register(() => { if (!Deaf) _cancelled.TrySetResult(AcpDelivery.Failed(AcpFailure.Cancelled, "cancelled")); });
             return await _cancelled.Task;
         }
 

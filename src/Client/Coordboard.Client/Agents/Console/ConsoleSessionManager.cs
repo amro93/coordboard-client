@@ -157,13 +157,31 @@ public sealed class ConsoleSessionManager(
     /// <summary>CB-1970: one open or attach of an agent's console at a time, so two that come together don't both start an agent.</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _openTurns = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>CB-1970: how long a closing session waits for the agent to take the cancel of its turn.</summary>
+    /// <summary>CB-1970: how long a closing session waits for the agent to take the cancel of its turn, and for the turn's end (CB-4048).</summary>
     private static readonly TimeSpan CancelLimit = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// CB-4048: what the board knows of one turn, so that it gets one end for each start: from the turn itself, or from the
+    /// close that waited for it in vain. Read and set under the console's gate.
+    /// </summary>
+    private sealed class ConsoleTurn
+    {
+        public bool Started { get; set; }
+
+        /// <summary>Its end is written, or a close gave it up before its start: nothing more is written for it.</summary>
+        public bool Ended { get; set; }
+
+        /// <summary>The turn has written all it had to.</summary>
+        public TaskCompletionSource Over { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
     private sealed record QueuedPrompt(string Text, string? By, IReadOnlyList<LocalPromptFile> Files);
 
     /// <summary>CB-2672: the reason the page shows on a queued prompt that Stop dropped before it ran.</summary>
     private const string StopDroppedReason = "Stop was pressed before it ran";
+
+    /// <summary>CB-4048: why a prompt that was taken from the queue did not run.</summary>
+    private const string ClosedBeforeTurn = "the console session closed before it ran";
 
     /// <summary>CB-1716: a permission request waiting for the board's answer: its session-scope key, risk and title.</summary>
     private sealed record PendingPermission(string Key, string Risk, string Tool, string? Title, string? Kind, TaskCompletionSource<string> Answer);
@@ -225,6 +243,9 @@ public sealed class ConsoleSessionManager(
         public bool Pumping { get; set; }
         public bool Closed { get; set; }
         public CancellationTokenSource? TurnCts { get; set; }
+
+        /// <summary>CB-4048: the turn of <see cref="TurnCts"/>; it stays when that turn is over.</summary>
+        public ConsoleTurn? Turn { get; set; }
 
         /// <summary>CB-3484: the open steps of the running turn: they say whether it works or only waits.</summary>
         public ConsoleTurnSteps Steps { get; } = new();
@@ -1932,11 +1953,32 @@ public sealed class ConsoleSessionManager(
     private async Task<AcpDelivery> RunTurnAsync(OpenConsole open, string prompt, string? by, TimeSpan timeout, bool isWake, CancellationToken ct,
         IReadOnlyList<LocalPromptFile>? files = null)
     {
-        files ??= [];
+        var turn = new ConsoleTurn();
+        try
+        {
+            return await RunTurnAsync(open, turn, prompt, by, timeout, isWake, files ?? [], ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            turn.Over.TrySetResult();
+        }
+    }
+
+    private async Task<AcpDelivery> RunTurnAsync(OpenConsole open, ConsoleTurn turn, string prompt, string? by, TimeSpan timeout, bool isWake,
+        IReadOnlyList<LocalPromptFile> files, CancellationToken ct)
+    {
         var session = open.Session ?? throw new InvalidOperationException("no open ACP session");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (open.Gate)
         {
+            // CB-4048: a close that found no turn yet waits for none: this one would start and never end.
+            if (open.Closed)
+            {
+                if (!isWake) open.Uploader.Enqueue("prompt.lost", new { text = prompt, by, files = Names(files), reason = ClosedBeforeTurn });
+                return AcpDelivery.Failed(AcpFailure.Cancelled, ClosedBeforeTurn);
+            }
+
+            open.Turn = turn;
             open.TurnCts = linked;
             open.TurnIsWake = isWake;
             open.TurnCancelReason = null;
@@ -1957,7 +1999,13 @@ public sealed class ConsoleSessionManager(
             return AcpDelivery.Failed(AcpFailure.Refused, wrongMode);
         }
 
-        open.Uploader.Enqueue("turn.started", new { source = isWake ? "wake" : "console", by });
+        lock (open.Gate)
+        {
+            if (turn.Ended) return AcpDelivery.Failed(AcpFailure.Cancelled, ClosedBeforeTurn);
+            turn.Started = true;
+            open.Uploader.Enqueue("turn.started", new { source = isWake ? "wake" : "console", by });
+        }
+
         ReportCommands(open, session);
         open.Uploader.Enqueue("user_prompt", new { text = prompt, by = by ?? (isWake ? "wake" : "you"), files = Names(files) });
         AcpDelivery delivery;
@@ -1997,14 +2045,7 @@ public sealed class ConsoleSessionManager(
         if (ReportAuthRequired(open, delivery))
             _log.Write(LogKinds.Error, open.Handle, "console turn refused: the agent app is signed out");
 
-        open.Uploader.Enqueue("turn.ended", new
-        {
-            ok = delivery.Ok,
-            stopReason = delivery.StopReason,
-            waitEnded = waitEnded ? true : (bool?)null,
-            error = delivery.Ok ? null : delivery.Failure?.ToString(),
-            detail = delivery.Ok ? null : Short(delivery.Detail),
-        });
+        EndTurn(open, turn, delivery, waitEnded);
         _log.Write(delivery.Ok ? LogKinds.Info : LogKinds.Error, null, $"console turn ended: {(delivery.Ok ? delivery.StopReason ?? "done" : delivery.Failure?.ToString() ?? "error")}");
         lock (open.Gate)
         {
@@ -2019,6 +2060,26 @@ public sealed class ConsoleSessionManager(
         }
 
         return delivery;
+    }
+
+    /// <summary>Writes the end of a turn the board knows, once; false when there is none to write (any more).</summary>
+    private static bool EndTurn(OpenConsole open, ConsoleTurn turn, AcpDelivery delivery, bool waitEnded = false)
+    {
+        lock (open.Gate)
+        {
+            if (turn.Ended) return false;
+            turn.Ended = true;
+            if (!turn.Started) return false;
+            open.Uploader.Enqueue("turn.ended", new
+            {
+                ok = delivery.Ok,
+                stopReason = delivery.StopReason,
+                waitEnded = waitEnded ? true : (bool?)null,
+                error = delivery.Ok ? null : delivery.Failure?.ToString(),
+                detail = delivery.Ok ? null : Short(delivery.Detail),
+            });
+            return true;
+        }
     }
 
     /// <summary>
@@ -2279,6 +2340,7 @@ public sealed class ConsoleSessionManager(
     private async Task CloseOnceAsync(OpenConsole open, string reason, CancellationToken ct, string? code)
     {
         CancellationTokenSource? turn;
+        ConsoleTurn? running;
         IAcpSession? session;
         AcpLease? lease;
         List<(Guid Id, PendingPermission P)> pending;
@@ -2291,6 +2353,7 @@ public sealed class ConsoleSessionManager(
             open.Queue.Clear();
             open.QueueReason = null;
             turn = open.TurnCts;
+            running = turn is null ? null : open.Turn;
             session = open.Session;
             lease = open.Lease;
             pending = [.. open.Pending.Select(kv => (kv.Key, kv.Value))];
@@ -2313,16 +2376,23 @@ public sealed class ConsoleSessionManager(
         if (turn is not null)
         {
             await CancelTurnAsync(turn).ConfigureAwait(false);
-            if (session is not null)
-            {
-                try { await session.CancelAsync(ct).WaitAsync(CancelLimit, ct).ConfigureAwait(false); }
+            // CB-4048: the turn writes its end itself, from its own task: after session.closed nothing is taken any more.
+            var over = running?.Over.Task ?? Task.CompletedTask;
+            try { await Task.WhenAll(session?.CancelAsync(ct) ?? Task.CompletedTask, over).WaitAsync(CancelLimit, ct).ConfigureAwait(false); }
 #pragma warning disable CA1031 // CB-1970: also when the caller gives up: the console is closed by now, so its agent has to end
-                catch (Exception e) { _log.Write(LogKinds.Info, null, $"console close cancel failed: {e.Message}"); }
+            catch (Exception e) { _log.Write(LogKinds.Info, null, $"console close cancel failed: {e.Message}"); }
 #pragma warning restore CA1031
-            }
         }
 
         if (session is not null && open.OnUpdate is not null) session.UpdateReceived -= open.OnUpdate;
+        if (running is not null)
+        {
+            string? why;
+            lock (open.Gate) why = open.TurnCancelReason;
+            if (EndTurn(open, running, AcpDelivery.Failed(AcpFailure.Cancelled, why ?? "cancelled")))
+                _log.Write(LogKinds.Info, open.Handle, "console turn ended by the close: the agent did not take the cancel in time");
+        }
+
         // A stopped client, an idle close or a failed open keep what is remembered: the board may name this console again.
         if (EndsForGood(reason)) Forget(open);
         open.Uploader.Enqueue("session.closed", new { reason, code = code ?? CloseCode(reason) });
