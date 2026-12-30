@@ -717,9 +717,14 @@ public sealed class ClientReportTests : IDisposable
         run.Status.ShouldBe("waiting");
         run.StatusReason.ShouldBe("queued for a gate: CB-1764 review (#1, eta ~10 min)");
 
+        // CB-2816: the ticket has a field of its own too, as a running gate has.
+        kilo.QueuedGate.ShouldBe("CB-1764 review (#1, eta ~10 min)");
+        run.QueuedGate.ShouldBe(kilo.QueuedGate);
+
         // Without a ticket the Kilo session and the running client agent show their busy status again.
         Directory.Delete(ticketDir, recursive: true);
         var kiloAfter = reports.Build(h.Host.Find("kilo-dev")!);
+        kiloAfter.QueuedGate.ShouldBeNull();
         kiloAfter.Status.ShouldBe("working");
         kiloAfter.StatusReason.ShouldBe("a turn is running in its Kilo session");
         reports.Build(builder).Status.ShouldBe("working");
@@ -860,6 +865,43 @@ public sealed class ClientReportTests : IDisposable
         up = false;
         h.Clock.Advance(TimeSpan.FromSeconds(6));
         reports.Build(agent).Status.ShouldBe("listening");
+    }
+
+    [Theory]
+    [InlineData(AttachVia.Mcp, AgentModes.McpAttached)]
+    [InlineData(AttachVia.Run, AgentModes.RunAttached)]
+    public async Task CB2816_a_dead_kilo_session_hides_neither_the_waiting_test_nor_the_attached_session(string via, string mode)
+    {
+        using var h = Harness(("kilo-dev", Folder, false));
+        h.Config.Current.Agents["kilo-dev"].KiloSessionPort = 47800;
+        Add(h, "kilo-dev", "kilo");
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        var ticketDir = Directory.CreateDirectory(Path.Combine(lockDir + ".q", "000001")).FullName;
+        File.WriteAllLines(Path.Combine(ticketDir, "info"),
+            [$"pid={Environment.ProcessId}", "who=kilo-dev", "what=CB-2732 review", $"started={h.Clock.GetUtcNow().ToUnixTimeSeconds()}", $"dir={Folder}"]);
+        var up = false;
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, kiloBusy: _ => false,
+            gates: new GateProbe(lockDir, h.Clock), kiloPorts: new KiloPortProbe(h.Clock, _ => up));
+        var agent = h.Host.Find("kilo-dev")!;
+        reports.Build(agent);
+        h.Clock.Advance(TimeSpan.FromSeconds(6)); // the second failed probe: the session is dead
+
+        // Nobody is attached: the page still says that the session stopped, and the board hears of the ticket all the same.
+        var alone = reports.Build(agent);
+        (alone.Mode, alone.Status).ShouldBe((AgentModes.KiloSession, AgentModes.KiloPushFailed));
+        alone.StatusReason.ShouldBe(KiloPortProbe.Reason(47800));
+        alone.QueuedGate.ShouldBe("CB-2732 review (#1, eta ~0 min)");
+
+        await h.Host.AttachAsync("kilo-dev", 4242, via: via, command: "kilo");
+        var both = reports.Build(agent);
+        (both.Mode, both.Status).ShouldBe((mode, "waiting"));
+        both.StatusReason.ShouldBe("queued for a gate: CB-2732 review (#1, eta ~0 min)");
+        both.QueuedGate.ShouldBe(alone.QueuedGate);
+
+        // The Kilo session is back: it is the one the client works with again.
+        up = true;
+        h.Clock.Advance(TimeSpan.FromSeconds(6));
+        reports.Build(agent).Mode.ShouldBe(AgentModes.KiloSession);
     }
 
     [Fact]
