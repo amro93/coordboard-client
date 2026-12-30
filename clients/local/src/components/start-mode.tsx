@@ -31,7 +31,7 @@ export function StartModeDialog({ handle, last, boardUrl, asRoot, onChecks, onCl
         <p className="mt-2 text-[12.5px]">{t(asRoot ? "startMode.asRoot" : "startMode.bypassHint")}</p>
         <div className="mt-4 flex flex-wrap justify-end gap-2">
           <Button onClick={onClose} data-testid="start-mode-cancel">{t("drawer.cancel")}</Button>
-          {asRoot && <Button disabled disabledHint={t("startMode.asRoot")} data-testid="start-mode-bypass">{t("startMode.bypassName")}</Button>}
+          {asRoot && <Button disabled hint={t("startMode.asRoot")} disabledHint={t("startMode.asRoot")} data-testid="start-mode-bypass">{t("startMode.bypassName")}</Button>}
           {boardUrl && !asRoot && (
             <a
               href={`${boardUrl}/team/${encodeURIComponent(handle)}`}
