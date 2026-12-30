@@ -70,7 +70,7 @@ public sealed class GitCli(TimeSpan? timeout = null, string executable = "git") 
 /// (a loop stop, the time limit, a pause, a crash). Dirty: everything is committed as
 /// <c>WIP &lt;card&gt; (left by run &lt;id&gt;, stopped: &lt;reason&gt;)</c> on the agent's branch, and the next prompt names the commit
 /// and the files. The trunk (main or master) and a detached HEAD are never committed to: the prompt then only names the
-/// files, and nothing is lost either way.
+/// files, and nothing is lost either way. CB-3708: a folder where only the client's own settings files changed is no leftover.
 /// </summary>
 public sealed class WorktreeLeftovers(IGitCommands git)
 {
@@ -86,6 +86,8 @@ public sealed class WorktreeLeftovers(IGitCommands git)
         var entries = status.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(Entry).Where(e => e.Path.Length > 0).ToList();
         var files = entries.Select(e => e.Path).Distinct(StringComparer.Ordinal).ToList();
         if (files.Count == 0) return null;
+        // CB-3708: the client writes its settings before an agent's first run; told to look at them, the agent asks for commands.
+        if (entries.TrueForAll(e => IsClientsOwn(workDir, e.Path, untracked: e.Code == "??"))) return null;
 
         var branch = git.Run(workDir, "symbolic-ref", "--short", "-q", "HEAD");
         if (string.IsNullOrWhiteSpace(branch)) return new Leftovers(null, null, files, "the folder is on a detached HEAD");
@@ -113,6 +115,31 @@ public sealed class WorktreeLeftovers(IGitCommands git)
             return new Leftovers(null, branch, keep, "git commit failed (a hook or the git identity); the changes are staged", skipped);
         var head = git.Run(workDir, "rev-parse", "HEAD");
         return head is null ? new Leftovers(null, branch, keep, "the commit could not be read back", skipped) : new Leftovers(head, branch, keep, null, skipped);
+    }
+
+    /// <summary>The settings files only the client (or a person) has a reason to write in an agent's folder.</summary>
+    private static readonly string[] OwnFiles = [".claude/settings.local.json", ".mcp.json", "kilo.json"];
+
+    /// <summary>App settings the client writes too, but which a project may have of its own.</summary>
+    private static readonly string[] SharedFiles = ["opencode.json", ".gemini/settings.json", ".codex/config.toml"];
+
+    /// <summary>
+    /// CB-3708: a file the client wrote itself, by its path from the top of the folder: its own settings file or the copy it
+    /// keeps of one, or an untracked app setting that names the board server.
+    /// </summary>
+    private static bool IsClientsOwn(string workDir, string path, bool untracked)
+    {
+        if (OwnFiles.Contains(path, StringComparer.Ordinal)
+            || path.StartsWith(OwnFiles[0] + Setup.HeadlessPermissions.CopySuffix, StringComparison.Ordinal)) return true;
+        if (!untracked || !SharedFiles.Contains(path, StringComparer.Ordinal)) return false;
+        try
+        {
+            return File.ReadAllText(Path.Combine(workDir, path)).Contains(Setup.AgentLink.ServerName, StringComparison.Ordinal);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false; // unreadable: named like any other file
+        }
     }
 
     /// <summary>One line of <c>git status --porcelain=v1</c>: its two-letter code, the path and, for a rename, the old path.</summary>
