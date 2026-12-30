@@ -24,7 +24,7 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
   const toolCalls = useQuery({ queryKey: ["agent-log", agent.handle], queryFn: () => getAgentLog(agent.handle), refetchInterval: 5_000 });
   const actionLog = useQuery({ queryKey: ["actions", agent.handle], queryFn: () => getActions(agent.handle), refetchInterval: 5_000 });
   const settings = useQuery({ queryKey: ["settings"], queryFn: getSettings });
-  const [confirm, setConfirm] = useState<{ label: string; hint: string; run: () => void } | null>(null);
+  const [confirm, setConfirm] = useState<{ label: string; hint: string; run: () => void; pauses: boolean } | null>(null);
   // CB-582: interrupt and send-message need the operator's words; both ask first.
   const [messageDialog, setMessageDialog] = useState<"interrupt" | "send-message" | null>(null);
   const [startOptions, setStartOptions] = useState(false);
@@ -53,17 +53,18 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
     },
   });
 
-  const run = (label: string, hint: string, call: () => Promise<unknown>, disruptive: boolean, starts = false) => {
+  const run = (label: string, hint: string, call: () => Promise<unknown>, disruptive: boolean, starts = false, pauses = false) => {
     if (starts && agent.startMode) setAsking({ label, start: call });
-    else if (disruptive) setConfirm({ label, hint, run: () => action.mutate({ label, call }) });
+    else if (disruptive) setConfirm({ label, hint, run: () => action.mutate({ label, call }), pauses });
     else action.mutate({ label, call });
   };
 
   const paused = agent.status === "paused";
-  const running = agent.status === "working" || agent.status === "waiting";
+  // CB-3132: the run itself, not the status: a paused agent, or one at its limit, still finishes the turn under way.
+  const running = agent.runningRunId != null;
   const isKilo = agent.canManageKilo === true || ["kilo", "kilo-code", "kilo code"].includes((agent.app ?? "").toLowerCase());
   const hasSession = agent.sessionId !== null || running;
-  const buttons: { label: string; hint: string; disruptive: boolean; enabled?: boolean; starts?: boolean; call: () => Promise<unknown> }[] = [
+  const buttons: { label: string; hint: string; disruptive: boolean; enabled?: boolean; starts?: boolean; pauses?: boolean; call: () => Promise<unknown> }[] = [
     { label: t("drawer.start"), hint: t("hint.start"), disruptive: false, starts: true, call: () => agentAction(agent.handle, "wake") },
     ...(isKilo
       ? [{
@@ -75,7 +76,7 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
       : []),
     paused
       ? { label: t("drawer.resume"), hint: t("hint.resume"), disruptive: false, call: () => agentAction(agent.handle, "resume") }
-      : { label: t("drawer.pause"), hint: t("hint.pause"), disruptive: true, call: () => agentAction(agent.handle, "pause") },
+      : { label: t("drawer.pause"), hint: t("hint.pause"), disruptive: true, pauses: true, call: () => agentAction(agent.handle, "pause") },
     { label: t("drawer.fresh"), hint: t("hint.fresh"), disruptive: true, starts: true, call: () => agentAction(agent.handle, "fresh") },
     { label: t("drawer.revoke"), hint: t("hint.revoke"), disruptive: true, call: () => agentAction(agent.handle, "revoke-token") },
     { label: t("drawer.stop"), hint: t("hint.stop"), disruptive: true, enabled: running, call: () => agentAction(agent.handle, "stop") },
@@ -84,7 +85,17 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
     { label: t("drawer.openApp"), hint: t("hint.openApp"), disruptive: false, call: () => openApp(agent.handle) },
   ];
 
-  const live = sessions.data?.live.filter((l) => l.session.handle === agent.handle) ?? [];
+  // In this order: a paused agent is not woken again right after its run has ended.
+  const pauseAndStop = () => action.mutate({
+    label: t("drawer.pauseAndStop"),
+    call: async () => {
+      await agentAction(agent.handle, "pause");
+      return await agentAction(agent.handle, "stop");
+    },
+  });
+
+  // CB-3131: while the client does not answer, nobody knows whether these sessions still live.
+  const live = agent.status === "unknown" ? [] : (sessions.data?.live.filter((l) => l.session.handle === agent.handle) ?? []);
   const ended = sessions.data?.ended.filter((e) => e.handle === agent.handle).slice(-10).reverse() ?? [];
   const timeline = [
     ...live.map((l) => ({ key: `live-${l.session.runId}`, at: l.session.startedAt, kind: t("drawer.live"), what: `${l.session.kind} · ${l.session.app ?? ""}`, note: l.session.stale ?? (l.heartbeatAgeSeconds != null ? duration(t, l.heartbeatAgeSeconds) : t("common.none")), ok: !l.session.stale })),
@@ -153,7 +164,7 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
                 key={b.label}
                 variant={b.disruptive ? "danger" : "default"}
                 disabled={pending != null || b.enabled === false}
-                onClick={() => run(b.label, b.hint, b.call, b.disruptive, b.starts)}
+                onClick={() => run(b.label, b.hint, b.call, b.disruptive, b.starts, b.pauses)}
                 data-testid={`action-${b.label.toLowerCase().replace(/\s+/g, "-")}`}
               >
                 {b.label}
@@ -224,7 +235,16 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
       </aside>
 
       {startOptions && <ClaudeOptionsDialog handle={agent.handle} onClose={() => setStartOptions(false)} />}
-      {confirm && <ConfirmDialog action={confirm.label} body={`${confirm.hint} ${t("drawer.confirmBody")}`} onConfirm={confirm.run} onCancel={() => setConfirm(null)} />}
+      {confirm && (
+        <ConfirmDialog
+          action={confirm.label}
+          body={`${confirm.hint} ${confirm.pauses && running ? t("drawer.pauseGoesOn") : t("drawer.confirmBody")}`}
+          confirmLabel={confirm.pauses && running ? t("drawer.pauseOnly") : undefined}
+          also={confirm.pauses && running ? { label: t("drawer.pauseAndStop"), onConfirm: pauseAndStop } : undefined}
+          onConfirm={confirm.run}
+          onCancel={() => setConfirm(null)}
+        />
+      )}
       {asking && (
         <StartModeDialog
           handle={agent.handle}

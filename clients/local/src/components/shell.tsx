@@ -28,7 +28,8 @@ function NavLink({ route, label, current }: { route: ConsoleRoute; label: string
   );
 }
 
-function connection(device: DeviceState | null, t: TFunction<"local">) {
+function connection(device: DeviceState | null, answering: boolean, t: TFunction<"local">) {
+  if (!answering) return { label: t("status.unknown"), tone: "bg-status-idle", detail: null as string | null };
   if (!device) return { label: t("shell.connection.unknown"), tone: "bg-status-waiting", detail: null as string | null };
   if (device.lastError) return { label: t("shell.connection.error"), tone: "bg-status-stuck", detail: device.lastError };
   if (device.push === "live") return { label: t("shell.connection.live"), tone: "bg-status-ok", detail: null };
@@ -39,6 +40,7 @@ export function Shell({
   route,
   device,
   agentCount,
+  answering,
   metricsLive,
   onOpenPalette,
   onOpenHelp,
@@ -47,6 +49,8 @@ export function Shell({
   route: ConsoleRoute;
   device: DeviceState | null;
   agentCount: number;
+  /** CB-3131: false while the client on this computer does not answer. */
+  answering: boolean;
   metricsLive: boolean;
   onOpenPalette: () => void;
   onOpenHelp: () => void;
@@ -55,7 +59,7 @@ export function Shell({
   const { t } = useTranslation();
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const appearanceButton = useRef<HTMLButtonElement>(null);
-  const conn = connection(device, t);
+  const conn = connection(device, answering, t);
 
   useEffect(() => {
     if (!appearanceOpen) return undefined;
@@ -153,6 +157,14 @@ export function Shell({
                 </HintButton>
               </div>
             </div>
+
+            {/* In the sticky header, so it stays in view on a scrolled page. */}
+            {!answering && (
+              <div role="alert" data-testid="not-answering" className="mt-2 rounded-md border border-status-stuck/40 bg-status-stuck/10 px-3 py-2 text-sm break-words">
+                <p className="font-semibold">{t("shell.notAnswering.title")}</p>
+                <p className="text-xs">{t("shell.notAnswering.body")}</p>
+              </div>
+            )}
 
             {appearanceOpen && <AppearanceSection />}
 

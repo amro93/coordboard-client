@@ -49,7 +49,7 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         var local = config.Current.Agents.GetValueOrDefault(handle);
         var saved = Saved(local);
         var args = local?.ClaudeOptions is not { Count: > 0 } && local?.ClaudeExtraOptions is not { Count: > 0 }
-            ? ClaudeStartArgs.None
+            ? ClaudeStartArgs.None with { BoardModel = boardModel }
             : await BuildAsync(local.ClaudeOptions, local.ClaudeExtraOptions, start, boardModel, program, ct).ConfigureAwait(false);
         if (starts && args.Error is null) _startedWith[(handle, start)] = saved;
         return args;
@@ -115,7 +115,7 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
 
     private async Task<ClaudeStartArgs> BuildAsync(IReadOnlyDictionary<string, JsonElement>? options, IReadOnlyDictionary<string, ClaudeExtraOption>? extras,
         ClaudeStartKind start, string? boardModel, string? program, CancellationToken ct) =>
-        ClaudeStartArgs.Build(options, extras, Context(start, boardModel, program, await HelpAsync(program, ct).ConfigureAwait(false)));
+        ClaudeStartArgs.Build(options, extras, Context(start, boardModel, program, await HelpAsync(program, ct).ConfigureAwait(false))) with { BoardModel = boardModel };
 
     private ClaudeStartContext Context(ClaudeStartKind start, string? boardModel, string? program, ClaudeHelpText? text) =>
         new(config.Current, config.FilePath, start, boardModel, program, text);

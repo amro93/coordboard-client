@@ -70,8 +70,10 @@ public static partial class VerifyGates
     /// CB-3067: <paramref name="check"/> is not optional. Before anything else, every command of the spec is compared with
     /// the list the owner of this computer allowed; one that is missing, or a list that changed since the run started,
     /// blocks the card and no command is started, the allowed ones before it included.
+    /// CB-3129: the commands together may take <see cref="Coordboard.Client.Config.ClientConfig.VerifyMaxMinutes"/>, measured on
+    /// <paramref name="clock"/>; each of them has <see cref="CommandLimit"/>.
     /// </summary>
-    public static async Task<GateFailure?> RunAsync(string? specJson, string? workDir, CommandCheck check, CancellationToken ct)
+    public static async Task<GateFailure?> RunAsync(string? specJson, string? workDir, CommandCheck check, CancellationToken ct, TimeProvider? clock = null)
     {
         ArgumentNullException.ThrowIfNull(check);
         var spec = VerifySpec.FromCardSpec(specJson);
@@ -105,11 +107,17 @@ public static partial class VerifyGates
             .Sum(line => line.Split('\t').Take(2).Sum(part => int.TryParse(part, out var n) ? n : 0));
         if (lines > spec.MaxDiffLines) return new GateFailure("size", $"The diff is {lines} lines (limit {spec.MaxDiffLines}); split the task.", true);
 
+        var minutes = check.Config is { VerifyMaxMinutes: > 0 and var set } ? Math.Min(set, 24 * 60) : Coordboard.Client.Config.ClientConfig.DefaultVerifyMaxMinutes;
+        using var total = new CancellationTokenSource(TimeSpan.FromMinutes(minutes), clock ?? TimeProvider.System);
+        using var either = CancellationTokenSource.CreateLinkedTokenSource(ct, total.Token);
+        var tooLong = $"The card's commands took longer than {minutes} minutes together (verifyMaxMinutes on this computer).";
         foreach (var (gate, command) in commands)
         {
+            if (total.IsCancellationRequested) return new GateFailure(gate, tooLong, false);
             // The list checked above is the list that runs: nothing reads the spec again in between.
-            var run = await ShellAsync(workDir, command, ct);
-            if (run.Code != 0) return new GateFailure(gate, Tail(run.Out + "\n" + run.Err), false);
+            var run = await ShellAsync(workDir, command, either.Token);
+            if (run.Code != 0)
+                return new GateFailure(gate, total.IsCancellationRequested ? tooLong : Tail(run.Out + "\n" + run.Err), false);
         }
         return null;
     }

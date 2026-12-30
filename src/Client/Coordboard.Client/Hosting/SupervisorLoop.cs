@@ -24,6 +24,9 @@ public sealed class SupervisorLoop(
     /// <summary>How often the supervisor looks for work when nothing pushed it (sop-v2/04: 15 s, plus up to half again of jitter).</summary>
     public static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(15);
 
+    /// <summary>CB-3129: how long a pass waits for one agent's wake before it goes on with the next agent.</summary>
+    public static readonly TimeSpan WakeWait = TimeSpan.FromMinutes(1);
+
     /// <summary>CB-513: test-only, the chaos suite's shorter poll (seconds instead of 15 s). Never set in production.</summary>
     internal static TimeSpan? PollIntervalForTests { get; set; }
 
@@ -74,13 +77,28 @@ public sealed class SupervisorLoop(
                 if (!slots.HasRoom()) return woken;
                 var handle = idle.Dequeue();
                 _lastWoken[host] = handle;
-                var result = await host.WakeAsync(handle, "supervisor: looking for work", ct).ConfigureAwait(false);
+                var wake = host.WakeAsync(handle, "supervisor: looking for work", ct);
                 woken++;
+                if (!await EndsSoonAsync(wake, ct).ConfigureAwait(false)) continue;
+                var result = await wake.ConfigureAwait(false);
                 if (result.Outcome == WakeOutcome.SlotsBusy) return woken; // no slot for this app: the next pass tries again
             }
         }
 
         return woken;
+    }
+
+    /// <summary>
+    /// CB-3129: false when the wake still goes on after <see cref="WakeWait"/>. A wake that checks a finished card again runs
+    /// the card's build and tests; it ends by itself, and the other agents don't wait for it.
+    /// </summary>
+    private async Task<bool> EndsSoonAsync(Task wake, CancellationToken ct)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var ended = await Task.WhenAny(wake, Task.Delay(WakeWait, clock, stop.Token)).ConfigureAwait(false) == wake;
+        await stop.CancelAsync().ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return ended;
     }
 
     /// <summary>A project's idle agents, starting after the one woken last, so one busy agent never starves the others.</summary>

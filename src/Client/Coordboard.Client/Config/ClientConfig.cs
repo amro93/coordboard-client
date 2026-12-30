@@ -129,6 +129,14 @@ public sealed class ClientConfig
 
     public int MaxHeartbeatFailures { get; set; } = 2;
 
+    public const int DefaultVerifyMaxMinutes = 40;
+
+    /// <summary>
+    /// CB-3129: how many minutes a supervised card's build, test and acceptance commands may take together after the agent said
+    /// done; 0 or less means the default. Each command has 10 minutes of its own. Machine-level.
+    /// </summary>
+    public int VerifyMaxMinutes { get; set; } = DefaultVerifyMaxMinutes;
+
     /// <summary>
     /// CB-720: auto-start a Kilo session when a Kilo agent has work waiting with no live session for this many minutes
     /// (0 = off, default until proven).
