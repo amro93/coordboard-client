@@ -3041,40 +3041,65 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var chosen = await ClaudeOptions.ForStartAsync(handle, start, Find(handle)?.Model, program, ct, starts: !peek && !running).ConfigureAwait(false);
         if (!peek) foreach (var note in chosen.Notes) _log.Write(LogKinds.Info, handle, $"start option {note.Message}");
         if (chosen.Error is not null) return chosen;
-        if (sameStart is not null) return chosen.WithMode(sameStart.Bypass).WithGuidance(start, program) with { Env = sameStart.Env };
+        if (sameStart is not null) return chosen.WithMode(sameStart.Bypass, RunsAsRoot).WithGuidance(start, program) with { Env = sameStart.Env };
 
-        // Where bypass could not start here, ask first without saying that something starts: the board would record a start that never was.
-        var refused = chosen.WithMode(bypass: true);
-        var bypass = await BypassNowAsync(handle, start, peek || refused.Error is not null, ct).ConfigureAwait(false);
-        if (refused.Error is not null)
+        // CB-3898: before the board is asked, so it hears whether bypass can be used here at all.
+        var env = LockFor(handle, write: !peek);
+        var cannot = NoBypass(chosen);
+        // Where it can't, ask first without saying that something starts: an older board says "bypass" all the same, and would record
+        // a start in it that never was.
+        var bypass = await BypassNowAsync(handle, start, peek || cannot is not null, cannot, ct).ConfigureAwait(false);
+        if (cannot is not null && !peek)
         {
-            if (bypass) return refused;
-            if (!peek) await BypassNowAsync(handle, start, peek: false, ct).ConfigureAwait(false);
+            if (!bypass) await BypassNowAsync(handle, start, peek: false, cannot, ct).ConfigureAwait(false);
+            else LogNoBypass(handle, cannot);
         }
 
-        var decided = chosen.WithMode(bypass).WithGuidance(start, program);
-        if (peek) return decided with { Env = GitLockPreview() };
-        return WithGitLock(handle, decided);
+        return Decided(chosen, bypass, env).WithGuidance(start, program);
     }
 
+    private void LogNoBypass(string handle, string cannot) =>
+        _log.Write(LogKinds.Info, handle, $"starts with permission checks: bypass mode can't be used, {Server.BypassUse.Say(cannot)}");
+
+    /// <summary>CB-3898: whether this client runs as root, so that Claude Code refuses bypass mode; a test sets its own.</summary>
+    internal bool RunsAsRoot { get; set; } = Claude.ClaudeStartArgs.RunsAsRoot;
+
+    /// <summary>CB-3898: why the git hooks could not be written at the last start; null when they were, or none has started yet.</summary>
+    private volatile string? _hooksUnwritten;
+
     /// <summary>
-    /// CB-3615: the start with the lock inside git, its hooks written; where they can't be written, bypass mode is refused. CB-4195:
-    /// also for the window's line on the page, which a person can paste as it stands.
+    /// CB-3898: why the agent can't use bypass mode on this computer (<see cref="Server.BypassUse"/>); null when nothing stands
+    /// against it. It then starts with permission checks, whatever the board says: always this way round, never the other.
     /// </summary>
-    internal Claude.ClaudeStartArgs WithGitLock(string handle, Claude.ClaudeStartArgs decided)
+    public string? NoBypass(string handle) => NoBypass(ClaudeOptions.ForReport(handle, null, null));
+
+    private string? NoBypass(Claude.ClaudeStartArgs chosen) =>
+        chosen.NoBypass(RunsAsRoot) ?? (_hooksUnwritten is null ? null : Server.BypassUse.GitHooks);
+
+    /// <summary>
+    /// CB-3615: the environment with the lock inside git, its hooks written; null where they can't be. CB-4195: also for the window's
+    /// line on the page, which a person can paste as it stands. Not <paramref name="write"/>: only to show it.
+    /// </summary>
+    internal IReadOnlyDictionary<string, string>? LockFor(string handle, bool write) => write ? GitLockEnv(handle) : GitLockPreview();
+
+    /// <summary>The start with its mode and the lock. CB-3898: bypass that can't be used here is a start with checks, and a note says why.</summary>
+    internal Claude.ClaudeStartArgs Decided(Claude.ClaudeStartArgs chosen, bool bypass, IReadOnlyDictionary<string, string>? env)
     {
-        if (GitLockEnv(handle, out var unwritten) is { } env) return decided with { Env = env };
-        // With checks a push still asks; without them this lock is what is left.
-        return decided.Bypass
-            ? decided with { Problems = [new("permission-mode", $"bypass mode needs the git hooks that refuse a push to main: {unwritten}")] }
-            : decided with { Notes = [.. decided.Notes, new("", $"It starts without the git hooks that refuse a push to main: {unwritten}.")] };
+        // Without the hooks a push still asks with checks; in bypass mode they are what is left.
+        var cannot = NoBypass(chosen) ?? (env is null ? Server.BypassUse.GitHooks : null);
+        var decided = chosen.WithMode(bypass && cannot is null, RunsAsRoot);
+        if (decided.Error is not null) return decided;
+        var notes = decided.Notes.ToList();
+        if (bypass && cannot is not null) notes.Add(new("", $"It starts with permission checks: bypass mode can't be used, {Server.BypassUse.Say(cannot)}."));
+        if (env is null) notes.Add(new("", $"It starts without the git hooks that refuse a push to main: {_hooksUnwritten}."));
+        return decided with { Notes = notes, Env = env ?? decided.Env };
     }
 
     /// <summary>
     /// CB-3615: whether the agent starts in bypass mode now. Only a clear yes of the board counts: not reachable, an older board, no
     /// answer yet or a person who no longer answers for this computer all mean with permission checks.
     /// </summary>
-    private async Task<bool> BypassNowAsync(string handle, Claude.ClaudeStartKind start, bool peek, CancellationToken ct = default)
+    private async Task<bool> BypassNowAsync(string handle, Claude.ClaudeStartKind start, bool peek, string? cannot, CancellationToken ct = default)
     {
         var cfg = _config.Current;
         if (cfg.Project is not { } project || cfg.DeviceId is not { } device) return false;
@@ -3083,7 +3108,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         limit.CancelAfter(StartModeWait);
         try
         {
-            answer = await _api.AskStartModeAsync(BoardBearer.Device, project, device, handle, start.ToString().ToLowerInvariant(), BypassSetByHand(handle), peek, limit.Token)
+            answer = await _api.AskStartModeAsync(BoardBearer.Device, project, device, handle, start.ToString().ToLowerInvariant(), BypassSetByHand(handle), peek, cannot, limit.Token)
                 .ConfigureAwait(false);
         }
         catch (Exception e) when (!ct.IsCancellationRequested && e is ServerApiException or HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
@@ -3097,8 +3122,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (answer is not null) lock (a.Gate) a.StartMode = answer.Mode;
         }
 
+        if (cannot is not null && !peek && answer?.Reason == cannot) LogNoBypass(handle, cannot); // CB-3898: it would else be in bypass mode
         var bypass = answer?.Mode == Server.StartModeAnswer.Bypass;
-        if (bypass && !peek)
+        if (bypass && !peek && cannot is null)
         {
             _log.Write(LogKinds.Info, handle, answer!.By is { } by ? $"starts in bypass mode, chosen by {by} on {answer.At:yyyy-MM-dd}" : "starts in bypass mode, set by hand on this computer");
         }
@@ -3106,7 +3132,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         return bypass;
     }
 
-    /// <summary>CB-3615: the same answer as a start of the console would get, also where this computer's options refuse bypass.</summary>
+    /// <summary>CB-3615: the same answer as a start of the console would get: with checks where bypass can't be used here.</summary>
     public async Task<bool> ConsoleInBypassAsync(string handle, bool peek, CancellationToken ct = default) =>
         await ClaudeStartArgsAsync(handle, Claude.ClaudeStartKind.Console, program: null, peek, running: true, ct: ct).ConfigureAwait(false) is { Error: null, Bypass: true };
 
@@ -3122,8 +3148,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
         return local?.AcpMode == Claude.ClaudeStartArgs.BypassMode || ClaudeWork.BypassByHand(local?.WorkDir, [.. own.FreshArgs, .. own.ResumeArgs]);
     }
 
-    /// <summary>CB-3615: whether the agent starts in bypass mode next, as the board last said.</summary>
-    public bool StartsInBypass(string handle) => Find(handle)?.StartMode == Server.StartModeAnswer.Bypass;
+    /// <summary>CB-3615: whether the agent starts in bypass mode next, as the board last said and as this computer can (CB-3898).</summary>
+    public bool StartsInBypass(string handle) => Find(handle)?.StartMode == Server.StartModeAnswer.Bypass && NoBypass(handle) is null;
+
+    /// <summary>CB-3898: what the board hears of it (<see cref="Server.BypassUse"/>); null for an agent of another app.</summary>
+    public string? BypassReport(string handle) => IsClaude(handle) ? NoBypass(handle) ?? Server.BypassUse.Usable : null;
 
     /// <summary>CB-3615: the arguments of a run with the mode it will start in; another app's stay as they are.</summary>
     public IReadOnlyList<string> AsItStarts(string handle, IReadOnlyList<string> args) =>
@@ -3142,18 +3171,19 @@ var readOnly = a.Card?.PlanRequired ?? false;
         DefaultAdapters.NormalizeApp((_config.Current.Agents.GetValueOrDefault(handle)?.App is { Length: > 0 } local && local != AgentLocalConfig.AttachedSessionApp
             ? local : Find(handle)?.App) ?? "generic") == Claude.ClaudeOptions.App;
 
-    private IReadOnlyDictionary<string, string>? GitLockEnv(string handle, out string? unwritten)
+    private IReadOnlyDictionary<string, string>? GitLockEnv(string handle)
     {
-        unwritten = null;
         var folder = GitLockFolder();
         try
         {
-            return Claude.GitLock.Install(folder);
+            var env = Claude.GitLock.Install(folder);
+            _hooksUnwritten = null;
+            return env;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            unwritten = $"they could not be written to {folder} ({e.Message})";
-            _log.Write(LogKinds.Error, handle, $"the git hooks that refuse a push to main: {unwritten}");
+            _hooksUnwritten = $"they could not be written to {folder} ({e.Message})";
+            _log.Write(LogKinds.Error, handle, $"the git hooks that refuse a push to main: {_hooksUnwritten}");
             return null;
         }
     }
@@ -3161,10 +3191,13 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>CB-3881: the environment a start would get from <see cref="GitLockEnv"/>, to show it: no hook is written.</summary>
     public IReadOnlyDictionary<string, string> GitLockPreview() => Claude.GitLock.Env(GitLockFolder());
 
+    /// <summary>CB-3898: another folder for the git hooks, for a test where they can't be written.</summary>
+    internal string? HooksFolder { get; set; }
+
     private string GitLockFolder() =>
-        _config.FilePath is { Length: > 0 } file && Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } settings
+        HooksFolder ?? (_config.FilePath is { Length: > 0 } file && Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } settings
             ? Path.Combine(settings, "git-hooks")
-            : Path.Combine(Path.GetTempPath(), $"coordboard-git-hooks-{Environment.ProcessId}");
+            : Path.Combine(Path.GetTempPath(), $"coordboard-git-hooks-{Environment.ProcessId}"));
 
     /// <summary>CB-1204: the ACP client a wake run uses for an agent with an <see cref="AgentLocalConfig.Acp"/> command (null: never).</summary>
     public global::Coordboard.Client.Agents.Acp.IAcpSessionClient? AcpClient { get; set; }
@@ -4622,7 +4655,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.SessionId, a.SessionStartedAt, a.LastWakeAt, a.RunStarts.Count(t => t.UtcDateTime.Date == today),
                 a.LastContextTokens, a.BackoffUntil > now ? a.BackoffUntil : null, a.LimitUntil > now ? a.LimitUntil : null,
                 a.SameUnreadRepeats, a.LocalPaused, a.ForceFresh, a.RunId,
-                IsClaude(a.Handle) ? a.StartMode ?? Server.StartModeAnswer.Checks : null);
+                !IsClaude(a.Handle) ? null : StartsInBypass(a.Handle) ? Server.StartModeAnswer.Bypass : Server.StartModeAnswer.Checks);
         }
     }
 

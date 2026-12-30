@@ -272,6 +272,15 @@ public sealed partial record ClaudeStartArgs(
     /// <summary>CB-3910: why bypass mode can't be used here, the same words before a start and in an open console.</summary>
     public const string BypassAsRoot = "bypass mode was chosen, but the client runs as root here and Claude Code refuses bypass mode for root. Run the client as a normal user, or choose \"with permission checks\".";
 
+    /// <summary>
+    /// CB-3898: why bypass mode can't be used with these options here (<see cref="Server.BypassUse"/>); null when nothing here stands
+    /// against it. An agent that can't use it starts with permission checks.
+    /// </summary>
+    public string? NoBypass(bool? root = null) =>
+        root ?? RunsAsRoot ? Server.BypassUse.Root : ChosenMode is not null ? Server.BypassUse.OwnOption : null;
+
+    private string? ChosenMode => Mode ?? Args.FirstOrDefault(a => Named(a) == ModeOption)?[(ModeOption.Length + 1)..];
+
     public static bool RunsAsRoot => !OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess;
 
     /// <summary>
@@ -283,7 +292,7 @@ public sealed partial record ClaudeStartArgs(
     public ClaudeStartArgs WithMode(bool bypass, bool? root = null)
     {
         if (Problems.Count > 0) return this;
-        var chosen = Mode ?? Args.FirstOrDefault(a => Named(a) == ModeOption)?[(ModeOption.Length + 1)..];
+        var chosen = ChosenMode;
         var wrong = !bypass ? null
             : root ?? RunsAsRoot
                 ? BypassAsRoot
