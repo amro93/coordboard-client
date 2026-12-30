@@ -217,6 +217,48 @@ public sealed class HandAttachedRestartTests : IDisposable
     }
 
     [Fact]
+    public async Task CB2837_a_run_closed_while_the_check_waits_for_an_earlier_agent_is_not_started_again()
+    {
+        const string Second = "claude-qa";
+        const string Lost = "claude-ux";
+        using var store = new AgentStateStore(DbPath);
+        using var h = new HostHarness(store: store);
+        h.AddAgent(Handle);
+        h.AddAgent(Second);
+        h.AddAgent(Lost);
+        var launcher = new FakeLauncher();
+        await using var restarter = new HandAttachedRestarter(h.Host, store, h.Config, h.Clock, h.Log, launcher);
+        restarter.Remember(Handle, "python", ["bridge.py", "7805"], @"D:\work\cb");
+        restarter.Remember(Second, "python", ["bridge.py", "7806"], @"D:\work\qa");
+
+        // Attaching the first agent releases this lost run, and waits until the board has taken its report.
+        h.Host.IsOwnerAlive = (_, _) => false;
+        await h.Host.AttachAsync(Lost, ownerPid: 9999, via: AttachVia.Run, command: "python bridge.py 7807");
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Api.OnRunReport = _ =>
+        {
+            asked.TrySetResult();
+            return answer.Task;
+        };
+
+        var check = restarter.ReconcileAsync(TestContext.Current.CancellationToken);
+        try
+        {
+            await asked.Task.WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken);
+            launcher.Started.ShouldBeEmpty("the check still waits for the first agent");
+            restarter.OnRunEnded(Second, 130, stoppedByUser: true);
+        }
+        finally
+        {
+            answer.SetResult();
+        }
+
+        await check.WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken);
+        launcher.Started.Select(s => s.Run.Handle).ShouldBe([Handle], "the run a person closed stays closed");
+    }
+
+    [Fact]
     public async Task A_board_that_never_answers_does_not_hold_the_stop_of_two_windows_and_gets_their_runs_after_the_next_start()
     {
         // CB-3862: each window's end waited for its report, a minute per window.
