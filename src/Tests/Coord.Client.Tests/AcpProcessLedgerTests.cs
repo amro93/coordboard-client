@@ -370,6 +370,76 @@ public sealed class AcpProcessLedgerTests : IDisposable
         _log.Snapshot().ShouldHaveSingleItem().Message.ShouldStartWith("the list of agent processes can't be used");
     }
 
+    /// <summary>CB-3303: an agent of an ordinary run, started as the client starts it.</summary>
+    private IAgentProcess Run(AcpProcessLedger ledger, string what, AcpProcessOwner? owner) =>
+        new SystemProcessRunner(ledger).Start(new ProcessSpec("dotnet", [FakeAgent, "acp"], _dir,
+            new Dictionary<string, string> { ["FAKE_ACP"] = what, ["FAKE_PIDS"] = PidFile }, null, TakesMessages: true, Owner: owner));
+
+    private static AcpProcessOwner Owner => new("CB", "kilo-dev", Guid.NewGuid());
+
+    [Fact]
+    public async Task A_run_that_a_killed_client_left_hanging_is_ended_with_its_children_and_a_stranger_is_not()
+    {
+        var stranger = Endless(); // the same program, started by nobody of ours
+        // It has said nothing yet, so on Linux the list still has the program it was started with (setsid).
+        using var run = Run(new AcpProcessLedger(_store, _log, GoneClient), "deaf,child", Owner);
+        await HostHarness.Eventually(() => Pids().Length == 2);
+        var all = Pids();
+        _store.LoadAcpProcesses().ShouldHaveSingleItem().Handle.ShouldBe("kilo-dev");
+
+        await NewClient().ReapAsync();
+
+        all.Where(Runs).ShouldBeEmpty();
+        Runs(stranger.Id).ShouldBeTrue();
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+        var line = _log.Snapshot().ShouldHaveSingleItem();
+        line.Agent.ShouldBe("kilo-dev");
+        line.Message.ShouldStartWith("ended dotnet");
+        line.Message.ShouldEndWith("which an earlier client had left running");
+    }
+
+    [Fact]
+    public async Task A_run_is_on_the_list_until_its_agent_ends()
+    {
+        var owner = Owner;
+        using var run = Run(ThisClient(), "", owner);
+        var row = _store.LoadAcpProcesses().ShouldHaveSingleItem();
+        (row.Project, row.Handle, row.RunId).ShouldBe(("CB", "kilo-dev", owner.RunId));
+
+        run.CloseInput(); // the end of its input ends it
+
+        await run.Exit.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        await HostHarness.Eventually(() => _store.LoadAcpProcesses().Count == 0);
+    }
+
+    [Fact]
+    public async Task What_a_run_left_in_the_background_stays_on_the_list_and_ends_with_the_next_client()
+    {
+        if (!SeesGroups) return;
+        using var run = Run(new AcpProcessLedger(_store, _log, GoneClient), "child", Owner);
+        await HostHarness.Eventually(() => Pids().Length == 2);
+        var root = _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid;
+        var child = Pids().Single(p => p != root);
+        run.CloseInput();
+        await HostHarness.Eventually(() => !Runs(root));
+        AcpProcessLedger.LeftSomething(_store.LoadAcpProcesses().ShouldHaveSingleItem()).ShouldBeTrue();
+
+        await NewClient().ReapAsync();
+
+        Runs(child).ShouldBeFalse();
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_program_that_is_no_agent_is_not_on_the_list()
+    {
+        using var run = Run(ThisClient(), "", owner: null);
+        await HostHarness.Eventually(() => Pids().Length == 1);
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+        run.CloseInput();
+        await run.Exit.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+    }
+
     [Fact]
     public async Task An_agent_belongs_to_the_client()
     {

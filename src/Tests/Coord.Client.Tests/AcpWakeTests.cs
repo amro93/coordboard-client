@@ -71,6 +71,8 @@ public sealed class AcpWakeTests
         h.Runner.Last.ExitWith(0);
         var run = await wake.Run!;
         run.Result.ShouldBe(RunResults.Ok);
+        var owner = h.Runner.Last.Spec.Owner.ShouldNotBeNull("CB-3303: the CLI's process is written down for a client that starts later");
+        (owner.Handle, owner.RunId).ShouldBe((Handle, run.RunId));
 
         acp.Opens.Count.ShouldBe(1);
         await HostHarness.Eventually(() => StatusTexts(h).Any());

@@ -495,7 +495,7 @@ public sealed class WorkRulesService : IDisposable
         try
         {
             var spec = _adapters.For("claude-code").Build(new RunContext(handle, project, _host.Find(handle)?.Model, session, true, prompt, folder, token, _host.McpUrl));
-            using var process = _runner.Start(OneTurn(spec, prompt));
+            using var process = _runner.Start(OneTurn(spec, prompt) with { Owner = new Acp.AcpProcessOwner(project, handle, runId) });
             return await DrainAsync(process, CheckLimit, log.Read, ct).ConfigureAwait(false);
         }
         finally
