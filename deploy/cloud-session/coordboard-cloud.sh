@@ -246,6 +246,41 @@ keyring_password() {
   chmod 600 "$PASSFILE"
 }
 
+# The client.json that a process of the client uses, found as the client finds it. It is what tells two clients of one computer
+# apart: a client holds a lock beside its file, its builds have several folders, and its helpers hand on the arguments and the
+# environment. Fails for a process of someone else.
+config_of() {
+  local pid="$1" item home="" xdg="" file="" next=""
+  [ -r "/proc/$pid/environ" ] || return 1
+  while IFS= read -r -d '' item; do
+    case "$item" in HOME=*) home="${item#*=}";; XDG_CONFIG_HOME=*) xdg="${item#*=}";; COORDBOARD_CLIENT_CONFIG=*) file="${item#*=}";; esac
+  done 2>/dev/null < "/proc/$pid/environ"
+  while IFS= read -r -d '' item; do
+    if [ -n "$next" ]; then file="$item"; break; fi
+    [ "$item" != --config ] || next=1
+  done 2>/dev/null < "/proc/$pid/cmdline"
+  [ -n "$file" ] || file="${xdg:-$home/.config}/coordboard/client.json"
+  case "$file" in /*) ;; *) file="$(readlink "/proc/$pid/cwd")/$file";; esac
+  readlink -m "$file"
+}
+
+# This user's processes of the client with one of these commands (serve|...) and the client.json of this script. Another client
+# on the computer, such as one for a trial or another user's, is not among them.
+clients() {
+  local pid own; own="$(config_of $$)"
+  for pid in $(pgrep -u "$(id -u)" -x coordboard-clie || true); do
+    if { tr '\0' '\n' < "/proc/$pid/cmdline"; } 2>/dev/null | grep -qxE "$1" && [ "$(config_of "$pid" || true)" = "$own" ]; then echo "$pid"; fi
+  done
+}
+
+# The client that serves, not a connect, wait or mcp beside it. Empty when none runs. After an update from the board these are
+# two: the installed client, which started the newer one and waits for it.
+client_pids() { clients serve; }
+client_pid() { local pids; pids="$(client_pids)"; echo "${pids%%$'\n'*}"; }
+
+# The restart daemon of this user and this home folder.
+daemon_runs() { pgrep -u "$(id -u)" -f "$BIN/keep-coordboard-client.sh" >/dev/null; }
+
 install_daemon() {
   mkdir -p "$BIN" "$DATA"
   local acp_path; acp_path="$(dirname "$(command -v claude-agent-acp 2>/dev/null || command -v node)")"
@@ -271,14 +306,9 @@ if [ -z "\${COORDBOARD_KEEP_INSIDE:-}" ]; then
 fi
 unset COORDBOARD_KEEP_INSIDE # not for the client and its agents
 
-# A client that serves, or its helper that starts one: an update and a restart from the board start the next client themselves.
-client_here() {
-  local pid
-  for pid in \$(pgrep -u "\$(id -u)" -x coordboard-clie); do
-    { tr '\0' '\n' < "/proc/\$pid/cmdline"; } 2>/dev/null | grep -qxE 'serve|update-apply|restart-after' && return 0
-  done
-  return 1
-}
+$(declare -f config_of clients)
+# The client, or its helper that starts one: an update and a restart from the board start the next client themselves.
+client_here() { [ -n "\$(clients 'serve|update-apply|restart-after')" ]; }
 keyring_here() { dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null | grep -q 'boolean true'; }
 # The keyring stays until the client has stopped.
 trap 'for _ in \$(seq 1 25); do client_here || break; sleep 1; done; exit 0' TERM
@@ -301,7 +331,7 @@ DAEMON
   cat > "$BIN/start-coordboard-client-daemon.sh" <<'START'
 #!/usr/bin/env bash
 # Starts the coordboard-client restart daemon unless it already runs. Safe to call any number of times.
-pgrep -f keep-coordboard-client.sh >/dev/null && exit 0
+pgrep -u "$(id -u)" -f "$HOME/.local/bin/keep-coordboard-client.sh" >/dev/null && exit 0
 mkdir -p "$HOME/.local/share/coordboard"
 setsid nohup "$HOME/.local/bin/keep-coordboard-client.sh" >> "$HOME/.local/share/coordboard/keep-client.log" 2>&1 < /dev/null &
 exit 0
@@ -329,16 +359,6 @@ if not any(h.get("command") == cmd for e in starts for h in e.get("hooks", [])):
 PY
 }
 
-# The client that serves, not a connect, wait or mcp beside it. Empty when none runs (pgrep then fails, which must not end
-# the script). After an update from the board these are two: the installed client, which started the newer one and waits for it.
-client_pids() {
-  local pid
-  for pid in $(pgrep -x coordboard-clie || true); do
-    if { tr '\0' '\n' < "/proc/$pid/cmdline"; } 2>/dev/null | grep -qx serve; then echo "$pid"; fi
-  done
-}
-client_pid() { local pids; pids="$(client_pids)"; echo "${pids%%$'\n'*}"; }
-
 # The client runs and its local page answers.
 client_answers() {
   local p tries="${1:-60}"; p="$(port)"
@@ -351,7 +371,7 @@ client_answers() {
 
 # Starts what was installed. A new client that does not answer is taken out again and the one from before runs on.
 start_client() {
-  if [ "$INSTALLED" = 0 ] && [ "$DAEMON_CHANGED" = 0 ] && pgrep -f keep-coordboard-client.sh >/dev/null && client_answers 3; then
+  if [ "$INSTALLED" = 0 ] && [ "$DAEMON_CHANGED" = 0 ] && daemon_runs && client_answers 3; then
     if ! cut_off; then say "The client runs already: it was not restarted"; return; fi
     say "The client runs, but its network settings no longer lead to the board: it starts again with this shell's"
   fi
@@ -510,7 +530,7 @@ cmd_link() {
 
 cmd_status() {
   local p; p="$(port)"
-  if pgrep -f keep-coordboard-client.sh >/dev/null; then say "Restart daemon: running"; else say "Restart daemon: not running ($SELF up)"; fi
+  if daemon_runs; then say "Restart daemon: running"; else say "Restart daemon: not running ($SELF up)"; fi
   [ -n "$(client_pid)" ] || { say "Client: not running"; return 0; }
   local_page
   ! built_here "$INSTALL_DIR" || say "This client was built here from source; '$SELF update' takes the published one as soon as it can be downloaded."
@@ -549,10 +569,10 @@ restart_client() { local pid; for pid in $(client_pids); do kill "$pid" 2>/dev/n
 
 # Ends the restart daemon and the client, and the keyring session with them.
 stop_daemon() {
-  pkill -f keep-coordboard-client.sh 2>/dev/null || true
+  pkill -u "$(id -u)" -f "$BIN/keep-coordboard-client.sh" 2>/dev/null || true
   restart_client
   # The old daemon ends after its client; the starter would take one that still ends for a running one.
-  for _ in $(seq 1 60); do [ -z "$(client_pid)" ] && ! pgrep -f keep-coordboard-client.sh >/dev/null && break; sleep 0.5; done
+  for _ in $(seq 1 60); do [ -z "$(client_pid)" ] && ! daemon_runs && break; sleep 0.5; done
 }
 
 # A daemon started from an older script keeps its old settings: replace it (the client restarts with the new one).

@@ -308,6 +308,24 @@ refute "no client is left" running
 refute "and no daemon" pgrep -f keep-coordboard-client.sh
 expect "up starts it again" cloud "$kept" up
 
+# --- a second client of the same user beside it, with a client.json of its own: it is never taken for this one
+mkdir -p "$work/other"
+printf '#!/bin/bash\nsleep 600 & trap "kill %%1; exit" TERM; wait\n' > "$work/other/coordboard-client"; chmod +x "$work/other/coordboard-client"
+env HOME="$home" "$work/other/coordboard-client" serve --config "$work/other/client.json" > /dev/null 2>&1 < /dev/null &
+second=$!
+env HOME="$work/other" "$work/other/coordboard-client" serve > /dev/null 2>&1 < /dev/null &
+third=$!
+sleep 1; : > "$work/starts"
+pkill -f "$installed/coordboard-client serve" || true
+sleep 13
+expect "the client ends beside two others: the daemon starts it again" grep -q start "$work/starts"
+expect "stop ends well beside them" cloud "$kept" stop
+refute "it ends this client" pgrep -f "$installed/coordboard-client serve"
+expect "and leaves the one with its own --config" kill -0 "$second"
+expect "and the one with its own home folder" kill -0 "$third"
+expect "up beside them" cloud "$kept" up
+kill "$second" "$third"
+
 # --- a damaged download
 release 1.4.0 answers
 printf 'x' >> "$www/releases/download/v1.4.0/coordboard-client-1.4.0-$rid.zip"
