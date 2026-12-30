@@ -1297,20 +1297,38 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             roleBrief = await TryRoleBriefAsync(a.Handle, project, sessionId, ct);
         }
 
+        // CB-4282: the card can't start, but the board has booked the messages that came with it (or that an earlier start left
+        // behind): this run gets them, without the card (null). Without messages the wake ends with the given outcome.
+        WakeResult? DropCard(WakeOutcome outcome)
+        {
+            var dropped = claim.CurrentCard!.Key;
+            lock (a.Gate)
+            {
+                a.Card = null;
+                if (claim.Messages.Count == 0 && resumed is not { Messages.Count: > 0 }) return new WakeResult(outcome);
+                // Should this start break off too, the next run must not be told that it was at work on this card.
+                a.ClaimedCard = null;
+                if (string.Equals(a.InterruptedCard, dropped, StringComparison.Ordinal)) a.InterruptedCard = null;
+            }
+
+            claim = claim with { CurrentCard = null, CardClaimed = false, TaskToken = null };
+            if (string.Equals(resumed?.Card, dropped, StringComparison.Ordinal)) resumed = resumed! with { Card = null };
+            cardChange = null;
+            if (handover is not null)
+            {
+                handover = previousSession is null ? null : HandoverNote.Build(freshReason!, previousSession, previousCard, null, lastRun, a.LastProgressNote);
+            }
+
+            _log.Write(LogKinds.Wake, a.Handle, $"{dropped} can't start here ({outcome}): the run starts without it, for {claim.Messages.Count + (resumed?.Messages.Count ?? 0)} message(s)");
+            return null;
+        }
+
         // CB-494: the supervisor moves its card to running for the turn (a fenced write); a stale fence drops the card.
         DrivenCard? driven = null;
         if (claim.CurrentCard is { } turnCard && Driver.IsSupervised(a.Handle))
         {
             var (start, card) = await Driver.BeforeTurnAsync(project, a.Handle, turnCard, ct);
-            if (start == TurnStart.Fenced)
-            {
-                lock (a.Gate)
-                {
-                    a.Card = null;
-                }
-
-                return new WakeResult(WakeOutcome.Fenced);
-            }
+            if (start == TurnStart.Fenced && DropCard(WakeOutcome.Fenced) is { } fenced) return fenced;
 
             // CB-3067: a command of the card is not allowed on this computer: the card is blocked and says so; no agent run.
             if (start == TurnStart.Blocked)
@@ -1318,11 +1336,10 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 _supervisorMetrics.CardBlocked(project, a.App ?? "", "commands");
                 lock (a.Gate)
                 {
-                    a.Card = null;
                     a.NudgePrompt = null;
                 }
 
-                return new WakeResult(WakeOutcome.CommandsNotAllowed);
+                if (DropCard(WakeOutcome.CommandsNotAllowed) is { } blocked) return blocked;
             }
 
             // CB-3340: only a person or an agent in assist mode can write the plan this card needs.
@@ -1330,11 +1347,10 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             {
                 lock (a.Gate)
                 {
-                    a.Card = null;
                     a.NudgePrompt = null;
                 }
 
-                return new WakeResult(WakeOutcome.NeedsPlan);
+                if (DropCard(WakeOutcome.NeedsPlan) is { } needsPlan) return needsPlan;
             }
 
             driven = card;
@@ -1362,11 +1378,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 catch (ServerApiException ex) when (ex.Status == 409)
                 {
                     _log.Write(LogKinds.Wake, a.Handle, $"fenced: stopped before starting turn on {supervisedCard.Key} ({ex.Message})");
-                    lock (a.Gate)
-                    {
-                        a.Card = null;
-                    }
-                    return new WakeResult(WakeOutcome.Fenced);
+                    if (DropCard(WakeOutcome.Fenced) is { } lost) return lost;
+                    driven = null;
                 }
             }
         }

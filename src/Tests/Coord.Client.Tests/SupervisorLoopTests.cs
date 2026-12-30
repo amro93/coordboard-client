@@ -64,7 +64,7 @@ public sealed class SupervisorLoopTests
     {
         using var h = Supervised();
         h.AddAgent();
-        h.Api.ClaimFactory = _ => Claim(h, "checking", claimed: false, messages: 7);
+        h.Api.ClaimFactory = _ => Claim(h, "checking"); // the card alone; with messages: CardThatCannotStartTests (CB-4282)
         h.Api.RunStepFailure = _ => Fenced();
 
         var wake = await h.Host.WakeAsync(Handle, "test");
