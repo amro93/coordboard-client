@@ -745,6 +745,121 @@ public sealed class ClientReportTests : IDisposable
         GateProbe.InFolder(gateDir, Folder).ShouldBe(inFolder);
     }
 
+    /// <summary>A ticket of the builder's in the gate queue, behind somebody else's gate; returns the ticket's folder.</summary>
+    private string QueuedTicket(HostHarness h)
+    {
+        var now = h.Clock.GetUtcNow();
+        var lockDir = Path.Combine(_tmp, "gate.lock");
+        Directory.CreateDirectory(lockDir);
+        File.WriteAllLines(Path.Combine(lockDir, "info"),
+            ["pid=4242", "who=amro", "what=ba gate", $"started={now.ToUnixTimeSeconds()}",
+                $"started_at={now.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}", @"dir=D:\Repos\coordboard-worktrees\claude-ba"]);
+        var ticket = Directory.CreateDirectory(Path.Combine(lockDir + ".q", "000001")).FullName;
+        File.WriteAllLines(Path.Combine(ticket, "info"),
+            [$"pid={Environment.ProcessId}", "who=claude-builder-1", "what=CB-4263 review",
+                $"started={now.ToUnixTimeSeconds()}", $"started_at={now.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}", $"dir={Folder}"]);
+        Beat(h);
+        return ticket;
+    }
+
+    /// <summary>The gate in front goes on.</summary>
+    private void Beat(HostHarness h)
+    {
+        var beat = Path.Combine(_tmp, "gate.lock", "beat");
+        if (!File.Exists(beat)) File.WriteAllText(beat, "");
+        File.SetLastWriteTimeUtc(beat, h.Clock.GetUtcNow().UtcDateTime);
+    }
+
+    [Fact]
+    public async Task A_run_that_waits_for_a_gate_is_reported_until_it_ends()
+    {
+        // CB-4263: "queued for a gate" takes the place of "working on ...", so the run has a field of its own.
+        using var h = Harness((Builder, Folder, false));
+        Add(h, Builder, "claude-code");
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, gates: new GateProbe(Path.Combine(_tmp, "gate.lock"), h.Clock));
+        var agent = h.Host.Find(Builder)!;
+        reports.Build(agent).Run.ShouldBeNull("no run has started");
+
+        var (wake, process) = await h.StartRunAsync(Builder);
+        lock (agent.Gate)
+        {
+            agent.Card = new CurrentCard("CB-12", "Orders", "doing", null);
+        }
+
+        h.Clock.Advance(TimeSpan.FromSeconds(90));
+        QueuedTicket(h);
+
+        var during = reports.Build(agent);
+        during.Mode.ShouldBe(AgentModes.ClientRun);
+        during.Status.ShouldBe("waiting");
+        during.StatusReason.ShouldStartWith("queued for a gate: CB-4263 review (#1");
+        during.Run.ShouldNotBeNull();
+        during.Run.Seconds.ShouldBe(90);
+        during.Run.Card.ShouldBe("CB-12");
+        var sent = JsonSerializer.SerializeToElement(during, new JsonSerializerOptions(JsonSerializerDefaults.Web)).GetProperty("run");
+        sent.EnumerateObject().Select(p => p.Name).ShouldBe(["seconds", "card"], "the board gets no time of this computer's clock");
+
+        process.ExitWith(0);
+        await wake.Run!;
+        var after = reports.Build(agent);
+        after.QueuedGate.ShouldNotBeNull("its ticket still waits");
+        after.Run.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task A_session_a_person_attached_is_not_a_run_of_the_clients()
+    {
+        // CB-4263: the board would say that the agent works on its own while somebody holds its session.
+        using var h = Harness((Builder, Folder, false));
+        Add(h, Builder, "claude-code");
+        await h.Host.AttachAsync(Builder, ownerPid: Environment.ProcessId);
+
+        h.Host.Find(Builder)!.Running.ShouldBeTrue();
+        Reports(h).Build(h.Host.Find(Builder)!).Run.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task A_run_that_starts_or_ends_while_a_ticket_waits_changes_the_signature_whatever_the_status_says()
+    {
+        using var h = Harness((Builder, Folder, false));
+        var id = Add(h, Builder, "claude-code");
+        var reports = new AgentReportBuilder(h.Host, h.Config, new BranchProbe(), h.Clock, gates: new GateProbe(Path.Combine(_tmp, "gate.lock"), h.Clock));
+        QueuedTicket(h);
+
+        var before = reports.StatusSignature();
+        var (wake, process) = await h.StartRunAsync(Builder);
+        reports.StatusSignature().ShouldNotBe(before);
+
+        // Paused while the run goes on: the status is "paused" before and after its end, only the run tells them apart.
+        h.Host.HandleControl(Control("pause", id));
+        var paused = reports.StatusSignature();
+        process.ExitWith(0);
+        await wake.Run!;
+        reports.StatusSignature().ShouldNotBe(paused);
+    }
+
+    [Fact]
+    public async Task A_run_that_goes_on_does_not_send_the_report_again_and_another_run_does()
+    {
+        // CB-4263: the seconds grow with every sync; that alone is no news.
+        using var h = Harness((Builder, Folder, false));
+        Add(h, Builder, "claude-code");
+        var reports = Reports(h);
+        var reporter = new ClientReporter(h.Api, h.Config, reports, h.Clock, new ActivityLog(h.Clock));
+        var (wake, process) = await h.StartRunAsync(Builder);
+        await reporter.ReportAsync(default);
+        var sent = h.Api.ClientReports.Count;
+
+        h.Clock.Advance(TimeSpan.FromMinutes(2));
+        await reporter.ReportAsync(default);
+        h.Api.ClientReports.Count.ShouldBe(sent);
+
+        process.ExitWith(0);
+        await wake.Run!;
+        await reporter.ReportAsync(default);
+        h.Api.ClientReports.Count.ShouldBe(sent + 1);
+    }
+
     [Fact]
     public async Task While_a_gate_runs_the_report_is_resent_every_five_minutes_and_its_start_changes_the_signature()
     {
