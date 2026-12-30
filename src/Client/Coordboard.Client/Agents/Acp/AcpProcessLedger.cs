@@ -34,14 +34,17 @@ public sealed class AcpProcessLedger
     private readonly AgentStateStore _store;
     private readonly ActivityLog _log;
     private readonly string _client;
+    private readonly int _self;
     private int _failureSaid;
 
     public AcpProcessLedger(AgentStateStore store, ActivityLog log) : this(store, log, ProcessIdentity.Of(Environment.ProcessId)?.Key ?? "")
     {
     }
 
-    internal AcpProcessLedger(AgentStateStore store, ActivityLog log, string client)
+    // self: the client's own process; tests name another one.
+    internal AcpProcessLedger(AgentStateStore store, ActivityLog log, string client, int? self = null)
     {
+        _self = self ?? Environment.ProcessId;
         _store = store;
         _log = log;
         _client = client;
@@ -76,21 +79,32 @@ public sealed class AcpProcessLedger
     {
         List<AcpProcessRow> rows = [];
         if (!Try(() => rows = _store.LoadAcpProcesses())) return;
-        await Task.WhenAll(rows.Where(r => r.Client != _client && !Runs(r.Client)).Select(ReapAsync)).ConfigureAwait(false);
+        // CB-4053: an agent's shell may have started a client, this one too: that is no part of what is ended.
+        int[] clients = [_self, .. rows.Where(r => Runs(r.Client)).Select(r => PidOf(r.Client)!.Value).Distinct()];
+        await Task.WhenAll(rows.Where(r => r.Client != _client && !Runs(r.Client)).Select(r => ReapAsync(r, clients))).ConfigureAwait(false);
     }
 
-    private async Task ReapAsync(AcpProcessRow row)
+    private async Task ReapAsync(AcpProcessRow row, int[] clients)
     {
         var what = $"{(row.Program.Length == 0 ? "an agent" : Path.GetFileName(row.Program))} (process {row.Pid.ToString(CultureInfo.InvariantCulture)})";
         var agent = row.Handle.Length == 0 ? null : row.Handle;
         var now = ProcessIdentity.Of(row.Pid);
         if (now is null)
         {
-            if (!await ReapGroupAsync(row, what, agent).ConfigureAwait(false)) return; // tried again at the next start
+            if (!await ReapGroupAsync(row, what, agent, clients).ConfigureAwait(false)) return; // tried again at the next start
         }
         else if (now.Is(row.Pid, row.Started, row.Program))
         {
-            if (!await new AgentTree(row.Pid).GoneAsync(ReapLimit, kill: true).ConfigureAwait(false))
+            var tree = new AgentTree(row.Pid, clients);
+            if (tree.Spares(row.Pid))
+            {
+                _log.Write(LogKinds.Info, agent, $"{what}, which an earlier client left running, is left running: this client was started from it");
+                Remove(row);
+                return;
+            }
+
+            if (ProcessIdentity.CountOfThisBoot(row.Started) is { } since) SayKept([.. AgentTree.GroupOf(row.Pid, since).Where(tree.Spares)], what, agent);
+            if (!await tree.GoneAsync(ReapLimit, kill: true).ConfigureAwait(false))
             {
                 _log.Write(LogKinds.Error, agent, $"{what}, which an earlier client left running, could not be ended");
                 return; // tried again at the next start
@@ -113,17 +127,21 @@ public sealed class AcpProcessLedger
     /// a group is empty the system may give its number away. One member that carries the client's mark is, and then it counts for all
     /// of them, since a number belongs to one group at a time. Without it nothing is ended. False when something could not be ended.
     /// </summary>
-    private async Task<bool> ReapGroupAsync(AcpProcessRow row, string what, string? agent)
+    private async Task<bool> ReapGroupAsync(AcpProcessRow row, string what, string? agent, int[] clients)
     {
         if (ProcessIdentity.CountOfThisBoot(row.Started) is not { } since || AgentTree.GroupOf(row.Pid, since) is not { Count: > 0 } left) return true;
-        var who = $"{(left.Count == 1 ? "process" : "processes")} {string.Join(", ", left.Select(p => p.ToString(CultureInfo.InvariantCulture)))}";
+        var tree = new AgentTree(row.Pid, since, clients);
+        var kept = left.Where(tree.Spares).ToList();
+        SayKept(kept, what, agent);
+        if (kept.Count == left.Count) return true;
+        var who = Named([.. left.Except(kept)]);
         if (!left.Any(p => Carries(p, row.Client)))
         {
             _log.Write(LogKinds.Error, agent, $"{who} may be left from {what}, an agent of an earlier client that has ended. That is not certain, so nothing was ended: end it on this computer if you don't need it");
             return true;
         }
 
-        if (!await new AgentTree(row.Pid, since).GoneAsync(ReapLimit, kill: true).ConfigureAwait(false))
+        if (!await tree.GoneAsync(ReapLimit, kill: true).ConfigureAwait(false))
         {
             _log.Write(LogKinds.Error, agent, $"{who}, started by {what}, which an earlier client left running, could not be ended");
             return false;
@@ -132,6 +150,15 @@ public sealed class AcpProcessLedger
         _log.Write(LogKinds.Info, agent, $"ended {who}, started by {what}, which an earlier client had left running");
         return true;
     }
+
+    private void SayKept(List<int> kept, string what, string? agent)
+    {
+        if (kept.Count == 0) return;
+        _log.Write(LogKinds.Info, agent, $"left running: {Named(kept)} in the process group of {what}, an agent of an earlier client, because a client was started from there");
+    }
+
+    private static string Named(List<int> pids) =>
+        $"{(pids.Count == 1 ? "process" : "processes")} {string.Join(", ", pids.Select(p => p.ToString(CultureInfo.InvariantCulture)))}";
 
     /// <summary>Linux: whether the process was started with the mark of this client in its environment.</summary>
     private static bool Carries(int pid, string client)
@@ -148,10 +175,11 @@ public sealed class AcpProcessLedger
     }
 
     /// <summary>Whether the client that wrote a row still runs.</summary>
-    private static bool Runs(string client) =>
+    private static bool Runs(string client) => PidOf(client) is { } pid && ProcessIdentity.Of(pid)?.Key == client;
+
+    private static int? PidOf(string client) =>
         client.IndexOf('@', StringComparison.Ordinal) is > 0 and var at
-        && int.TryParse(client.AsSpan(0, at), NumberStyles.None, CultureInfo.InvariantCulture, out var pid)
-        && ProcessIdentity.Of(pid)?.Key == client;
+        && int.TryParse(client.AsSpan(0, at), NumberStyles.None, CultureInfo.InvariantCulture, out var pid) ? pid : null;
 
     private bool Try(Action work)
     {

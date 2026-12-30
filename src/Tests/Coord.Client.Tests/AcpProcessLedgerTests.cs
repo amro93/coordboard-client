@@ -211,6 +211,80 @@ public sealed class AcpProcessLedgerTests : IDisposable
         }
     }
 
+    /// <summary>An agent of a client that is gone, with two programs it started; the second one stands for a client.</summary>
+    private async Task<(StdioAcpTransport Agent, int Root, int Other, int Client)> AgentWithAClientAsync()
+    {
+        var command = new AcpAgentCommand("sh", ["-c", "sleep 600 & sleep 600 & wait"], null) { Owner = new AcpProcessOwner("CB", "kilo-dev", Guid.NewGuid()) };
+        var agent = new StdioAcpTransport(command, _dir, new AcpOptions(), NullLogger.Instance, new AcpProcessLedger(_store, _log, GoneClient));
+        agent.Start();
+        var root = _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid;
+        await HostHarness.Eventually(() => AgentTree.GroupOf(root, 0).Count(p => ProcessIdentity.Of(p)?.Program.Contains("sh", StringComparison.Ordinal) == false) == 2);
+        // It answers nothing, so what it has become since setsid is written here.
+        _store.SaveAcpProcess(_store.LoadAcpProcesses().Single() with { Program = ProcessIdentity.Of(root)!.Program });
+        var children = AgentTree.GroupOf(root, 0).Where(p => p != root).ToList();
+        return (agent, root, children[0], children[1]);
+    }
+
+    [Fact]
+    public async Task A_client_that_the_ended_agents_shell_started_does_not_end_itself()
+    {
+        if (!SeesGroups) return;
+        var (agent, root, other, self) = await AgentWithAClientAsync();
+        using var ends = agent;
+        await EndAloneAsync(root);
+        try
+        {
+            await new AcpProcessLedger(_store, _log, ProcessIdentity.Of(self)!.Key, self).ReapAsync();
+
+            Runs(self).ShouldBeTrue();
+            Runs(other).ShouldBeFalse("the rest of the group is the agent's");
+            _store.LoadAcpProcesses().ShouldBeEmpty("the next start has nothing to repeat");
+            _log.Snapshot().ShouldContain(e => e.Message.StartsWith($"left running: process {self} ", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await EndAloneAsync(self);
+        }
+    }
+
+    [Fact]
+    public async Task A_client_does_not_end_the_agent_it_was_started_from()
+    {
+        if (!SeesGroups) return;
+        var (agent, root, other, self) = await AgentWithAClientAsync();
+        using var ends = agent;
+
+        await new AcpProcessLedger(_store, _log, ProcessIdentity.Of(self)!.Key, self).ReapAsync();
+
+        new[] { root, other, self }.ShouldAllBe(p => Runs(p));
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+        _log.Snapshot().ShouldHaveSingleItem().Message.ShouldEndWith("this client was started from it");
+    }
+
+    [Fact]
+    public async Task Another_client_that_still_runs_is_not_ended_with_the_agent_that_started_it()
+    {
+        if (!SeesGroups) return;
+        var (agent, root, other, second) = await AgentWithAClientAsync();
+        using var ends = agent;
+        var its = Endless();
+        _store.SaveAcpProcess(RowOf(its) with { Client = ProcessIdentity.Of(second)!.Key });
+        await EndAloneAsync(root);
+        try
+        {
+            await NewClient().ReapAsync();
+
+            Runs(second).ShouldBeTrue();
+            Runs(its.Id).ShouldBeTrue();
+            Runs(other).ShouldBeFalse();
+            _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid.ShouldBe(its.Id);
+        }
+        finally
+        {
+            await EndAloneAsync(second);
+        }
+    }
+
     [Fact]
     public async Task An_agent_whose_program_file_was_replaced_is_ended()
     {
