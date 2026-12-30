@@ -207,9 +207,9 @@ public sealed class NotRunningTests : IDisposable
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception e) when (ct.IsCancellationRequested && e is OperationCanceledException or SocketException or IOException)
         {
-            // The test stops this client.
+            // The test stops this client. Windows can report the stopped accept as a SocketException (operation aborted).
         }
     }
 
