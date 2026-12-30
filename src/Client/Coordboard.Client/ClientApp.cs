@@ -488,7 +488,9 @@ public static class ClientApp
                               // CB-370: doctor restart <handle> [--yes]: confirm is a guard against mistakes, not proof a person agreed: any program of this OS user holds the CLI secret (SOP 25).
                               || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } rp && rp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
                                   && rp.EndsWith("/restart", StringComparison.OrdinalIgnoreCase))
-                              || (HttpMethods.IsPost(ctx.Request.Method) && path.Value is { } wp && wp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
+                              // CB-2931: the GET is wait --check, which only reads whether a waiter runs.
+                              || ((HttpMethods.IsPost(ctx.Request.Method) || HttpMethods.IsGet(ctx.Request.Method)) && path.Value is { } wp
+                                  && wp.StartsWith("/api/local/agents/", StringComparison.OrdinalIgnoreCase)
                                   && wp.EndsWith("/wait", StringComparison.OrdinalIgnoreCase))
                               // CB-545: an agent's own Kilo session registration (coordboard-client kilo-session), like attach.
                               || ((HttpMethods.IsPost(ctx.Request.Method) || HttpMethods.IsDelete(ctx.Request.Method)) && path.Value is { } kp

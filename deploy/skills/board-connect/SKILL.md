@@ -89,7 +89,7 @@ Board tools need no `stream` argument: the connection says who you are.
    its output and act on it. If a tool result ends with "no waiter running", the waiter is not armed: start it now (the
    board also tells the PO after five minutes, and the Team page shows the work waiting under *Between turns*). To
    check whether a waiter is running, use `coordboard-client wait <handle> --check` (exit 0 running, 1 attached with
-   none, 2 not attached): never start a second `wait` to find out, it replaces the real one. Never wrap a `wait` in a
+   none, 2 not attached, 3 it could not find out): never start a second `wait` to find out, it replaces the real one. Never wrap a `wait` in a
    loop that retries it silently: a waiter that keeps answering "not attached" looks armed but never wakes you;
    reconnect (reload the MCP servers) instead.
 6. The board says PAUSED, or a message is titled STOP: commit your work in progress on your branch, say so on the board,
