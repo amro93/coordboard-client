@@ -47,7 +47,8 @@ public sealed record AgentInfo(
     int AppliedSettingsVersion = 0,
     string? Conversation = null, // CB-754: compact (default) or fresh: how a Kilo agent's conversation is kept
     bool? AutoCompact = null, // CB-2018: false: never compact or replace a conversation because of its size (null: an older board, on)
-    string? StartMode = null); // CB-3615: how a Claude Code agent starts next: checks or bypass (null: another app or an older board: checks)
+    string? StartMode = null, // CB-3615: how a Claude Code agent starts next: checks or bypass (null: another app or an older board: checks)
+    IReadOnlyList<string>? HandoverStatuses = null); // CB-2933: every status name that hands a card over in this project (null: an older board)
 
 /// <summary>CB-3615: the board's answer before a start: <c>checks</c> or <c>bypass</c>, why, and who chose it when.</summary>
 public sealed record StartModeAnswer(string Mode, string Reason, string? By = null, DateTimeOffset? At = null)

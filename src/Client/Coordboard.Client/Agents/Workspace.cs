@@ -346,8 +346,21 @@ public sealed class TrunkVerifier(IServerApi api, IDeviceTokenSource deviceToken
 /// </summary>
 public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProbe probe, ActivityLog log)
 {
-    /// <summary>Why the hand-over can't go yet, or null to let the call through.</summary>
-    public string? Check(string handle, string? card, string? note)
+    /// <summary>CB-2933: what hands a card over on a board that does not say (before it sent handoverStatuses).</summary>
+    private static readonly string[] OlderBoard = ["code_review", "review", "handed"];
+
+    /// <summary>
+    /// CB-2933: whether a call that sets this status hands the card over. <paramref name="told"/> are the project's own names, as
+    /// the board lists them. The status is read as the board reads it: 'Code review' and 'code-review' are one name.
+    /// </summary>
+    public static bool IsHandover(string status, IReadOnlyList<string>? told)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        return (told ?? OlderBoard).Contains(status.Trim().ToLowerInvariant().Replace(' ', '_').Replace('-', '_'), StringComparer.Ordinal);
+    }
+
+    /// <summary>Why the hand-over can't go yet, or null to let the call through. <paramref name="tool"/> is the call that was not sent.</summary>
+    public string? Check(string handle, string? card, string? note, string tool = "task_update")
     {
         if (string.IsNullOrWhiteSpace(note)) return null;
         if (!config.Current.Agents.TryGetValue(handle, out var local) || string.IsNullOrWhiteSpace(local.WorkDir)) return null;
@@ -375,14 +388,32 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
                 case false: log.Write(LogKinds.Info, handle, $"hand-over check: {hash} is not on origin and not in this branch's history; not named in the refusal"); break;
             }
         }
-        if (unpushed.Count == 0 && BranchProblem(handle, card, note, dir, head) is { } branchProblem) return branchProblem;
+        if (unpushed.Count == 0 && BranchProblem(handle, card, note, dir, head, tool) is { } branchProblem) return branchProblem;
         if (unpushed.Count == 0) return null;
 
-        var branch = probe.Branch(dir);
-        var push = branch is null ? "git push origin <your agent/" + handle + "-... branch>" : $"git push origin {branch}";
+        var branches = OwnBranchesWith(dir, handle, unpushed);
+        var push = "git push origin " + (branches.Count == 0 ? $"<your agent/{handle}-... branch>" : string.Join(" ", branches));
         var which = unpushed.Count == 1 ? $"commit {unpushed[0]} is" : $"commits {string.Join(", ", unpushed)} are";
         return $"{card ?? "the card"}: {which} not on GitHub (origin) yet, so the reviewer and the merger can't see {(unpushed.Count == 1 ? "it" : "them")}. " +
-               $"Push your own branch first ({push}; decision #94: own agent/{handle}-* branches only, never main, never force), then hand over again. task_update was not sent.";
+               $"Push your own branch first ({push}; decision #94: own agent/{handle}-* branches only, never main, never force), then hand over again. {tool} was not sent.";
+    }
+
+    /// <summary>
+    /// CB-2933: the agent's own branches that hold the commits, to be named in the push line: the folder's own when it has the
+    /// commit, else one that does. Empty when a commit is on none of them: the folder can stand on another agent's branch.
+    /// </summary>
+    private List<string> OwnBranchesWith(string dir, string handle, List<string> commits)
+    {
+        var current = probe.Branch(dir);
+        var found = new List<string>();
+        foreach (var hash in commits)
+        {
+            var own = (probe.AgentBranchesContaining(dir, hash) ?? []).Where(b => IsOwn(handle, b)).ToList();
+            if (own.Count == 0) return [];
+            if (!own.Exists(found.Contains)) found.Add(current is not null && own.Contains(current) ? current : own[0]);
+        }
+
+        return found;
     }
 
     /// <summary>
@@ -392,7 +423,7 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
     /// lacks a named commit this folder has refuses it too (an older tip was pushed). A branch written <c>repo:agent/...</c>
     /// is in another repository and is not checked; origin unreachable lets the call through (logged).
     /// </summary>
-    private string? BranchProblem(string handle, string? card, string note, string dir, string head)
+    private string? BranchProblem(string handle, string? card, string note, string dir, string head, string tool)
     {
         var hashes = Hashes(note).ToList();
         foreach (var branch in Branches(note))
@@ -410,7 +441,7 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
                 return $"{card ?? "the card"}: branch {branch} is not on GitHub (origin), so the reviewer and the merger can't see it. " +
                        $"Push it first (git push origin {branch}; decision #94: own agent/{handle}-* branches only, never main, never force), " +
                        $"check that git ls-remote origin {branch} shows the commit you hand over, then hand over again. " +
-                       $"If the branch is in another repository, write it as <repo>:{branch}. task_update was not sent.";
+                       $"If the branch is in another repository, write it as <repo>:{branch}. {tool} was not sent.";
             }
 
             // CB-2640: a commit the note names that is the branch's tip on origin is the one handed over; the other numbers in the
@@ -422,7 +453,7 @@ public sealed partial class HandoverPreflight(ConfigStore config, IWorkspaceProb
             {
                 return $"{card ?? "the card"}: branch {branch} on GitHub (origin) is at {tip[..Math.Min(8, tip.Length)]}, which does not have " +
                        $"{string.Join(", ", stale)}: push the commit you hand over (git push origin {branch}; never force, use a new " +
-                       $"branch name when a rebased push is refused), check it with git ls-remote origin {branch}, then hand over again. task_update was not sent.";
+                       $"branch name when a rebased push is refused), check it with git ls-remote origin {branch}, then hand over again. {tool} was not sent.";
             }
         }
 

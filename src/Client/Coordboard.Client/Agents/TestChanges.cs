@@ -229,18 +229,22 @@ public sealed class HandoverTestChanges(IServerApi api, IDeviceTokenSource devic
 {
     public static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
 
-    /// <summary>The call with the line at the end of its note, or <paramref name="body"/> itself when there is nothing to add.</summary>
-    public async Task<byte[]> AddAsync(string handle, string? card, string? note, byte[] body, CancellationToken ct)
+    /// <summary>
+    /// The call with the line at the end of its note, or <paramref name="body"/> itself when there is nothing to add. In a batch
+    /// <paramref name="at"/> is the call's place (CB-2933).
+    /// </summary>
+    public async Task<byte[]> AddAsync(string handle, string? card, string? note, byte[] body, CancellationToken ct, int at = 0)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(Limit);
         try
         {
             if (string.IsNullOrWhiteSpace(note) || await LineAsync(handle, card, note, limit.Token).ConfigureAwait(false) is not { } line) return body;
-            if (JsonNode.Parse(body) is not JsonObject call || call["params"]?["arguments"] is not JsonObject args) return body;
+            var root = JsonNode.Parse(body);
+            if ((root is JsonArray batch ? batch[at] : root) is not JsonObject call || call["params"]?["arguments"] is not JsonObject args) return body;
             args["note"] = $"{note.TrimEnd()}\n{line}";
             log.Write(LogKinds.Info, handle, $"hand-over of {card ?? "the card"}: {line}");
-            return Encoding.UTF8.GetBytes(call.ToJsonString());
+            return Encoding.UTF8.GetBytes(root!.ToJsonString());
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {

@@ -309,6 +309,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 a.RunArgs = info.RunArgs;
                 a.AutoCompact = info.AutoCompact ?? true;
                 a.StartMode = info.StartMode;
+                a.HandoverStatuses = info.HandoverStatuses;
             }
 
             if (limitEased)

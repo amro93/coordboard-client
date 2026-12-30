@@ -184,6 +184,22 @@ public sealed class TestChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task In_a_batch_the_line_goes_into_the_hand_over_at_its_place()
+    {
+        // CB-2933: a batch is an array of calls; the others keep their own notes.
+        File.Delete(Path.Combine(_dir, "py/test_x.py"));
+        var note = $"commit {Commit()}";
+        var body = Encoding.UTF8.GetBytes($"[{Encoding.UTF8.GetString(Call("first"))},{Encoding.UTF8.GetString(Call(note))}]");
+
+        var sent = await Handover(new FakeServerApi()).AddAsync("claude-bell", "CB-1", note, body, CancellationToken.None, at: 1);
+
+        var notes = JsonDocument.Parse(sent).RootElement.EnumerateArray().Select(c => NoteOf(JsonSerializer.SerializeToUtf8Bytes(c))).ToList();
+        notes.Count.ShouldBe(2);
+        notes[0].ShouldBe("first");
+        notes[1].ShouldStartWith(note + "\nTest changes, counted by the client:");
+    }
+
+    [Fact]
     public async Task What_can_not_be_counted_goes_through_unchanged()
     {
         File.Delete(Path.Combine(_dir, "py/test_x.py"));
