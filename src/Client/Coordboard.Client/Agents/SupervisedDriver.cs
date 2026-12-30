@@ -243,7 +243,7 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
                 if (failure is not null)
                 {
                     await AdvanceAsync(project, handle, card, Checking, Nudging, ct).ConfigureAwait(false);
-                    return new CheckResult(CheckOutcome.Nudged, NudgePromptFor(card.Key, facts with { GateOutput = $"{failure.Gate}\n{failure.Output}" }));
+                    return new CheckResult(CheckOutcome.Nudged, NudgePrompt: NudgePromptFor(card.Key, facts with { GateOutput = $"{failure.Gate}\n{failure.Output}" }));
                 }
                 await AdvanceAsync(project, handle, card, Checking, Verifying, ct).ConfigureAwait(false);
                 return new CheckResult(CheckOutcome.Verifying, report.Summary);
