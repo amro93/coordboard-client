@@ -149,14 +149,7 @@ public static class WorkFolderCheck
     public static FolderLink BoardLink(string? app, string folder, string? project, string? configPath = null, IAgentAppCatalog? apps = null)
     {
         var profile = (apps ?? AgentAppCatalog.Default).For(string.IsNullOrWhiteSpace(app) ? "claude-code" : app);
-        var args = profile.SettingsKind switch
-        {
-            AgentSettingsKind.ClaudeMcpJson => ServerArgs(Path.Combine(folder, ".mcp.json"), root => root["mcpServers"]?[AgentLink.ServerName]?["args"]),
-            AgentSettingsKind.KiloJson => ServerArgs(Path.Combine(folder, "kilo.json"), root => root["mcp"]?[AgentLink.ServerName]?["command"], skip: 1),
-            AgentSettingsKind.OpenCodeJson => ServerArgs(Path.Combine(folder, "opencode.json"),
-                root => root["mcp"]?["servers"]?[AgentLink.ServerName]?["command"], skip: 1),
-            _ => [],
-        };
+        var args = LinkArgs(profile, folder);
         if (args is null)
         {
             return new(false, null);
@@ -164,6 +157,33 @@ public static class WorkFolderCheck
 
         return new(true, LinkedProject(args, project, configPath), LinkedAgent(args) ?? (profile.SettingsKind == AgentSettingsKind.ClaudeMcpJson ? HttpAgent(folder) : null));
     }
+
+    /// <summary>
+    /// CB-4040: the agent the folder's link names without its project, and the client.json it names (null: the default one).
+    /// Null when it names a project, no agent, or there is no link. Such an agent is one of that client's first project.
+    /// </summary>
+    public static (string Handle, string? Config)? BareLink(string? app, string folder, IAgentAppCatalog? apps = null)
+    {
+        var args = LinkArgs((apps ?? AgentAppCatalog.Default).For(string.IsNullOrWhiteSpace(app) ? "claude-code" : app), folder);
+        if (args is null || LinkedAgent(args) is not { } handle || AgentAddress.Parse(args[Array.IndexOf(args, "mcp") + 1]).Project is not null)
+        {
+            return null;
+        }
+
+        var c = Array.IndexOf(args, "--config");
+        return (handle, c >= 0 && c + 1 < args.Length && args[c + 1].Length > 0 ? args[c + 1] : null);
+    }
+
+    /// <summary>What the folder's link starts the board server with (empty: nothing to judge); null when the folder has no link.</summary>
+    private static string[]? LinkArgs(AgentAppProfile profile, string folder) =>
+        profile.SettingsKind switch
+        {
+            AgentSettingsKind.ClaudeMcpJson => ServerArgs(Path.Combine(folder, ".mcp.json"), root => root["mcpServers"]?[AgentLink.ServerName]?["args"]),
+            AgentSettingsKind.KiloJson => ServerArgs(Path.Combine(folder, "kilo.json"), root => root["mcp"]?[AgentLink.ServerName]?["command"], skip: 1),
+            AgentSettingsKind.OpenCodeJson => ServerArgs(Path.Combine(folder, "opencode.json"),
+                root => root["mcp"]?["servers"]?[AgentLink.ServerName]?["command"], skip: 1),
+            _ => [],
+        };
 
     private static string? LinkedAgent(string[] args)
     {
@@ -299,6 +319,8 @@ public static class WorkFolderCheck
             {
                 return prefix;
             }
+
+            return null; // CB-4040: it names this project, whatever the first project of its client.json is
         }
 
         var c = Array.IndexOf(args, "--config");

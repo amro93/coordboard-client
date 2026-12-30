@@ -631,7 +631,7 @@ public static class DoctorChecks
             yield return new($"work-folder:{handle}", "work-folder", handle, Severities.High,
                 $"{handle}'s work folder is not a git worktree",
                 $"{dir}: {reason}",
-                $"Give {handle} its own git worktree: run coordboard-client link {handle} --app <app> --folder <worktree>, or set it up on this computer's local page.",
+                $"Give {handle} its own git worktree: run coordboard-client link {Agents.FolderOwner.Address(handle, c.Config)} --app <app> --folder <worktree>, or set it up on this computer's local page.",
                 FixKinds.Manual, "CB-1676");
         }
     }
@@ -663,7 +663,7 @@ public static class DoctorChecks
                 $"{dir}: an app opened there by hand joins the board as {other}, not as {handle}; " + (homed.Contains(other)
                     ? $"{other} still works on this computer, so the client starts nothing for {handle} there"
                     : $"{other} no longer works on this computer, so the client links the folder again before it starts {handle} there"),
-                $"Link it for {handle}: coordboard-client link {handle} --app {Agents.AgentFolders.LinkApp(app)} --folder \"{dir}\". Or give {handle} a folder of its own.",
+                $"Link it for {handle}: coordboard-client link {Agents.FolderOwner.Address(handle, c.Config)} --app {Agents.AgentFolders.LinkApp(app)} --folder \"{dir}\". Or give {handle} a folder of its own.",
                 FixKinds.Manual, "CB-3461");
         }
     }
@@ -703,7 +703,7 @@ public static class DoctorChecks
                 text is null
                     ? $"{path} is missing: starting Kilo there gives no board tools"
                     : $"{path} has no mcp.coordboard server: a Kilo session started there has no board tools",
-                $"Run coordboard-client link {handle} --app kilo --folder {local.WorkDir} to write the server, or restart the Kilo session (the client adds it before starting).",
+                $"Run coordboard-client link {Agents.FolderOwner.Address(handle, c.Config)} --app kilo --folder {local.WorkDir} to write the server, or restart the Kilo session (the client adds it before starting).",
                 FixKinds.Manual, "CB-1583");
         }
     }

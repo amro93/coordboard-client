@@ -43,7 +43,30 @@ public static class FolderOwner
     }
 
     /// <summary>CB-342: an agent of a further project is named PROJECT/handle.</summary>
-    private static string Address(string handle, ClientConfig cfg) => cfg.EnrolmentKey is null ? handle : new AgentAddress(cfg.Project, handle).ToString();
+    public static string Address(string handle, ClientConfig cfg) => cfg.EnrolmentKey is null ? handle : new AgentAddress(cfg.Project, handle).ToString();
+
+    /// <summary>
+    /// CB-4040: the folder is linked for this agent of a further project, but without the project, so a session there would join
+    /// the first project's board. Not when the link is another client's (its own client.json), nor when the first project has an
+    /// agent of the same name in this very folder: then it is that one's.
+    /// </summary>
+    public static bool LacksProject(string handle, string? app, string folder, ConfigStore config, IAgentAppCatalog? apps = null)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        if (config.Current.EnrolmentKey is null || WorkFolderCheck.BareLink(app, folder, apps) is not { } link || !Same(link.Handle, handle))
+        {
+            return false;
+        }
+
+        if (config.FilePath is { } own
+                ? !GitCheckout.SamePath(Path.GetFullPath(own), Path.GetFullPath(link.Config ?? ConfigStore.DefaultPath()))
+                : link.Config is not null)
+        {
+            return false;
+        }
+
+        return !(config.Machine.Agents.GetValueOrDefault(handle)?.WorkDir is { Length: > 0 } first && GitCheckout.SamePath(first, folder));
+    }
 
     /// <summary>
     /// Makes the folder's link right for the agent before it starts. Null: it is, or the folder has no link that names an
@@ -73,12 +96,18 @@ public static class FolderOwner
         Func<string, bool> atHome, ActivityLog? log, IAgentAppCatalog? apps)
     {
         var cfg = config.Current;
+        var address = Address(handle, cfg);
+        if (LacksProject(handle, app, folder, config, apps))
+        {
+            return clientExe is null ? null
+                : Relink($"it was linked without the project, for an agent of {config.Machine.Project}", $"linked again as {address}: without the project it was a link to {config.Machine.Project}");
+        }
+
         if (Other(handle, app, folder, cfg.Project, config.FilePath, apps) is not { } other)
         {
             return null;
         }
 
-        var address = Address(handle, cfg);
         if (atHome(other))
         {
             return Refusal(handle, other, folder, address, app);
@@ -89,18 +118,23 @@ public static class FolderOwner
             return null;
         }
 
-        try
-        {
-            AgentLink.Link(app, address, folder, clientExe, configPath,
-                headlessRules: HeadlessPermissions.RulesIfApproved(cfg), replacedRules: WorkRules.WrittenBefore(cfg));
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
-        {
-            return $"{AgentFolders.LinkFailed}{folder} to the board for @{handle} failed (it is linked for @{other}): {e.Message}";
-        }
+        return Relink($"it is linked for @{other}", $"it was linked for @{other}, who no longer works on this computer");
 
-        log?.Write(LogKinds.Info, handle, $"linked {folder} to the board for @{handle}: it was linked for @{other}, who no longer works on this computer");
-        return null;
+        string? Relink(string before, string done)
+        {
+            try
+            {
+                AgentLink.Link(app, address, folder, clientExe!, configPath,
+                    headlessRules: HeadlessPermissions.RulesIfApproved(cfg), replacedRules: WorkRules.WrittenBefore(cfg));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+            {
+                return $"{AgentFolders.LinkFailed}{folder} to the board for @{handle} failed ({before}): {e.Message}";
+            }
+
+            log?.Write(LogKinds.Info, handle, $"linked {folder} to the board for @{handle}: {done}");
+            return null;
+        }
     }
 
     /// <summary>Why an agent can't start in a folder linked for another one that still works here, and what to do.</summary>
