@@ -243,7 +243,13 @@ public sealed partial class AgentReportBuilder
                 : AgentModes.ClientRun;
 
         // CB-545: a live Kilo session the client pushes prompts into (the last push error, if any, is the status reason).
-        if (_host.KiloSession(a.Handle) is { } kiloSession)
+        var kiloSession = _host.KiloSession(a.Handle);
+        // CB-2816: the agent works in the session a person attached; a Kilo session that died beside it says nothing about it.
+        if (kiloSession is not null && attached is not null && mode != AgentModes.ClientRun && _kiloPorts?.Stopped(a.Handle, kiloSession.Port) == true)
+        {
+            kiloSession = null;
+        }
+        if (kiloSession is not null)
         {
             mode = AgentModes.KiloSession;
             if (_host.SessionPusher?.LastError(a.Handle) is { } pushError)
@@ -295,11 +301,11 @@ public sealed partial class AgentReportBuilder
 
         // CB-705: the model the live Kilo session really runs, so the board shows that instead of the model given at
         // agent_connect. Other modes leave it null: their model is the one the board configured.
-        var model = _host.KiloSession(a.Handle) is not null ? _kiloModel?.Invoke(a.Handle) : null;
+        var model = kiloSession is not null ? _kiloModel?.Invoke(a.Handle) : null;
 
         // CB-727: the models the board may offer for this agent (a Kilo session's configured providers; Claude Code's
         // model names), and the run-settings version applied here.
-        var models = _host.KiloSession(a.Handle) is not null ? _host.SessionPusher?.ModelChoices(a.Handle)
+        var models = kiloSession is not null ? _host.SessionPusher?.ModelChoices(a.Handle)
             : appKey == "claude-code" ? ClaudeModels : null;
 
         var byHand = appKey == Claude.ClaudeOptions.App && _host.BypassSetByHand(a.Handle); // CB-3615
@@ -309,7 +315,7 @@ public sealed partial class AgentReportBuilder
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
                 attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, StartModeByHand: byHand,
-                StartOptions: StartOptions(appKey, a.Handle));
+                StartOptions: StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text);
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
@@ -341,7 +347,7 @@ public sealed partial class AgentReportBuilder
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
             null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
             status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a), byHand,
-            StartOptions(appKey, a.Handle));
+            StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text);
     }
 
     /// <summary>CB-3617: a Claude Code agent's own start options, for the board to show; an empty list says that it has none.</summary>

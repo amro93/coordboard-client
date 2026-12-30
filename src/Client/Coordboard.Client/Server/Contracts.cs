@@ -267,7 +267,8 @@ public sealed record AgentReport(
     RulesNotice? RulesNotice = null, // CB-2919: only for a client-run Claude Code agent with something to say
     bool StartModeByHand = false, // CB-3615: somebody set bypass mode for a Claude Code agent in a file on this computer
     StartOptionsReport? StartOptions = null, // CB-3617: only for a Claude Code agent
-    HttpAddressUse? HttpAddress = null); // CB-3350: null when it never called the old address
+    HttpAddressUse? HttpAddress = null, // CB-3350: null when it never called the old address
+    string? QueuedGate = null); // CB-2816: its test that waits for its turn ("CB-12 review (#2, eta ~12 min)"), whatever the status reason says
 
 /// <summary>CB-3350: how often an agent called its old HTTP address, and when first and last.</summary>
 public sealed record HttpAddressUse(DateTimeOffset FirstSeen, DateTimeOffset LastSeen, long Calls);
