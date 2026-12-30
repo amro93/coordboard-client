@@ -8,7 +8,7 @@ import { cn } from "@/lib/cn";
 import { projectKeyValid } from "@/lib/project-key";
 
 // CB-342: the projects this client serves, each with its agents; one is shown on the page, the others are a click away.
-export function ProjectsPanel() {
+export function ProjectsPanel({ answering }: { answering: boolean }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const projects = useQuery({ queryKey: ["projects"], queryFn: getProjects, refetchInterval: 5_000 });
@@ -54,7 +54,7 @@ export function ProjectsPanel() {
               </span>
               <span className="text-xs text-muted-foreground">{t("projects.port", { port: p.port })}</span>
               <span className="text-xs">{t("projects.agents", { count: p.agents.length })}</span>
-              <span className="truncate text-xs text-muted-foreground">{p.agents.map((a) => `${a.handle} (${a.status})`).join(", ")}</span>
+              <span className="truncate text-xs text-muted-foreground">{p.agents.map((a) => `${a.handle} (${answering ? a.status : t("status.unknown")})`).join(", ")}</span>
               {!p.first && p.project && (
                 <Button
                   hint={t("hint.projectRemove")}

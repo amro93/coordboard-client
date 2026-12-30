@@ -8,7 +8,8 @@ export const PROJECT_PREFIX = (() => {
 
 const BASE = `${PROJECT_PREFIX}/api/local`;
 
-export type AgentStatus = "working" | "idle" | "waiting" | "stuck" | "paused" | "at limit" | "no session";
+/** The client's own words, and "unknown": the page's word while the client does not answer (CB-3131). */
+export type AgentStatus = "working" | "idle" | "waiting" | "stuck" | "paused" | "at limit" | "no session" | "unknown";
 
 export type DeviceState = {
   server: string | null;

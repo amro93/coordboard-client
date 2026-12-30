@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { ApiRequestError, getState } from "@/api/local";
+import { ApiRequestError, getState, type Agent } from "@/api/local";
 import { useLiveMetrics } from "@/api/metrics";
 import { CommandPalette, ShortcutsDialog, type PaletteAction } from "@/components/command-palette";
 import { RulesNotice } from "@/components/rules-notice";
 import { Shell } from "@/components/shell";
 import { NAV_ITEMS, PAGE_SHORTCUTS, goToRoute, useConsoleRoute } from "@/lib/router";
+import { useAnswering } from "@/lib/use-answering";
 import { useTheme } from "@/components/theme/theme-provider";
 import { OverviewPage } from "@/pages/overview";
 import { AgentsPage, AuditPage, DevicesPage, DoctorPage, InboxesPage, LogsPage, PoliciesPage, SessionsPage, TrafficPage } from "@/pages/pages";
@@ -21,7 +22,9 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const sequence = useRef<{ at: number } | null>(null);
-  const state = useQuery({ queryKey: ["state"], queryFn: getState, refetchInterval: 5_000 });
+  // The client is on this computer: it is read without a network too (networkMode), or its state would only look old.
+  const state = useQuery({ queryKey: ["state"], queryFn: getState, refetchInterval: 5_000, networkMode: "always" });
+  const answering = useAnswering(state.dataUpdatedAt, state.errorUpdatedAt);
   const metrics = useLiveMetrics(60);
 
   const toggleTheme = useCallback(() => {
@@ -106,6 +109,14 @@ export function App() {
     ];
   }, [t, resolvedTheme, toggleTheme]);
 
+  // CB-3131: what the agents and the board connection did at the last good answer says nothing about now.
+  const data = state.data;
+  const agents = useMemo<Agent[]>(
+    () => (answering ? (data?.agents ?? []) : (data?.agents ?? []).map((a) => ({ ...a, status: "unknown", statusDetail: null, currentCard: null }))),
+    [data, answering],
+  );
+  const device = data ? (answering ? data.device : { ...data.device, push: t("status.unknown"), lastError: null }) : null;
+
   if (state.error instanceof ApiRequestError && state.error.status === 401) {
     return (
       <main className="mx-auto max-w-lg p-10">
@@ -115,8 +126,6 @@ export function App() {
     );
   }
 
-  const device = state.data?.device ?? null;
-  const agents = state.data?.agents ?? [];
   const setupRequested = new URLSearchParams(window.location.search).has("setup");
   const handle = selected && agents.some((a) => a.handle === selected) ? selected : null;
 
@@ -137,7 +146,7 @@ export function App() {
       case "logs":
         return <LogsPage />;
       case "devices":
-        return <DevicesPage device={device} setupRequested={setupRequested}
+        return <DevicesPage device={device} answering={answering} setupRequested={setupRequested}
           version={state.data?.version ?? null} port={state.data?.port ?? null} savedPort={state.data?.savedPort ?? null} clis={state.data?.clis ?? []}
           lastUpdate={state.data?.lastUpdate ?? null} />;
       case "inboxes":
@@ -159,7 +168,8 @@ export function App() {
         route={route}
         device={device}
         agentCount={agents.length}
-        metricsLive={metrics.live}
+        answering={answering}
+        metricsLive={answering && metrics.live}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
       >
