@@ -196,6 +196,7 @@ public sealed class AgentFoldersTests : IDisposable
         using var h = new HostHarness(cfg => cfg.Agents["claude-builder"] = new AgentLocalConfig { WorkDir = _builder, App = "claude-code" });
         var (git, own) = RealRepositoryAndAFolderWithoutGit(h);
         (await h.Host.EnsureWorkFolderAsync(Agent)).Folder.ShouldBe(own);
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-empty", null); // nothing waits: the wake after the folder is back starts no run
         git.Run(own, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "the agent's commit").ShouldNotBeNull();
         var commit = git.Run(own, "rev-parse", "HEAD");
         var reports = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, _ => null, _root);
