@@ -612,8 +612,8 @@ public sealed class DoctorTests
 
     private static ProcessInfo[] Window(string address, int pid) =>
     [
-        P(pid, 1, "claude.exe"),
-        P(pid + 1, pid, "coordboard-client.exe", $"\"{Exe78}\" mcp {address} --config {AgentToolsConfig}"),
+        T(pid, 1, "claude.exe", "claude", 30),
+        T(pid + 1, pid, "coordboard-client.exe", $"\"{Exe78}\" mcp {address} --config {AgentToolsConfig}", 29),
     ];
 
     [Fact]
