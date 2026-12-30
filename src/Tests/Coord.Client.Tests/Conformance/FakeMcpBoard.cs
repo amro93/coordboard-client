@@ -76,7 +76,7 @@ public sealed class FakeMcpBoard : HttpMessageHandler
     {
         if (TakeOne(ref _dropping))
         {
-            throw new HttpRequestException("network drop (chaos)");
+            throw new HttpRequestException(HttpRequestError.ConnectionError, "network drop (chaos)");
         }
 
         if (TakeOne(ref _restarting))

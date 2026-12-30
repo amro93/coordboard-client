@@ -54,7 +54,7 @@ public sealed class McpProxy(
 
     /// <summary>
     /// CB-85: waits before retrying an upstream call while the API restarts. Their sum is about 30 s. A non-tools call
-    /// retries on 502/503/504; a tools/call only when the connection was refused or a 503 carries Retry-After.
+    /// retries on 502/503/504; a tools/call only when it was never sent, carries a key, or a 503 carries Retry-After.
     /// </summary>
     public TimeSpan[] RetryDelays { get; set; } =
         [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(15)];
@@ -469,7 +469,7 @@ public sealed class McpProxy(
     private static bool IsAway(int status) => status is StatusCodes.Status502BadGateway
         or StatusCodes.Status503ServiceUnavailable or StatusCodes.Status504GatewayTimeout;
 
-    private const string AwayText =
+    internal const string AwayText =
         "The board can't be reached for a moment, most likely because it is being updated, so this call got no answer. It may or may not have been done. "
         + "Wait about 30 seconds, then look whether the change is there (task_get, board_inbox), and only send the call again if it is not. "
         + "This does not count as repeating yourself.";
@@ -577,10 +577,10 @@ public sealed class McpProxy(
 
     /// <summary>
     /// CB-85: sends to the board with the agent's token (AuthHandler renews it once on a 401) and retries with back-off. A non-tools call
-    /// (initialize, tools/list) is safe to repeat after 502/503/504 or a refused connection. A tools/call is not
-    /// replay-safe (the board has no idempotency dedupe): it retries only when the request never reached the board — a
-    /// refused/unreachable connection — or on a 503 with Retry-After (the API saying it has not started yet). A 502,
-    /// 504 or a timeout after the board may have run it is returned, never repeated (CB-514).
+    /// (initialize, tools/list) is safe to repeat after 502/503/504 or any connection error. A tools/call is not: it is
+    /// repeated only when no connection was made (<see cref="NeverSent"/>), when it carries an idempotency key, by which the
+    /// board does a write once, or on a 503 with Retry-After (the API saying it has not started yet). A 502, 504, a lost
+    /// connection (CB-3995) or a timeout after the board may have run it is returned, never repeated (CB-514).
     /// </summary>
     private async Task<HttpResponseMessage> SendUpstreamAsync(
         HttpRequest request, Uri target, byte[] body, string? traceparent, string? idempotencyKey,
@@ -615,10 +615,13 @@ public sealed class McpProxy(
             catch (Exception e) when (e is HttpRequestException || IsTimeout(e, ct))
             {
                 // Refused or unreachable: the request never reached the board, so even a tools/call may be sent again.
+                // CB-3995: a connection that ended without an answer is not that: the board may have done the write.
                 // CB-2196: a connect past BoardHttp.ConnectTimeout is a TaskCanceledException around a TimeoutException,
                 // not an HttpRequestException. The board HttpClient has no overall timeout, so there it can only be the
                 // connect. With an overall timeout the board may have run a tools/call already, so that is not repeated.
-                var replaySafe = e is HttpRequestException || !toolCall || http.Timeout == Timeout.InfiniteTimeSpan;
+                var replaySafe = !toolCall || (e is HttpRequestException lost
+                    ? idempotencyKey is not null || NeverSent(lost)
+                    : http.Timeout == Timeout.InfiniteTimeSpan);
                 if (!replaySafe || retry >= RetryDelays.Length)
                 {
                     if (e is HttpRequestException)
@@ -633,6 +636,10 @@ public sealed class McpProxy(
             }
         }
     }
+
+    /// <summary>CB-3995: no connection was made, so nothing of the request left this computer. Any other failure may have come after it was done.</summary>
+    internal static bool NeverSent(HttpRequestException e) => e.HttpRequestError is HttpRequestError.ConnectionError
+        or HttpRequestError.NameResolutionError or HttpRequestError.SecureConnectionError or HttpRequestError.ProxyTunnelError;
 
     /// <summary>CB-2196: an HTTP timeout, told apart from the caller (the agent's request) going away.</summary>
     private static bool IsTimeout(Exception e, CancellationToken ct) =>
@@ -1333,6 +1340,10 @@ public sealed class McpProxy(
 
     private static async Task CopyResponseAsync(HttpResponseMessage response, HttpContext ctx, CancellationToken ct)
     {
+        // CB-3995: a whole answer is read before its first byte goes on, so one that breaks off is still answered properly.
+        var whole = string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : await response.Content.ReadAsByteArrayAsync(ct);
         ctx.Response.StatusCode = (int)response.StatusCode;
         foreach (var h in response.Headers.Concat(response.Content.Headers))
         {
@@ -1340,6 +1351,16 @@ public sealed class McpProxy(
             {
                 ctx.Response.Headers[h.Key] = h.Value.ToArray();
             }
+        }
+
+        if (whole is not null)
+        {
+            if (whole.Length > 0)
+            {
+                await ctx.Response.Body.WriteAsync(whole, ct);
+            }
+
+            return;
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync(ct);

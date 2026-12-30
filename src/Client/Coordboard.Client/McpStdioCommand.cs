@@ -305,6 +305,8 @@ public static class McpStdioCommand
                 continue;
             }
 
+            // CB-3995: sent again only when it never left; else the board may have done it, and the agent looks first.
+            var toolCall = Proxy.McpProxy.ToolNames(Encoding.UTF8.GetBytes(line)).Count > 0;
             HttpResponseMessage? response = null;
             string? failure = null;
             string? refused = null;
@@ -348,6 +350,12 @@ public static class McpStdioCommand
                 catch (HttpRequestException e)
                 {
                     await log.WriteLineAsync($"board unreachable: {e.Message}").ConfigureAwait(false);
+                    if (toolCall && !Proxy.McpProxy.NeverSent(e))
+                    {
+                        failure = Proxy.McpProxy.AwayText;
+                        break;
+                    }
+
                     failure = "The coordboard client is not reachable right now. Try again shortly.";
                     if (attempt < 3)
                     {
@@ -375,6 +383,14 @@ public static class McpStdioCommand
                     sent.Dispose();
                     reattached = true;
                     continue;
+                }
+
+                if (toolCall && sent.StatusCode is System.Net.HttpStatusCode.BadGateway or System.Net.HttpStatusCode.ServiceUnavailable or System.Net.HttpStatusCode.GatewayTimeout)
+                {
+                    await log.WriteLineAsync($"board away: {(int)sent.StatusCode}").ConfigureAwait(false);
+                    sent.Dispose();
+                    failure = Proxy.McpProxy.AwayText;
+                    break;
                 }
 
                 if (sent.StatusCode is System.Net.HttpStatusCode.BadGateway or System.Net.HttpStatusCode.ServiceUnavailable && attempt < 3)
