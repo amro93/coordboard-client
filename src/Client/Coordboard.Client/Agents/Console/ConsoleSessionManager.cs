@@ -413,7 +413,7 @@ public sealed class ConsoleSessionManager(
 
         if (await EnsureSessionAsync(handle, open, ct).ConfigureAwait(false)) return new ConsoleOutcome("done", "conversation continued");
         await RemoveAndCloseAsync(handle, open, "could not open", ct).ConfigureAwait(false);
-        return NotOpened(open, "continued");
+        return new ConsoleOutcome("failed", open.OpenError ?? "its session could not be opened");
     }
 
     private string? WorkDirOf(string handle) =>
@@ -1481,6 +1481,13 @@ public sealed class ConsoleSessionManager(
         if (opened.Session is not { } session)
         {
             var detail = opened.Failure?.Detail ?? "the ACP session could not be opened";
+            if (opened.Failure?.Failure == AcpFailure.NotResumed)
+            {
+                // CB-1945: the program's own words name its conversation, and that id stays on this computer.
+                _log.Write(LogKinds.Error, handle, $"conversation not opened again: {Short(detail)}");
+                detail = "the agent's program could not open that conversation again";
+            }
+
             open.OpenError = Short(detail);
             if (ReportAuthRequired(open, opened.Failure)) _log.Write(LogKinds.Error, handle, "console session refused: the agent app is signed out");
             // Its own kind, so the page shows a failed open (and what sending a prompt does next), not a generic error.

@@ -1810,7 +1810,7 @@ public sealed class ConsoleSessionTests
         var outcome = await manager.ContinueAsync(Handle, first, last);
 
         outcome.Status.ShouldBe("failed");
-        outcome.Detail.ShouldContain("could not be continued");
+        outcome.Detail.ShouldBe("the agent's program could not open that conversation again");
         acp.Resumes.Count.ShouldBe(3, "the agent's own no is not asked for twice");
         acp.Session!.Disposed.ShouldBeTrue();
         manager.IsOpen(Handle).ShouldBeFalse();
