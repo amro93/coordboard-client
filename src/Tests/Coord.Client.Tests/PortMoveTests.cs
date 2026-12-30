@@ -181,6 +181,69 @@ public sealed class PortMoveTests : IDisposable
     }
 
     [Fact]
+    public async Task CB3632_an_attached_session_finds_the_client_that_restarted_on_another_port()
+    {
+        var old = await StubClient.StartAsync();
+        var config = ConfigWithPort(old.Port);
+        using var running = ClientInstanceLock.TryAcquire(ConfigPath, TimeSpan.Zero)!;
+        ListeningPort.Write(ConfigPath, old.Port, Environment.ProcessId, DateTimeOffset.UtcNow);
+        await using var wire = new Wire();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var server = McpStdioCommand.ExecuteAsync([Agent], config, wire.Input, wire.Output, TextWriter.Null, cts.Token,
+            cliSecret: (_, _) => Task.FromResult<string?>("s"), probe: new EmptyProbe());
+        wire.Send(Initialize);
+        await wire.AnswerAsync(1, cts.Token);
+        old.Attaches.ShouldBe(1);
+
+        await old.DisposeAsync();
+        await using var moved = await StubClient.StartAsync();
+        moved.Port.ShouldNotBe(old.Port);
+        ListeningPort.Write(ConfigPath, moved.Port, Environment.ProcessId, DateTimeOffset.UtcNow);
+        wire.Send("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_status"}}""");
+        var call = await wire.AnswerAsync(2, cts.Token);
+        wire.Close();
+        (await server).ShouldBe(0);
+
+        call.GetProperty("result").GetProperty("echo").GetString().ShouldBe("tools/call", "one call, the same session");
+        moved.Attaches.ShouldBe(1);
+        moved.LastAttach.GetProperty("handle").GetString().ShouldBe(Agent);
+        moved.LastAttach.GetProperty("takeover").GetBoolean().ShouldBeFalse("it comes back, it takes nobody's place");
+        moved.LastAttach.GetProperty("workDir").GetString().ShouldBe(Environment.CurrentDirectory);
+        moved.LastSession.ShouldBe("stub-1", "the board's session goes on");
+    }
+
+    [Fact]
+    public async Task CB3632_while_no_client_runs_each_call_names_the_port_tried_and_the_first_one_after_it_is_answered()
+    {
+        var old = await StubClient.StartAsync();
+        var config = ConfigWithPort(old.Port);
+        await using var wire = new Wire();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var server = McpStdioCommand.ExecuteAsync([Agent], config, wire.Input, wire.Output, TextWriter.Null, cts.Token,
+            cliSecret: (_, _) => Task.FromResult<string?>("s"), probe: new EmptyProbe());
+        wire.Send(Initialize);
+        await wire.AnswerAsync(1, cts.Token);
+
+        // The client has stopped and left its entry behind, as after a crash; no client holds the lock.
+        await old.DisposeAsync();
+        ListeningPort.Write(ConfigPath, FreePort(), 999_999, DateTimeOffset.UtcNow);
+        wire.Send("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_status"}}""");
+        var away = await wire.AnswerAsync(2, cts.Token);
+        // It starts on another port: the next call finds it at once.
+        await using var moved = await StubClient.StartAsync();
+        using var running = ClientInstanceLock.TryAcquire(ConfigPath, TimeSpan.Zero)!;
+        ListeningPort.Write(ConfigPath, moved.Port, Environment.ProcessId, DateTimeOffset.UtcNow);
+        wire.Send("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_status"}}""");
+        var back = await wire.AnswerAsync(3, cts.Token);
+        wire.Close();
+        (await server).ShouldBe(0);
+
+        away.GetProperty("error").GetProperty("message").GetString()!.ShouldContain($"port {old.Port}: nothing answers");
+        back.GetProperty("result").GetProperty("echo").GetString().ShouldBe("tools/call");
+        moved.Attaches.ShouldBe(1);
+    }
+
+    [Fact]
     public async Task With_no_client_at_all_the_first_call_is_answered_within_two_seconds_and_each_call_says_why()
     {
         var dead = FreePort();
@@ -773,6 +836,10 @@ public sealed class PortMoveTests : IDisposable
 
         public int Attaches => _attaches;
 
+        public JsonElement LastAttach { get; private set; }
+
+        public string? LastSession { get; private set; }
+
         public static async Task<StubClient> StartAsync()
         {
             var builder = WebApplication.CreateSlimBuilder();
@@ -781,14 +848,15 @@ public sealed class PortMoveTests : IDisposable
             var app = builder.Build();
             StubClient? stub = null;
             app.MapGet("/api/local/state", () => Results.Text("Open the sign-in link the client printed.", statusCode: 401));
-            app.MapPost("/api/local/attach", (HttpContext ctx) =>
+            app.MapPost("/api/local/attach", async (HttpContext ctx) =>
             {
                 if (ctx.Request.Headers[LocalAdmin.CliHeader] != "s")
                 {
                     return Results.Unauthorized();
                 }
 
-                Interlocked.Increment(ref stub!._attaches);
+                stub!.LastAttach = await ctx.Request.ReadFromJsonAsync<JsonElement>();
+                Interlocked.Increment(ref stub._attaches);
                 return Results.Json(new { runId = Guid.NewGuid(), mcpUrl = $"http://127.0.0.1:{stub.Port}/mcp", token = "cbl_stub" });
             });
             app.MapPost("/api/local/attach/{id:guid}/end", () => Results.NoContent());
@@ -800,6 +868,7 @@ public sealed class PortMoveTests : IDisposable
                     return Results.Accepted();
                 }
 
+                stub!.LastSession = ctx.Request.Headers["Mcp-Session-Id"];
                 var method = message.GetProperty("method").GetString();
                 ctx.Response.Headers["Mcp-Session-Id"] = "stub-1";
                 return method == "initialize"

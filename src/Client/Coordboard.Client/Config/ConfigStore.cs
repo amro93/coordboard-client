@@ -54,10 +54,12 @@ public sealed class ConfigStore : IDisposable
     /// CB-3462: where the client is reached: inside the running client the port it bound; in another command the port the
     /// running client left beside client.json (<see cref="Hosting.ListeningPort"/>); with no client running, the saved one.
     /// </summary>
-    public int LocalPort =>
+    public int LocalPort => RunningPort ?? Current.Port;
+
+    /// <summary>CB-3632: the port the client that runs with this config listens on; null when none runs.</summary>
+    public int? RunningPort =>
         ListeningOn
-        ?? ((_machine?._path ?? _path) is { } file ? Hosting.ListeningPort.Read(file) : null)
-        ?? Current.Port;
+        ?? ((_machine?._path ?? _path) is { } file ? Hosting.ListeningPort.Read(file) : null);
 
     public bool FileExists => _path is null || File.Exists(_path);
 

@@ -25,6 +25,7 @@ public sealed class LocalAttacher : IAsyncDisposable
     private readonly Func<int?, CancellationToken, Task<string?>> _secret;
     private readonly Func<int>? _port;
     private readonly Func<int, CancellationToken, Task<int?>>? _otherClient;
+    private readonly Func<int?>? _runningPort;
     private readonly HttpClient _http;
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -44,9 +45,12 @@ public sealed class LocalAttacher : IAsyncDisposable
     /// CB-3462: the port is asked for again at every attempt, so a session started before the client moved to another port
     /// (or before it ran at all) finds it where it listens now. <paramref name="otherClient"/>: given the port that did not
     /// answer, the port a coordboard client does answer on, or null; the reason then names both.
+    /// <paramref name="runningPort"/>: the port of the client that runs with this config, or null
+    /// (<see cref="UnreachableAsync"/>).
     /// </summary>
     public LocalAttacher(Func<int> port, string handle, TextWriter log, Func<int, CancellationToken, Task<int?>>? otherClient = null,
-        Func<int, CancellationToken, Task<string?>>? secret = null, HttpClient? localApi = null, TimeProvider? clock = null)
+        Func<int, CancellationToken, Task<string?>>? secret = null, HttpClient? localApi = null, TimeProvider? clock = null,
+        Func<int?>? runningPort = null)
         : this(handle, log,
             secret is null
                 ? async (p, ct) => await CredentialVault.ForCurrentOs().GetStringAsync(CredentialKeys.CliSecret(p!.Value), ct).ConfigureAwait(false)
@@ -56,6 +60,7 @@ public sealed class LocalAttacher : IAsyncDisposable
     {
         _port = port;
         _otherClient = otherClient;
+        _runningPort = runningPort;
     }
 
     /// <summary>For tests: the secret source, the client's local API and the clock.</summary>
@@ -156,6 +161,38 @@ public sealed class LocalAttacher : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// CB-3632: a call could not connect to <paramref name="url"/>, the address of an earlier attach. When the client runs
+    /// on another port by now (it was restarted after its port was changed), that attach is dropped and one attempt is made
+    /// there, without taking over. While no client runs, or it is on the same port, the attach stays: the client may come
+    /// back there, and it knows this process and its token.
+    /// </summary>
+    public async Task UnreachableAsync(string url, CancellationToken ct)
+    {
+        if (_runningPort is null)
+        {
+            return;
+        }
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_current is not { } c || c.Url != url || _runningPort() is not { } port || port == c.Port)
+            {
+                return;
+            }
+
+            await _log.WriteLineAsync(string.Create(CultureInfo.InvariantCulture,
+                $"{_handle}: nothing answers on port {c.Port}; attaching to the coordboard client on port {port}")).ConfigureAwait(false);
+            _current = null;
+            await AttachLockedAsync(takeover: false, TimeSpan.Zero, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private async Task<bool> AttachLockedAsync(bool takeover, TimeSpan wait, CancellationToken ct)
     {
         var until = _clock.GetUtcNow() + wait;
@@ -206,8 +243,9 @@ public sealed class LocalAttacher : IAsyncDisposable
             request.Headers.Add(LocalAdmin.CliHeader, secret);
             response = await _http.SendAsync(request, ct).ConfigureAwait(false);
         }
-        catch (HttpRequestException e)
+        catch (Exception e) when (e is HttpRequestException || (e is OperationCanceledException && !ct.IsCancellationRequested))
         {
+            // CB-3632: also when the client took the call and did not answer in time: this server stays up and tries again.
             return await FailElsewhereAsync($"the coordboard client is not reachable ({e.Message})", port, ct).ConfigureAwait(false);
         }
 
