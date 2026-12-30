@@ -63,6 +63,15 @@ public interface IAppProcesses
     /// plain detached process, never inside a terminal emulator (CB-1256).
     /// </summary>
     int StartDetached(string fileName, IReadOnlyList<string> args, string workDir);
+
+    /// <summary>
+    /// CB-4196: whether the process <see cref="StartVisible(string, IReadOnlyList{string}, string)"/> started is the window itself (Windows).
+    /// Elsewhere it is a terminal, and some terminals hand the window to another process and end.
+    /// </summary>
+    bool ProcessIsWindow => false;
+
+    /// <summary>CB-4196: whether the process still runs, without reading the whole process list; true when that can't be told.</summary>
+    bool IsRunning(int pid) => true;
 }
 
 /// <summary>The real processes of this device.</summary>
@@ -93,6 +102,25 @@ public sealed class AppProcesses : IAppProcesses
     }
 
     public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) => _probe.SnapshotAsync(ct);
+
+    public bool ProcessIsWindow => _host == ConsoleHost.Windows;
+
+    public bool IsRunning(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException)
+        {
+            return false; // gone
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return true; // it is there, but may not be asked
+        }
+    }
 
     public void KillTree(int pid)
     {
@@ -583,6 +611,10 @@ public sealed class AppRestarter(
             p = parent;
         }
     }
+
+    /// <summary>CB-4196: whether the process is the app itself or a script runtime that may run it (npm's claude), not a terminal or shell around it.</summary>
+    internal static bool RunsApp(ProcessInfo p, string appName) =>
+        NameIs(p, appName) || ScriptRuntimes.Contains(PortablePath.FileNameWithoutExtension(p.Name));
 
     private static bool NameIs(ProcessInfo p, string appName) =>
         string.Equals(PortablePath.FileNameWithoutExtension(p.Name), appName, StringComparison.OrdinalIgnoreCase);
