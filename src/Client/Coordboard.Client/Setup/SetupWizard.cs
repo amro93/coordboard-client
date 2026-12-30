@@ -71,6 +71,9 @@ public interface ISetupBackend
 
     Task<IReadOnlyList<DetectedApp>> DetectAppsAsync(CancellationToken ct = default);
 
+    /// <summary>The agent of this project that works in the folder with this app already (CB-2704); null when there is none.</summary>
+    string? AgentIn(string app, string folder);
+
     Task SavePortAsync(int port, CancellationToken ct = default);
 
     Task ConfigureAsync(string server, string project, CancellationToken ct = default);
@@ -103,6 +106,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
 {
     private const int Steps = 6;
     private readonly List<string> _failed = [];
+    private SetupWizardOptions? _again; // CB-2704: the options with the agent in them, for the command to run again
     private int _step;
     private string _stepName = "";
     private bool _stepFailed;
@@ -154,7 +158,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         {
             w.WriteLine($"Setup did not finish: {string.Join(", ", _failed)} failed. The fix is under each step.");
             w.WriteLine("Next: run setup again:");
-            w.WriteLine($"  {SetupCommand(options)}");
+            w.WriteLine($"  {SetupCommand(_again ?? options)}");
         }
         else if (options.Unattended)
         {
@@ -175,7 +179,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         "coordboard-client" + (rest.Length > 0 ? " " + rest : "") + (options.Config is { } config ? $" --config {Quoted(config)}" : "");
 
     private string SetupCommand(SetupWizardOptions options) =>
-        Command($"setup --server {backend.Server ?? "https://board.example.com"} --project {backend.Project ?? "KEY"}"
+        Command($"setup {(options.Code ? "--code " : "")}--server {backend.Server ?? "https://board.example.com"} --project {backend.Project ?? "KEY"}"
                 + (options.App is { } app ? $" --app {app}" : "")
                 + (options.Folder is { } folder ? $" --folder {Quoted(folder)}" : "")
                 + (options.Handle is { } handle ? $" --handle {handle}" : "")
@@ -239,7 +243,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
         w.WriteLine($"  Board: {server} project {project}");
         var signedIn = await backend.IsSignedInAsync(ct).ConfigureAwait(false);
         var signInFix = $"check that {server} opens from this computer, then run setup again. Without a browser here, sign in with a code: "
-                        + Command($"setup --code --server {server} --project {project}", options);
+                        + SetupCommand(options with { Code = true });
         var signInNow = AskYesNo("Sign in to coordboard now", defaultYes: !signedIn || changed);
         string? connectedAgent = null;
         if (signInNow)
@@ -257,7 +261,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                     // CB-3795: the board answered, so its address is not what to look at.
                     var code = end.Way == ConnectWays.Code;
                     Fail(end.Problem ?? "Sign-in did not finish.", end.Way is null ? signInFix
-                        : $"run setup again for a new {(code ? "code" : "page")}: " + Command($"setup {(code ? "--code " : "")}--server {server} --project {project}", options));
+                        : $"run setup again for a new {(code ? "code" : "page")}: " + SetupCommand(options with { Code = code }));
                 }
             }
             catch (Exception e) when (e is InvalidOperationException or IOException or System.Net.Http.HttpRequestException or TimeoutException
@@ -323,7 +327,11 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
               ?? apps.FirstOrDefault(a => a.Found)?.Key ?? appKeys.FirstOrDefault() ?? "claude-code";
         var app = AskApp(appKeys, defaultApp);
         var folder = AskFolder(options.Folder ?? backend.DefaultFolder);
-        var handle = Ask("Agent handle (empty: the next free)", options.Handle ?? connectedAgent ?? ""); // CB-3675: the sign-in made it
+        // CB-2704: the folder's agent is set up again. A second one could not work there: the folder has one MCP setting for the app.
+        var known = backend.AgentIn(app, folder);
+        var offered = options.Handle ?? connectedAgent ?? known; // CB-3675: the sign-in made it
+        var handle = Ask(offered is null ? "Agent handle (empty: the next free)" : "Agent handle", offered ?? "").Trim();
+        NameInCommand(handle);
         var setUp = AskYesNo("Set up this agent now", defaultYes: true);
         if (setUp)
         {
@@ -336,7 +344,10 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                 }
 
                 var result = await backend.SetupAgentAsync(new AgentSetupRequest(app, folder, string.IsNullOrWhiteSpace(handle) ? null : handle, options.Move), ct).ConfigureAwait(false);
-                w.WriteLine($"  Agent {result.Handle} ({result.App}) in {result.Folder}");
+                NameInCommand(result.Handle);
+                w.WriteLine(string.Equals(result.Handle, known, StringComparison.OrdinalIgnoreCase)
+                    ? $"  {result.Handle} ({result.App}) works in this folder already: kept. Folder: {result.Folder}"
+                    : $"  Agent {result.Handle} ({result.App}) in {result.Folder}");
                 w.WriteLine($"  MCP setting: {result.ConfigFile}");
                 if (result.Test.Ok)
                 {
@@ -358,6 +369,7 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.Net.Http.HttpRequestException or Coordboard.Client.Server.ServerApiException
                                           || TimedOut(e, ct))
             {
+                if (handle.Length == 0) NameInCommand(backend.AgentIn(app, folder)); // made on the board before the step failed
                 Fail($"Agent setup failed: {Cause(e)}", _failed.Count > 0
                     ? $"first fix {_failed[^1]}, then run setup again"
                     : "correct what the message names, then run setup again");
@@ -425,6 +437,12 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
 
         w.WriteLine();
         return _failed.Count == 0 ? 0 : 1;
+
+        // The command to run again names the agent, with its app and folder: these can come from an answer or a default.
+        void NameInCommand(string? agent)
+        {
+            if (!string.IsNullOrEmpty(agent) && agent != options.Handle) _again = options with { App = app, Folder = folder, Handle = agent };
+        }
 
         string InstallFix(SetupCli cli) =>
             $"install {cli.Name} yourself, then run setup again; if it is installed already, name it: {Command($"cli set-path {cli.Cli} <path>", options)}";

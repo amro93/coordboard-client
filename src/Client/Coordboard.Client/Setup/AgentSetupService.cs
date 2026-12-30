@@ -74,6 +74,20 @@ public sealed class AgentSetupService(
     /// <summary>Where a new project goes by default: <c>Documents/coordboard/&lt;project&gt;</c> (CB-1450), or outside OneDrive (CB-3433).</summary>
     public string DefaultFolder() => ProjectFolder.Suggested(config.Current);
 
+    /// <summary>
+    /// CB-2704: this project's agent that works in the folder with the app already; null when there is none. A folder has one MCP
+    /// setting for an app, so of several (made by an older client) the newest is taken.
+    /// </summary>
+    public static string? AgentIn(ClientConfig cfg, string app, string folder)
+    {
+        ArgumentNullException.ThrowIfNull(cfg);
+        if (AgentApps.Find(app) is not { } wanted || string.IsNullOrWhiteSpace(folder) || !Path.IsPathFullyQualified(folder.Trim())) return null;
+
+        var full = Path.GetFullPath(folder.Trim());
+        return cfg.Agents.LastOrDefault(a => a.Value.WorkDir is { Length: > 0 } dir && GitCheckout.SamePath(dir, full)
+                                             && a.Value.App is { Length: > 0 } its && AgentApps.Find(its)?.Key == wanted.Key).Key;
+    }
+
     public async Task<AgentSetupResult> SetupAsync(AgentSetupRequest req, CancellationToken ct)
     {
         var cfg = config.Current;
@@ -96,14 +110,7 @@ public sealed class AgentSetupService(
         var userToken = await signIn.GetAccessTokenAsync(ct);
         var ready = await folders.PrepareAsync(req.Source, folder, req.CloneUrl, req.Handle, cfg, ct);
         var registered = await RegisterAsync(userToken, cfg.Project!, app, req.Handle, deviceId, req.HomeExisting, ct);
-        var rules = HeadlessPermissions.RulesIfApproved(cfg);
-        var approved = rules is not null;
-        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{config.LocalPort}{cfg.LocalPrefix}/mcp", approved, registered, rules, WorkRules.WrittenBefore(cfg), config.FilePath);
-        if (app.Key == "claude-code" && !approved)
-        {
-            // CB-2304 (review item 1): a new agent gets no command rules until the sponsor says yes on this device.
-            log.Write(LogKinds.Info, registered, $"no command rules yet: read them with `coordboard-client headless-rules show`, then run {WorkRules.ApproveCommand}, so headless runs can use commands");
-        }
+        // CB-2704: noted before anything else can fail, so that a second setup finds this agent and makes no other.
         config.Update(c =>
         {
             // CB-1450: an agent that gets another folder keeps its other settings.
@@ -112,6 +119,15 @@ public sealed class AgentSetupService(
             entry.App = app.Key;
             c.Agents[registered] = entry;
         });
+        var rules = HeadlessPermissions.RulesIfApproved(cfg);
+        var approved = rules is not null;
+        var file = McpConfigWriter.Write(app, folder, $"http://127.0.0.1:{config.LocalPort}{cfg.LocalPrefix}/mcp", approved, registered, rules, WorkRules.WrittenBefore(cfg), config.FilePath);
+        if (app.Key == "claude-code" && !approved)
+        {
+            // CB-2304 (review item 1): a new agent gets no command rules until the sponsor says yes on this device.
+            log.Write(LogKinds.Info, registered, $"no command rules yet: read them with `coordboard-client headless-rules show`, then run {WorkRules.ApproveCommand}, so headless runs can use commands");
+        }
+
         log.Write(LogKinds.Info, registered, $"registered as {app.Name} agent in {folder}; MCP setting in {file}");
         var test = await TestAsync(registered, ct);
         return new AgentSetupResult(registered, app.Key, folder, ready.Created, ready.GitInit, file, test, ready.Cloned);
