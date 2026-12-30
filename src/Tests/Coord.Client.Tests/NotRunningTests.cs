@@ -39,24 +39,70 @@ public sealed class NotRunningTests : IDisposable
     public async Task A_command_that_asks_the_running_client_says_that_nothing_listens(string command, string why)
     {
         var port = ClosedPort();
+
+        var (code, output, error) = await RunAsync(command, port);
+
+        code.ShouldBe(3);
+        error.ShouldBe($"coordboard-client is not running on port {port}: start it first{why}.");
+        output.ShouldBeEmpty();
+    }
+
+    private static async Task<(int Code, string Output, string Error)> RunAsync(string command, int port)
+    {
         using var http = Client(port);
         var output = new StringWriter();
         var error = new StringWriter();
-
         var code = await (command switch
         {
             "alerts" => AlertsCommand.RunAsync(http, all: false, json: false, output, error),
+            "alerts --json" => AlertsCommand.RunAsync(http, all: false, json: true, output, error),
             "update" => UpdateCommand.RunAsync(http, output, error),
             "cli install" => CliCommand.InstallAsync(http, "codex", output, error),
             "status" => StatusCommand.RunAsync(http, ["claude-x"], new ClientConfig(), output, error),
+            "status of all" => StatusCommand.RunAsync(http, [], new ClientConfig(), output, error),
             "acp-check" => AcpCheckCommand.RunAsync(http, "claude-x", output, error),
             "doctor" => Coordboard.Client.Doctor.DoctorCommand.RunAsync(http, [], output, error),
-            _ => Coordboard.Client.Doctor.DoctorCommand.RunAsync(http, ["restart", "claude-x"], output, error),
+            "doctor --json" => Coordboard.Client.Doctor.DoctorCommand.RunAsync(http, ["--json"], output, error),
+            "doctor --fix" => Coordboard.Client.Doctor.DoctorCommand.RunAsync(http, ["--fix"], output, error),
+            "doctor restart" => Coordboard.Client.Doctor.DoctorCommand.RunAsync(http, ["restart", "claude-x"], output, error),
+            _ => ConnectCommand.RunAsync(http, new ConnectRequest(null, null, null), output, error),
         });
+        return (code, output.ToString(), error.ToString().Trim());
+    }
 
+    public static MatrixTheoryData<string, string> OtherAnswers => new(
+        ["alerts", "alerts --json", "update", "cli install", "status", "status of all", "acp-check", "doctor", "doctor --json", "doctor --fix", "doctor restart", "connect"],
+        ["200 page", "404 page", "200 text", "200 json", "200 list"]);
+
+    /// <summary>
+    /// CB-2904: another program on the port answers every path with its own page (a development server does), or with JSON of
+    /// its own. The command names that in one line; it printed the page or ended with a stack trace.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(OtherAnswers))]
+    public async Task A_command_says_that_another_program_answers(string command, string kind)
+    {
+        var (status, type, body) = kind switch
+        {
+            "200 page" => ("200 OK", "text/html; charset=utf-8", "<!doctype html><html><body>My shop</body></html>"),
+            "404 page" => ("404 Not Found", "text/html", "<!doctype html><html><body>My shop</body></html>"),
+            "200 text" => ("200 OK", "text/plain", "hi"),
+            "200 json" => ("200 OK", "application/json", "{\"ok\":true}"),
+            _ => ("200 OK", "application/json", "[1]"),
+        };
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var program = AnswerAsync(listener, $"HTTP/1.1 {status}\r\nContent-Type: {type}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}", stop.Token);
+
+        var (code, output, error) = await RunAsync(command, port);
+
+        await stop.CancelAsync();
+        await program;
         code.ShouldBe(3);
-        error.ToString().Trim().ShouldBe($"coordboard-client is not running on port {port}: start it first{why}.");
-        output.ToString().ShouldBeEmpty();
+        error.ShouldBe($"another program answers on port {port}, not coordboard-client.");
+        output.ShouldBeEmpty();
     }
 
     /// <summary>CB-2708: a terminal that can't open the keyring reads no key, whether the client runs or not.</summary>
@@ -143,13 +189,27 @@ public sealed class NotRunningTests : IDisposable
             {
                 using var caller = await listener.AcceptTcpClientAsync(ct);
                 var stream = caller.GetStream();
-                _ = await stream.ReadAsync(new byte[4096], ct);
+                var rest = new byte[4096];
+                _ = await stream.ReadAsync(rest, ct);
                 await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(response), ct);
+                // A request's body can come after its headers: closing with it unread resets the connection on Windows,
+                // and the caller loses the answer.
+                caller.Client.Shutdown(SocketShutdown.Send);
+                try
+                {
+                    while (await stream.ReadAsync(rest, ct) > 0)
+                    {
+                    }
+                }
+                catch (IOException)
+                {
+                    // The caller closed first.
+                }
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception e) when (ct.IsCancellationRequested && e is OperationCanceledException or SocketException or IOException)
         {
-            // The test stops this client.
+            // The test stops this client. Windows can report the stopped accept as a SocketException (operation aborted).
         }
     }
 

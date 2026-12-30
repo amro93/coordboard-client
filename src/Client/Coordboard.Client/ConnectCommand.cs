@@ -52,6 +52,7 @@ public static class ConnectCommand
         try
         {
             using var asked = await http.PostAsJsonAsync(new Uri(Path, UriKind.Relative), request, ct).ConfigureAwait(false);
+            var body = await LocalClientMessage.ReadAsync(http, asked, Progress, ct).ConfigureAwait(false); // CB-2904
             if (asked.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
             {
                 await error.WriteLineAsync(OlderClient).ConfigureAwait(false);
@@ -59,7 +60,7 @@ public static class ConnectCommand
             }
 
             asked.EnsureSuccessStatusCode();
-            var progress = await ReadAsync(asked, ct).ConfigureAwait(false);
+            var progress = Read(body);
             if (progress.Reused)
             {
                 await output.WriteLineAsync(progress.Way == ConnectWays.Browser ? "The page from before is still open:" : "The code from before is still valid:").ConfigureAwait(false);
@@ -70,6 +71,7 @@ public static class ConnectCommand
             {
                 await (delay ?? Task.Delay)(PollEvery, ct).ConfigureAwait(false);
                 using var answer = await http.GetAsync(new Uri($"{Path}/{progress.Id}?from={shown.ToString(CultureInfo.InvariantCulture)}", UriKind.Relative), ct).ConfigureAwait(false);
+                body = await LocalClientMessage.ReadAsync(http, answer, Progress, ct).ConfigureAwait(false);
                 if (answer.StatusCode == HttpStatusCode.NotFound)
                 {
                     await error.WriteLineAsync("A later connect took this one's place: go on with what it printed.").ConfigureAwait(false);
@@ -77,7 +79,7 @@ public static class ConnectCommand
                 }
 
                 answer.EnsureSuccessStatusCode();
-                progress = await ReadAsync(answer, ct).ConfigureAwait(false);
+                progress = Read(body);
                 shown += await ShowAsync(progress, output, error).ConfigureAwait(false);
             }
 
@@ -90,8 +92,10 @@ public static class ConnectCommand
         }
     }
 
-    private static async Task<ConnectProgress> ReadAsync(HttpResponseMessage answer, CancellationToken ct) =>
-        await answer.Content.ReadFromJsonAsync<ConnectProgress>(JsonSerializerOptions.Web, ct).ConfigureAwait(false)
+    private static readonly Func<JsonElement, bool> Progress = LocalClientMessage.Has("id", "state", "lines");
+
+    private static ConnectProgress Read(string body) =>
+        JsonSerializer.Deserialize<ConnectProgress>(body, JsonSerializerOptions.Web)
         ?? throw new HttpRequestException("the client sent an empty answer");
 
     private static async Task<int> ShowAsync(ConnectProgress progress, TextWriter output, TextWriter error)

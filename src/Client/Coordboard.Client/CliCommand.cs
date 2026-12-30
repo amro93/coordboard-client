@@ -115,7 +115,7 @@ public static class CliCommand
     private static async Task<int> AskInstallAsync(HttpClient http, string name, TextWriter output, TextWriter error)
     {
         using var resp = await http.PostAsync($"/api/local/clis/{Uri.EscapeDataString(name)}/install", null).ConfigureAwait(false);
-        var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var body = await LocalClientMessage.ReadAsync(http, resp, LocalClientMessage.Has("outcome")).ConfigureAwait(false); // CB-2904
         if (!resp.IsSuccessStatusCode)
         {
             await error.WriteLineAsync($"install could not start: {body}").ConfigureAwait(false);

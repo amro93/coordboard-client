@@ -71,6 +71,49 @@ public static class LocalClientMessage
         e is HttpRequestException || (e is TaskCanceledException && !ct.IsCancellationRequested);
 
     /// <summary>
+    /// CB-2904: the body of an answer of the running client. Another program can listen on the client's port (a development
+    /// server, say) and answers with its own page: that ends in <see cref="OtherAnswerException"/>, which
+    /// <see cref="NoAnswer"/> turns into the command's one line. Call it before the status is looked at: such a program
+    /// answers 404 with a page too, and 404 means "no such agent" when the client says it.
+    /// </summary>
+    /// <param name="http">The client the answer came through; its base address has the port.</param>
+    /// <param name="answer">The answer, with any status.</param>
+    /// <param name="known">Whether a successful answer is what the command asked for, see <see cref="Has"/>.</param>
+    /// <param name="ct">The caller's token.</param>
+    public static async Task<string> ReadAsync(HttpClient http, HttpResponseMessage answer, Func<JsonElement, bool> known, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(answer);
+        ArgumentNullException.ThrowIfNull(known);
+        var body = await answer.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        var page = answer.Content.Headers.ContentType?.MediaType is "text/html" or "application/xhtml+xml";
+        if (answer.IsSuccessStatusCode ? IsKnown(body, known) : !page) return body;
+
+        // The client itself answers a request it does not have with its own page: a client older than this command.
+        var port = http.BaseAddress!.Port;
+        throw new OtherAnswerException(await PortOption.IsCoordboardClientAsync(port, ct).ConfigureAwait(false)
+            ? "the running coordboard-client does not know this request: update it and restart it, then try again"
+            : $"another program answers on port {port.ToString(CultureInfo.InvariantCulture)}, not coordboard-client");
+    }
+
+    /// <summary>An object with these properties, for <see cref="ReadAsync"/>.</summary>
+    public static Func<JsonElement, bool> Has(params string[] names) =>
+        e => e.ValueKind == JsonValueKind.Object && Array.TrueForAll(names, n => e.TryGetProperty(n, out _));
+
+    private static bool IsKnown(string body, Func<JsonElement, bool> known)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return known(doc.RootElement);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Nothing listens: <see cref="NotRunning"/>. Anything else (the client stopped in the middle, answered with an error or
     /// took too long) is named as it is: to start it again would be the wrong advice.
     /// </summary>
@@ -80,9 +123,28 @@ public static class LocalClientMessage
         ArgumentNullException.ThrowIfNull(http);
         return e switch
         {
+            OtherAnswerException => e.Message + ".",
             HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError } => NotRunning(http.BaseAddress!.Port, why),
             TaskCanceledException => $"the client did not answer within {http.Timeout.TotalSeconds.ToString("0", CultureInfo.InvariantCulture)} s",
             _ => $"the client did not answer: {e.Message}",
         };
+    }
+}
+
+/// <summary>CB-2904: what listens on the client's port gave an answer that is not the one asked for. The message names it, without a full stop.</summary>
+public sealed class OtherAnswerException : HttpRequestException
+{
+    public OtherAnswerException()
+    {
+    }
+
+    public OtherAnswerException(string message)
+        : base(message)
+    {
+    }
+
+    public OtherAnswerException(string message, Exception innerException)
+        : base(message, innerException)
+    {
     }
 }

@@ -49,7 +49,7 @@ public static class AlertsCommand
         try
         {
             using var resp = await http.GetAsync("/api/local/alerts").ConfigureAwait(false);
-            body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            body = await LocalClientMessage.ReadAsync(http, resp, LocalClientMessage.Has("alerts")).ConfigureAwait(false); // CB-2904
             if (!resp.IsSuccessStatusCode)
             {
                 await error.WriteLineAsync($"the alerts read failed: {body}").ConfigureAwait(false);
