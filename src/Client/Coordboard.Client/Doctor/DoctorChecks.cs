@@ -214,6 +214,9 @@ public static class DoctorChecks
         }
     }
 
+    /// <summary>The id of "board events are not arriving".</summary>
+    internal const string PushFinding = "connection:push";
+
     /// <summary>The client can't reach the board or the device isn't approved: nothing else works.</summary>
     public static IEnumerable<DoctorFinding> Connection(DoctorContext c)
     {
@@ -233,7 +236,7 @@ public static class DoctorChecks
         }
         else if (c.PushState != "live")
         {
-            yield return new("connection:push", "connection", null, Severities.High,
+            yield return new(PushFinding, "connection", null, Severities.High,
                 "Board events are not arriving (push is " + c.PushState + ")",
                 $"push state '{c.PushState}' while the device is approved",
                 "The client reconnects by itself; if it stays down, restart the client.", FixKinds.Auto, "CB-351");
