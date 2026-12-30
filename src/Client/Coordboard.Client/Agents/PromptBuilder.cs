@@ -64,7 +64,8 @@ public static class PromptBuilder
                 sb.AppendLine(card.Prompt.Trim());
             }
 
-            if (card.PlanRequired)
+            // CB-3340: a supervised run never gets here with such a card; its per-task token can't write a plan.
+            if (card.PlanRequired && !card.Supervised)
             {
                 sb.AppendLine()
                     .AppendLine("## Plan first (read-only)")

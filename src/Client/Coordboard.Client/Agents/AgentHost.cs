@@ -1092,6 +1092,18 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 return new WakeResult(WakeOutcome.CommandsNotAllowed);
             }
 
+            // CB-3340: only a person or an agent in assist mode can write the plan this card needs.
+            if (start == TurnStart.NeedsPlan)
+            {
+                lock (a.Gate)
+                {
+                    a.Card = null;
+                    a.NudgePrompt = null;
+                }
+
+                return new WakeResult(WakeOutcome.NeedsPlan);
+            }
+
             driven = card;
         }
 

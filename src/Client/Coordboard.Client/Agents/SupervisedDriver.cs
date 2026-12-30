@@ -74,6 +74,9 @@ public enum TurnStart
     /// the card was blocked with the reason, no turn and no command.
     /// </summary>
     Blocked,
+
+    /// <summary>CB-3340: the card still needs an approved plan, which a supervised run can't write: it was given back, no turn.</summary>
+    NeedsPlan,
 }
 
 /// <summary>
@@ -109,6 +112,14 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
     /// <summary>CB-496: the block reasons the check step gives (sop-v2/07 §4), first in the board's "blocked: ..." note.</summary>
     public const string MaxNudges = "max_nudges";
     public const string NoProgress = "no_progress";
+
+    /// <summary>CB-3340: the kind and the reason of a card given back because its plan is not approved yet.</summary>
+    public const string NeedsPlan = "needs_plan";
+    public const string NeedsPlanReason =
+        "it needs an approved plan before any code, and a supervised run can't write one. A person or an agent in assist mode can take it";
+
+    /// <summary>How long an older board keeps such a card from the next claim, so it is not handed over at every wake.</summary>
+    public static readonly TimeSpan NeedsPlanPause = TimeSpan.FromHours(4);
 
     private int _leaseLoopsStarted;
     // CB-515: a run interrupted for a still-pending urgent message twice; the third time it continues instead of looping.
@@ -323,6 +334,13 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
         }
 
         var driven = new DrivenCard(card.Key, card.Fence!.Value);
+        // CB-3340: today's board gives a supervised agent no such card; an older one does, or the card got the label during the run.
+        if (card.PlanRequired)
+        {
+            await ReleaseForErrorAsync(project, handle, driven, NeedsPlan, clock.GetUtcNow() + NeedsPlanPause, NeedsPlanReason, ct).ConfigureAwait(false);
+            return (TurnStart.NeedsPlan, null);
+        }
+
         try
         {
             // CB-3067: before the agent starts. A card that can't finish here costs no agent run.
