@@ -29,8 +29,8 @@ public sealed class LostClaimTests : IDisposable
 
     private static PushEvent Message(Guid pid, long? seq = null) => new("message", Json.Parse($$"""{"participantId":"{{pid}}"}"""), seq);
 
-    private static ReceiptStateDto Receipt(int number, DateTimeOffset? delivered, string priority = "normal", bool blocked = false, bool held = false) =>
-        new(number, $"Message {number}", "po", priority, null, HostHarness.Start, delivered, delivered, null, null, null, null, blocked, held, false, false);
+    private static ReceiptStateDto Receipt(int number, DateTimeOffset? delivered, string priority = "normal", bool blocked = false, bool held = false, string? boardEvent = null) =>
+        new(number, boardEvent is null ? $"Message {number}" : $"Board event: {boardEvent}", boardEvent is null ? "po" : "board", priority, null, HostHarness.Start, delivered, delivered, null, null, null, null, blocked, held, false, false);
 
     private static PushListener Listener(HostHarness h, AgentStateStore? state = null) =>
         new(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log, state: state);
@@ -89,6 +89,55 @@ public sealed class LostClaimTests : IDisposable
     }
 
     [Fact]
+    public async Task A_push_during_a_run_is_tried_again_when_the_claim_after_the_run_fails()
+    {
+        using var h = new HostHarness();
+        var pid = h.AddAgent();
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp-1", null, 3);
+        var (_, first) = await h.StartRunAsync();
+        var calls = 0;
+        h.Api.AsyncClaimFactory = _ => Interlocked.Increment(ref calls) == 1
+            ? Task.FromException<ClaimResponse>(Failure(502))
+            : Task.FromResult(FakeServerApi.Batch("fp-2", null, 5));
+        var push = Listener(h);
+
+        await push.DispatchAsync(Message(pid), default);
+        await push.WakesIdleAsync(); // queued behind the run: the push loop is through with it
+        calls.ShouldBe(0);
+        first.ExitWith(0);
+        await AdvanceUntil(h, () => h.Runner.Started.Count == 2, TimeSpan.FromSeconds(1)); // the stream never dropped
+
+        h.Runner.Last.ExitWith(0);
+        await h.EndedAsync();
+        h.Clock.Advance(TimeSpan.FromMinutes(5));
+        await Task.Delay(50);
+        calls.ShouldBe(2);
+        h.Runner.Started.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task A_wake_nobody_follows_is_tried_a_few_times_and_then_waits_for_the_board()
+    {
+        using var h = new HostHarness();
+        h.AddAgent();
+        var down = true;
+        h.Api.AsyncClaimFactory = _ => down
+            ? Task.FromException<ClaimResponse>(Failure(502))
+            : Task.FromResult(FakeServerApi.Batch("fp-1", null, 5));
+
+        await h.Host.WakeAsync(Agent, "back-off over");
+        await AdvanceUntil(h, () => h.Api.ClaimCalls.Count == 6, TimeSpan.FromSeconds(5)); // after 1, 2, 4, 8 s and a minute
+        await h.EndedAsync();
+        h.Clock.Advance(TimeSpan.FromHours(1));
+        await Task.Delay(50);
+        h.Api.ClaimCalls.Count.ShouldBe(6, "it does not go on for ever");
+
+        down = false;
+        h.Host.WakeMissed();
+        await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
+    }
+
+    [Fact]
     public async Task Messages_of_a_claim_whose_answer_was_lost_go_into_one_run()
     {
         using var h = new HostHarness();
@@ -97,15 +146,17 @@ public sealed class LostClaimTests : IDisposable
         await h.RunOnceAsync(0, TimeSpan.FromSeconds(10)); // #3 had its run and is still open
         await h.EndedAsync();
 
-        var calls = 0;
+        var lose = true;
         h.Api.AsyncClaimFactory = _ =>
         {
-            if (Interlocked.Increment(ref calls) > 1) return Task.FromResult(Nothing);
+            if (!lose) return Task.FromResult(Nothing);
+            lose = false;
             var now = h.Clock.GetUtcNow();
             h.Api.Receipts[Agent] =
             [
                 Receipt(3, now), Receipt(5, now), Receipt(6, now, priority: "info"), Receipt(7, now, blocked: true), Receipt(8, now, held: true),
                 Receipt(9, null), Receipt(10, now - TimeSpan.FromHours(1)),
+                Receipt(11, now, boardEvent: "BIM-9 is done"), Receipt(12, now, boardEvent: "Code review waiting: BIM-9"),
             ];
             return Task.FromException<ClaimResponse>(Failure(0)); // the board has booked it, the answer is lost
         };
@@ -114,12 +165,39 @@ public sealed class LostClaimTests : IDisposable
         await push.DispatchAsync(Message(pid), default);
         await AdvanceUntil(h, () => h.Runner.Started.Count == 2, TimeSpan.FromSeconds(1));
         var prompt = h.Runner.Last.Spec.StdIn!;
-        prompt.ShouldContain("These messages were meant for it and are not settled yet: #5.");
+        prompt.ShouldContain("These messages were meant for it and are not settled yet: #5, #12.");
 
         h.Runner.Last.ExitWith(0);
         await h.EndedAsync();
         (await h.Host.WakeAsync(Agent, "again")).Outcome.ShouldBe(WakeOutcome.NothingNew, "#5 is still open, but it had its run");
+
+        lose = true; // the answer of another claim is lost a moment later
+        (await h.Host.WakeAsync(Agent, "push")).TryAgain.ShouldBeTrue();
+        (await h.Host.WakeAsync(Agent, "retry")).Outcome.ShouldBe(WakeOutcome.NothingNew, "the run that took #5 over remembers it");
         h.Runner.Started.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task A_client_that_ends_during_the_run_that_took_a_message_over_names_it_to_the_next_run()
+    {
+        SavedAgents? onDisk;
+        using (var store = Store("before.db"))
+        using (var before = new HostHarness(store: store))
+        {
+            before.AddAgent();
+            var calls = 0;
+            before.Api.AsyncClaimFactory = _ =>
+            {
+                if (Interlocked.Increment(ref calls) > 1) return Task.FromResult(Nothing);
+                before.Api.Receipts[Agent] = [Receipt(5, before.Clock.GetUtcNow())];
+                return Task.FromException<ClaimResponse>(Failure(0));
+            };
+            (await before.Host.WakeAsync(Agent, "push")).TryAgain.ShouldBeTrue();
+            await before.StartRunAsync();
+            onDisk = store.Load("BIM"); // the client is killed while the run is going
+        }
+
+        await RunsOnceAfterRestart(onDisk.ShouldNotBeNull(), []);
     }
 
     [Fact]

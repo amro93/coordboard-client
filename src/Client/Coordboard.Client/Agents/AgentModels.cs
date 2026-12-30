@@ -66,7 +66,15 @@ public sealed class RunRecord
 
     public string? Card { get; init; }
 
+    /// <summary>The messages this run's own claim gave it (what the board gets in the run report).</summary>
     public IReadOnlyList<long> MessageNumbers { get; init; } = [];
+
+    /// <summary>CB-2973: the messages it took over from a start or a run that broke off; only this client knows them.</summary>
+    public IReadOnlyList<long> TookOver { get; init; } = [];
+
+    /// <summary>Every message the run was given.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IEnumerable<long> AllMessages => TookOver.Concat(MessageNumbers);
 
     public string? UnreadFingerprint { get; init; }
 
@@ -447,6 +455,9 @@ public sealed class AgentState(string handle)
 
     /// <summary>CB-2973: the last wake failed for a reason that passes; the agent is woken once when the board is back.</summary>
     public bool MissedWake { get; set; }
+
+    /// <summary>CB-2973: how many tries the host has planned itself since a wake last got through; there is a limit.</summary>
+    public int WakeRetries { get; set; }
 
     public bool LastStartFailed { get; set; }
 
