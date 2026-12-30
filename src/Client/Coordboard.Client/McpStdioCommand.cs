@@ -112,7 +112,8 @@ public static class McpStdioCommand
         // was not running yet, and answers each call with the reason while it can't.
         // CB-3462: the port is asked for at every attempt (the running client leaves the one it listens on beside
         // client.json), and a reason names another port a coordboard client answers on.
-        await using var attacher = new LocalAttacher(() => config.LocalPort, handle, log, (tried, token) => OtherClientAsync(config, tried, null, token), cliSecret);
+        await using var attacher = new LocalAttacher(() => config.LocalPort, handle, log, (tried, token) => OtherClientAsync(config, tried, null, token), cliSecret,
+            runningPort: () => config.RunningPort);
 
         // CB-697: say which app started this server, so the client refuses one a stray app started (Antigravity's global
         // MCP config listing a Kilo agent) instead of letting it take the agent's session over. CB-3462: looked up beside
@@ -154,7 +155,7 @@ public static class McpStdioCommand
         try
         {
             using var proxy = new HttpClient { Timeout = Agents.BoardCallLimits.Bridge };
-            var pump = PumpAsync(proxy, attacher.ConnectionAsync, early.Forwarded, writer, log, ct, () => attacher.LastReason, port, () => attacher.RefusedForGood, () => attacher.LastPort);
+            var pump = PumpAsync(proxy, attacher.ConnectionAsync, early.Forwarded, writer, log, ct, () => attacher.LastReason, port, () => attacher.RefusedForGood, () => attacher.LastPort, attacher.UnreachableAsync);
             await early.RunAsync(input, ct).ConfigureAwait(false);
             await pump.ConfigureAwait(false);
         }
@@ -233,7 +234,7 @@ public static class McpStdioCommand
         try
         {
             using var proxy = new HttpClient { Timeout = Agents.BoardCallLimits.Bridge };
-            var pump = PumpAsync(proxy, attacher.ConnectionAsync, gate.Forwarded, writer, log, ct, () => attacher.LastReason, null, () => attacher.RefusedForGood, () => attacher.LastPort);
+            var pump = PumpAsync(proxy, attacher.ConnectionAsync, gate.Forwarded, writer, log, ct, () => attacher.LastReason, null, () => attacher.RefusedForGood, () => attacher.LastPort, attacher.UnreachableAsync);
             await gate.RunAsync(input, ct).ConfigureAwait(false);
             await pump.ConfigureAwait(false);
         }
@@ -292,9 +293,11 @@ public static class McpStdioCommand
 
     /// <summary>
     /// Forwards newline-delimited JSON-RPC messages (MCP stdio transport) to the streamable HTTP endpoint and writes each
-    /// answer as one line. Keeps the MCP session id the server hands out. Public for tests.
+    /// answer as one line. Keeps the MCP session id the server hands out. <paramref name="unreachable"/>: told the address a
+    /// call could not connect to, before the next try asks for the connection again (CB-3632). Public for tests.
     /// </summary>
-    public static async Task PumpAsync(HttpClient http, Connection connection, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default, Func<string?>? reason = null, int? port = null, Func<bool>? final = null, Func<int?>? portTried = null)
+    public static async Task PumpAsync(HttpClient http, Connection connection, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default, Func<string?>? reason = null, int? port = null, Func<bool>? final = null, Func<int?>? portTried = null,
+        Func<string, CancellationToken, Task>? unreachable = null)
     {
         string? session = null;
         string? lastEventId = null;
@@ -356,9 +359,14 @@ public static class McpStdioCommand
                         break;
                     }
 
-                    failure = "The coordboard client is not reachable right now. Try again shortly.";
+                    failure = $"The coordboard client is not reachable right now (port {new Uri(c.Url).Port.ToString(System.Globalization.CultureInfo.InvariantCulture)}: nothing answers). Try again shortly.";
                     if (attempt < 3)
                     {
+                        if (unreachable is not null)
+                        {
+                            await unreachable(c.Url, ct).ConfigureAwait(false);
+                        }
+
                         await Task.Delay(TimeSpan.FromMilliseconds(100 * (attempt + 1)), ct).ConfigureAwait(false);
                         continue;
                     }

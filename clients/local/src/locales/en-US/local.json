@@ -548,7 +548,7 @@
   "build.portNextStart": "Port {{port}} from the next start. Until then the client listens on {{now}}, and this page and open sessions go on working.",
   "build.portRestart": "Restart the client now",
   "build.portRestartConfirmTitle": "Restart the client on port {{port}}?",
-  "build.portRestartConfirm": "The client stops and starts again in a new window; its agents come back on the same conversations. This page then moves to port {{port}}.",
+  "build.portRestartConfirm": "The client stops and starts again in a new window; its agents come back on the same conversations. An agent in an app window you opened reaches the client again with its next board call. This page then moves to port {{port}}.",
   "build.portMoving": "Restarting. This page moves to port {{port}} by itself when the client answers there:",
   "build.update": "Updating",
   "build.updateHint": "The board offers no client build to update to. To update by hand, stop the client and run the installer again.",
