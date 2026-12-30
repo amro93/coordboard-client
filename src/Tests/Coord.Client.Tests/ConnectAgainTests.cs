@@ -99,6 +99,22 @@ public sealed class ConnectAgainTests : IAsyncLifetime
         _config.Current.DeviceId.ShouldNotBeNull();
     }
 
+    /// <summary>CB-2893: the code is good for 10 minutes; the setup wizard once stopped waiting after 5.</summary>
+    [Fact]
+    public async Task The_setup_wizard_still_waits_after_five_minutes_and_takes_the_approval()
+    {
+        var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var signIn = new ClientSetupBackend(_app.Services, _config).SignInAsync(code: true, lines.Enqueue, TestContext.Current.CancellationToken);
+        await PassAsync(TimeSpan.FromMinutes(6), () => lines.Contains("Enter this code: CODE-1"));
+        signIn.IsCompleted.ShouldBeFalse();
+
+        _approved = "dev-1";
+        await PassAsync(TimeSpan.Zero, () => signIn.IsCompleted);
+
+        (await signIn).ShouldBe(new SetupSignIn(true, "coord-client-1"));
+        _codes.ShouldBe(1);
+    }
+
     /// <summary>CB-3795: every place says its own way to a new code: a terminal the command, the client's page has a button.</summary>
     [Fact]
     public async Task A_code_that_is_over_names_the_command_in_a_terminal_and_not_on_the_clients_page()

@@ -42,18 +42,18 @@ public static partial class ErrorClassifier
         if (usage.LimitHit || ProviderLimits.IsUsageLimit(errText))
         {
             return new ClassifiedError(RunErrorKind.UsageLimit,
-                usage.LimitUntil ?? (errText is null ? null : ProviderLimits.ResetAt(errText, now)) ?? now.AddHours(1), "usage_limit");
+                usage.LimitUntil ?? (errText is null ? null : ProviderLimits.ResetAt(errText, now)) ?? now + RestTimes.UsageLimit, "usage_limit");
         }
 
         // Pack fix (sop-v2/07 §5): a timeout during a recognised rate-limit wait is RateLimited, not Hung.
         if (!string.IsNullOrWhiteSpace(errText) && RateLimitRegex().IsMatch(errText))
         {
-            return new ClassifiedError(RunErrorKind.RateLimited, now.AddMinutes(2), "rate_limited");
+            return new ClassifiedError(RunErrorKind.RateLimited, now + RestTimes.RateLimit, "rate_limited");
         }
 
         if (!string.IsNullOrWhiteSpace(errText) && AuthRegex().IsMatch(errText))
         {
-            return new ClassifiedError(RunErrorKind.Auth, now.AddHours(24), "auth");
+            return new ClassifiedError(RunErrorKind.Auth, now + RestTimes.SignIn, "auth");
         }
 
         if (facts.TimedOut)

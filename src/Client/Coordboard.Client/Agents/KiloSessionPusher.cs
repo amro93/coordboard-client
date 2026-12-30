@@ -388,7 +388,7 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
                         // hands its card back with a WIP note and trips the provider breaker.
                         if (ProviderLimits.IsUsageLimit(error))
                         {
-                            var until = ProviderLimits.ResetAt(error, clock.GetUtcNow()) ?? clock.GetUtcNow().AddHours(1);
+                            var until = ProviderLimits.ResetAt(error, clock.GetUtcNow()) ?? clock.GetUtcNow() + RestTimes.UsageLimit;
                             log.Write(LogKinds.Limit, t.Handle, $"kilo session: provider usage limit until {until:u} ({Short(error)}); no resume, no fresh conversation");
                             if (reportLimit is { } limited)
                             {

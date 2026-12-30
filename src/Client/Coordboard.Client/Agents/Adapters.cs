@@ -1573,7 +1573,7 @@ public static partial class OutputParsers
         // CB-767: the reset and the window come from the shared provider-limit reader (a plan quota is "quota"). Of a JSON line
         // only the message: a date in another field is not the reset (CB-3822).
         var said = TryParse(line, out var root) ? MessageOf(root) ?? line : line;
-        var until = ProviderLimits.ResetAt(said, now) ?? now.AddHours(1);
+        var until = ProviderLimits.ResetAt(said, now) ?? now + RestTimes.UsageLimit;
         usage.LimitUntil = until;
         usage.LimitWindow = ProviderLimits.Window(said, until, now);
     }

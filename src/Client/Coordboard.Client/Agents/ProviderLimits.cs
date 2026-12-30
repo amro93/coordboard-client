@@ -65,7 +65,7 @@ public static partial class ProviderLimits
     /// <summary>
     /// CB-3822: the reset Claude Code itself names for the window that refused (<c>rate_limit_info</c> of a run,
     /// <c>quotaLimits</c> of a transcript). Null when nothing was refused or the reset is over; a time further away than the
-    /// window is not believed: the next try is in an hour.
+    /// window is not believed: the next try is after <see cref="RestTimes.UsageLimit"/>.
     /// </summary>
     public static (DateTimeOffset Until, string Window)? Rejected(JsonElement info, DateTimeOffset now)
     {
@@ -80,7 +80,7 @@ public static partial class ProviderLimits
         if (until <= now) return null;
         var isShort = type.StartsWith("five_hour", StringComparison.Ordinal);
         var window = isShort || (!type.StartsWith("seven_day", StringComparison.Ordinal) && until - now <= FiveHours + Slack) ? "5h" : "weekly";
-        return (until - now <= (isShort ? FiveHours : TimeSpan.FromDays(7)) + Slack ? until : now.AddHours(1), window);
+        return (until - now <= (isShort ? FiveHours : TimeSpan.FromDays(7)) + Slack ? until : now + RestTimes.UsageLimit, window);
     }
 
     /// <summary>Whether Claude Code's limit block says that a window refused the call.</summary>
