@@ -170,9 +170,10 @@ public interface IServerApi
 
     /// <summary>
     /// CB-3615: POST /devices/{deviceId}/agents/{handle}/start-mode: how this Claude Code agent starts now. <paramref name="peek"/>:
-    /// only asked, nothing starts. Null: this board has no answer, so with permission checks.
+    /// only asked, nothing starts. <paramref name="noBypass"/>: why bypass can't be used here (<see cref="BypassUse"/>), so the board
+    /// answers "with checks" (CB-3898); an older board doesn't read it. Null: this board has no answer, so with permission checks.
     /// </summary>
-    Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, CancellationToken ct) =>
+    Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, string? noBypass, CancellationToken ct) =>
         Task.FromResult<StartModeAnswer?>(null);
 
     /// <summary>CB-3615: PUT /agents/{handle}/start-mode: "with permission checks" from the client's own page. A computer can't choose bypass.</summary>
