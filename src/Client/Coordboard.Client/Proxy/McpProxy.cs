@@ -33,7 +33,8 @@ public sealed class McpProxy(
     Hosting.ClientMetrics? metrics = null,
     Agents.HandoverPreflight? handover = null,
     Agents.ReadingCommands? reading = null,
-    AgentHttpAddress? address = null)
+    AgentHttpAddress? address = null,
+    Agents.HandoverTestChanges? testChanges = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
 
@@ -694,6 +695,9 @@ public sealed class McpProxy(
             return unpushedCached;
         }
 
+        // CB-3029: the hand-over says which tests it removes or skips; nothing is refused for it.
+        body = await WithTestChangesAsync(binding, body, ct);
+
         if (reading?.Answer(binding.Handle, body) is { } allowed)
         {
             var allowedCached = new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], allowed);
@@ -1029,6 +1033,9 @@ public sealed class McpProxy(
             return null;
         }
 
+        // CB-3029: the hand-over says which tests it removes or skips; nothing is refused for it.
+        body = await WithTestChangesAsync(binding, body, ct);
+
         if (reading?.Answer(binding.Handle, body) is { } allowed)
         {
             // CB-3501: a command that only reads: the board is not asked.
@@ -1137,9 +1144,8 @@ public sealed class McpProxy(
     private byte[]? UnpushedHandover(AgentBinding binding, byte[] body)
     {
         if (handover is null) return null;
-        var told = host?.Find(binding.Handle)?.HandoverStatuses;
         var refused = new Dictionary<int, (HandoverCall Call, string Text)>();
-        foreach (var call in HandoversOf(body, s => Agents.HandoverPreflight.IsHandover(s, told)))
+        foreach (var call in Handovers(binding, body))
         {
             if (handover.Check(binding.Handle, call.Card, call.Note, call.Tool) is { } text) refused[call.At] = (call, text);
         }
@@ -1177,6 +1183,28 @@ public sealed class McpProxy(
         }
 
         return JsonSerializer.SerializeToUtf8Bytes(answers);
+    }
+
+    /// <summary>
+    /// CB-3029: the body with the line about removed and skipped tests in the note of each hand-over. Every hand-over of a batch
+    /// gets the line of its own commit; task_bulk has one note for all its cards, so they share one line.
+    /// </summary>
+    private async Task<byte[]> WithTestChangesAsync(AgentBinding binding, byte[] body, CancellationToken ct)
+    {
+        if (testChanges is null) return body;
+        foreach (var call in Handovers(binding, body))
+        {
+            body = await testChanges.AddAsync(binding.Handle, call.Card, call.Note, body, ct, call.At);
+        }
+
+        return body;
+    }
+
+    /// <summary>The hand-overs of a body by the status names the board gave for the agent's project.</summary>
+    private List<HandoverCall> Handovers(AgentBinding binding, byte[] body)
+    {
+        var told = host?.Find(binding.Handle)?.HandoverStatuses;
+        return HandoversOf(body, s => Agents.HandoverPreflight.IsHandover(s, told));
     }
 
     /// <summary>

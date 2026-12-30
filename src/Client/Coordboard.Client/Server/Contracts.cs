@@ -159,6 +159,9 @@ public sealed record ProviderBreakerDto(string Provider, string Kind, string Rea
 /// <summary>The commits a merge of the card needs (CB-97 merge preflight).</summary>
 public sealed record MergeCommits(string? Card, IReadOnlyList<string> Commits);
 
+/// <summary>CB-3029: the project's setting for the hand-over's line about removed and skipped tests; no list: the usual marks.</summary>
+public sealed record TestChangeSetting(bool Enabled, IReadOnlyList<string>? SkipPatterns);
+
 /// <summary>A card the board wants checked against the trunk, with its commits (CB-99).</summary>
 public sealed record TrunkCandidate(string Card, IReadOnlyList<string> Commits);
 

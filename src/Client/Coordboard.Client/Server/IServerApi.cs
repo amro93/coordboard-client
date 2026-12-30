@@ -103,6 +103,10 @@ public interface IServerApi
     /// <summary>GET /agents/{handle}/merge-commits: the commits a merge of the card (default: the merge turn's card) needs.</summary>
     Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct);
 
+    /// <summary>CB-3029: GET /agents/{handle}/test-changes: whether a hand-over says which tests it removes or skips, and what marks a skipped one.</summary>
+    Task<TestChangeSetting> GetTestChangeSettingAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
+        Task.FromResult(new TestChangeSetting(true, null));
+
     /// <summary>GET /agents/{handle}/trunk-candidates: cards to check against the trunk (CB-99).</summary>
     Task<IReadOnlyList<TrunkCandidate>> GetTrunkCandidatesAsync(string deviceToken, string project, string handle, CancellationToken ct);
 
