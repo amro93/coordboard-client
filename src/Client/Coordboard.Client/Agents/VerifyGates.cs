@@ -80,7 +80,14 @@ public static partial class VerifyGates
         var commands = CardCommands.Of(spec);
         if (CardCommands.Check(check.Config, check.Card, commands, check.StartFingerprint) is { } refusal)
             return new GateFailure(refusal.Gate, refusal.Reason, true) { Refusal = refusal };
-        if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir)) return null;
+        if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir))
+        {
+            // CB-3178: nothing could be looked at, so nothing passed. Fatal: the agent can't bring the folder back, a person can.
+            return spec is null ? null : new GateFailure("work_folder",
+                string.IsNullOrWhiteSpace(workDir) ? "The agent has no work folder on this computer, so its work was not checked."
+                    : $"The work folder {workDir} is not there, so the work was not checked.", true);
+        }
+
         if (spec is null) return new GateFailure("spec", "No executable spec on the card; a supervised card needs allowed paths and verify commands.", false);
         // CB-510: the range is the one the merge worker takes: the merge base with the target branch.
         var baseRef = await MergeBaseAsync(workDir, ct);

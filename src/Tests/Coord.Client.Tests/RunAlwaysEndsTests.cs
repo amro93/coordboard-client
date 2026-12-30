@@ -80,6 +80,77 @@ public sealed class RunAlwaysEndsTests : IDisposable
         h.Api.Runs.Count.ShouldBe(1);
     }
 
+    /// <summary>
+    /// CB-3178: the check right after the turn can't reach the board. The next wake checks the card again without a turn, and
+    /// must look at the work itself: in the card's worktree, or in the agent's folder where there are no worktrees.
+    /// </summary>
+    [Theory]
+    [InlineData(true, "docs/leak.md", "nudging")]
+    [InlineData(false, "docs/leak.md", "nudging")]
+    [InlineData(true, "src/a.txt", "verifying")]
+    [InlineData(false, "src/a.txt", "verifying")]
+    public async Task CB3178_a_card_checked_again_on_the_next_wake_goes_through_the_gates(bool worktrees, string changed, string expected)
+    {
+        var repo = Path.Combine(_dir, "repo");
+        var root = Path.Combine(_dir, "worktrees");
+        NewRepository(repo);
+        if (!worktrees) Git(repo, "checkout", "-b", "agent/BIM-1");
+        using var h = Supervised(c =>
+        {
+            c.WorktreesRoot = root;
+            c.Agents[Handle].WorkDir = repo;
+        }, worktrees);
+        var device = h.Config.Current.DeviceId!.Value.ToString();
+        var folder = worktrees ? Path.Combine(root, "wt", "BIM", "repo", "BIM-1-f4") : repo;
+        const string Spec = """{"allowedPaths":["src/"],"forbiddenPaths":[],"verify":{},"acceptance":[]}""";
+        var (step, claimed, fails) = ("running", true, true);
+        h.Api.ClaimFactory = _ =>
+        {
+            var batch = FakeServerApi.Batch("fp-" + Guid.NewGuid().ToString("N"), "BIM-1") with
+            {
+                CurrentCard = new CurrentCard("BIM-1", "Card", "In progress", null, 4, step, true, device),
+                CardClaimed = claimed,
+            };
+            claimed = false;
+            return batch;
+        };
+        h.Api.CardRuns = _ => step == "checking" && fails
+            ? throw new ServerApiException(503, "board busy")
+            : new CardRunDto("BIM-1", "doing", "active", 4, step, device, 0, 3, new AgentReportDto("done", "built", 4, DateTimeOffset.UtcNow), Spec);
+        h.Api.RunStepFailure = to =>
+        {
+            if (to == "checking") // the turn is over: this is what the agent committed in it
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(folder, changed))!);
+                File.WriteAllText(Path.Combine(folder, changed), "work\n");
+                Git(folder, "add", ".");
+                Git(folder, "-c", "user.email=test@example.com", "-c", "user.name=Test User", "commit", "-m", "work");
+            }
+
+            step = to;
+            return null;
+        };
+        await h.RunOnceAsync(0, TimeSpan.FromMinutes(1));
+        step.ShouldBe("checking"); // the first check could not run
+        fails = false;
+
+        (await h.Host.WakeAsync(Handle, "test")).Outcome.ShouldBe(WakeOutcome.NothingNew);
+
+        step.ShouldBe(expected);
+        h.Runner.Started.Count.ShouldBe(1); // checked without a turn
+        h.Api.Blocks.ShouldBeEmpty();
+        var agent = h.Host.Find(Handle)!;
+        if (expected == "nudging")
+        {
+            agent.NudgePrompt.ShouldNotBeNull().ShouldContain("docs/leak.md");
+        }
+        else if (worktrees)
+        {
+            Directory.Exists(folder).ShouldBeFalse(); // closed as after a first check, and its commits are in the repository
+            Git(repo, "rev-parse", "--verify", "refs/heads/agent/BIM-1");
+        }
+    }
+
     private static HostHarness Supervised(Action<ClientConfig>? more, bool worktrees = false)
     {
         var h = new HostHarness(c =>

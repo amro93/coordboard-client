@@ -117,10 +117,12 @@ public sealed class CardCommandsSupervisorTests
 
         await h.RunOnceAsync(0, TimeSpan.FromMinutes(1), Handle, ToolCall);
 
-        h.Api.Blocks.ShouldBeEmpty();
-        board.Step.ShouldBe("verifying");
+        h.Runner.Started.Count.ShouldBe(1);
         h.Host.Driver.Commands.StartOf("BIM", Card, Fence).ShouldBe(CardCommands.Fingerprint(CardCommands.OfSpec(board.Spec)));
         h.Host.Driver.Commands.Waiting(h.Config.Current).ShouldBeEmpty();
+        // CB-3178: the commands are allowed, but this agent has no work folder to run them in, so the card does not pass.
+        h.Api.Blocks.Single().Reason.ShouldStartWith("verify work_folder:");
+        board.Step.ShouldBe("checking");
     }
 
     [Fact]

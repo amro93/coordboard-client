@@ -208,6 +208,21 @@ public sealed class VerifyGatesTests : IDisposable
         failure.ShouldNotBeNull().Refusal.ShouldNotBeNull();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CB3178_a_card_with_a_spec_does_not_pass_without_its_work_folder(bool named)
+    {
+        var gone = named ? Path.Combine(_dir, "gone") : null;
+
+        var failure = await VerifyGates.RunAsync(Commands(null, null), gone, Yes(), CancellationToken.None);
+
+        failure.ShouldNotBeNull().Gate.ShouldBe("work_folder");
+        failure.Fatal.ShouldBeTrue(); // the agent can't bring it back
+        failure.Refusal.ShouldBeNull();
+        (await VerifyGates.RunAsync(null, gone, Yes(), CancellationToken.None)).ShouldBeNull(); // no spec: nothing to check, as before
+    }
+
     [Fact]
     public async Task CB3067_no_settings_allow_nothing()
     {
