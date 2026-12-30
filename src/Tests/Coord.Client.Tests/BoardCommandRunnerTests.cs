@@ -253,6 +253,52 @@ public sealed class BoardCommandRunnerTests
         actions.Calls.ShouldBe(["start kilo-dev", "fresh claude-main", "stop kilo-dev"]);
     }
 
+    [Fact]
+    public async Task CB2945_commands_that_arrive_at_once_run_in_the_order_they_were_sent()
+    {
+        var (runner, api, actions) = Make();
+        actions.StartGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sent = Enumerable.Range(0, 50).Select(i => (Id: Guid.NewGuid(), Kind: i % 2 == 0 ? "agent.start" : "agent.stop")).ToList();
+
+        // From a pool thread, as the push loop calls it. Work such a thread starts waits in its own queue, which it empties from
+        // the end: commands that take their place only in their background task come out of order here. The first start is
+        // held, so the others all wait for their turn.
+        var running = await Task.Run(() => sent.ConvertAll(c => runner.Handle(Push(c.Id, Device, c.Kind, "kilo-dev", force: true))!));
+
+        // The push loop went on, and another agent's command runs meanwhile.
+        await runner.Handle(Push(Guid.NewGuid(), Device, "agent.fresh", "claude-main"))!.WaitAsync(TimeSpan.FromSeconds(10));
+        running.ShouldAllBe(t => !t.IsCompleted);
+
+        actions.StartGate.SetResult();
+        await Task.WhenAll(running).WaitAsync(TimeSpan.FromSeconds(30));
+        var ids = sent.ConvertAll(c => c.Id);
+        api.CommandSteps.Where(s => s.Status == "received" && ids.Contains(s.Command)).Select(s => s.Command).ShouldBe(ids);
+        actions.Calls.Where(c => c.EndsWith("kilo-dev", StringComparison.Ordinal)).ShouldBe(sent.Select(c => c.Kind["agent.".Length..] + " kilo-dev"));
+        runner.Kept.Lanes.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CB2945_a_command_that_gives_up_waiting_does_not_let_the_next_one_run_early()
+    {
+        var (runner, _, actions) = Make();
+        actions.StartGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var start = runner.Handle(Push(Guid.NewGuid(), Device, "agent.start", "kilo-dev"))!;
+        await WaitFor(() => { lock (actions.Calls) return actions.Calls.Contains("start kilo-dev"); });
+        using var gaveUp = new CancellationTokenSource();
+        var waiting = runner.RunAsync(new BoardCommand(Guid.NewGuid(), Device, "agent.stop", "kilo-dev", true), gaveUp.Token);
+        var next = runner.Handle(Push(Guid.NewGuid(), Device, "agent.fresh", "kilo-dev"))!;
+
+        await gaveUp.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => waiting);
+        await Task.Delay(100);
+        next.IsCompleted.ShouldBeFalse();
+
+        actions.StartGate.SetResult();
+        await Task.WhenAll(start, next).WaitAsync(TimeSpan.FromSeconds(10));
+        actions.Calls.ShouldBe(["start kilo-dev", "fresh kilo-dev"]);
+        runner.Kept.Lanes.ShouldBe(0);
+    }
+
     private static async Task WaitFor(Func<bool> condition)
     {
         for (var i = 0; i < 200 && !condition(); i++) await Task.Delay(10);

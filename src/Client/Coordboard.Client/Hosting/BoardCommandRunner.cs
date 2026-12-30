@@ -130,7 +130,8 @@ public sealed class BoardCommandRunner(
 
     private sealed class Lane
     {
-        public SemaphoreSlim Turn { get; } = new(1, 1);
+        /// <summary>CB-2945: ends when the command that came last is over; the next one waits for it.</summary>
+        public Task Last { get; set; } = Task.CompletedTask;
 
         public int Users { get; set; }
 
@@ -139,6 +140,12 @@ public sealed class BoardCommandRunner(
 
         /// <summary>CB-1758: ends the fetching of the files of the prompt that has the turn; null while none is fetched.</summary>
         public CancellationTokenSource? Fetch { get; set; }
+    }
+
+    /// <summary>CB-2945: one command's place in its agent's lane: it runs when <paramref name="Before"/>, the command that came before it, is over.</summary>
+    private sealed record Place(string Agent, Lane Lane, bool Stops, Task Before)
+    {
+        public TaskCompletionSource Over { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     /// <summary>CB-1758: what a person sends to end the agent's work: it doesn't wait for files that are on their way.</summary>
@@ -157,11 +164,15 @@ public sealed class BoardCommandRunner(
 
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
 
-    /// <summary>Starts the command in the background when it is for this device (the push loop is never held up).</summary>
+    /// <summary>
+    /// Starts the command in the background when it is for this device (the push loop is never held up). CB-2945: it takes its
+    /// place here, in the order of the pushes: of several background tasks, any may be the first to run.
+    /// </summary>
     public Task? Handle(PushEvent e)
     {
         if (BoardCommand.From(e) is not { } c || config.Current.DeviceId != c.DeviceId || !IsNew(c.Id)) return null;
-        return Task.Run(() => RunAsync(c, CancellationToken.None));
+        var place = Enter(c);
+        return Task.Run(() => RunAsync(c, place, CancellationToken.None));
     }
 
     private bool IsNew(Guid id)
@@ -172,8 +183,9 @@ public sealed class BoardCommandRunner(
         }
     }
 
-    private Lane Enter(string agent)
+    private Place Enter(BoardCommand c)
     {
+        var agent = c.Agent ?? "";
         lock (_gate)
         {
             if (!_lanes.TryGetValue(agent, out var lane))
@@ -181,45 +193,58 @@ public sealed class BoardCommandRunner(
                 _lanes[agent] = lane = new Lane();
             }
 
+            var place = new Place(agent, lane, EndsFetch(c.Kind), lane.Last);
+            lane.Last = place.Over.Task;
             lane.Users++;
-            return lane;
+            if (place.Stops)
+            {
+                lane.Stops++;
+                _ = lane.Fetch?.CancelAsync(); // its callbacks run elsewhere, not under this lock
+            }
+
+            return place;
         }
     }
 
-    private void Leave(string agent, Lane lane)
+    private void Leave(Place place)
     {
         lock (_gate)
         {
-            if (--lane.Users == 0)
-            {
-                _lanes.Remove(agent);
-                lane.Turn.Dispose();
-            }
+            if (place.Stops) place.Lane.Stops--;
+            if (--place.Lane.Users == 0) _lanes.Remove(place.Agent);
         }
+
+        // One that gave up waiting lets the next one go only when the one before it is over, too.
+        if (place.Before.IsCompleted) place.Over.TrySetResult();
+        else _ = place.Before.ContinueWith(_ => place.Over.TrySetResult(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     /// <summary>
     /// Runs one command. Commands for one agent (or for the client itself) run one at a time in the order they came, so a
     /// Stop then a Start never interleave; different agents run side by side.
     /// </summary>
-    public async Task<BoardCommandOutcome?> RunAsync(BoardCommand c, CancellationToken ct)
+    public Task<BoardCommandOutcome?> RunAsync(BoardCommand c, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(c);
-        if (config.Current is not { Project: { } project, DeviceId: { } device }) return null;
-        var lane = Enter(c.Agent ?? "");
-        var stops = EndsFetch(c.Kind);
-        if (stops) StopFetch(lane);
+        return RunAsync(c, Enter(c), ct);
+    }
+
+    private async Task<BoardCommandOutcome?> RunAsync(BoardCommand c, Place place, CancellationToken ct)
+    {
         try
         {
-            await lane.Turn.WaitAsync(ct).ConfigureAwait(false);
+            await place.Before.WaitAsync(ct).ConfigureAwait(false);
+            return await RunInTurnAsync(c, place.Lane, ct).ConfigureAwait(false);
         }
-        catch
+        finally
         {
-            if (stops) StopDone(lane);
-            Leave(c.Agent ?? "", lane);
-            throw;
+            Leave(place);
         }
+    }
 
+    private async Task<BoardCommandOutcome?> RunInTurnAsync(BoardCommand c, Lane lane, CancellationToken ct)
+    {
+        if (config.Current is not { Project: { } project, DeviceId: { } device }) return null;
         string? token = null;
         var started = false;
         try
@@ -259,29 +284,6 @@ public sealed class BoardCommandRunner(
             }
 
             return new BoardCommandOutcome("failed", e.Message);
-        }
-        finally
-        {
-            if (stops) StopDone(lane);
-            lane.Turn.Release();
-            Leave(c.Agent ?? "", lane);
-        }
-    }
-
-    private void StopFetch(Lane lane)
-    {
-        lock (_gate)
-        {
-            lane.Stops++;
-            _ = lane.Fetch?.CancelAsync(); // its callbacks run elsewhere, not under this lock
-        }
-    }
-
-    private void StopDone(Lane lane)
-    {
-        lock (_gate)
-        {
-            lane.Stops--;
         }
     }
 
