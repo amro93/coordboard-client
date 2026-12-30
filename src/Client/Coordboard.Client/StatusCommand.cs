@@ -8,7 +8,7 @@ using Coordboard.Client.Security;
 namespace Coordboard.Client;
 
 /// <summary>
-/// <c>coordboard-client status [&lt;handle&gt;]</c> (CB-528): how each agent homed here runs (headless by this client, or a
+/// <c>coordboard-client status [&lt;handle | PROJECT/handle&gt;] [--project KEY]</c> (CB-528): how each agent homed here runs (headless by this client, or a
 /// session attached by hand), the run going now and its last runs, so a headless agent's work can be seen from a chat that
 /// is not running it. The running client answers; exit code 3 when it is not running.
 /// </summary>
@@ -36,8 +36,11 @@ public static class StatusCommand
     /// <summary>The options of <c>status</c> that take a value (their value is never the handle, CB-559).</summary>
     private static readonly HashSet<string> ValueOptions = new(StringComparer.OrdinalIgnoreCase) { "--config", "--project" };
 
-    /// <summary>The handle asked for: the first argument that is neither an option nor an option's value (CB-559).</summary>
-    public static string? HandleArg(IReadOnlyList<string> args)
+    /// <summary>
+    /// The handle asked for: the first argument that is neither an option nor an option's value (CB-559).
+    /// <paramref name="valueOptions"/>: the command's own options with a value, beside --config and --project.
+    /// </summary>
+    public static string? HandleArg(IReadOnlyList<string> args, params string[] valueOptions)
     {
         ArgumentNullException.ThrowIfNull(args);
         for (var i = 0; i < args.Count; i++)
@@ -45,7 +48,7 @@ public static class StatusCommand
             var a = args[i];
             if (a.StartsWith('-'))
             {
-                if (ValueOptions.Contains(a) && !a.Contains('=', StringComparison.Ordinal)) i++;
+                if ((ValueOptions.Contains(a) || valueOptions.Contains(a, StringComparer.OrdinalIgnoreCase)) && !a.Contains('=', StringComparison.Ordinal)) i++;
                 continue;
             }
 
@@ -60,16 +63,31 @@ public static class StatusCommand
     {
         try
         {
-            var handle = HandleArg(args);
-            var handles = new List<string>();
-            if (handle is not null)
+            // CB-4318: an agent, or all agents, of a further project: PROJECT/handle or --project KEY.
+            var project = args.SkipWhile(a => !string.Equals(a, "--project", StringComparison.OrdinalIgnoreCase)).Skip(1).FirstOrDefault();
+            var asked = AgentAddress.From(HandleArg(args), project, out var problem);
+            if (problem is not null)
             {
-                handles.Add(handle);
+                await error.WriteLineAsync(problem).ConfigureAwait(false);
+                return 1;
+            }
+
+            var of = new AgentAddress(asked?.Project ?? project, "");
+            var handles = new List<string>();
+            if (asked is not null)
+            {
+                handles.Add(asked.Handle);
             }
             else
             {
-                using var stateResponse = await http.GetAsync("/api/local/state", ct).ConfigureAwait(false);
+                using var stateResponse = await http.GetAsync($"{of.Prefix}/api/local/state", ct).ConfigureAwait(false);
                 var stateBody = await LocalClientMessage.ReadAsync(http, stateResponse, LocalClientMessage.Has("agents"), ct).ConfigureAwait(false); // CB-2904
+                if (await LocalClientMessage.NotServedAsync(stateResponse, ct).ConfigureAwait(false) is { } notServed)
+                {
+                    await error.WriteLineAsync(notServed).ConfigureAwait(false);
+                    return 1;
+                }
+
                 if (Refused(stateResponse) is { } why)
                 {
                     await error.WriteLineAsync(why).ConfigureAwait(false);
@@ -82,10 +100,13 @@ public static class StatusCommand
             }
 
             var sb = new StringBuilder();
-            sb.Append(CultureInfo.InvariantCulture, $"project {cfg.Project ?? "-"} on {cfg.Server ?? "-"}\n");
+            var further = string.Equals(of.Project, cfg.Project, StringComparison.OrdinalIgnoreCase)
+                ? null : cfg.Projects.FirstOrDefault(p => string.Equals(p.Project, of.Project, StringComparison.OrdinalIgnoreCase));
+            sb.Append(CultureInfo.InvariantCulture, $"project {(further is null ? cfg.Project : further.Project) ?? "-"} on {(further is null ? cfg.Server : further.Server) ?? "-"}\n");
             foreach (var h in handles)
             {
-                using var reportResponse = await http.GetAsync($"/api/local/agents/{Uri.EscapeDataString(h)}/report", ct).ConfigureAwait(false);
+                var name = (of with { Handle = h }).ToString();
+                using var reportResponse = await http.GetAsync($"{of.Prefix}/api/local/agents/{Uri.EscapeDataString(h)}/report", ct).ConfigureAwait(false);
                 var report = await LocalClientMessage.ReadAsync(http, reportResponse,
                     r => LocalClientMessage.Has("report")(r) || LocalClientMessage.Has("mode")(r), ct).ConfigureAwait(false);
                 if (Refused(reportResponse) is { } why)
@@ -94,17 +115,23 @@ public static class StatusCommand
                     return 3;
                 }
 
+                if (await LocalClientMessage.NotServedAsync(reportResponse, ct).ConfigureAwait(false) is { } notServed)
+                {
+                    await error.WriteLineAsync($"{name}: {notServed}").ConfigureAwait(false);
+                    return 1;
+                }
+
                 if (reportResponse.StatusCode == System.Net.HttpStatusCode.NotFound)
                 {
-                    sb.Append(CultureInfo.InvariantCulture, $"\n{h}: not homed on this device\n");
+                    sb.Append(CultureInfo.InvariantCulture, $"\n{name}: not homed on this device\n");
                     continue;
                 }
 
                 reportResponse.EnsureSuccessStatusCode();
-                using var runsResponse = await http.GetAsync($"/api/local/runs?handle={Uri.EscapeDataString(h)}", ct).ConfigureAwait(false);
+                using var runsResponse = await http.GetAsync($"{of.Prefix}/api/local/runs?handle={Uri.EscapeDataString(h)}", ct).ConfigureAwait(false);
                 var runs = await LocalClientMessage.ReadAsync(http, runsResponse, r => r.ValueKind == JsonValueKind.Array, ct).ConfigureAwait(false);
                 runsResponse.EnsureSuccessStatusCode();
-                sb.Append('\n').Append(Format(h, report, runs));
+                sb.Append('\n').Append(Format(name, report, runs));
             }
 
             await output.WriteAsync(sb.ToString()).ConfigureAwait(false);

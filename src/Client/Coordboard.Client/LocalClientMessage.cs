@@ -47,6 +47,25 @@ public static class LocalClientMessage
     /// <summary>The same line as in the user guide. The kernel cuts a process name to 15 characters.</summary>
     internal const string TakeBus = "export $(tr '\\0' '\\n' < /proc/$(pgrep -o -x coordboard-clie)/environ | grep ^DBUS_SESSION_BUS_ADDRESS=)";
 
+    /// <summary>How the client answers (404) a call under /projects/{key} for a project it does not serve; the key follows.</summary>
+    internal const string NotServed = "This client does not serve project";
+
+    /// <summary>CB-4318: that answer's sentence, or null for any other answer (an unknown agent is a 404 too).</summary>
+    internal static async Task<string?> NotServedAsync(HttpResponseMessage response, CancellationToken ct = default)
+    {
+        if (response.StatusCode != System.Net.HttpStatusCode.NotFound) return null;
+        try
+        {
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            return body.RootElement.ValueKind == JsonValueKind.Object && body.RootElement.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String
+                && detail.GetString() is { } text && text.StartsWith(NotServed, StringComparison.Ordinal) ? text : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>Whether a call to the running client failed on the way, so <see cref="NoAnswer"/> says why.</summary>
     public static bool IsNoAnswer(Exception e, CancellationToken ct = default) =>
         e is HttpRequestException || (e is TaskCanceledException && !ct.IsCancellationRequested);

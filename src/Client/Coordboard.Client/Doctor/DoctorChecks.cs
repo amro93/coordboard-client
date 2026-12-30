@@ -556,7 +556,7 @@ public static class DoctorChecks
                 yield return new($"waiting-for-session:{a.Handle}", "waiting-for-session", a.Handle, Severities.Medium,
                     $"{a.Handle} has work waiting and no session",
                     $"wakes waiting since {since:u} ({(int)(c.Now - since).TotalMinutes} min); nothing was claimed",
-                    $"Start {a.Handle}'s app on its last conversation: coordboard-client doctor restart {a.Handle} --yes.", FixKinds.Confirm, "CB-370");
+                    $"Start {a.Handle}'s app on its last conversation: coordboard-client doctor restart {Agents.FolderOwner.Address(a.Handle, c.Config)} --yes.", FixKinds.Confirm, "CB-370");
             }
         }
     }
@@ -575,7 +575,7 @@ public static class DoctorChecks
                 yield return new($"fallback-failed:{a.Handle}", "fallback-failed", a.Handle, Severities.Medium,
                     $"{a.Handle} cannot start: the client gave up",
                     $"gave up {failedAt:u}: {detail}",
-                    $"Fix how {a.Handle} runs — a run recipe on the agent's page, or its app CLI installed — then start it: coordboard-client doctor restart {a.Handle} --yes.",
+                    $"Fix how {a.Handle} runs — a run recipe on the agent's page, or its app CLI installed — then start it: coordboard-client doctor restart {Agents.FolderOwner.Address(a.Handle, c.Config)} --yes.",
                     FixKinds.Manual, "CB-721");
             }
         }
