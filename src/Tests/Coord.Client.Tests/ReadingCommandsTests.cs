@@ -759,7 +759,7 @@ public sealed class ReadingCommandsTests : IDisposable
         var acp = new ConsoleSessionTests.FakeAcp();
         var manager = new Coordboard.Client.Agents.AgentConsole.ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, reading: reading);
         (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
-        bool Shown() { lock (h.Api.ConsoleUploads) return h.Api.ConsoleUploads.SelectMany(u => u.Request.Events).Any(e => e.Kind == "permission.requested"); }
+        bool Shown() => h.Api.ConsoleUploads.SelectMany(u => u.Request.Events).Any(e => e.Kind == "permission.requested");
         (await Ask(acp, "cat docs/a.md")).ShouldBeTrue();
         Shown().ShouldBeFalse();
         var writes = Ask(acp, "touch x");

@@ -65,14 +65,9 @@ public sealed class ConsoleBudgetTests
             return Budget.CheckAsync(CancellationToken.None);
         }
 
-        public string[] Closed(string handle)
-        {
-            lock (H.Api.ConsoleUploads)
-            {
-                return [.. H.Api.ConsoleUploads.Where(u => u.Handle == handle).SelectMany(u => u.Request.Events).Where(e => e.Kind == "session.closed")
-                    .Select(e => e.Data.GetProperty("reason").GetString()!)];
-            }
-        }
+        public string[] Closed(string handle) =>
+            [.. H.Api.ConsoleUploads.Where(u => u.Handle == handle).SelectMany(u => u.Request.Events).Where(e => e.Kind == "session.closed")
+                .Select(e => e.Data.GetProperty("reason").GetString()!)];
 
         public int Logged(string part) => H.Log.Snapshot().Count(e => e.Message.Contains(part, StringComparison.Ordinal));
 
@@ -202,11 +197,8 @@ public sealed class ConsoleBudgetTests
         await HostHarness.Eventually(() => Reopening(rig.H.Api) is not null);
         Reopening(rig.H.Api)!.ShouldStartWith("the agent and what it started used 2.0 GB");
 
-        static string? Reopening(FakeServerApi api)
-        {
-            lock (api.ConsoleUploads)
-                return api.ConsoleUploads.SelectMany(u => u.Request.Events).FirstOrDefault(e => e.Kind == "session.reopening")?.Data.GetProperty("after").GetString();
-        }
+        static string? Reopening(FakeServerApi api) =>
+            api.ConsoleUploads.SelectMany(u => u.Request.Events).FirstOrDefault(e => e.Kind == "session.reopening")?.Data.GetProperty("after").GetString();
     }
 
     [Fact]

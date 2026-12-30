@@ -279,9 +279,7 @@ public sealed class ClaudeStartModeTests : IDisposable
         await manager.PromptAsync(Handle, null, "go on", "alice");
 
         await HostHarness.Eventually(() =>
-        {
-            lock (h.Api.ConsoleUploads) return h.Api.ConsoleUploads.SelectMany(u => u.Request.Events).Any(e => e.Kind == "error" && e.Data.GetRawText().Contains("permission checks"));
-        });
+            h.Api.ConsoleUploads.SelectMany(u => u.Request.Events).Any(e => e.Kind == "error" && e.Data.GetRawText().Contains("permission checks")));
         acp.Session!.Prompts.ShouldBeEmpty();
         await manager.CloseAsync(Handle, "test");
     }
