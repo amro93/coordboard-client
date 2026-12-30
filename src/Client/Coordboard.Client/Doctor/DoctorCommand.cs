@@ -46,7 +46,7 @@ public static class DoctorCommand
         var prefix = project is null ? "" : "/projects/" + Uri.EscapeDataString(project);
         if (args.FirstOrDefault() == "restart")
         {
-            return await RestartAsync(http, prefix, args, output, error, ct).ConfigureAwait(false);
+            return await RestartAsync(http, project, args, output, error, ct).ConfigureAwait(false);
         }
 
         var fix = args.Contains("--fix");
@@ -89,15 +89,16 @@ public static class DoctorCommand
     }
 
     /// <summary>
-    /// CB-370: <c>doctor restart &lt;handle&gt; [--yes] [--pid N]</c>. Exit code 0 = restarted, 2 = needs --yes (nothing
+    /// CB-370: <c>doctor restart &lt;handle | PROJECT/handle&gt; [--project KEY] [--yes] [--pid N]</c>. Exit code 0 = restarted, 2 = needs --yes (nothing
     /// done), 1 = refused, failed or not verified, 3 = the client did not answer.
     /// </summary>
-    private static async Task<int> RestartAsync(HttpClient http, string prefix, string[] args, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> RestartAsync(HttpClient http, string? project, string[] args, TextWriter output, TextWriter error, CancellationToken ct)
     {
-        var handle = args.Skip(1).FirstOrDefault(a => !a.StartsWith('-'));
-        if (handle is null)
+        // CB-4318: PROJECT/handle as in run, mcp and link: the doctor's own advice names an agent of a further project so.
+        var agent = AgentAddress.From(StatusCommand.HandleArg([.. args.Skip(1)], "--pid"), project, out var problem);
+        if (agent is null || problem is not null)
         {
-            await error.WriteLineAsync("usage: coordboard-client doctor restart <handle> [--yes] [--pid N]").ConfigureAwait(false);
+            await error.WriteLineAsync(problem ?? "usage: coordboard-client doctor restart <handle | PROJECT/handle> [--project KEY] [--yes] [--pid N]").ConfigureAwait(false);
             return 1;
         }
 
@@ -106,8 +107,14 @@ public static class DoctorCommand
         string json;
         try
         {
-            using var resp = await http.PostAsJsonAsync($"{prefix}/api/local/agents/{Uri.EscapeDataString(handle)}/restart",
+            using var resp = await http.PostAsJsonAsync($"{agent.Prefix}/api/local/agents/{Uri.EscapeDataString(agent.Handle)}/restart",
                 new { confirm = args.Contains("--yes"), pid }, ct).ConfigureAwait(false);
+            if (await LocalClientMessage.NotServedAsync(resp, ct).ConfigureAwait(false) is { } notServed)
+            {
+                await error.WriteLineAsync($"doctor restart {agent}: {notServed}").ConfigureAwait(false);
+                return 1;
+            }
+
             resp.EnsureSuccessStatusCode();
             json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         }
@@ -123,7 +130,7 @@ public static class DoctorCommand
         }
         else
         {
-            await output.WriteLineAsync(FormatRestart(json)).ConfigureAwait(false);
+            await output.WriteLineAsync(FormatRestart(json, agent.ToString())).ConfigureAwait(false);
         }
 
         using var doc = JsonDocument.Parse(json);
@@ -135,13 +142,13 @@ public static class DoctorCommand
         };
     }
 
-    /// <summary>A restart result as text. Public for tests.</summary>
-    public static string FormatRestart(string json)
+    /// <summary>A restart result as text, for the agent as it was named. Public for tests.</summary>
+    public static string FormatRestart(string json, string? agent = null)
     {
         using var doc = JsonDocument.Parse(json);
         var r = doc.RootElement;
         string S(string name) => r.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
-        return $"doctor restart {S("handle")}: {S("outcome")}: {S("detail")}";
+        return $"doctor restart {agent ?? S("handle")}: {S("outcome")}: {S("detail")}";
     }
 
     /// <summary>The doctor report after the fixes (the "after" of a fix report).</summary>
