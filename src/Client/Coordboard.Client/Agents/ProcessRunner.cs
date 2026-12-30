@@ -70,7 +70,7 @@ public sealed class SystemProcessRunner(AcpProcessLedger? ledger = null) : IProc
         }
 
         var written = spec.Owner is null ? null : ledger;
-        if (written is { Client.Length: > 0 }) psi.Environment[AcpProcessLedger.StartedBy] = written.Client; // CB-4053
+        written?.Mark(psi); // CB-4053
         return new SystemAgentProcess(psi, spec.StdIn, spec.TakesMessages, ownGroup: OperatingSystem.IsWindows() || setsid is not null, written, spec.Owner);
     }
 
