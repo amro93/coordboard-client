@@ -101,7 +101,7 @@ public sealed class ClaudeStartModeTests : IDisposable
     {
         using var h = Harness(Bypass);
         ModeOf(await RunAsync(h)).ShouldBe("bypassPermissions");
-        await HostHarness.Eventually(() => !h.Host.Find(Handle)!.Running);
+        await h.EndedAsync(Handle);
 
         // Back to checks, bypass switched off for the project, a person who no longer answers for the computer: the board says "checks".
         h.Api.StartMode = _ => new StartModeAnswer(StartModeAnswer.Checks, "setting_off");

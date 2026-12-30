@@ -124,7 +124,7 @@ public sealed class WakingGuardTests
             var p = h.Runner.Last;
             h.Clock.Advance(TimeSpan.FromMinutes(2)); // slow failure: does not count
             p.ExitWith(1);
-            await HostHarness.Eventually(() => !h.Host.Find(Agent)!.Running);
+            await h.EndedAsync(Agent);
             h.Host.Find(Agent)!.BackoffUntil = null; // keep the level, clear the wait for the next fast failure
         }
 
