@@ -437,8 +437,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
     // ───────────────────────── wake ─────────────────────────
 
+    /// <summary>A wake for a pushed message. The caller tries it again when it fails for a reason that passes (CB-2973).</summary>
     public Task<WakeResult> WakeByParticipantAsync(Guid participantId, string reason, CancellationToken ct = default) =>
-        FindByParticipant(participantId) is { } a ? WakeAsync(a.Handle, reason, ct) : Task.FromResult(new WakeResult(WakeOutcome.Unknown));
+        FindByParticipant(participantId) is { } a ? WakeAsync(a.Handle, reason, callerRetries: true, ct) : Task.FromResult(new WakeResult(WakeOutcome.Unknown));
 
     /// <summary>
     /// A wake a person asked for (the local page's Wake): it runs even when the agent's unread set has not changed
@@ -683,7 +684,10 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     /// <summary>CB-3608: the folder the board gave the agent is still being judged, so its settings don't count as applied yet.</summary>
     internal bool CheckingFolder(string handle) => _checkingFolder.GetValueOrDefault(handle) > 0;
 
-    public async Task<WakeResult> WakeAsync(string handle, string reason, CancellationToken ct = default)
+    public Task<WakeResult> WakeAsync(string handle, string reason, CancellationToken ct = default) =>
+        WakeAsync(handle, reason, callerRetries: false, ct);
+
+    private async Task<WakeResult> WakeAsync(string handle, string reason, bool callerRetries, CancellationToken ct)
     {
         if (_stopping || !_agents.TryGetValue(handle, out var a))
         {
@@ -797,7 +801,13 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
         try
         {
-            return await WakeCoreAsync(a, reason, ct);
+            var result = await WakeCoreAsync(a, reason, ct);
+            lock (a.Gate)
+            {
+                a.WakeRetries = 0;
+            }
+
+            return result;
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -807,7 +817,24 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 _deviceTokens.Invalidate();
             }
 
-            return new WakeResult(WakeOutcome.Failed);
+            var passes = Passes(e);
+            lock (a.Gate)
+            {
+                a.MissedWake = passes;
+            }
+
+            if (passes && !callerRetries && !ct.IsCancellationRequested) RetryWakeLater(a);
+            return new WakeResult(WakeOutcome.Failed, TryAgain: passes);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            lock (a.Gate)
+            {
+                a.MissedWake = true; // the HTTP time limit, not the client's own end
+            }
+
+            if (!callerRetries) RetryWakeLater(a);
+            throw;
         }
         finally
         {
@@ -830,6 +857,66 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 _ = WakeAsync(a.Handle, "queued wake");
             }
         }
+    }
+
+    /// <summary>CB-2973: a failure that passes by itself: no connection, a time limit, or a board that is busy or restarts.</summary>
+    private static bool Passes(Exception e) =>
+        e is HttpRequestException or IOException or TimeoutException or ServerApiException { Status: 408 or 429 or >= 500 };
+
+    /// <summary>CB-2973: the board is back: wakes once each agent whose last wake failed because of it.</summary>
+    public void WakeMissed(CancellationToken ct = default)
+    {
+        foreach (var a in _agents.Values)
+        {
+            lock (a.Gate)
+            {
+                if (!a.MissedWake) continue;
+                a.MissedWake = false;
+                a.WakeRetries = 0;
+            }
+
+            _ = WakeAsync(a.Handle, "the board is back", ct);
+        }
+    }
+
+    /// <summary>CB-2973: how long after the last try of a wake the agent is woken once more, when the push stream never dropped.</summary>
+    public static readonly TimeSpan MissedWakeDelay = TimeSpan.FromMinutes(1);
+
+    /// <summary>CB-2973: a wake was given up although the push stream is up, so nothing will say "the board is back".</summary>
+    public void WakeMissedLater(Guid participantId)
+    {
+        if (FindByParticipant(participantId) is not { } a) return;
+        lock (a.Gate)
+        {
+            if (!a.MissedWake || a.NextWakeAt is not null) return;
+            a.WakeRetries = WakeRetryDelays.Length; // the caller has used up the tries: this one is the last
+        }
+
+        ScheduleWake(a, _clock.GetUtcNow() + MissedWakeDelay, "the last wake failed");
+    }
+
+    /// <summary>CB-2973: the waits before the tries of a wake that the host makes itself: as the push loop, and one a minute later.</summary>
+    private static readonly TimeSpan[] WakeRetryDelays =
+        [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8), MissedWakeDelay];
+
+    /// <summary>
+    /// CB-2973: a wake nobody follows (a push during a run, a back-off that is over) failed for a reason that passes: it is
+    /// tried again a few times. After the last one only a reconnect (<see cref="WakeMissed"/>) or a new wake goes on.
+    /// </summary>
+    private void RetryWakeLater(AgentState a)
+    {
+        DateTimeOffset at;
+        lock (a.Gate)
+        {
+            if (_stopping || a.WakeRetries >= WakeRetryDelays.Length) return;
+            var now = _clock.GetUtcNow();
+            at = now + WakeRetryDelays[a.WakeRetries];
+            if (a.NextWakeAt is { } next && next > now && next <= at) return; // a wake comes sooner anyway, and is followed here too
+            a.WakeRetries++;
+        }
+
+        _log.Write(LogKinds.Wake, a.Handle, $"the wake is tried again at {at:HH:mm:ss} UTC");
+        ScheduleWake(a, at, "the last wake failed");
     }
 
     /// <summary>
@@ -890,7 +977,44 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             return new WakeResult(WakeOutcome.NothingNew);
         }
 
-        var claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim, Supervised: supervised), ct);
+        // CB-2973: the board books the messages when it answers, before the agent has them. On disk first, so an answer that is
+        // lost, or a client that ends before it comes, leaves a trace for the next wake.
+        DateTimeOffset? unanswered;
+        lock (a.Gate)
+        {
+            unanswered = a.ClaimUnansweredSince;
+            a.ClaimUnansweredSince ??= _clock.GetUtcNow();
+        }
+
+        Save();
+        ClaimResponse claim;
+        try
+        {
+            claim = await _api.ClaimAsync(deviceToken, project, a.Handle, new ClaimRequest(claimSession, cfg.BatchSize, ClaimCard: autoClaim, Supervised: supervised), ct);
+        }
+        catch (ServerApiException e) when (e.Status < 500)
+        {
+            lock (a.Gate)
+            {
+                a.ClaimUnansweredSince = unanswered; // refused: this claim booked nothing
+            }
+
+            throw;
+        }
+
+        var holds = claim.CardClaimed || claim.Messages.Count > 0;
+        lock (a.Gate)
+        {
+            a.MissedWake = false;
+            if (unanswered is null) a.ClaimUnansweredSince = null;
+            if (holds)
+            {
+                a.ClaimedMessages = [.. claim.Messages.Select(m => m.Number)];
+                a.ClaimedCard = claim.CurrentCard?.Key;
+            }
+        }
+
+        if (holds) Save();
         if (preFresh)
         {
             lock (a.Gate)
@@ -914,23 +1038,93 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
         try
         {
-            return await StartFromClaimAsync(a, reason, cfg, project, deviceToken, preFresh, freshReason, claimSession, claim, now, ct);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            if (claim.CardClaimed || claim.Messages.Count > 0)
+            if (unanswered is { } since) await TakeUpLostClaimAsync(a, deviceToken, project, claim, since, autoClaim, ct);
+            var result = await StartFromClaimAsync(a, reason, cfg, project, deviceToken, preFresh, freshReason, claimSession, claim, now, ct);
+            lock (a.Gate)
             {
-                lock (a.Gate)
-                {
-                    a.ResumeInterrupted = true;
-                    a.InterruptedCard = claim.CurrentCard?.Key ?? a.InterruptedCard;
-                    a.InterruptedMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
-                }
+                a.ClaimedMessages = [];
+                a.ClaimedCard = null;
+            }
+
+            return result;
+        }
+        catch
+        {
+            // Also when the client ends or a call ran into the time limit (CB-2973): the board gives these messages out only once.
+            lock (a.Gate)
+            {
+                if (holds) KeepClaimedForNextRun(a);
             }
 
             throw;
         }
     }
+
+    /// <summary>CB-2973: under <see cref="AgentState.Gate"/>: what was claimed and reached no run goes into the next one.</summary>
+    private static void KeepClaimedForNextRun(AgentState a)
+    {
+        if (!a.ResumeInterrupted) a.InterruptedUnseen = true; // else the prompt speaks of a run the agent has seen
+        a.ResumeInterrupted = true;
+        a.InterruptedCard = a.ClaimedCard ?? a.InterruptedCard;
+        a.InterruptedMessages = [.. a.InterruptedMessages.Union(a.ClaimedMessages)];
+        a.ClaimedMessages = [];
+        a.ClaimedCard = null;
+    }
+
+    /// <summary>CB-2973: how far this computer's clock and the board's may be apart when a lost claim's messages are looked for.</summary>
+    private static readonly TimeSpan ClaimClockSlack = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// CB-2973: an earlier claim got no answer, but the board may have booked it. The messages it has handed out since then, and
+    /// that no run here ever had, go into this wake's run; so does a card it claimed for the agent. A message that only informs
+    /// (<see cref="IsOnlyInformation"/>) starts no run.
+    /// </summary>
+    private async Task TakeUpLostClaimAsync(AgentState a, string deviceToken, string project, ClaimResponse claim, DateTimeOffset since, bool askedForCard, CancellationToken ct)
+    {
+        IReadOnlyList<ReceiptStateDto> open = [];
+        try
+        {
+            open = await _api.GetReceiptsAsync(deviceToken, project, a.Handle, openOnly: true, ct);
+        }
+        catch (ServerApiException e) when (!Passes(e))
+        {
+            // Refused, and it will be again: don't hold up the wake for it. Any other failure ends the wake; the next one asks again.
+            _log.Write(LogKinds.Error, a.Handle, $"could not look for the messages of a claim without an answer: {e.Message}");
+        }
+
+        List<long> lost;
+        string? card;
+        lock (a.Gate)
+        {
+            var known = a.Runs.SelectMany(r => r.AllMessages).Concat(a.InterruptedMessages).Concat(claim.Messages.Select(m => m.Number)).ToHashSet();
+            lost = [.. open
+                .Where(r => r.DeliveredAt >= since - ClaimClockSlack && r.DoneAt is null && !r.Blocked && !r.Held
+                            && !IsOnlyInformation(r) && !known.Contains(r.Number))
+                .Select(r => (long)r.Number)];
+            card = askedForCard && !claim.CardClaimed && claim.CurrentCard is { } c
+                   && !string.Equals(a.Runs.LastOrDefault(r => !r.HandStarted)?.Card, c.Key, StringComparison.Ordinal) ? c.Key : null;
+            a.ClaimUnansweredSince = null;
+            if (lost.Count == 0 && card is null) return;
+            if (!a.ResumeInterrupted) a.InterruptedUnseen = true;
+            a.ResumeInterrupted = true;
+            a.InterruptedCard = card ?? a.InterruptedCard;
+            a.InterruptedMessages = [.. a.InterruptedMessages.Union(lost)];
+        }
+
+        Save();
+        var what = string.Join(", ", lost.Select(n => $"#{n}").Concat(card is null ? [] : [card]));
+        _log.Write(LogKinds.Claim, a.Handle, $"the board had handed out {what} in a claim whose answer never came: the next run gets it");
+    }
+
+    /// <summary>The board events that mean there is work to take (the board's own list: InboxClaimService.WorkNoticePrefixes).</summary>
+    private static readonly string[] WorkEvents =
+        ["Board event: Work ready", "Board event: Code review waiting", "Board event: Changes requested", "Board event: Merge queue"];
+
+    /// <summary>CB-2973: an "info" message, or a board event about anything but work to take. A receipt does not name the message's kind.</summary>
+    private static bool IsOnlyInformation(ReceiptStateDto r) =>
+        string.Equals(r.Priority, "info", StringComparison.OrdinalIgnoreCase)
+        || (string.Equals(r.From, "board", StringComparison.Ordinal) && r.Title.StartsWith("Board event: ", StringComparison.Ordinal)
+            && !Array.Exists(WorkEvents, w => r.Title.StartsWith(w, StringComparison.Ordinal)));
 
     private async Task<WakeResult> StartFromClaimAsync(
         AgentState a, string reason, Config.ClientConfig cfg, string project, string deviceToken,
@@ -1257,8 +1451,12 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             a.InterruptedCard = null;
             // CB-3801: a resumed run that is cut off again must not lose what it took over.
             a.RunMessages = [.. a.InterruptedMessages.Union(claim.Messages.Select(m => m.Number))];
+            var claimed = claim.Messages.Select(m => m.Number).ToList();
+            List<long> tookOver = [.. a.InterruptedMessages.Except(claimed)];
             a.InterruptedMessages = [];
             a.InterruptedUnseen = false;
+            a.ClaimedMessages = []; // CB-2973: the run has them now
+            a.ClaimedCard = null;
             a.SameUnreadRepeats = 0;
             a.StuckReported = false;
             a.StuckReason = null;
@@ -1276,7 +1474,8 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 StartedAt = now,
                 FreshSession = fresh,
                 Card = claim.CurrentCard?.Key,
-                MessageNumbers = claim.Messages.Select(m => m.Number).ToList(),
+                MessageNumbers = claimed,
+                TookOver = tookOver,
                 UnreadFingerprint = claim.UnreadFingerprint,
             };
             a.RunId = run.RunId;
@@ -4548,6 +4747,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 SessionNeverBegan = a.SessionNeverBegan,
                 NewConversationBecause = a.NewConversationBecause,
                 InterruptedUnseen = a.InterruptedUnseen,
+                ClaimUnansweredSince = a.ClaimUnansweredSince,
+                ClaimedMessages = [.. a.ClaimedMessages],
+                ClaimedCard = a.ClaimedCard,
                 LastStartFailed = a.LastStartFailed,
                 StartFailures = a.StartFailures,
                 LastProgressNote = a.LastProgressNote,
@@ -4736,6 +4938,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
         a.ResumeInterrupted = s.ResumeInterrupted;
         a.InterruptedCard = s.InterruptedCard;
         a.InterruptedMessages = s.InterruptedMessages ?? [];
+        a.ClaimUnansweredSince = s.ClaimUnansweredSince;
+        a.ClaimedMessages = s.ClaimedMessages ?? [];
+        a.ClaimedCard = s.ClaimedCard;
+        if (a.ClaimedMessages.Count > 0 || a.ClaimedCard is not null) KeepClaimedForNextRun(a); // CB-2973: the client ended before their run began
         a.DiedRuns = s.DiedRuns;
         a.LostBackground = s.LostBackground;
         a.RunStarts.AddRange(s.RunStarts ?? []);
@@ -4754,7 +4960,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 a.ResumeInterrupted = true;
                 a.InterruptedCard = cut.Card;
-                a.InterruptedMessages = [.. cut.MessageNumbers];
+                a.InterruptedMessages = [.. cut.AllMessages];
                 if (s.Background is { Count: > 0 } background) a.LostBackground = new LostBackground(background, InterruptedReason); // CB-2351
             }
         }

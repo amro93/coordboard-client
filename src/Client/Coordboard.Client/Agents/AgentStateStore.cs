@@ -32,6 +32,11 @@ public sealed class SavedAgent
     public bool SessionNeverBegan { get; set; }
     public string? NewConversationBecause { get; set; }
     public bool InterruptedUnseen { get; set; }
+
+    /// <summary>CB-2973: a claim without an answer, and what a claim gave that no run has yet.</summary>
+    public DateTimeOffset? ClaimUnansweredSince { get; set; }
+    public List<long> ClaimedMessages { get; set; } = [];
+    public string? ClaimedCard { get; set; }
     public bool LastStartFailed { get; set; }
 
     public int StartFailures { get; set; }

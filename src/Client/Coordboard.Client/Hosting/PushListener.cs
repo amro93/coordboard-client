@@ -87,8 +87,9 @@ public sealed class PushListener(
     // (a pause or a STOP must reach the start). Each run of RunAsync keeps its own positions per project, and a wake keeps
     // the position it started in. The saved cursor never passes a wake still running: when the client ends during one (or
     // the listener starts again), the board replays that event.
-    public const int MaxWakeAttempts = 3;
+    public const int MaxWakeAttempts = 5;
 
+    /// <summary>The wait before the second try; it doubles with each further one (CB-2973), 15 s in all.</summary>
     public static readonly TimeSpan WakeRetryDelay = TimeSpan.FromSeconds(1);
 
     private readonly object _cursorGate = new();
@@ -153,7 +154,7 @@ public sealed class PushListener(
                 {
                     if (State != "live")
                     {
-                        Live();
+                        Live(work);
                         streamStarted = clock.GetUtcNow(); // CB-30: only a stream that went live can count as cut
                         if (Reconnects > 0 && saved == 0)
                         {
@@ -241,13 +242,14 @@ public sealed class PushListener(
         State = "off";
     }
 
-    private void Live()
+    private void Live(CancellationToken work)
     {
         State = "live";
         ConnectedAt = clock.GetUtcNow();
         UnreachableSince = null;
         _alertEvents.BoardUp();
         log.Write(LogKinds.Push, null, Mode == "long-poll" ? "push connected (long-poll)" : "push connected");
+        host.WakeMissed(work); // CB-2973: the board replays no event whose wake was given up
     }
 
     private readonly Queue<DateTimeOffset> _gaps = new();
@@ -283,7 +285,7 @@ public sealed class PushListener(
         var saved = Position(project); // CB-2871: from the position in memory: a poll during a wake does not ask for applied events
         var asked = clock.GetUtcNow();
         var r = await api.PollEventsAsync(BoardBearer.Device, project, saved, saved > 0 ? PollWaitSeconds : 0, ct);
-        if (State != "live") Live();
+        if (State != "live") Live(work);
         if (r.Events.Count == 0 && !r.Resync && saved > 0 && clock.GetUtcNow() - asked < TimeSpan.FromSeconds(1))
         {
             // The board answered an empty poll at once (it should wait): don't hammer it.
@@ -421,32 +423,40 @@ public sealed class PushListener(
     {
         for (var attempt = 1; ; attempt++)
         {
+            string why;
             try
             {
-                await host.WakeByParticipantAsync(participantId, reason, ct);
-                break;
+                var result = await host.WakeByParticipantAsync(participantId, reason, ct);
+                if (!result.TryAgain) break;
+                why = "see the line above"; // the host has logged the error (CB-2973)
             }
             catch (Exception) when (ct.IsCancellationRequested)
             {
                 return; // the client is ending: the event stays in flight and unsaved, so the next start replays it
             }
-            catch (Exception ex) when (attempt < MaxWakeAttempts)
-            {
-                // CB-2871: a claim that ran into the HTTP time limit is tried again, a few times only (CB-1880).
-                log.Write(LogKinds.Error, null, $"push wake ({reason}) failed, tries again: {ex.Message}");
-                try
-                {
-                    await Task.Delay(WakeRetryDelay, clock, ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-            }
             catch (Exception ex)
             {
-                log.Write(LogKinds.Error, null, $"push wake ({reason}) failed {attempt} times and is given up: {ex.Message}");
+                why = ex.Message; // CB-2871: a claim that ran into the HTTP time limit
+            }
+
+            if (ct.IsCancellationRequested) return;
+            if (attempt >= MaxWakeAttempts)
+            {
+                // A few times only (CB-1880). The agent is woken once more when the board is back (Live), or, when the stream
+                // never dropped, a little later.
+                log.Write(LogKinds.Error, null, $"push wake ({reason}) failed {attempt} times and is given up: {why}");
+                if (State == "live") host.WakeMissedLater(participantId);
                 break;
+            }
+
+            log.Write(LogKinds.Error, null, $"push wake ({reason}) failed, tries again: {why}");
+            try
+            {
+                await Task.Delay(WakeRetryDelay * Math.Pow(2, attempt - 1), clock, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
         }
 
