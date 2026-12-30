@@ -74,6 +74,9 @@ const dialog = (page: Page) => page.getByTestId("claude-options");
 const openOptions = async (page: Page) => {
   await page.getByTestId("action-start-options").click();
   await expect(dialog(page).getByRole("heading", { name: "Chosen options" })).toBeVisible();
+  // CB-4059: the mouse still stands where the button was, beside or on a field: its hint would open and take the first Escape.
+  await page.mouse.move(1, 1, { steps: 5 });
+  await expect(page.locator("[data-slot=tooltip]")).toHaveCount(0);
 };
 
 test("options are chosen, seen in the command, saved, and there again", async ({ page }) => {
@@ -191,6 +194,18 @@ test("closing with unsaved changes asks first, also with Escape", async ({ page 
   await page.getByTestId("confirm-yes").click();
   await expect(dialog(page)).toHaveCount(0);
   await expect(page.getByTestId("agent-drawer")).toBeVisible();
+});
+
+test("CB-4059: an Escape in the same moment as a change asks too", async ({ page }) => {
+  await open(page, { chosen: { effort: "low" } });
+  await openOptions(page);
+  await page.getByLabel("--effort").evaluate((el: HTMLSelectElement) => {
+    el.value = "high";
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  await expect(page.getByRole("dialog", { name: "Close without saving?" })).toBeVisible();
+  await expect(dialog(page)).toBeVisible();
 });
 
 test("only a Claude Code agent has start options", async ({ page }) => {
