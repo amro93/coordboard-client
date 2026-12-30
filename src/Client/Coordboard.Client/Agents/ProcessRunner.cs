@@ -106,7 +106,7 @@ public sealed class SystemProcessRunner(AcpProcessLedger? ledger = null) : IProc
             {
                 Volatile.Write(ref _row, row);
                 if (_process.HasExited) Forget(); // its end may have come before the row
-                else if (!OperatingSystem.IsWindows()) _ = LookAgainAsync();
+                else _ = LookAgainAsync();
             }
 
             _process.BeginOutputReadLine();
@@ -196,7 +196,10 @@ public sealed class SystemProcessRunner(AcpProcessLedger? ledger = null) : IProc
             if (Volatile.Read(ref _row) is { } row && !AcpProcessLedger.LeftSomething(row) && Interlocked.Exchange(ref _row, null) is { } last) _ledger!.Remove(last);
         }
 
-        /// <summary>Not Windows: the process became another program after its start (setsid, a script's <c>env</c>): what it is now is written.</summary>
+        /// <summary>
+        /// Not Windows: the process became another program after its start (setsid, a script's <c>env</c>): what it is now is written.
+        /// Windows: what could not be named right after the start is.
+        /// </summary>
         private void WriteProgram()
         {
             if (Volatile.Read(ref _row) is not { } row) return;
@@ -208,6 +211,12 @@ public sealed class SystemProcessRunner(AcpProcessLedger? ledger = null) : IProc
         /// <summary>An agent that says nothing is looked at once more.</summary>
         private async Task LookAgainAsync()
         {
+            if (Volatile.Read(ref _row) is { Program.Length: 0 })
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+                WriteProgram();
+            }
+
             await Task.Delay(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             if (Volatile.Read(ref _spoke) == 0) WriteProgram();
         }
@@ -216,7 +225,7 @@ public sealed class SystemProcessRunner(AcpProcessLedger? ledger = null) : IProc
         {
             if (data is not null)
             {
-                if (Interlocked.Exchange(ref _spoke, 1) == 0 && !OperatingSystem.IsWindows()) WriteProgram();
+                if (Interlocked.Exchange(ref _spoke, 1) == 0) WriteProgram();
                 _output.Writer.TryWrite(data);
             }
         }

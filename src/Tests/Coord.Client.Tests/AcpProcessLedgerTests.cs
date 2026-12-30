@@ -100,10 +100,11 @@ public sealed class AcpProcessLedgerTests : IDisposable
         await HostHarness.Eventually(() => Pids().Length == 4);
         _store.LoadAcpProcesses().Select(r => r.Handle).ShouldBe(["kilo-dev", "claude-dev"], ignoreOrder: true);
         var all = Pids();
-        // Not Windows: the first answer writes the program again, for the process became another one after its start.
+        // The first answer writes the program again: not Windows, for the process became another one after its start; Windows, for it
+        // may have had no name yet. A busy machine needs a while for two answers.
         await first.SendMessageAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize"}""");
         await second.SendMessageAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize"}""");
-        await HostHarness.Eventually(() => _store.LoadAcpProcesses().All(r => ProcessIdentity.Of(r.Pid)?.Program == r.Program));
+        await HostHarness.Eventually(() => _store.LoadAcpProcesses().All(r => r.Program.Length > 0 && ProcessIdentity.Of(r.Pid)?.Program == r.Program), 30_000);
 
         await NewClient().ReapAsync();
 
@@ -392,6 +393,7 @@ public sealed class AcpProcessLedgerTests : IDisposable
         await HostHarness.Eventually(() => Pids().Length == 2);
         var all = Pids();
         _store.LoadAcpProcesses().ShouldHaveSingleItem().Handle.ShouldBe("kilo-dev");
+        await HostHarness.Eventually(() => _store.LoadAcpProcesses().Single().Program.Length > 0, 30_000); // Windows may name it a moment later
 
         await NewClient().ReapAsync();
 

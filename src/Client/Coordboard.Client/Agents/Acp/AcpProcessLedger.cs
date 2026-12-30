@@ -77,11 +77,11 @@ public sealed class AcpProcessLedger
 
     /// <summary>
     /// Not Windows: a process becomes another program without a new number (setsid, then a script's <c>env</c>, then node), so what
-    /// it is by the time it answers is written again.
+    /// it is by the time it answers is written again. Windows may not name a program right after its start (CB-3303): then the same.
     /// </summary>
     internal AcpProcessRow? Refresh(AcpProcessRow row)
     {
-        if (ProcessIdentity.Of(row.Pid) is not { } id || id.Started != row.Started || id.Program == row.Program) return row;
+        if (ProcessIdentity.Of(row.Pid) is not { } id || id.Started != row.Started || id.Program.Length == 0 || id.Program == row.Program) return row;
         var now = row with { Program = id.Program };
         return Try(() => _store.SaveAcpProcess(now)) ? now : row;
     }

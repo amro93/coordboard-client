@@ -246,7 +246,7 @@ public sealed class StdioAcpTransport : IAcpProcessTransport
         {
             while (!token.IsCancellationRequested && await proc.StandardOutput.ReadLineAsync(token).ConfigureAwait(false) is { } line)
             {
-                if (first && !OperatingSystem.IsWindows() && Volatile.Read(ref _row) is { } row)
+                if (first && Volatile.Read(ref _row) is { } row)
                 {
                     // Only if it is still the one that runs: a row taken off meanwhile stays off.
                     var now = _ledger!.Refresh(row);
