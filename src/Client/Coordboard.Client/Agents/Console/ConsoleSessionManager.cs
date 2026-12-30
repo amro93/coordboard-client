@@ -1482,11 +1482,6 @@ public sealed class ConsoleSessionManager(
             resume = open.LastAcpSessionId;
             lostReason = open.LostReason;
             onlyThat = open.OnlyThat && resume is not null;
-            // CB-4345: Claude Code gets the guidance in _meta.systemPrompt.append; resumed/attached conversations already started.
-            if (DefaultAdapters.NormalizeApp(AppFor(handle)) == Claude.ClaudeOptions.App || open.AttachedOnly || resume is not null)
-            {
-                open.GuidanceSent = true;
-            }
         }
 
         if (lostReason is not null) open.Uploader.Enqueue("session.reopening", new { after = lostReason });
@@ -1591,6 +1586,9 @@ public sealed class ConsoleSessionManager(
             open.OnlyThat = false; // from here on a lost session goes on as any other
             open.Folder = workDir;
             if (!session.Resumed) open.PersonsOwn = false;
+            // CB-4345: decide after open from session.Resumed (not pre-open resume id), so a failed session/load or a
+            // reopen that starts a new conversation still delivers the start rules on its first prompt.
+            open.GuidanceSent = DefaultAdapters.NormalizeApp(app) == Claude.ClaudeOptions.App || open.AttachedOnly || session.Resumed;
             open.Steps.Forget(); // CB-3484: a new process has no background agents
         }
 
@@ -2038,10 +2036,12 @@ public sealed class ConsoleSessionManager(
         ReportCommands(open, session);
         open.Uploader.Enqueue("user_prompt", new { text = prompt, by = by ?? (isWake ? "wake" : "you"), files = Names(files) });
         var sentPrompt = prompt;
+        var isSlashCommand = sentPrompt.TrimStart().StartsWith('/');
         bool prependGuidance;
         lock (open.Gate)
         {
-            prependGuidance = !open.GuidanceSent && !open.AttachedOnly && DefaultAdapters.NormalizeApp(AppFor(open.Handle)) != Claude.ClaudeOptions.App;
+            // CB-4345: never prepend before a slash command ("/..."); keep GuidanceSent false so the next normal prompt carries it.
+            prependGuidance = !isSlashCommand && !open.GuidanceSent && !open.AttachedOnly && DefaultAdapters.NormalizeApp(AppFor(open.Handle)) != Claude.ClaudeOptions.App;
             if (prependGuidance) open.GuidanceSent = true;
         }
 

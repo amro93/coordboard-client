@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Coordboard.Client.Agents;
+using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Agents.Claude;
 using Coordboard.Client.Config;
 using Coordboard.Client.Doctor;
@@ -40,7 +41,7 @@ public sealed class WorkGuidanceTests : IDisposable
     [InlineData("opencode", "write/edit", "read/grep/glob", "bash")]
     [InlineData("codex", "apply_patch", "your reading tools", "shell")]
     [InlineData("gemini-cli", "write_file/replace", "read_file/grep/glob", "run_shell_command")]
-    [InlineData("antigravity", "write_file/edit_file", "read_file/grep_search/find_by_name", "run_command")]
+    [InlineData("antigravity", "write_to_file/replace_file_content/multi_replace_file_content", "view_file/grep_search/find_by_name", "run_command")]
     [InlineData("goose", "text_editor", "text_editor", "shell")]
     [InlineData(null, "your file tools", "your reading tools", "the shell")]
     public void CB4345_start_text_covers_every_rule_in_each_apps_tool_words_and_fits_the_budget(string? app, string fileTools, string readTools, string shellTool)
@@ -53,11 +54,16 @@ public sealed class WorkGuidanceTests : IDisposable
         text.ShouldContain(readTools);
         text.ShouldContain(shellTool);
         text.ShouldContain("only inside your own work folder");
-        text.ShouldContain("one command per");
+        text.ShouldContain(shellTool == "the shell" ? "one command per shell call" : $"one command per {shellTool} call");
+        text.ShouldNotContain("per the shell call");
         text.ShouldContain("never /tmp");
         text.ShouldContain("Collect files before sending");
         text.ShouldContain("git push origin <branch name>");
         text.ShouldContain("one short command");
+
+        var singleLine = WorkGuidance.ForSingleLine(app);
+        singleLine.AsSpan().IndexOfAny("\r\n").ShouldBe(-1);
+        singleLine.ShouldContain("git push origin <branch name>");
 
         var batch = WorkGuidance.ForBatch(app);
         batch.AsSpan().IndexOfAny("\r\n\"%&|<>^!").ShouldBe(-1);
@@ -72,6 +78,7 @@ public sealed class WorkGuidanceTests : IDisposable
         using var h = new HostHarness(cfg => cfg.Agents["claude-1"] = new AgentLocalConfig { WorkDir = work, App = "claude-code" });
         h.AddAgent("claude-1", app: "claude-code");
         var expected = WorkGuidance.For("claude-code");
+        var expectedWindow = WorkGuidance.ForSingleLine("claude-code");
 
         var run = await h.Host.ClaudeStartArgsAsync("claude-1", ClaudeStartKind.Run, null, peek: true, ct: ct);
         var console = await h.Host.ClaudeStartArgsAsync("claude-1", ClaudeStartKind.Console, null, peek: true, ct: ct);
@@ -81,7 +88,8 @@ public sealed class WorkGuidanceTests : IDisposable
         runArgs.ShouldContain("--append-system-prompt=" + expected);
         console.Meta!["systemPrompt"]!["append"]!.GetValue<string>().ShouldBe(expected);
         var plannedWindow = ClaudeWindow.Plan(h.Config, "claude-1", work, null, @"C:\bin\coordboard-client.exe", out _, window)!;
-        plannedWindow.Args.ShouldContain("--append-system-prompt=" + expected);
+        plannedWindow.Args.ShouldContain("--append-system-prompt=" + expectedWindow);
+        plannedWindow.Args.ShouldAllBe(a => !a.Contains('\n') && !a.Contains('\r'));
 
         // User's append-system-prompt + client's start guidance must stay within ClaudeStartArgs.MaxLength (8000).
         var maxUser = ClaudeStartArgs.MaxLength - expected.Length - 2;
@@ -90,6 +98,137 @@ public sealed class WorkGuidanceTests : IDisposable
             .Error.ShouldBeNull();
         ClaudeStartArgs.Build(new Dictionary<string, JsonElement> { ["append-system-prompt"] = JsonSerializer.SerializeToElement(new string('a', maxUser + 1)) }, null, ctx)
             .Error.ShouldNotBeNull().ShouldContain("8000");
+    }
+
+    [Fact]
+    public void CB4345_windows_npm_claude_cmd_with_real_exe_sets_program_even_without_user_options()
+    {
+        var npm = Directory.CreateDirectory(Path.Combine(_root, "npm-with-exe")).FullName;
+        var cmd = Path.Combine(npm, "claude.cmd");
+        File.WriteAllText(cmd, "@echo off\r\n");
+        var real = Path.Combine(npm, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(real)!);
+        File.WriteAllText(real, "");
+
+        var run = ClaudeStartArgs.None.WithMode(false, root: false).WithGuidance(ClaudeStartKind.Run, cmd, windows: true);
+        run.Program.ShouldBe(real);
+        var runArgs = run.Before(["-p"]);
+        runArgs.ShouldContain("--append-system-prompt=" + WorkGuidance.For("claude-code"));
+        Should.NotThrow(() => SafeStart.For(run.Program!, runArgs, windows: true));
+
+        var cfg = new ConfigStore(Path.Combine(_root, "client-1.json"));
+        var work = Directory.CreateDirectory(Path.Combine(_root, "win-work")).FullName;
+        var window = ClaudeStartArgs.None.WithMode(false, root: false).WithGuidance(ClaudeStartKind.Window, cmd, windows: true);
+        window.Program.ShouldBe(real);
+        var planned = ClaudeWindow.Plan(cfg, "claude-1", work, null, @"C:\bin\coordboard-client.exe", out _, window)!;
+        planned.Program.ShouldBe(real);
+        planned.Args.ShouldContain("--append-system-prompt=" + WorkGuidance.ForSingleLine("claude-code"));
+        Should.NotThrow(() => SafeStart.For(planned.Program!, planned.Args, windows: true));
+    }
+
+    [Fact]
+    public void CB4345_windows_batch_only_claude_cmd_joins_user_append_prompt_with_space_and_passes_safe_start()
+    {
+        var npm = Directory.CreateDirectory(Path.Combine(_root, "npm-cmd-only")).FullName;
+        var cmd = Path.Combine(npm, "claude.cmd");
+        File.WriteAllText(cmd, "@echo off\r\n");
+        var batch = WorkGuidance.ForBatch("claude-code");
+
+        // No user options: stays on claude.cmd with single-line batch-safe guidance.
+        var plainRun = ClaudeStartArgs.None.WithMode(false, root: false).WithGuidance(ClaudeStartKind.Run, cmd, windows: true);
+        plainRun.Program.ShouldBeNull();
+        var plainArgs = plainRun.Before(["-p"]);
+        plainArgs.ShouldContain("--append-system-prompt=" + batch);
+        Should.NotThrow(() => SafeStart.For(cmd, plainArgs, windows: true));
+
+        // With user append-system-prompt: joined by a space (no line break), so SafeStart accepts claude.cmd.
+        var cfg = new ClientConfig();
+        foreach (var kind in new[] { ClaudeStartKind.Run, ClaudeStartKind.Window })
+        {
+            var built = ClaudeStartArgs.Build(
+                    new Dictionary<string, JsonElement> { ["append-system-prompt"] = JsonSerializer.SerializeToElement("Always be brief.") },
+                    null,
+                    new ClaudeStartContext(cfg, null, kind, Program: cmd))
+                .WithMode(false, root: false)
+                .WithGuidance(kind, cmd, windows: true);
+            built.Error.ShouldBeNull();
+            built.Program.ShouldBeNull();
+            var args = built.Before(["-p"]);
+            var append = args.Single(a => a.StartsWith("--append-system-prompt=", StringComparison.Ordinal));
+            append.ShouldBe("--append-system-prompt=Always be brief. " + batch);
+            append.AsSpan().IndexOfAny("\r\n\"%&|<>^!").ShouldBe(-1);
+            Should.NotThrow(() => SafeStart.For(cmd, args, windows: true));
+        }
+    }
+
+    [Fact]
+    public async Task CB4345_non_claude_console_decides_guidance_from_session_resumed_and_skips_slash_commands()
+    {
+        var work = Directory.CreateDirectory(Path.Combine(_root, "codex-work")).FullName;
+        var acp = new ConsoleSessionTests.FakeAcp();
+        var memory = new ConsoleSessionMemory(null);
+        using var h = new HostHarness(cfg => cfg.Agents["codex-1"] = new AgentLocalConfig { WorkDir = work, App = "codex", Acp = "fake-acp" });
+        h.AddAgent("codex-1", app: "codex");
+        var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, memory);
+        h.Host.AttachConsole(manager);
+
+        var sessionId = Guid.NewGuid();
+        (await manager.OpenAsync("codex-1", sessionId)).Status.ShouldBe("done");
+
+        // A slash command must stay first in the text, without guidance prepended before it.
+        (await manager.PromptAsync("codex-1", sessionId, "/help", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count == 1);
+        acp.Session!.Prompts[0].ShouldBe("/help");
+
+        // The first normal prompt gets codex-worded work guidance; the next normal prompt does not repeat it.
+        (await manager.PromptAsync("codex-1", sessionId, "fix the bug", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 2);
+        acp.Session!.Prompts[1].ShouldBe(WorkGuidance.Prepend("codex", "fix the bug"));
+
+        (await manager.PromptAsync("codex-1", sessionId, "follow up", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 3 && !manager.IsTurnRunning("codex-1"));
+        acp.Session!.Prompts[2].ShouldBe("follow up");
+
+        // When the session drops and reopen opens a NEW conversation (Resumed = false), guidance is sent again.
+        acp.Forgets = true;
+        var first = acp.Session!;
+        first.Die("process exited");
+        await HostHarness.Eventually(() => first.Disposed);
+
+        (await manager.PromptAsync("codex-1", sessionId, "after crash", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => !ReferenceEquals(acp.Session, first) && acp.Session!.Prompts.Count == 1 && !manager.IsTurnRunning("codex-1"));
+        acp.Session!.Resumed.ShouldBeFalse();
+        acp.Session!.Prompts[0].ShouldBe(WorkGuidance.Prepend("codex", "after crash"));
+
+        // When the session drops and reopen RESUMES the same conversation (Resumed = true), guidance is NOT repeated.
+        acp.Forgets = false;
+        var second = acp.Session!;
+        second.Die("network blip");
+        await HostHarness.Eventually(() => second.Disposed);
+
+        (await manager.PromptAsync("codex-1", sessionId, "after resume", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => !ReferenceEquals(acp.Session, second) && acp.Session!.Prompts.Count == 1);
+        acp.Session!.Resumed.ShouldBeTrue();
+        acp.Session!.Prompts[0].ShouldBe("after resume");
+
+        await manager.CloseAsync("codex-1", "test");
+
+        // Adopted console (has a remembered AcpSessionId) where session/load fails (Forgets = true -> Resumed = false):
+        // must still send guidance on its first prompt.
+        var adoptedId = Guid.NewGuid();
+        var mem2 = new ConsoleSessionMemory(null);
+        mem2.TurnStarted("codex-1", new RememberedConsole(adoptedId, 5, "old-acp-id", h.Clock.GetUtcNow()));
+        var acp2 = new ConsoleSessionTests.FakeAcp { Forgets = true };
+        var manager2 = new ConsoleSessionManager(acp2, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock, mem2);
+        h.Host.AttachConsole(manager2);
+
+        (await manager2.PromptAsync("codex-1", adoptedId, "continue work", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp2.Session is not null && acp2.Session.Prompts.Count == 1);
+        acp2.Resumes.ShouldContain("old-acp-id");
+        acp2.Session!.Resumed.ShouldBeFalse();
+        acp2.Session!.Prompts[0].ShouldBe(WorkGuidance.Prepend("codex", "continue work"));
+
+        await manager2.CloseAsync("codex-1", "test");
     }
 
     [Fact]

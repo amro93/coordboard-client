@@ -105,7 +105,7 @@ public sealed class ConsoleWaitingTurnTests
         await Task.Delay(Quiet);
 
         session.Cancelled.ShouldBeFalse();
-        session.Prompts.ShouldBe(["long work"]);
+        session.Prompts.ShouldBe([app == "claude-code" ? "long work" : WorkGuidance.Prepend(app, "long work")]);
         await manager.CloseAsync(Handle, "test");
     }
 

@@ -31,7 +31,7 @@ public static class WorkGuidance
         ["opencode"] = new("write/edit", "read/grep/glob", "bash"),
         ["codex"] = new("apply_patch", "your reading tools", "shell"),
         ["gemini-cli"] = new("write_file/replace", "read_file/grep/glob", "run_shell_command"),
-        ["antigravity"] = new("write_file/edit_file", "read_file/grep_search/find_by_name", "run_command"),
+        ["antigravity"] = new("write_to_file/replace_file_content/multi_replace_file_content", "view_file/grep_search/find_by_name", "run_command"),
         ["goose"] = new("text_editor", "text_editor", "shell"),
     };
 
@@ -47,18 +47,28 @@ public static class WorkGuidance
     }
 
     /// <summary>
+    /// Single-line form of <see cref="For"/> (no line breaks), used for window command lines where a shell or AppleScript
+    /// would split at a newline.
+    /// </summary>
+    public static string ForSingleLine(string? app) =>
+        For(app)
+            .Replace("\r\n", " ", StringComparison.Ordinal)
+            .Replace('\n', ' ');
+
+    /// <summary>
     /// Single-line, batch-safe form of <see cref="For"/> (no line breaks or cmd.exe metacharacters <c>"%&amp;|&lt;&gt;^!</c>),
     /// used only when Windows launches an app through a <c>.cmd</c>/<c>.bat</c> wrapper.
     /// </summary>
     public static string ForBatch(string? app) =>
-        For(app)
-            .Replace("<branch name>", "BRANCH", StringComparison.Ordinal)
-            .Replace("\r\n", " ", StringComparison.Ordinal)
-            .Replace('\n', ' ');
+        ForSingleLine(app)
+            .Replace("<branch name>", "BRANCH", StringComparison.Ordinal);
 
-    /// <summary>Combines optional user-supplied start instructions with <paramref name="guidance"/>.</summary>
-    public static string Combine(string? userPrompt, string guidance) =>
-        string.IsNullOrWhiteSpace(userPrompt) ? guidance : $"{userPrompt.TrimEnd()}\n\n{guidance}";
+    /// <summary>
+    /// Combines optional user-supplied start instructions with <paramref name="guidance"/>. Uses a single space when
+    /// <paramref name="singleLine"/> is true so batch wrappers and window command lines never receive a line break.
+    /// </summary>
+    public static string Combine(string? userPrompt, string guidance, bool singleLine = false) =>
+        string.IsNullOrWhiteSpace(userPrompt) ? guidance : $"{userPrompt.TrimEnd()}{(singleLine ? " " : "\n\n")}{guidance}";
 
     /// <summary>Prepends <see cref="For"/> to <paramref name="prompt"/> when it is not already present.</summary>
     public static string Prepend(string? app, string prompt) =>
@@ -101,14 +111,17 @@ public static class WorkGuidance
         }
     }
 
-    private static string Render(ToolWords t) =>
-        string.Join('\n',
+    private static string Render(ToolWords t)
+    {
+        var shellCall = t.ShellTool == "the shell" ? "shell" : t.ShellTool;
+        return string.Join('\n',
             Heading,
             $"- Change files with {t.FileTools} and only inside your own work folder.",
             $"- Read and search files with {t.ReadTools}, not {t.ShellTool}.",
-            $"- Run one command per {t.ShellTool} call; never type multi-step scripts or heredocs into {t.ShellTool}.",
+            $"- Run one command per {shellCall} call; never type multi-step scripts or heredocs into {t.ShellTool}.",
             "- Keep temporary files in a git-ignored folder inside your own work folder, never /tmp.",
             "- Collect files before sending them so you do not ask once per file.",
             "- Push your own branch with exactly: git push origin <branch name>, as a command of its own (no HEAD, no commit hash, no ':' form, no force).",
             "- When an action must ask for approval, send one short command.");
+    }
 }
