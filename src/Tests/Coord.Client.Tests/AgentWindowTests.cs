@@ -57,8 +57,26 @@ public sealed class AgentWindowTests : IDisposable
 
         public List<ProcessInfo> Running { get; } = [];
 
-        public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) =>
-            Task.FromResult(new SystemSnapshot([.. Running], new Dictionary<int, IReadOnlyList<int>>()));
+        /// <summary>How often the process list was read since the last window started, and what happens at that read.</summary>
+        public int Looks { get; private set; }
+
+        public Action<int>? OnLook { get; set; }
+
+        public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default)
+        {
+            if (Started.Count > 0) OnLook?.Invoke(++Looks);
+            return Task.FromResult(new SystemSnapshot([.. Running], new Dictionary<int, IReadOnlyList<int>>()));
+        }
+
+        public bool ProcessIsWindow { get; set; }
+
+        public int Asked { get; private set; }
+
+        public bool IsRunning(int pid)
+        {
+            Asked++;
+            return Running.Any(p => p.Pid == pid);
+        }
 
         public void KillTree(int pid) => throw new InvalidOperationException("Open window never stops an app");
 
@@ -94,11 +112,12 @@ public sealed class AgentWindowTests : IDisposable
         return h;
     }
 
-    private AgentWindowOpener Opener(HostHarness h, FakeWindows windows, Func<string, string?>? find = null) =>
+    private AgentWindowOpener Opener(HostHarness h, FakeWindows windows, Func<string, string?>? find = null, int reads = 3, int noteAfter = 1) =>
         new(h.Config, h.Host, _store, new AppConversationLocator(_root, _ => null, (_, _, _, _) => Task.FromResult<string?>(null)), windows,
             h.Clock, h.Log, find ?? (cmd => cmd switch { "claude" => Claude, _ => null }), Client)
         {
-            VerifyReads = 3,
+            VerifyReads = reads,
+            NoteAfter = noteAfter,
             VerifyDelay = TimeSpan.Zero,
             EndRunWait = TimeSpan.FromSeconds(10),
         };
@@ -390,6 +409,99 @@ public sealed class AgentWindowTests : IDisposable
 
         r.Status.ShouldBe("done", r.Detail);
         told.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(3, 0)] // it joins within a few seconds: nothing to say
+    [InlineData(0, 1)] // it waits: said once, after the fourth look (about 6 s)
+    public async Task CB4196_only_a_window_that_still_waits_after_a_few_looks_shows_the_note(int joinsAtLook, int notes)
+    {
+        using var h = Harness();
+        var windows = new FakeWindows();
+        windows.OnLook = look =>
+        {
+            if (look == joinsAtLook) h.Host.AttachAsync(Agent, 9101, takeover: true).GetAwaiter().GetResult();
+        };
+        var told = new List<int>();
+
+        var r = await Opener(h, windows, reads: 8, noteAfter: 3).OpenAsync(Agent, _ => { told.Add(windows.Looks); return Task.CompletedTask; });
+
+        r.Status.ShouldBe(joinsAtLook > 0 ? "done" : "failed", r.Detail);
+        told.ShouldBe(Enumerable.Repeat(4, notes));
+    }
+
+    /// <summary>A Linux window: the terminal (9100) and Claude Code in it (9105), both with the window's board setting on their command line.</summary>
+    private static void OpensInATerminal(FakeWindows windows, bool claudeSeen = true) =>
+        windows.OnStart = () =>
+        {
+            var line = "claude " + string.Join(' ', windows.Started[^1].Args);
+            windows.Running.Add(new(9100, 1, "xterm", "xterm -e " + line));
+            if (claudeSeen) windows.Running.Add(new(9105, 9100, "claude", line));
+            return 9100;
+        };
+
+    [Fact]
+    public async Task CB4196_a_closed_window_ends_the_command_two_looks_later_and_says_so()
+    {
+        using var h = Harness();
+        var windows = new FakeWindows();
+        OpensInATerminal(windows);
+        windows.OnLook = look => { if (look == 3) windows.Running.Clear(); };
+
+        var r = await Opener(h, windows, reads: 30).OpenAsync(Agent);
+
+        r.Status.ShouldBe("failed");
+        r.Detail.ShouldContain("the window was closed before Claude Code joined the board");
+        windows.Looks.ShouldBe(4);
+        h.Host.IsLocallyPaused(Agent).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)] // the terminal handed the window to another process: Claude Code still runs in it
+    [InlineData(false)] // Claude Code was never seen, so its end can't be seen either
+    public async Task CB4196_an_ended_terminal_alone_is_no_closed_window(bool claudeSeen)
+    {
+        using var h = Harness();
+        var windows = new FakeWindows();
+        OpensInATerminal(windows, claudeSeen);
+        windows.OnLook = look => { if (look == 2) windows.Running.RemoveAll(p => p.Pid == 9100); };
+
+        var r = await Opener(h, windows, reads: 8).OpenAsync(Agent);
+
+        r.Status.ShouldBe("failed");
+        r.Detail.ShouldContain("did not attach to the board in time");
+        windows.Looks.ShouldBe(9); // every look, and the one for the reason
+    }
+
+    [Fact]
+    public async Task CB4196_an_earlier_window_of_the_agent_that_closes_is_not_taken_for_the_new_one()
+    {
+        using var h = Harness();
+        var windows = new FakeWindows();
+        await Opener(h, windows).OpenAsync(Agent);
+        windows.Running.Add(new(8000, 1, "claude", "claude " + string.Join(' ', windows.Started[^1].Args)));
+        windows.OnStart = () =>
+        {
+            windows.OnLook = _ => windows.Running.Clear();
+            return 9100;
+        };
+
+        var r = await Opener(h, windows, reads: 8).OpenAsync(Agent);
+
+        r.Detail.ShouldContain("did not attach to the board in time");
+    }
+
+    [Fact]
+    public async Task CB4196_on_Windows_the_started_process_is_the_window_and_the_process_list_is_not_read()
+    {
+        using var h = Harness();
+        var windows = new FakeWindows { ProcessIsWindow = true, OnLook = _ => { } };
+
+        var r = await Opener(h, windows, reads: 30).OpenAsync(Agent); // 9100 does not run: closed at once
+
+        r.Status.ShouldBe("failed");
+        r.Detail.ShouldContain("the window was closed before Claude Code joined the board");
+        (windows.Asked, windows.Looks).ShouldBe((2, 0));
     }
 
     [Fact]
