@@ -282,7 +282,19 @@ public sealed record AgentReport(
     bool StartModeByHand = false, // CB-3615: somebody set bypass mode for a Claude Code agent in a file on this computer
     StartOptionsReport? StartOptions = null, // CB-3617: only for a Claude Code agent
     HttpAddressUse? HttpAddress = null, // CB-3350: null when it never called the old address
-    string? QueuedGate = null); // CB-2816: its test that waits for its turn ("CB-12 review (#2, eta ~12 min)"), whatever the status reason says
+    string? QueuedGate = null, // CB-2816: its test that waits for its turn ("CB-12 review (#2, eta ~12 min)"), whatever the status reason says
+    OwnRunReport? Run = null); // CB-4263: null when no run of the client's own goes
+
+/// <summary>
+/// CB-4263: the run this client started for the agent and that still goes, whatever the status says (one that waits in the gate
+/// queue is reported as waiting). For how many seconds, not since when: the computer's clock may be wrong.
+/// </summary>
+public sealed record OwnRunReport(double Seconds, string? Card)
+{
+    /// <summary>For the client itself: which run this is. The board gets only the seconds.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public DateTimeOffset StartedAt { get; init; }
+}
 
 /// <summary>CB-3350: how often an agent called its old HTTP address, and when first and last.</summary>
 public sealed record HttpAddressUse(DateTimeOffset FirstSeen, DateTimeOffset LastSeen, long Calls);

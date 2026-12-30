@@ -107,6 +107,7 @@ public sealed partial class AgentReportBuilder
             lock (a.Gate)
             {
                 status = Status(a, now).Status + (a.SignedOutReason is null ? "" : ":signed out");
+                if (OwnRun(a) is { } own) status += $":run {own.RunId}"; // CB-4263: also when the status is another one, or a new run follows at once
             }
 
             if (_host.HeldUp(a) is { } held) status += ":" + held; // CB-3925, CB-4101: also when the pause gets shorter
@@ -158,8 +159,11 @@ public sealed partial class AgentReportBuilder
         string status;
         string? reason;
         string? lastTranscript;
+        OwnRunReport? run;
         lock (a.Gate)
         {
+            // CB-4263: the card the status reason names ("working on ..."), so the board says the same while the run waits for a gate.
+            run = OwnRun(a) is { } own ? new OwnRunReport(Math.Max(0, (now - own.StartedAt).TotalSeconds), a.Card?.Key) { StartedAt = own.StartedAt } : null;
             serverApp = a.App;
             lastVia = a.LastAttachVia;
             card = a.Card?.Key ?? a.SessionCard;
@@ -347,7 +351,7 @@ public sealed partial class AgentReportBuilder
         return new AgentReport(a.Handle, mode, appName, fresh, resume, foundAt, via, workDir, branch, session, sessionStarted, transcript, open,
             null, null, null, McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
             status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a), byHand,
-            StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text);
+            StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text, Run: run);
     }
 
     /// <summary>CB-3617: a Claude Code agent's own start options, for the board to show; an empty list says that it has none.</summary>
@@ -445,6 +449,10 @@ public sealed partial class AgentReportBuilder
         { WaitingForSessionSince: { } } => ("no session", "messages are waiting: attach a session"),
         _ => ("idle", null),
     };
+
+    /// <summary>CB-4263: the run the client itself started and that still goes; not a session a person attached. Under the agent's gate.</summary>
+    private static RunRecord? OwnRun(AgentState a) =>
+        a is { Running: true, RunId: { } id } ? a.Runs.LastOrDefault(r => r.RunId == id && !r.HandStarted) : null;
 
     /// <summary>Since when the agent has had this status (as seen by this client since it started).</summary>
     private DateTimeOffset Since(string handle, string status, string? reason, DateTimeOffset now) =>

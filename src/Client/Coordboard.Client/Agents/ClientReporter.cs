@@ -32,7 +32,12 @@ public sealed class ClientReporter(IServerApi api, ConfigStore config, AgentRepo
     {
         // CB-3356: a minute more of waiting is no news; five are, and the rest goes with the next report.
         TestQueue = report.TestQueue is { } q ? q with { WaitMinutes = q.WaitMinutes / 5, BusyPercent = 0 } : null,
-        Agents = [.. report.Agents.Select(a => a.HttpAddress is { } use ? a with { HttpAddress = new HttpAddressUse(use.FirstSeen, use.FirstSeen, 0) } : a)],
+        Agents = [.. report.Agents.Select(a => a with
+        {
+            HttpAddress = a.HttpAddress is { } use ? new HttpAddressUse(use.FirstSeen, use.FirstSeen, 0) : null,
+            // CB-4263: a run that goes on is no news, another run is: its start stands in for the seconds, which grow all the time.
+            Run = a.Run is { } run ? run with { Seconds = run.StartedAt.ToUnixTimeMilliseconds() } : null,
+        })],
     };
 
     public async Task ReportAsync(CancellationToken ct)
