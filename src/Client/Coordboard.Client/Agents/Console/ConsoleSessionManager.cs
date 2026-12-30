@@ -2698,6 +2698,7 @@ public sealed class ConsoleSessionManager(
                     // A stopping client leaves remembered end events on disk for its next start.
                     if (IsStopping()) return false;
 
+                    var hasRememberedEnd = ends.Count > 0 && _owner._memory.UnsentOf(_handle, _sessionId).Count > 0;
                     if (IsTransientUploadError(e))
                     {
                         nonTransient = 0;
@@ -2705,8 +2706,9 @@ public sealed class ConsoleSessionManager(
                     else
                     {
                         // CB-2727: a short database outage can answer 500, so retry the batch several times first. If a 500
-                        // (or another non-transient error) still persists, send the events one by one and drop only those
-                        // that still fail so one un-storable event never blocks later console events.
+                        // (or another non-transient error) still persists, send the events one by one and drop only non-end
+                        // events that still fail so one un-storable event never blocks later console events; a remembered
+                        // end event (turn.ended, session.lost) is kept and retried with backoff until the board accepts it (CB-2525).
                         nonTransient++;
                         var limit = allowSplit ? MaxServerErrorAttempts : 1;
                         if (nonTransient >= limit)
@@ -2722,14 +2724,17 @@ public sealed class ConsoleSessionManager(
                                 return true;
                             }
 
-                            _owner._memory.Delivered(_handle, _sessionId, ends);
-                            _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
-                            return true;
+                            if (!hasRememberedEnd)
+                            {
+                                _owner._memory.Delivered(_handle, _sessionId, ends);
+                                _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");
+                                return true;
+                            }
                         }
                     }
 
                     // Once CloseAsync has given up waiting, drop batches that carry no remembered end event.
-                    if (_giveUpNonEnds && (ends.Count == 0 || _owner._memory.UnsentOf(_handle, _sessionId).Count == 0))
+                    if (_giveUpNonEnds && !hasRememberedEnd)
                     {
                         _owner._memory.Delivered(_handle, _sessionId, ends);
                         _owner._log.Write(LogKinds.Error, null, $"console event batch upload failed ({batch.Count} events): {e.Message}");

@@ -2494,6 +2494,37 @@ public sealed class ConsoleSessionTests
         Uploaded(h.Api).Select(e => e.Kind).ShouldContain("session.closed");
     }
 
+    [Fact]
+    public async Task CB2727_a_persistent_500_keeps_the_end_of_a_turn_until_the_board_is_back()
+    {
+        var file = MemoryFile();
+        var (h, manager, _) = Client(file);
+        using var host = h;
+        var id = Guid.NewGuid();
+        await manager.OpenAsync(Handle, id);
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "session.started"));
+
+        var singleEndAttempts = 0;
+        h.Api.ConsoleUploadFault = new ServerApiException(500, "database unavailable");
+        h.Api.ConsoleUploadFaultWhen = r =>
+        {
+            if (r.Events.Count == 1 && r.Events[0].Kind == "turn.ended") Interlocked.Increment(ref singleEndAttempts);
+            return true;
+        };
+        await manager.PromptAsync(Handle, id, "hello", "po");
+        // Past the 8 whole-batch tries plus the one-by-one split, turn.ended is still retried on its own and stays remembered.
+        await HostHarness.Eventually(() => Volatile.Read(ref singleEndAttempts) >= 5 && h.Api.FailedConsoleUploads > 20);
+
+        new ConsoleSessionMemory(file).UnsentOf(Handle, id).Select(e => e.Kind).ShouldBe(["turn.ended"]);
+        h.Api.ConsoleUploadFault = null;
+        h.Api.ConsoleUploadFaultWhen = null;
+
+        await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
+        await HostHarness.Eventually(() => new ConsoleSessionMemory(file).UnsentOf(Handle, id).Count == 0);
+        Uploaded(h.Api).Count(e => e.Kind == "turn.ended").ShouldBe(1);
+        await manager.StopAsync(CancellationToken.None);
+    }
+
     #endregion
 
     #region Recovery: a lost ACP session reopens and resumes
