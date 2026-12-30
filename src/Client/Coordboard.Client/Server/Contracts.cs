@@ -156,6 +156,9 @@ public sealed record ConsoleWatchersAnswer(int Count);
 /// <summary>CB-512 (sop-v2/07 §6): an active fleet-wide provider circuit breaker.</summary>
 public sealed record ProviderBreakerDto(string Provider, string Kind, string Reason, DateTimeOffset PausedUntil, DateTimeOffset TrippedAt, string? TrippedBy);
 
+/// <summary>CB-2892: whether the board had a pause of a failed sign-in to end.</summary>
+public sealed record EndedPauseDto(bool Ended);
+
 /// <summary>The commits a merge of the card needs (CB-97 merge preflight).</summary>
 public sealed record MergeCommits(string? Card, IReadOnlyList<string> Commits);
 

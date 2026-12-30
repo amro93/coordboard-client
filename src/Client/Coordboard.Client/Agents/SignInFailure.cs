@@ -27,7 +27,8 @@ public static partial class SignInFailure
             + (Command(key) is { } command ? $"; run `{command}` there and sign in" : "; sign in to it there");
     }
 
-    private static string? Command(string key) => key switch
+    /// <summary>The command that signs a person in to the app, if one is known.</summary>
+    internal static string? Command(string key) => key switch
     {
         "claude-code" => "claude auth login",
         "kilo-code" => "kilo auth login",

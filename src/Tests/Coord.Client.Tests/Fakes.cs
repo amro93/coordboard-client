@@ -617,6 +617,15 @@ public sealed class FakeServerApi : IServerApi
         return Task.FromResult($"{cardKey} released ({kind})");
     }
 
+    /// <summary>CB-2892: the pauses of a failed sign-in this computer asked the board to end.</summary>
+    public ConcurrentQueue<(string Handle, string Provider)> EndedSignInPauses { get; } = new();
+
+    public Task<bool> EndSignInPauseAsync(string deviceToken, string project, string handle, string provider, CancellationToken ct)
+    {
+        EndedSignInPauses.Enqueue((handle, provider));
+        lock (ActiveBreakers) return Task.FromResult(ActiveBreakers.RemoveAll(b => b.Provider == provider && b.Kind == "auth") > 0);
+    }
+
     public Task<ProviderBreakerDto> TripProviderBreakerAsync(string deviceToken, string project, string handle, string provider, string kind, DateTimeOffset pausedUntil, string reason, CancellationToken ct)
     {
         lock (BreakerTrips) BreakerTrips.Add((provider, kind, pausedUntil, reason));

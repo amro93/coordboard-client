@@ -374,6 +374,10 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
         PostAsync<ProviderBreakerDto>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/providers/trip",
             deviceToken, new { provider, kind, pausedUntil, reason }, ct);
 
+    public async Task<bool> EndSignInPauseAsync(string deviceToken, string project, string handle, string provider, CancellationToken ct) =>
+        (await PostAsync<EndedPauseDto>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/providers/signed-in",
+            deviceToken, new { provider }, ct).ConfigureAwait(false)).Ended;
+
     [Obsolete("CB-1958: no caller; remove after the connection service lands (slice 7).")]
     public async Task<IReadOnlyList<ProviderBreakerDto>> GetProviderBreakersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
         await GetAsync<List<ProviderBreakerDto>>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/providers", deviceToken, ct);
