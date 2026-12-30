@@ -193,8 +193,8 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         var kind = start switch { "window" => ClaudeStartKind.Window, "console" => ClaudeStartKind.Console, _ => ClaudeStartKind.Run };
         var program = kind == ClaudeStartKind.Console ? ConsoleProgram(local) : Program();
         var chosen = await BuildAsync(options ?? local?.ClaudeOptions, extras ?? local?.ClaudeExtraOptions, kind, agent?.Model, program, ct).ConfigureAwait(false);
-        // CB-3615: the board's last word; a start asks again.
-        chosen = chosen.WithMode(host.StartsInBypass(handle));
+        // CB-3615: the board's last word; a start asks again. CB-4345: same start guidance as a real start.
+        chosen = chosen.WithMode(host.StartsInBypass(handle)).WithGuidance(kind, program);
         // CB-4195: a window's line names files. They are written for it, so that it works when a person pastes it.
         chosen = kind == ClaudeStartKind.Window && chosen.Error is null ? host.WithGitLock(handle, chosen) : chosen with { Env = host.GitLockPreview() };
         if (chosen.Error is not null) return new(start, null, [], null, null, chosen.Problems, chosen.Notes);
@@ -237,12 +237,15 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
 
         var exe = chosen.Program ?? program ?? "claude";
         var own = chosen.Args.ToHashSet(StringComparer.Ordinal);
+        var ownAppend = chosen.Args.Any(a => a.StartsWith("--append-system-prompt=", StringComparison.Ordinal));
         // The value behind "--some-key" as an argument of its own is hidden by that name. All is hidden before the line is quoted: a
         // search in the quoted line could take one of its quotes.
         var shown = args.Select((a, i) => new ClaudePreviewArg(
             i > 0 && args[i - 1].StartsWith('-') && args[i - 1].AsSpan().IndexOfAny('=', ' ') < 0 && ReportRedactor.NamesSecret(args[i - 1])
                 ? ReportRedactor.Mask : ClaudeStartArgs.Show(a, withText: true),
-            own.Contains(a) ? "you" : agent?.Model is { Length: > 0 } && (a == "--model" || (i > 0 && args[i - 1] == "--model")) ? "board" : "client")).ToList();
+            own.Contains(a) || (ownAppend && a.StartsWith("--append-system-prompt=", StringComparison.Ordinal))
+                ? "you"
+                : agent?.Model is { Length: > 0 } && (a == "--model" || (i > 0 && args[i - 1] == "--model")) ? "board" : "client")).ToList();
         return new(start, exe, shown, PastedCommand.Line(exe, [.. shown.Select(a => a.Text)], PastedCommand.Shell), null, [], notes) { Shell = PastedCommand.Shell };
     }
 

@@ -416,6 +416,9 @@ public sealed class BoardCommandRunner(
             case "agent.install_packages" when rules is not null:
                 await Working($"installing packages for @{h}").ConfigureAwait(false);
                 return await rules.InstallPackagesAsync(h!, ct).ConfigureAwait(false);
+            case "agent.write_instructions" when rules is not null:
+                await Working($"writing starter {WorkGuidance.FileName} for @{h}").ConfigureAwait(false);
+                return await rules.WriteInstructionsAsync(h!, ct).ConfigureAwait(false);
             case "client.fix":
                 await Working("running the health fix (doctor --fix)").ConfigureAwait(false);
                 return await actions.FixAsync(ct).ConfigureAwait(false);

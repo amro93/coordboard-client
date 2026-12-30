@@ -152,3 +152,29 @@ test("the step works by keyboard and fits a phone's width", async ({ page }) => 
     expect(await page.getByTestId("setup-panel").evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
   }
 });
+
+test("CB-4345: setup offers starter AGENTS.md when a folder has none and hides the offer when one exists", async ({ page }) => {
+  await open(page);
+  await page.route(/\/api\/local\/setup\/agent$/, (route) => {
+    const req = route.request().postDataJSON() as Sent;
+    return route.fulfill({
+      json: {
+        handle: "claude-builder-1", app: req.app, folder: req.folder, created: true, gitInit: true,
+        configFile: ".mcp.json", test: { ok: true, detail: "ping answered" }, hasInstructions: false,
+      },
+    });
+  });
+  const written: string[] = [];
+  await page.route(/\/api\/local\/setup\/instructions$/, (route) => {
+    written.push((route.request().postDataJSON() as { handle: string }).handle);
+    return route.fulfill({ json: { file: `${ROOT}\\bim\\AGENTS.md` } });
+  });
+
+  await connect(page).click();
+  await expect(page.getByTestId("setup-instructions-offer")).toBeVisible();
+  await page.getByRole("button", { name: "Create starter AGENTS.md" }).click();
+
+  await expect(page.getByTestId("setup-instructions-written")).toContainText("AGENTS.md");
+  await expect(page.getByTestId("setup-instructions-offer")).toHaveCount(0);
+  expect(written).toEqual(["claude-builder-1"]);
+});

@@ -242,6 +242,8 @@ public sealed class ConsoleSessionManager(
         public string? TurnCancelReason { get; set; }
         public bool Pumping { get; set; }
         public bool Closed { get; set; }
+        /// <summary>CB-4345: true once start guidance was sent (via _meta.systemPrompt for Claude Code, or on the first prompt of a new non-Claude session).</summary>
+        public bool GuidanceSent { get; set; }
         public CancellationTokenSource? TurnCts { get; set; }
 
         /// <summary>CB-4048: the turn of <see cref="TurnCts"/>; it stays when that turn is over.</summary>
@@ -1480,6 +1482,11 @@ public sealed class ConsoleSessionManager(
             resume = open.LastAcpSessionId;
             lostReason = open.LostReason;
             onlyThat = open.OnlyThat && resume is not null;
+            // CB-4345: Claude Code gets the guidance in _meta.systemPrompt.append; resumed/attached conversations already started.
+            if (DefaultAdapters.NormalizeApp(AppFor(handle)) == Claude.ClaudeOptions.App || open.AttachedOnly || resume is not null)
+            {
+                open.GuidanceSent = true;
+            }
         }
 
         if (lostReason is not null) open.Uploader.Enqueue("session.reopening", new { after = lostReason });
@@ -2030,12 +2037,21 @@ public sealed class ConsoleSessionManager(
 
         ReportCommands(open, session);
         open.Uploader.Enqueue("user_prompt", new { text = prompt, by = by ?? (isWake ? "wake" : "you"), files = Names(files) });
+        var sentPrompt = prompt;
+        bool prependGuidance;
+        lock (open.Gate)
+        {
+            prependGuidance = !open.GuidanceSent && !open.AttachedOnly && DefaultAdapters.NormalizeApp(AppFor(open.Handle)) != Claude.ClaudeOptions.App;
+            if (prependGuidance) open.GuidanceSent = true;
+        }
+
+        if (prependGuidance) sentPrompt = WorkGuidance.Prepend(AppFor(open.Handle), sentPrompt);
         AcpDelivery delivery;
         try
         {
             delivery = files.Count == 0
-                ? await session.PromptAsync(prompt, linked.Token, timeout).ConfigureAwait(false)
-                : await session.PromptAsync(prompt, files, linked.Token, timeout).ConfigureAwait(false);
+                ? await session.PromptAsync(sentPrompt, linked.Token, timeout).ConfigureAwait(false)
+                : await session.PromptAsync(sentPrompt, files, linked.Token, timeout).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

@@ -88,6 +88,12 @@ public interface ISetupBackend
 
     Task<AgentSetupResult> SetupAgentAsync(AgentSetupRequest request, CancellationToken ct = default);
 
+    /// <summary>CB-4345: true when <paramref name="folder"/> already has <c>AGENTS.md</c> or <c>CLAUDE.md</c>.</summary>
+    bool HasInstructions(string folder) => true;
+
+    /// <summary>CB-4345: writes starter <c>AGENTS.md</c> when the folder has none; returns the path if written, else null.</summary>
+    Task<string?> WriteStarterInstructionsAsync(string folder, string app, CancellationToken ct = default) => Task.FromResult<string?>(null);
+
     /// <summary>Writes the coordboard and cb launchers; returns their lines and throws when a file conflicts.</summary>
     Task<IReadOnlyList<string>> WriteAliasesAsync(bool force, CancellationToken ct = default);
 
@@ -349,6 +355,15 @@ public sealed class SetupWizard(ISetupConsole console, ISetupBackend backend)
                     ? $"  {result.Handle} ({result.App}) works in this folder already: kept. Folder: {result.Folder}"
                     : $"  Agent {result.Handle} ({result.App}) in {result.Folder}");
                 w.WriteLine($"  MCP setting: {result.ConfigFile}");
+                if (!backend.HasInstructions(result.Folder)
+                    && AskYesNo($"Create starter {WorkGuidance.FileName} with work rules for fewer permission questions", defaultYes: true))
+                {
+                    if (await backend.WriteStarterInstructionsAsync(result.Folder, result.App, ct).ConfigureAwait(false) is { } created)
+                    {
+                        w.WriteLine($"  Instructions: {created}");
+                    }
+                }
+
                 if (result.Test.Ok)
                 {
                     w.WriteLine($"  Connection test: ok: {result.Test.Detail}");

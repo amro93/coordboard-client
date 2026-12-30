@@ -1393,7 +1393,10 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             }
         }
 
-        var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed, cardChange);
+        var local = cfg.Agents.GetValueOrDefault(a.Handle);
+        var wakeApp = DefaultAdapters.NormalizeApp(local?.App is { Length: > 0 } la && la != AgentLocalConfig.AttachedSessionApp ? la : a.App ?? "generic");
+        var prompt = PromptBuilder.Build(a.Handle, project, roleBrief, handover, claim, resumed, cardChange,
+            app: wakeApp, includeGuidance: fresh && wakeApp != Claude.ClaudeOptions.App);
         // CB-613: the same wake line the Kilo push uses, naming what the run was woken for (board-made fields only).
         if (WakePeekFor(claim) is { } wake)
         {
@@ -1417,7 +1420,6 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
             prompt = (nudgeUsed ?? SupervisedDriver.NudgePromptFor(driven.Key, new TurnFacts(false, null, null, null, null, false, null))) + "\n\n" + prompt;
         }
-        var local = cfg.Agents.GetValueOrDefault(a.Handle);
         var (workDir, wtSpec) = await TurnFolderAsync(a.Handle, cfg, project, driven, ct);
         lock (a.Gate)
         {
@@ -3045,7 +3047,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var chosen = await ClaudeOptions.ForStartAsync(handle, start, Find(handle)?.Model, program, ct, starts: !peek && !running).ConfigureAwait(false);
         if (!peek) foreach (var note in chosen.Notes) _log.Write(LogKinds.Info, handle, $"start option {note.Message}");
         if (chosen.Error is not null) return chosen;
-        if (sameStart is not null) return chosen.WithMode(sameStart.Bypass) with { Env = sameStart.Env };
+        if (sameStart is not null) return chosen.WithMode(sameStart.Bypass).WithGuidance(start, program) with { Env = sameStart.Env };
 
         // Where bypass could not start here, ask first without saying that something starts: the board would record a start that never was.
         var refused = chosen.WithMode(bypass: true);
@@ -3056,7 +3058,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (!peek) await BypassNowAsync(handle, start, peek: false, ct).ConfigureAwait(false);
         }
 
-        var decided = chosen.WithMode(bypass);
+        var decided = chosen.WithMode(bypass).WithGuidance(start, program);
         if (peek) return decided with { Env = GitLockPreview() };
         return WithGitLock(handle, decided);
     }
