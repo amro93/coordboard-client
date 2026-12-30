@@ -235,6 +235,23 @@ public sealed class AgentWaiterTests
         (await WaitCommand.ExecuteAsync([Agent], new ConfigStore(null, new ClientConfig()), TextWriter.Null, error, http, _ => Task.FromResult<string?>("s"))).ShouldBe(2);
         error.ToString().ShouldContain("not running");
         (await WaitCommand.ExecuteAsync([], new ConfigStore(null, new ClientConfig()), TextWriter.Null, error, http)).ShouldBe(2);
+
+        // CB-2931: a question that failed is no "not attached" (2).
+        var check = new StringWriter();
+        (await WaitCommand.ExecuteAsync([Agent, "--check"], new ConfigStore(null, new ClientConfig()), TextWriter.Null, check, http, _ => Task.FromResult<string?>("s"))).ShouldBe(WaitCommand.CheckFailed);
+        check.ToString().ShouldContain("not running");
+        check.ToString().ShouldContain("does not mean");
+    }
+
+    [Theory]
+    [InlineData("<html>another program</html>")]
+    [InlineData("null")]
+    public async Task A_check_whose_answer_cannot_be_read_says_so(string answer)
+    {
+        using var http = new HttpClient(new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer, Encoding.UTF8, "application/json") })) { BaseAddress = new Uri("http://127.0.0.1:7788") };
+        var error = new StringWriter();
+        (await WaitCommand.ExecuteAsync([Agent, "--check"], new ConfigStore(null, new ClientConfig()), TextWriter.Null, error, http, _ => Task.FromResult<string?>("s"))).ShouldBe(WaitCommand.CheckFailed);
+        error.ToString().ShouldContain("could not find out");
     }
 
     [Fact]
@@ -268,8 +285,50 @@ public sealed class AgentWaiterTests
             (await WaitCommand.ExecuteAsync([Agent], new ConfigStore(null, new ClientConfig()), TextWriter.Null, error, http, _ => Task.FromResult<string?>("wrong"))).ShouldBe(2);
             error.ToString().ShouldContain("answered 40", Case.Sensitive, "a wrong secret is refused");
 
-            (await WaitCommand.ExecuteAsync([Agent, "--check"], new ConfigStore(null, new ClientConfig()), TextWriter.Null, error, http, _ => Task.FromResult<string?>("cli-secret"))).ShouldBe(2);
-            error.ToString().ShouldContain("is not attached on this device", Case.Sensitive, "the check route answered (CB-826)");
+            // CB-2931: the text was once taken from the first call, whose reason reads the same: each question has its own output.
+            async Task<(int Exit, string Said)> Check(string secret, params string[] more)
+            {
+                var said = new StringWriter();
+                var exit = await WaitCommand.ExecuteAsync([Agent, "--check", .. more], new ConfigStore(null, new ClientConfig { Project = "BIM" }), said, said, http, _ => Task.FromResult<string?>(secret));
+                return (exit, said.ToString());
+            }
+
+            var none = await Check("cli-secret");
+            none.Exit.ShouldBe(2, none.Said);
+            none.Said.ShouldContain("is not attached on this device", Case.Sensitive, "the check route answered (CB-826)");
+
+            var host = app.Services.GetRequiredService<AgentHost>();
+            host.IsOwnerAlive = (_, _) => true;
+            await host.AttachAsync(Agent, 100);
+            (await Check("cli-secret")).ShouldBe((1, $"{Agent}: attached, but no waiter is running{Environment.NewLine}"));
+            api.ToolCalls.ShouldNotContain(c => c.Tool == "board_wait", "a check starts no waiter");
+
+            var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var work = new ManualResetEventSlim();
+            api.ToolAnswer = (_, _) =>
+            {
+                asked.TrySetResult();
+                work.Wait(TimeSpan.FromSeconds(30));
+                return "[board] 1 new message: run board_inbox";
+            };
+            var live = Task.Run(() => app.Services.GetRequiredService<AgentWaiter>().WaitAsync(Agent, null));
+            try
+            {
+                await asked.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                (await Check("cli-secret")).ShouldBe((0, $"{Agent}: a waiter is running{Environment.NewLine}"));
+                (await Check("cli-secret", "--project", "BIM")).Exit.ShouldBe(0);
+                var refused = await Check("wrong");
+                refused.Exit.ShouldBe(WaitCommand.CheckFailed);
+                refused.Said.ShouldContain("answered 401");
+                refused.Said.ShouldContain("does not mean");
+                live.IsCompleted.ShouldBeFalse("the checks left the live waiter running");
+            }
+            finally
+            {
+                work.Set();
+            }
+
+            (await live.WaitAsync(TimeSpan.FromSeconds(30))).Status.ShouldBe(WaitStatus.Work);
         }
         finally
         {

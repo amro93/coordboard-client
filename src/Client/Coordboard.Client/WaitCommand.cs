@@ -15,7 +15,8 @@ namespace Coordboard.Client;
 /// Exit codes: 0 new work; 1 the asked seconds passed with nothing new; 2 the board said stop (PAUSED, STOP, a limit), the
 /// agent is not attached, the board can't be reached, or a newer wait replaced this one (the reason is printed).
 /// CB-826: <c>--check</c> starts no wait: it asks whether one is running (a probing wait would replace the real one) and
-/// exits 0 when a waiter is live, 1 when the agent is attached with no waiter, 2 when it is not attached or the client is down.
+/// exits 0 when a waiter is live, 1 when the agent is attached with no waiter, 2 when it is not attached. CB-2931: 3 when it
+/// could not find out (the client is down, refused the question or gave no answer), so nobody takes that for "not attached".
 /// CB-861: <c>--follow</c> never exits on work: it prints one [board] line per wake (flushed at once) and waits again
 /// straight away, asking the board only for work since that wake (<c>fresh</c>), so the agent's waiter stays attached the
 /// whole session, also while the session works a card. A monitor (Claude Code's Monitor tool) wakes the session on each
@@ -27,6 +28,12 @@ public static class WaitCommand
 {
     /// <summary>CB-861: how long <c>--follow</c> waits before it tries again when the board can't be reached.</summary>
     public static readonly TimeSpan FollowRetry = TimeSpan.FromSeconds(15);
+
+    /// <summary>CB-2931: the exit code of <c>--check</c> when the question itself failed.</summary>
+    public const int CheckFailed = 3;
+
+    /// <summary>CB-2931: how long <c>--check</c> waits for the client's answer, which it has at once.</summary>
+    private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(30);
 
     public static async Task<int> ExecuteAsync(string[] args, ConfigStore config, TextWriter output, TextWriter error,
         HttpClient? localApi = null, Func<CancellationToken, Task<string?>>? secret = null, CancellationToken ct = default,
@@ -199,16 +206,44 @@ public static class WaitCommand
     private static async Task<int> CheckAsync(HttpClient localApi, string path, string handle, string? secret, TextWriter output,
         TextWriter error, CancellationToken ct)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Get, path);
-        req.Headers.Add(LocalAdmin.CliHeader, secret ?? "");
-        using var res = await localApi.SendAsync(req, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode)
+        WaiterState? state = null;
+        string? failed = null;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(CheckTimeout);
+        try
         {
-            await error.WriteLineAsync($"wait {handle} --check: the coordboard client answered {(int)res.StatusCode}: {await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false)}").ConfigureAwait(false);
-            return 2;
+            using var req = new HttpRequestMessage(HttpMethod.Get, path);
+            req.Headers.Add(LocalAdmin.CliHeader, secret ?? "");
+            using var res = await localApi.SendAsync(req, limit.Token).ConfigureAwait(false);
+            if (res.IsSuccessStatusCode)
+            {
+                state = await res.Content.ReadFromJsonAsync<WaiterState>(new JsonSerializerOptions(JsonSerializerDefaults.Web), limit.Token).ConfigureAwait(false);
+                failed = state is null ? "the coordboard client gave an empty answer" : null;
+            }
+            else
+            {
+                failed = $"the coordboard client answered {(int)res.StatusCode}: {await res.Content.ReadAsStringAsync(limit.Token).ConfigureAwait(false)}";
+            }
+        }
+        catch (HttpRequestException e)
+        {
+            failed = $"the coordboard client is not running or can't be reached ({e.Message})";
+        }
+        catch (JsonException)
+        {
+            failed = "the answer is not the coordboard client's";
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            failed = $"the coordboard client gave no answer within {CheckTimeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s";
         }
 
-        var state = await res.Content.ReadFromJsonAsync<WaiterState>(new JsonSerializerOptions(JsonSerializerDefaults.Web), ct).ConfigureAwait(false);
+        if (failed is not null)
+        {
+            await error.WriteLineAsync($"wait {handle} --check could not find out whether a waiter is running: {failed}. This does not mean that {handle} is not attached: start no second waiter because of it.").ConfigureAwait(false);
+            return CheckFailed;
+        }
+
         switch (state)
         {
             case { Waiting: true }:
