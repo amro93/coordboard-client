@@ -1013,7 +1013,7 @@ public sealed class KiloSessionManager(
                 pidsToKill.Add(p.Pid);
             }
 
-            if (HasMcpToken(cmd, handle))
+            if (HasMcpToken(cmd, handle, config.Current))
             {
                 pidsToKill.Add(p.Pid);
             }
@@ -1050,13 +1050,14 @@ public sealed class KiloSessionManager(
             || string.Equals(t, "--restart", StringComparison.OrdinalIgnoreCase));
     }
 
-    private static bool HasMcpToken(string cmd, string handle)
+    // CB-3503: by project too: the agent with the same handle in another project keeps its processes.
+    private static bool HasMcpToken(string cmd, string handle, ClientConfig config)
     {
         var tokens = cmd.Split([' ', '"', '\t'], StringSplitOptions.RemoveEmptyEntries);
         for (var i = 0; i < tokens.Length - 1; i++)
         {
             if (string.Equals(tokens[i], "mcp", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(tokens[i + 1], handle, StringComparison.OrdinalIgnoreCase))
+                && !string.IsNullOrWhiteSpace(tokens[i + 1]) && AgentAddress.Parse(tokens[i + 1]).Means(handle, config))
             {
                 return true;
             }

@@ -270,9 +270,9 @@ public sealed class AppRestartTests : IDisposable
             new(302, 300, "python.exe", "python -I bridge.py 7806"),
         ], new Dictionary<int, IReadOnlyList<int>>());
 
-        AppRestarter.AppProcessesOf(snapshot, "claude-web-1", "claude.cmd").Select(p => p.Pid).ShouldBe([200]);
-        AppRestarter.AppProcessesOf(snapshot, "kilo-dev", Kilo).Select(p => p.Pid).ShouldBe([301]);
-        AppRestarter.AppProcessesOf(snapshot, "nobody", Kilo).ShouldBeEmpty();
+        AppRestarter.AppProcessesOf(snapshot, "claude-web-1", "claude.cmd", new ClientConfig()).Select(p => p.Pid).ShouldBe([200]);
+        AppRestarter.AppProcessesOf(snapshot, "kilo-dev", Kilo, new ClientConfig()).Select(p => p.Pid).ShouldBe([301]);
+        AppRestarter.AppProcessesOf(snapshot, "nobody", Kilo, new ClientConfig()).ShouldBeEmpty();
     }
 
     [Fact]
@@ -286,7 +286,7 @@ public sealed class AppRestartTests : IDisposable
             new(401, 400, "coordboard-client.exe", "coordboard-client.exe mcp claude-web-1"),
         ];
         var snapshot = new SystemSnapshot(hosted, new Dictionary<int, IReadOnlyList<int>>());
-        AppRestarter.AppProcessesOf(snapshot, "claude-web-1", Claude, out var unidentified).ShouldBeEmpty();
+        AppRestarter.AppProcessesOf(snapshot, "claude-web-1", Claude, new ClientConfig(), out var unidentified).ShouldBeEmpty();
         unidentified.Select(p => p.Pid).ShouldBe([400]);
 
         using var h = Harness("claude-web-1", "claude-code", allowRestart: true);
@@ -324,5 +324,74 @@ public sealed class AppRestartTests : IDisposable
         processes.Killed.ShouldBeEmpty();
         processes.Started.ShouldBeEmpty();
         processes.Detached.ShouldBeEmpty();
+    }
+
+    /// <summary>A client with a second project, CB2, that has an agent <c>kilo-dev</c> too; answers the harness and CB2's view of the config.</summary>
+    private (HostHarness Harness, ConfigStore Further) TwoProjects()
+    {
+        var h = new HostHarness(cfg =>
+        {
+            cfg.Agents["kilo-dev"] = new AgentLocalConfig { WorkDir = _workDir, App = "kilo-code" };
+            cfg.Projects = [new EnrolmentConfig { Server = "https://board2.test", Project = "CB2", Agents = { ["kilo-dev"] = new AgentLocalConfig { WorkDir = _workDir, App = "kilo-code" } } }];
+        }, _store);
+        h.AddAgent("kilo-dev");
+        h.Host.IsOwnerAlive = (_, _) => true;
+        return (h, h.Config.ForEnrolment(h.Config.Current.Projects[0].Key));
+    }
+
+    private AppRestarter Restarter(HostHarness h, ConfigStore config, IAppProcesses processes) =>
+        new(config, h.Host, _store, KiloLocator(() => """[{"id":"ses_kept"}]"""), processes, h.Clock, h.Log, cmd => cmd == "kilo" ? Kilo : null,
+            @"C:\Tools\coordboard-client\coordboard-client.exe") { VerifyReads = 1, VerifyDelay = TimeSpan.Zero };
+
+    [Fact]
+    public async Task CB3503_the_open_window_of_a_further_projects_agent_is_stopped()
+    {
+        var (h, further) = TwoProjects();
+        using var _ = h;
+        var processes = new FakeProcesses(AppWithMcp("CB2/kilo-dev", "kilo.exe", 500));
+
+        var result = await Restarter(h, further, processes).RestartAsync("kilo-dev", confirmed: true);
+
+        result.OldPid.ShouldBe(500, result.Detail);
+        processes.Killed.ShouldBe([500]);
+        processes.Started.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task CB3503_the_agent_with_the_same_name_in_another_project_is_never_stopped()
+    {
+        var (h, further) = TwoProjects();
+        using var _ = h;
+        ProcessInfo[] both = [.. AppWithMcp("kilo-dev", "kilo.exe", 500), .. AppWithMcp("CB2/kilo-dev", "kilo.exe", 600)];
+
+        var second = new FakeProcesses(both);
+        await Restarter(h, further, second).RestartAsync("kilo-dev", confirmed: true);
+        second.Killed.ShouldBe([600]);
+
+        var first = new FakeProcesses(both);
+        await Restarter(h, h.Config, first).RestartAsync("kilo-dev", confirmed: true);
+        first.Killed.ShouldBe([500]);
+
+        // Only the other project's window is open: there is nothing to stop, and naming its process does not help.
+        var other = new FakeProcesses(AppWithMcp("kilo-dev", "kilo.exe", 500));
+        (await Restarter(h, further, other).RestartAsync("kilo-dev", confirmed: true, pid: 500)).Outcome.ShouldBe(RestartOutcomes.Refused);
+        await Restarter(h, further, other).RestartAsync("kilo-dev", confirmed: true);
+        other.Killed.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("kilo-dev", true, false)]
+    [InlineData("BIM/kilo-dev", true, false)]
+    [InlineData("bim/KILO-DEV", true, false)]
+    [InlineData("CB2/kilo-dev", false, true)]
+    [InlineData("OTHER/kilo-dev", false, false)]
+    [InlineData("CB2/kilo-dev-2", false, false)]
+    public void CB3503_an_address_without_a_project_means_the_first_one(string address, bool first, bool second)
+    {
+        var (h, further) = TwoProjects();
+        using var _ = h;
+
+        AgentAddress.Parse(address).Means("kilo-dev", h.Config.Current).ShouldBe(first);
+        AgentAddress.Parse(address).Means("kilo-dev", further.Current).ShouldBe(second);
     }
 }

@@ -602,5 +602,84 @@ public sealed class DoctorTests
     {
         public Task<SystemSnapshot> SnapshotAsync(CancellationToken ct = default) => Task.FromResult(snapshot);
     }
-}
 
+    // CB-3503: the doctor runs once for each project the client serves, over the same processes of the computer.
+    private static void SecondProject(ClientConfig cfg)
+    {
+        cfg.EnrolmentKey = "second";
+        cfg.Project = "CB2";
+    }
+
+    private static ProcessInfo[] Window(string address, int pid) =>
+    [
+        T(pid, 1, "claude.exe", "claude", 30),
+        T(pid + 1, pid, "coordboard-client.exe", $"\"{Exe78}\" mcp {address} --config {AgentToolsConfig}", 29),
+    ];
+
+    [Fact]
+    public void CB3503_each_projects_doctor_looks_at_its_own_agents_only()
+    {
+        ProcessInfo[] both = [P(1, 0, "explorer.exe"), .. Window("claude-main", 100), .. Window("CB2/claude-main", 200), .. Window("CB2/only-two", 300)];
+        var first = Context(both, homed: ["claude-main"], configure: c =>
+        {
+            c.Agents.Clear();
+            c.Projects = [new EnrolmentConfig { Server = "http://localhost:8080", Project = "CB2" }];
+        });
+        var second = Context(both, homed: ["claude-main", "only-two"], configure: c =>
+        {
+            c.Agents.Clear();
+            SecondProject(c);
+        });
+
+        foreach (var c in new[] { first, second })
+        {
+            Run(DoctorChecks.NotHomed, c).ShouldBeEmpty();
+            Run(DoctorChecks.TwoLaunchers, c).ShouldBeEmpty();
+            Run(DoctorChecks.AppSessions, c).ShouldBeEmpty();
+        }
+    }
+
+    [Fact]
+    public void CB3503_a_further_projects_agent_that_is_open_twice_is_reported_there()
+    {
+        ProcessInfo[] twice = [P(1, 0, "explorer.exe"), .. Window("CB2/claude-main", 100), .. Window("CB2/claude-main", 200)];
+
+        Run(DoctorChecks.TwoLaunchers, Context(twice, configure: SecondProject)).ShouldHaveSingleItem().Id.ShouldBe("two-launchers:claude-main");
+        Run(DoctorChecks.AppSessions, Context(twice, configure: SecondProject)).ShouldHaveSingleItem().Agent.ShouldBe("claude-main");
+    }
+
+    [Fact]
+    public void CB3503_a_window_for_a_project_this_client_does_not_serve_is_reported_once()
+    {
+        ProcessInfo[] stray = [P(1, 0, "explorer.exe"), .. Window("GONE/claude-main", 100)];
+
+        Run(DoctorChecks.NotHomed, Context(stray, configure: c => c.Agents.Clear())).ShouldHaveSingleItem().Title.ShouldContain("gone/claude-main");
+        Run(DoctorChecks.NotHomed, Context(stray, configure: c =>
+        {
+            c.Agents.Clear();
+            SecondProject(c);
+        })).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void CB3503_a_further_projects_app_has_board_tools_only_from_its_own_connection()
+    {
+        ProcessInfo[] wrapped =
+        [
+            P(1, 0, "explorer.exe"),
+            P(36412, 1, "coordboard-client.exe", $"\"{ExeF7}\" run CB2/kilo-dev --config {AgentToolsConfig} -- {Kilo}"),
+            P(36848, 36412, "kilo.exe", $"\"{Kilo}\""),
+        ];
+        Dictionary<string, string> Files() => new(StringComparer.OrdinalIgnoreCase)
+        {
+            [Path.Combine(KiloDir, "kilo.json")] = KiloJson.Replace("\"kilo-dev\"", "\"CB2/kilo-dev\"", StringComparison.Ordinal),
+        };
+
+        var f = Run(DoctorChecks.AppWithoutBoardTools, Context(wrapped, configure: SecondProject, files: Files())).ShouldHaveSingleItem();
+        f.Agent.ShouldBe("kilo-dev");
+        f.Fix.ShouldContain("doctor restart CB2/kilo-dev --yes");
+
+        ProcessInfo[] with = [.. wrapped, P(32052, 36848, "coordboard-client.exe", $"\"{Exe78}\" mcp CB2/kilo-dev --config {AgentToolsConfig}")];
+        Run(DoctorChecks.AppWithoutBoardTools, Context(with, configure: SecondProject, files: Files())).ShouldBeEmpty();
+    }
+}

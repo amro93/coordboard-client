@@ -12,6 +12,9 @@ public sealed record ClientProcess(ProcessInfo Process, string Exe, string Mode,
     /// <summary>The install folder (one per build, e.g. coordboard-cb-client-2c83c00).</summary>
     public string Install => PortablePath.FileName(PortablePath.DirectoryName(Exe) ?? Exe);
 
+    /// <summary>The agent it runs for, as named on its command line: <c>handle</c> or <c>PROJECT/handle</c>; null when it names none.</summary>
+    public AgentAddress? Address => string.IsNullOrWhiteSpace(Handle) ? null : AgentAddress.Parse(Handle);
+
     public static ClientProcess? From(ProcessInfo p)
     {
         if (p.CommandLine is null || !p.Name.StartsWith("coordboard-client", StringComparison.OrdinalIgnoreCase))
@@ -152,6 +155,17 @@ public static class DoctorChecks
     private static IReadOnlyList<ClientProcess> Clients(DoctorContext c) =>
         [.. c.System.Processes.Select(ClientProcess.From).OfType<ClientProcess>().Where(p => IsMine(c, p))];
 
+    /// <summary>
+    /// CB-3503: those of them that run for an agent of the project this doctor looks at, with the agent's plain handle. An agent
+    /// of another project the client serves is that project's doctor's. One of a project the client does not serve at all is
+    /// nobody's, so the first project's doctor names it, as it was written.
+    /// </summary>
+    private static List<ClientProcess> AgentClients(DoctorContext c) =>
+        [.. Clients(c).Select(p => p.Address is not { } a ? null
+            : a.Means(a.Handle, c.Config) ? p with { Handle = a.Handle }
+            : c.Config.EnrolmentKey is null && !c.Config.Projects.Exists(e => string.Equals(e.Project, a.Project, StringComparison.OrdinalIgnoreCase)) ? p
+            : null).OfType<ClientProcess>()];
+
     private static bool IsMine(DoctorContext c, ClientProcess p) => ConfigIsMine(p.ConfigPath, c.ConfigPath, c.Config.Port, c.ReadFile);
 
     /// <summary>
@@ -235,7 +249,7 @@ public static class DoctorChecks
         }
 
         var homed = new HashSet<string>(c.HomedAgents, StringComparer.OrdinalIgnoreCase);
-        foreach (var g in Clients(c).Where(p => p.Handle is not null && !homed.Contains(p.Handle)).GroupBy(p => p.Handle!))
+        foreach (var g in AgentClients(c).Where(p => !homed.Contains(p.Handle!)).GroupBy(p => p.Handle!))
         {
             yield return new($"not-homed:{g.Key}", "not-homed", g.Key, Severities.High,
                 $"{g.Key} is started on this device but not homed here",
@@ -246,7 +260,7 @@ public static class DoctorChecks
 
         foreach (var handle in c.Config.Agents.Keys.Where(h => !homed.Contains(h)).Order(StringComparer.Ordinal))
         {
-            if (Clients(c).Any(p => string.Equals(p.Handle, handle, StringComparison.OrdinalIgnoreCase)))
+            if (AgentClients(c).Any(p => string.Equals(p.Handle, handle, StringComparison.OrdinalIgnoreCase)))
             {
                 continue; // reported above
             }
@@ -321,7 +335,7 @@ public static class DoctorChecks
     /// <summary>More than one launcher attaches the same agent (kilo-dev: run wrapper + kilo.json mcp).</summary>
     public static IEnumerable<DoctorFinding> TwoLaunchers(DoctorContext c)
     {
-        foreach (var g in Clients(c).Where(p => p.Handle is not null).GroupBy(p => p.Handle!).Where(g => g.Count() > 1))
+        foreach (var g in AgentClients(c).GroupBy(p => p.Handle!).Where(g => g.Count() > 1))
         {
             yield return new($"two-launchers:{g.Key}", "two-launchers", g.Key, Severities.Medium,
                 $"{g.Key} is launched {g.Count()} times on this device",
@@ -339,7 +353,7 @@ public static class DoctorChecks
     /// </summary>
     public static IEnumerable<DoctorFinding> AppWithoutBoardTools(DoctorContext c)
     {
-        foreach (var wrapper in Clients(c).Where(p => p.Mode == "run" && p.Handle is not null))
+        foreach (var wrapper in AgentClients(c).Where(p => p.Mode == "run"))
         {
             var handle = wrapper.Handle!;
             if (!c.Config.Agents.TryGetValue(handle, out var local) || local.WorkDir is not { } dir || !UsesMcpServer(c, dir, handle))
@@ -347,19 +361,21 @@ public static class DoctorChecks
                 continue;
             }
 
+            var address = Agents.FolderOwner.Address(handle, c.Config);
+
             // CB-396: the wrapper's child can be the board bridge itself (`run <agent> -- python bridge.py <port>`): that is
             // the board connection, not an agent app, and never has an mcp child.
             foreach (var app in c.System.ChildrenOf(wrapper.Process.Pid).Where(p => !IsBoardHelper(p)))
             {
                 var hasServer = c.System.DescendantsOf(app.Pid).Select(ClientProcess.From)
-                    .Any(p => p is { Mode: "mcp" } && string.Equals(p.Handle, handle, StringComparison.OrdinalIgnoreCase));
+                    .Any(p => p is { Mode: "mcp" } && p.Address?.Means(handle, c.Config) == true);
                 if (!hasServer)
                 {
                     yield return new($"app-without-board-tools:{handle}:{Pid(app.Pid)}", "app-without-board-tools", handle, Severities.High,
                         $"{handle}'s app ({app.Name}, pid {Pid(app.Pid)}) has no board tools",
-                        $"started by `run {handle}` (pid {Pid(wrapper.Process.Pid)}); the MCP setting in {dir} starts `coordboard-client mcp {handle}`, "
+                        $"started by `run {address}` (pid {Pid(wrapper.Process.Pid)}); the MCP setting in {dir} starts `coordboard-client mcp {address}`, "
                         + "but no such server runs under the app (it was refused or exited)",
-                        $"Restart the app on its last conversation: coordboard-client doctor restart {handle} --yes (CB-370); start it without the run wrapper.",
+                        $"Restart the app on its last conversation: coordboard-client doctor restart {address} --yes (CB-370); start it without the run wrapper.",
                         FixKinds.Confirm, "CB-370");
                 }
             }
@@ -373,7 +389,7 @@ public static class DoctorChecks
     /// </summary>
     public static IEnumerable<DoctorFinding> AppSessions(DoctorContext c)
     {
-        var clients = Clients(c).Where(p => p.Handle is not null).ToList();
+        var clients = AgentClients(c);
         foreach (var g in clients.GroupBy(p => p.Handle!, StringComparer.OrdinalIgnoreCase))
         {
             var handle = g.Key;
@@ -427,9 +443,15 @@ public static class DoctorChecks
     /// <summary>A process that is part of the board connection (bridge, cbagent helper, another coordboard-client), not an agent app.</summary>
     public static bool IsBoardHelper(ProcessInfo p) => ProcessTree.IsBoardHelper(p);
 
-    /// <summary>True when an MCP setting in the folder starts <c>coordboard-client mcp &lt;handle&gt;</c>.</summary>
+    /// <summary>True when an MCP setting in the folder starts <c>coordboard-client mcp &lt;handle&gt;</c> for this project's agent (<see cref="AgentAddress.Means"/>).</summary>
     public static bool UsesMcpServer(DoctorContext c, string dir, string handle)
     {
+        List<string> names = [new AgentAddress(c.Config.Project, handle).ToString()];
+        if (c.Config.EnrolmentKey is null)
+        {
+            names.Add(handle);
+        }
+
         foreach (var file in new[] { "kilo.json", ".mcp.json", Path.Combine(".kilocode", "mcp.json") })
         {
             if (c.ReadFile(Path.Combine(dir, file)) is not { } text)
@@ -443,7 +465,7 @@ public static class DoctorChecks
                 var raw = doc.RootElement.GetRawText();
                 if (raw.Contains("coordboard-client", StringComparison.OrdinalIgnoreCase)
                     && raw.Contains("\"mcp\"", StringComparison.Ordinal)
-                    && raw.Contains($"\"{handle}\"", StringComparison.OrdinalIgnoreCase))
+                    && names.Exists(n => raw.Contains($"\"{n}\"", StringComparison.OrdinalIgnoreCase)))
                 {
                     return true;
                 }

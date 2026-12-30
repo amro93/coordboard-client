@@ -223,7 +223,7 @@ public sealed class AgentWindowOpener(
                 if (read == 0) await WaitsAsync(handle, progress).ConfigureAwait(false);
             }
 
-            var why = await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, pid, before, ct).ConfigureAwait(false);
+            var why = await ClaudeWindow.WhyNotAttachedAsync(host, processes, handle, config.Current, pid, before, ct).ConfigureAwait(false);
             return new(Failed, $"a window opened (pid {pid}), but it did not attach to the board in time: {why}. The client runs @{handle} again. " +
                 $"To run it by hand: {line}", conversation, folder, pid);
         }
