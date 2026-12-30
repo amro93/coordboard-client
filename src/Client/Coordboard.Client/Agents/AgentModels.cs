@@ -33,6 +33,9 @@ public enum WakeOutcome
 
     /// <summary>CB-3067: the card has a command the owner of this computer did not allow: the card was blocked, no run.</summary>
     CommandsNotAllowed,
+
+    /// <summary>CB-3340: the supervised card still needs an approved plan: given back to the board, no run.</summary>
+    NeedsPlan,
 }
 
 public sealed record WakeResult(WakeOutcome Outcome, Task<RunRecord>? Run = null);

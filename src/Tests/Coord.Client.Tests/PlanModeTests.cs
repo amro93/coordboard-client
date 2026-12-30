@@ -71,4 +71,36 @@ public sealed class PlanModeTests
         prompt.IndexOf("plan_request", StringComparison.Ordinal).ShouldBeLessThan(prompt.IndexOf("approval_request", StringComparison.Ordinal));
         prompt.ShouldNotContain("--permission-mode plan");
     }
+
+    [Fact]
+    public void A_supervised_run_is_never_told_to_write_a_plan()
+    {
+        var card = new CurrentCard("CB-362", "Add migration", "doing", null, 4, "claimed", Supervised: true, PlanRequired: true);
+
+        PromptBuilder.Build("claude-api-1", "ACME", null, null, new ClaimResponse([], null, "", card, false)).ShouldNotContain("Plan first");
+    }
+
+    [Fact]
+    public async Task A_supervised_card_that_needs_a_plan_is_given_back_with_the_reason_and_no_run_starts()
+    {
+        // CB-3340: an older board still hands such a card over.
+        const string handle = "claude-web-1";
+        using var h = new HostHarness(c => c.Agents[handle] = new AgentLocalConfig { Supervised = true });
+        h.AddAgent();
+        var device = h.Config.Current.DeviceId!.Value.ToString();
+        h.Api.ClaimFactory = _ => FakeServerApi.Batch("fp", "BIM-1") with
+        {
+            CurrentCard = new CurrentCard("BIM-1", "Add migration", "In progress", null, 4, "claimed", true, device, PlanRequired: true),
+            CardClaimed = true,
+        };
+
+        var wake = await h.Host.WakeAsync(handle, "test");
+
+        wake.Outcome.ShouldBe(WakeOutcome.NeedsPlan);
+        h.Runner.Started.ShouldBeEmpty();
+        h.Host.Find(handle)!.Card.ShouldBeNull();
+        var release = h.Api.Releases.Single();
+        (release.Card, release.Fence, release.Kind, release.Reason).ShouldBe(("BIM-1", 4L, SupervisedDriver.NeedsPlan, SupervisedDriver.NeedsPlanReason));
+        release.NotBefore.ShouldNotBeNull();
+    }
 }
