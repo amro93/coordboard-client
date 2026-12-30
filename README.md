@@ -60,7 +60,7 @@ dotnet test src/Tests/Coord.Client.Tests      # the client's test suite
 
 A new client reaches every connected computer at once, so the update itself is tried first. On Windows: **Actions → Update trial
 on Windows → Run workflow** with the version people have and the new one, both released
-(`gh workflow run update-trial.yml -f from=1.2.0 -f to=1.2.1`). On empty Windows computers it installs the old version, connects it
+(`gh workflow run update-trial.yml -f from=1.4.2 -f to=1.5.0`). On empty Windows computers it installs the old version, connects it
 to a stand-in for the board, presses **Update** on the client's page and checks what runs afterwards: with the published build, with
 one that can't serve and with one that hangs, for a program folder and for a .NET tool. The run's summary lists every check with its
 time. It uses no account, no key and no agent app, so it does not show an agent at work. The files are in `deploy/update-trial`.

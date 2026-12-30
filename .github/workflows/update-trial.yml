@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       from:
-        description: The version people have, for example 1.2.0
+        description: The version people have, for example 1.4.2
         required: true
       to:
-        description: The new version, for example 1.2.1
+        description: The new version, for example 1.5.0
         required: true
   pull_request:
     paths: ["deploy/update-trial/**", ".github/workflows/update-trial.yml"]
@@ -19,17 +19,14 @@ permissions:
 
 env:
   # A pull request that changes the trial runs it with these.
-  FROM: ${{ inputs.from || '1.2.0' }}
-  TO: ${{ inputs.to || '1.2.1' }}
+  FROM: ${{ inputs.from || '1.4.2' }}
+  TO: ${{ inputs.to || '1.5.0' }}
 
 jobs:
   trial:
     name: ${{ matrix.install }}, ${{ matrix.case }}
     runs-on: windows-latest
     timeout-minutes: 25
-    # CB-3446: up to 1.2.1 a .NET tool did not come back by itself after a failed update. Its two cases show that and do not
-    # fail the run. The new version does the rollback, so take this line out when the default of TO is a version with the repair.
-    continue-on-error: ${{ matrix.install == 'tool' && matrix.case != 'good' }}
     strategy:
       fail-fast: false
       matrix:
