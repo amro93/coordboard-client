@@ -37,6 +37,7 @@ public static class ReadinessStates
     public const string Retry = "retry";
     public const string SetupFolder = "setup_folder";
     public const string InstallPackages = "install_packages";
+    public const string WriteInstructions = "write_instructions";
 }
 
 /// <summary>One tool call of the check's run, as the run's own output shows it.</summary>
@@ -220,7 +221,7 @@ public static class CheckJudge
 
         var instructions = facts.InstructionsFile is { } file
             ? Line(ReadinessKeys.Instructions, log.Calls.Where(c => c.Tool == "Read" && c.Target.Replace('\\', '/').EndsWith(file, StringComparison.Ordinal)), "reading the project's instructions")
-            : new(ReadinessKeys.Instructions, ReadinessStates.Missing, "the project has no AGENTS.md or CLAUDE.md");
+            : new(ReadinessKeys.Instructions, ReadinessStates.Missing, "the project has no AGENTS.md or CLAUDE.md", ReadinessStates.WriteInstructions);
 
         return (
         [

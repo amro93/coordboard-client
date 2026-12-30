@@ -134,6 +134,14 @@ public sealed class ClientSetupBackend(IServiceProvider services, ConfigStore co
         return result;
     }
 
+    public bool HasInstructions(string folder) => WorkGuidance.ExistingInstructionsFile(folder) is not null;
+
+    public Task<string?> WriteStarterInstructionsAsync(string folder, string app, CancellationToken ct = default)
+    {
+        _ = ct;
+        return Task.FromResult(WorkGuidance.TryWriteStarter(folder, app, out var path, out _) ? path : null);
+    }
+
     public Task<IReadOnlyList<string>> WriteAliasesAsync(bool force, CancellationToken ct = default)
     {
         var output = new StringWriter();

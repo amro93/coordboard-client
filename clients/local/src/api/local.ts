@@ -182,6 +182,8 @@ export type AgentSetupResult = {
   cloned?: boolean;
   configFile: string;
   test: ConnectionTest;
+  instructionsFile?: string | null;
+  hasInstructions?: boolean;
 };
 
 export class ApiRequestError extends Error {
@@ -324,7 +326,7 @@ export const getHttpAddress = () => apiFetch<HttpAddress>(`${BASE}/settings/http
 export const saveHttpAddress = (on: boolean) => apiFetch<void>(`${BASE}/settings/http-address`, { method: "PUT", body: JSON.stringify({ on }) });
 export const getSetup = () => apiFetch<SetupInfo>(`${BASE}/setup`);
 export type FolderSource = "create" | "choose" | "clone";
-export type AgentSetupRequest = { app: string; folder: string; handle?: string; source: FolderSource; cloneUrl?: string };
+export type AgentSetupRequest = { app: string; folder: string; handle?: string; source: FolderSource; cloneUrl?: string; writeInstructions?: boolean };
 /** CB-1450: opens this computer's own folder window. No folder and no reason: the person closed it. */
 export const pickFolder = (start: string) =>
   apiFetch<{ folder: string | null; unavailable: string | null }>(`${BASE}/setup/pick-folder`, { method: "POST", body: JSON.stringify({ start }) });
@@ -332,6 +334,8 @@ export const setupAgent = (req: AgentSetupRequest) =>
   apiFetch<AgentSetupResult>(`${BASE}/setup/agent`, { method: "POST", body: JSON.stringify(req) });
 export const testAgent = (handle: string) =>
   apiFetch<ConnectionTest>(`${BASE}/setup/test`, { method: "POST", body: JSON.stringify({ handle }) });
+export const writeStarterInstructions = (handle: string) =>
+  apiFetch<{ file: string }>(`${BASE}/setup/instructions`, { method: "POST", body: JSON.stringify({ handle }) });
 export const LOG_STREAM = `${BASE}/log`;
 
 /** CB-417: one live session (a lease the client holds). */

@@ -14,7 +14,7 @@ public sealed record CardChange(string From, string To);
 public static class PromptBuilder
 {
     public static string Build(string handle, string project, string? roleBrief, string? handover, ClaimResponse claim, InterruptedRun? interrupted = null,
-        CardChange? cardChange = null)
+        CardChange? cardChange = null, string? app = null, bool includeGuidance = false)
     {
         var sb = new StringBuilder();
         sb.Append("You are ").Append(handle).Append(" on the coordboard project ").Append(project).AppendLine(".");
@@ -159,6 +159,11 @@ public static class PromptBuilder
         sb.AppendLine("Work only on your current card (or the card task_claim hands you). Never build a Backlog card: Backlog cards are not built until the project manager plans them into a sprint.");
         sb.AppendLine("Settle every message above (board_done, board_reply, board_blocked or board_to_card), then end your turn.");
         sb.AppendLine("Do not wait or poll for new work: the client wakes you when there is something new.");
+        if (includeGuidance)
+        {
+            sb.AppendLine().AppendLine(WorkGuidance.For(app));
+        }
+
         return sb.ToString();
     }
 }

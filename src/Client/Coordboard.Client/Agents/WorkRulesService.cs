@@ -168,7 +168,7 @@ public sealed class WorkRulesService : IDisposable
 
         items.AddRange(new[] { ReadinessKeys.Edit, ReadinessKeys.Create, ReadinessKeys.Commit, ReadinessKeys.PushOwn, ReadinessKeys.PushMainRefused, ReadinessKeys.TestScript }.Select(Tried));
         items.Add(PackagesLine(folder));
-        items.Add(Tried(ReadinessKeys.Instructions));
+        items.Add(InstructionsLine(folder, Tried(ReadinessKeys.Instructions)));
         items.Add(Tried(ReadinessKeys.BoardTools));
         items.Add(new(ReadinessKeys.BuildTest, ReadinessStates.Untried, "allowed, not tried yet"));
         return new(1, fingerprint, tried?.At, items);
@@ -339,6 +339,32 @@ public sealed class WorkRulesService : IDisposable
         }
     }
 
+    /// <summary>
+    /// CB-4345: writes starter <c>AGENTS.md</c> with work rules into the agent's work folder when neither <c>AGENTS.md</c> nor
+    /// <c>CLAUDE.md</c> exists. An existing file is never changed.
+    /// </summary>
+    public Task<BoardCommandOutcome> WriteInstructionsAsync(string handle, CancellationToken ct)
+    {
+        _ = ct;
+        if (Folder(handle) is not { } folder) return Task.FromResult(new BoardCommandOutcome("refused", "the agent has no work folder on this computer"));
+        var local = _config.Current.Agents.GetValueOrDefault(handle);
+        var app = local?.App is { Length: > 0 } own && own != AgentLocalConfig.AttachedSessionApp ? own : _host.Find(handle)?.App;
+        try
+        {
+            if (!WorkGuidance.TryWriteStarter(folder, app, out _, out var existing))
+            {
+                return Task.FromResult(new BoardCommandOutcome("refused", $"{existing} already exists in the work folder and was left unchanged"));
+            }
+
+            _log.Write(LogKinds.Info, handle, $"wrote starter {WorkGuidance.FileName} in {Home(folder)}");
+            return Task.FromResult(new BoardCommandOutcome("done", $"wrote starter {WorkGuidance.FileName} in {Home(folder)}"));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return Task.FromResult(new BoardCommandOutcome("failed", Clean($"could not write {WorkGuidance.FileName}: {e.Message}")));
+        }
+    }
+
     /// <summary>One short real run of the agent's app. Its lines come from the run's own output and from git.</summary>
     public async Task<BoardCommandOutcome> CheckAsync(string handle, CancellationToken ct)
     {
@@ -427,7 +453,7 @@ public sealed class WorkRulesService : IDisposable
         CheckFacts facts;
         try
         {
-            var instructions = new[] { "AGENTS.md", "CLAUDE.md" }.FirstOrDefault(f => File.Exists(Path.Combine(folder, f)));
+            var instructions = WorkGuidance.ExistingInstructionsFile(folder);
             var ended = await RunAppAsync(handle, folder, Prompt(open, instructions, trial), log, ct).ConfigureAwait(false);
             facts = Facts(handle, folder, open, commands, instructions, trial, timedOut: !ended);
         }
@@ -629,6 +655,16 @@ public sealed class WorkRulesService : IDisposable
         var has = WorkRules.Allow(commands).Concat(HeadlessPermissions.OwnBranchPush(handle)).All(view.Allow.Contains) && HeadlessPermissions.AllDenies().All(view.Deny.Contains);
         return has ? new(ReadinessKeys.Rules, ReadinessStates.Ok)
             : new(ReadinessKeys.Rules, ReadinessStates.Failed, "the rules are not in the agent's folder", ReadinessStates.Retry);
+    }
+
+    private static ReadinessItem InstructionsLine(string? folder, ReadinessItem tried)
+    {
+        if (folder is null) return tried;
+        if (WorkGuidance.ExistingInstructionsFile(folder) is null)
+            return new(ReadinessKeys.Instructions, ReadinessStates.Missing, "the project has no AGENTS.md or CLAUDE.md", ReadinessStates.WriteInstructions);
+        return tried.State == ReadinessStates.Missing
+            ? new(ReadinessKeys.Instructions, ReadinessStates.Untried, "AGENTS.md is there now; check again", ReadinessStates.Retry)
+            : tried;
     }
 
     private ReadinessItem PackagesLine(string? folder)

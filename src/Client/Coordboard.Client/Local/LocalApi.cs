@@ -1113,6 +1113,11 @@ public static class LocalApi
         api.MapPost("/setup/test", async (TestRequest req, AgentSetupService setup, CancellationToken ct) =>
             await Try(async () => Results.Json(await setup.TestAsync(req.Handle, ct), Json))).Audited("setup-test", c => c.Arg<TestRequest>()?.Handle);
 
+        // CB-4345: offers starter AGENTS.md with work rules for a configured agent's folder when none exists; refuses to overwrite.
+        api.MapPost("/setup/instructions", async (TestRequest req, AgentSetupService setup) =>
+            await Try(() => Task.FromResult(Results.Json(new { file = setup.WriteStarterInstructions(req.Handle) }, Json))))
+            .Audited("setup-instructions", c => c.Arg<TestRequest>()?.Handle);
+
         api.MapPost("/attach/{runId:guid}/end", async (Guid runId, DetachRequest req, AgentHost host, Coordboard.Client.Doctor.DoctorWatchdog watchdog, Coordboard.Client.Doctor.AppRestarter restarter, Coordboard.Client.Hosting.HandAttachedRestarter? handAttached) =>
         {
             if (req.ExitCode is { } code && code != 0)

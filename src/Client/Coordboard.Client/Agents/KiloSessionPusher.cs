@@ -873,6 +873,12 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
 
         var text = WakePrompt.Build(peek);
         var fingerprint = peek.Fingerprint;
+        var firstTurn = startedFresh || await IsFirstPromptAsync(http, session, ct).ConfigureAwait(false);
+        if (firstTurn)
+        {
+            // CB-4345: every new Kilo window conversation starts with the same short work guidance in Kilo's tool words.
+            text = WorkGuidance.Prepend("kilo-code", text);
+        }
 
         // CB-705: the kilo.json pin is only the starting model. The first prompt of a new conversation names it; a later
         // prompt names none, so a model the person picked in the Kilo window survives the board's next push (CB-589 had
@@ -884,7 +890,7 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
             requested = loop.Requested;
         }
 
-        var pinned = requested ?? (startedFresh ? PinnedModel(t.WorkDir) : await StartModelAsync(http, t, session, current, ct).ConfigureAwait(false));
+        var pinned = requested ?? (firstTurn && PinnedModel(t.WorkDir) is { } p && (startedFresh || current.Model is not { } chosen || SameModel(chosen, p)) ? p : null);
         object body = pinned is { } m
             ? new { parts = new[] { new { type = "text", text } }, model = new { providerID = m.Provider, modelID = m.Model } }
             : new { parts = new[] { new { type = "text", text } } };
@@ -1150,27 +1156,6 @@ public sealed class KiloSessionPusher(ICredentialVault credentials, ActivityLog 
         {
             return false;
         }
-    }
-
-    /// <summary>
-    /// CB-705: the model to name on this push, or null for a prompt that names none. Only the first prompt of a new
-    /// conversation starts on the kilo.json pin; when the session already names another model, the person picked it in
-    /// the Kilo window and that choice wins.
-    /// </summary>
-    private static async Task<(string Provider, string Model)?> StartModelAsync(
-        HttpClient http, KiloSessionTarget t, string session, KiloConversation current, CancellationToken ct)
-    {
-        if (PinnedModel(t.WorkDir) is not { } pinned)
-        {
-            return null;
-        }
-
-        if (current.Model is { } chosen && !SameModel(chosen, pinned))
-        {
-            return null;
-        }
-
-        return await IsFirstPromptAsync(http, session, ct).ConfigureAwait(false) ? pinned : null;
     }
 
     private static bool SameModel(string chosen, (string Provider, string Model) pinned) =>

@@ -242,6 +242,8 @@ public sealed class ConsoleSessionManager(
         public string? TurnCancelReason { get; set; }
         public bool Pumping { get; set; }
         public bool Closed { get; set; }
+        /// <summary>CB-4345: true once start guidance was sent (via _meta.systemPrompt for Claude Code, or on the first prompt of a new non-Claude session).</summary>
+        public bool GuidanceSent { get; set; }
         public CancellationTokenSource? TurnCts { get; set; }
 
         /// <summary>CB-4048: the turn of <see cref="TurnCts"/>; it stays when that turn is over.</summary>
@@ -1588,6 +1590,9 @@ public sealed class ConsoleSessionManager(
             open.OnlyThat = false; // from here on a lost session goes on as any other
             open.Folder = workDir;
             if (!session.Resumed) open.PersonsOwn = false;
+            // CB-4345: decide after open from session.Resumed (not pre-open resume id), so a failed session/load or a
+            // reopen that starts a new conversation still delivers the start rules on its first prompt.
+            open.GuidanceSent = DefaultAdapters.NormalizeApp(app) == Claude.ClaudeOptions.App || open.AttachedOnly || session.Resumed;
             open.Steps.Forget(); // CB-3484: a new process has no background agents
         }
 
@@ -2034,12 +2039,23 @@ public sealed class ConsoleSessionManager(
 
         ReportCommands(open, session);
         open.Uploader.Enqueue("user_prompt", new { text = prompt, by = by ?? (isWake ? "wake" : "you"), files = Names(files) });
+        var sentPrompt = prompt;
+        var isSlashCommand = sentPrompt.TrimStart().StartsWith('/');
+        bool prependGuidance;
+        lock (open.Gate)
+        {
+            // CB-4345: never prepend before a slash command ("/..."); keep GuidanceSent false so the next normal prompt carries it.
+            prependGuidance = !isSlashCommand && !open.GuidanceSent && !open.AttachedOnly && DefaultAdapters.NormalizeApp(AppFor(open.Handle)) != Claude.ClaudeOptions.App;
+            if (prependGuidance) open.GuidanceSent = true;
+        }
+
+        if (prependGuidance) sentPrompt = WorkGuidance.Prepend(AppFor(open.Handle), sentPrompt);
         AcpDelivery delivery;
         try
         {
             delivery = files.Count == 0
-                ? await session.PromptAsync(prompt, linked.Token, timeout).ConfigureAwait(false)
-                : await session.PromptAsync(prompt, files, linked.Token, timeout).ConfigureAwait(false);
+                ? await session.PromptAsync(sentPrompt, linked.Token, timeout).ConfigureAwait(false)
+                : await session.PromptAsync(sentPrompt, files, linked.Token, timeout).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

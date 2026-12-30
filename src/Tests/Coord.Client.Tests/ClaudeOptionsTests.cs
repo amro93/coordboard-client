@@ -615,7 +615,11 @@ public sealed class ClaudeOptionsTests : IDisposable
                 "Say \"yes\", it's $HOME & 5% %PATH% `ok` | ^ < > ü 🙂 --dangerously-skip-permissions & calc\nend\\"),
         };
         (await h.Host.ClaudeOptions.SaveAsync(Handle, chosen, new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
-        string[] expected = ["--model=sonnet", "--effort=high", "--add-dir=" + _docs, "--append-system-prompt=" + chosen["append-system-prompt"].GetString()];
+        string[] expected =
+        [
+            "--model=sonnet", "--effort=high", "--add-dir=" + _docs,
+            "--append-system-prompt=" + WorkGuidance.Combine(chosen["append-system-prompt"].GetString(), WorkGuidance.For(ClaudeOptions.App)),
+        ];
 
         foreach (var continued in new[] { false, true })
         {

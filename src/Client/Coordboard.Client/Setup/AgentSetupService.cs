@@ -31,11 +31,13 @@ public sealed class AgentHomedElsewhereException(string handle, string? home, bo
 /// <param name="Source">CB-1450: <see cref="ProjectFolder.Choose"/>, <see cref="ProjectFolder.Create"/> or
 /// <see cref="ProjectFolder.Clone"/>; null uses the folder when it is there and makes it when it is not.</param>
 /// <param name="CloneUrl">The project's web address, for <see cref="ProjectFolder.Clone"/>.</param>
-public sealed record AgentSetupRequest(string App, string Folder, string? Handle, bool HomeExisting = false, string? Source = null, string? CloneUrl = null);
+/// <param name="WriteInstructions">CB-4345: when true, writes starter <c>AGENTS.md</c> if the folder has neither <c>AGENTS.md</c> nor <c>CLAUDE.md</c>.</param>
+public sealed record AgentSetupRequest(string App, string Folder, string? Handle, bool HomeExisting = false, string? Source = null, string? CloneUrl = null, bool WriteInstructions = false);
 
 public sealed record ConnectionTest(bool Ok, string Detail);
 
-public sealed record AgentSetupResult(string Handle, string App, string Folder, bool Created, bool GitInit, string ConfigFile, ConnectionTest Test, bool Cloned = false);
+public sealed record AgentSetupResult(string Handle, string App, string Folder, bool Created, bool GitInit, string ConfigFile, ConnectionTest Test, bool Cloned = false,
+    string? InstructionsFile = null, bool HasInstructions = false);
 
 /// <summary>
 /// Step 3 of the setup wizard on this computer (SOP 30): the person picks an installed agent app and the repository
@@ -128,9 +130,42 @@ public sealed class AgentSetupService(
             log.Write(LogKinds.Info, registered, $"no command rules yet: read them with `coordboard-client headless-rules show`, then run {WorkRules.ApproveCommand}, so headless runs can use commands");
         }
 
+        string? instructionsFile = null;
+        var hasInstructions = WorkGuidance.ExistingInstructionsFile(folder) is not null;
+        if (req.WriteInstructions && !hasInstructions && WorkGuidance.TryWriteStarter(folder, app.Key, out var writtenInstructions, out _))
+        {
+            instructionsFile = writtenInstructions;
+            hasInstructions = true;
+            log.Write(LogKinds.Info, registered, $"wrote starter {WorkGuidance.FileName} in {folder}");
+        }
+
         log.Write(LogKinds.Info, registered, $"registered as {app.Name} agent in {folder}; MCP setting in {file}");
         var test = await TestAsync(registered, ct);
-        return new AgentSetupResult(registered, app.Key, folder, ready.Created, ready.GitInit, file, test, ready.Cloned);
+        return new AgentSetupResult(registered, app.Key, folder, ready.Created, ready.GitInit, file, test, ready.Cloned, instructionsFile, hasInstructions);
+    }
+
+    /// <summary>
+    /// CB-4345: writes starter <c>AGENTS.md</c> into a configured agent's work folder when neither <c>AGENTS.md</c> nor
+    /// <c>CLAUDE.md</c> exists. Refuses without changing anything when a file already exists.
+    /// </summary>
+    public string WriteStarterInstructions(string handle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(handle);
+        var entry = config.Current.Agents.GetValueOrDefault(handle)
+            ?? throw new InvalidOperationException($"Agent '{handle}' is not configured on this computer.");
+        var folder = entry.WorkDir;
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+        {
+            throw new InvalidOperationException($"Agent '{handle}' has no work folder on this computer.");
+        }
+
+        if (!WorkGuidance.TryWriteStarter(folder, entry.App, out var path, out var existing))
+        {
+            throw new InvalidOperationException($"{existing} already exists in {folder} and was left unchanged.");
+        }
+
+        log.Write(LogKinds.Info, handle, $"wrote starter {WorkGuidance.FileName} in {folder}");
+        return path;
     }
 
     /// <summary>Registers the agent with a readable handle (&lt;app&gt;-builder-&lt;n&gt;, the first free n).</summary>

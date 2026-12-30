@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { getSetup, setupAgent, testAgent, type AgentSetupResult, type DeviceState } from "@/api/local";
+import { getSetup, setupAgent, testAgent, writeStarterInstructions, type AgentSetupResult, type DeviceState } from "@/api/local";
 import { Button, Card } from "@/components/ui";
 import { SetupFolder } from "@/components/setup-folder";
 import { Tooltip } from "@/components/tooltip";
@@ -32,6 +32,10 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
   const retest = useMutation({
     mutationFn: testAgent,
     onSuccess: (test) => setResult((cur) => (cur ? { ...cur, test } : cur)),
+  });
+  const writeInstructions = useMutation({
+    mutationFn: writeStarterInstructions,
+    onSuccess: ({ file }) => setResult((cur) => (cur ? { ...cur, instructionsFile: file, hasInstructions: true } : cur)),
   });
 
   const data = setup.data;
@@ -143,6 +147,30 @@ export function SetupPanel({ device, open }: { device: DeviceState; open: boolea
               <p className="text-xs text-muted-foreground">{t(result.created ? "setup.created" : "setup.versionsStarted")}</p>
             )}
             <p className="text-xs text-muted-foreground">{t("setup.configWritten", { file: result.configFile })}</p>
+            {result.instructionsFile && (
+              <p className="text-xs text-muted-foreground" data-testid="setup-instructions-written">
+                {t("setup.instructionsWritten", { file: result.instructionsFile })}
+              </p>
+            )}
+            {result.hasInstructions === false && (
+              <div className="mt-1 grid gap-1.5 rounded-md border bg-muted/40 p-2 text-xs" data-testid="setup-instructions-offer">
+                <p>{t("setup.instructionsOffer")}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    hint={t("hint.writeInstructions")}
+                    onClick={() => writeInstructions.mutate(result.handle)}
+                    disabled={writeInstructions.isPending}
+                  >
+                    {writeInstructions.isPending ? t("setup.instructionsWriting") : t("setup.instructionsCreate")}
+                  </Button>
+                  {writeInstructions.error && !writeInstructions.isPending && (
+                    <p role="alert" className="text-status-stuck-text">
+                      {writeInstructions.error.message}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
             <p className={result.test.ok ? "text-status-working-text" : "text-status-stuck-text"}>
               {result.test.ok ? t("setup.testOk") : t("setup.testFailed", { detail: result.test.detail })}
             </p>

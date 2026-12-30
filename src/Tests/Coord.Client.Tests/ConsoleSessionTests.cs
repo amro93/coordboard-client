@@ -157,7 +157,7 @@ public sealed class ConsoleSessionTests
         process.ExitWith(0);
         (await wake.Run!).Result.ShouldBe(RunResults.Ok);
         await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count == 1);
-        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldBe("queued prompt");
+        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldBe(WorkGuidance.Prepend(null, "queued prompt"));
         await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
         var kinds = Uploaded(h.Api).Select(e => e.Kind).ToList();
         kinds.IndexOf("prompt.queued").ShouldBeLessThan(kinds.IndexOf("turn.started"));
@@ -214,7 +214,7 @@ public sealed class ConsoleSessionTests
         started.Status.ShouldBe("done");
         started.Detail.ShouldBe("started", "the ACP bridge's own HTTP MCP session must not queue the prompt as attached");
         await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count == 1);
-        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldBe("ping");
+        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldBe(WorkGuidance.Prepend(null, "ping"));
         await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
         Uploaded(h.Api).ShouldNotContain(e => e.Kind == "prompt.queued");
         await manager.CloseAsync(Handle, "test");
@@ -232,7 +232,7 @@ public sealed class ConsoleSessionTests
         (await h.Host.DetachAsync(attached.RunId, 0)).ShouldBeTrue();
 
         await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count == 1);
-        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldBe("start when the terminal closes");
+        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldBe(WorkGuidance.Prepend(null, "start when the terminal closes"));
         await HostHarness.Eventually(() => Uploaded(h.Api).Any(e => e.Kind == "turn.ended"));
         h.Host.AttachedRuns().ShouldBeEmpty("the hand-started run row is gone");
         var run = h.Host.Runs(Handle).Single(r => r.RunId == attached.RunId);
@@ -520,7 +520,7 @@ public sealed class ConsoleSessionTests
         run.Result.ShouldBe(RunResults.TakenOver);
         run.Error.ShouldBe("alice took over");
         await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count >= 1);
-        acp.Session!.Prompts[0].ShouldBe("queued behind the run");
+        acp.Session!.Prompts[0].ShouldBe(WorkGuidance.Prepend(null, "queued behind the run"));
         h.Runner.Started.Count.ShouldBe(1, "no other run started in between");
 
         // The board hears a take over, not a failure; the card and the message stay with the agent.
@@ -570,7 +570,7 @@ public sealed class ConsoleSessionTests
         (await takeover).Status.ShouldBe("done");
         (await (await waking).Run!).Result.ShouldBe(RunResults.TakenOver);
         await HostHarness.Eventually(() => acp.Session is not null && acp.Session.Prompts.Count >= 1);
-        acp.Session!.Prompts[0].ShouldBe("queued");
+        acp.Session!.Prompts[0].ShouldBe(WorkGuidance.Prepend(null, "queued"));
         await manager.CloseAsync(Handle, "test");
     }
 

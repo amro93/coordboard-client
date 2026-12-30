@@ -65,6 +65,12 @@ public sealed partial record ClaudeStartArgs(
     /// <summary>CB-4311: the model the board set for the agent, for a window's command line (a run's adapter adds it itself); null: none.</summary>
     public string? BoardModel { get; init; }
 
+    /// <summary>CB-4345: the client's short work guidance appended to the start (run, window, console); null when not applied.</summary>
+    public string? StartGuidance { get; init; }
+
+    /// <summary>CB-4345: join user <c>--append-system-prompt</c> and <see cref="StartGuidance"/> with a space (no line break) for batch wrappers and window command lines.</summary>
+    public bool SingleLineGuidance { get; init; }
+
     public static ClaudeStartArgs None { get; } = new([], null, null, false, [], []);
 
     /// <summary>The problems in one sentence each; null when the agent may start.</summary>
@@ -224,7 +230,44 @@ public sealed partial record ClaudeStartArgs(
     }
 
     private const string ModeOption = "--permission-mode";
+    private const string AppendPromptOption = "--append-system-prompt";
+    private const string AppendPromptPrefix = AppendPromptOption + "=";
     public const string BypassMode = "bypassPermissions";
+
+    /// <summary>
+    /// CB-4345: adds the short work guidance for Claude Code to every start (run, window, console). On Windows through a
+    /// <c>.cmd</c>/<c>.bat</c> wrapper, uses the real <c>claude.exe</c> behind it when present (just as <see cref="Build"/>
+    /// does for user options), or the single-line batch-safe form when only the batch file exists. Window starts also use
+    /// the single-line form so shell wrappers and macOS AppleScript never split at a newline.
+    /// </summary>
+    public ClaudeStartArgs WithGuidance(ClaudeStartKind start, string? program = null, bool? windows = null)
+    {
+        if (Problems.Count > 0) return this;
+        var win = windows ?? OperatingSystem.IsWindows();
+        var real = RealProgram(program, win);
+        var batch = win && start != ClaudeStartKind.Console && IsBatch(real);
+        var singleLine = batch || start == ClaudeStartKind.Window;
+        var guidance = batch
+            ? WorkGuidance.ForBatch(ClaudeOptions.App)
+            : singleLine
+                ? WorkGuidance.ForSingleLine(ClaudeOptions.App)
+                : WorkGuidance.For(ClaudeOptions.App);
+        if (start == ClaudeStartKind.Console)
+        {
+            var meta = Meta?.DeepClone().AsObject() ?? new JsonObject();
+            var existing = meta["systemPrompt"]?["append"]?.GetValue<string>();
+            meta["systemPrompt"] = new JsonObject { ["append"] = WorkGuidance.Combine(existing, guidance) };
+            return this with { Meta = meta, StartGuidance = guidance };
+        }
+
+        var resolvedProgram = Program ?? (real is not null && !string.Equals(real, program, StringComparison.Ordinal) ? real : null);
+        return this with
+        {
+            Program = resolvedProgram,
+            StartGuidance = guidance,
+            SingleLineGuidance = singleLine,
+        };
+    }
 
     /// <summary>CB-3910: why bypass mode can't be used here, the same words before a start and in an open console.</summary>
     public const string BypassAsRoot = "bypass mode was chosen, but the client runs as root here and Claude Code refuses bypass mode for root. Run the client as a normal user, or choose \"with permission checks\".";
@@ -299,9 +342,9 @@ public sealed partial record ClaudeStartArgs(
     }
 
     /// <summary>The program behind npm's <c>claude.cmd</c>; any other program is itself.</summary>
-    public static string? RealProgram(string? program)
+    public static string? RealProgram(string? program, bool? windows = null)
     {
-        if (!OperatingSystem.IsWindows() || !IsBatch(program)) return program;
+        if (!(windows ?? OperatingSystem.IsWindows()) || !IsBatch(program)) return program;
         var real = Path.Combine(Path.GetDirectoryName(program) ?? "", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
         return File.Exists(real) ? real : program;
     }
@@ -346,12 +389,45 @@ public sealed partial record ClaudeStartArgs(
     public IReadOnlyList<string> Before(IReadOnlyList<string> own)
     {
         ArgumentNullException.ThrowIfNull(own);
-        if (PermissionMode is null) return [.. Args.Where(a => Named(a) is var name && (AddsUp(name) || !own.Any(o => Named(o) == name))), .. own];
+        IReadOnlyList<string> combined;
+        if (PermissionMode is null)
+        {
+            combined = [.. Args.Where(a => Named(a) is var name && (AddsUp(name) || !own.Any(o => Named(o) == name))), .. own];
+        }
+        else
+        {
+            // CB-3615: the mode is said once, here. Of the client's or this computer's own arguments only a stricter one stays.
+            var (rest, strict) = WithoutMode(own);
+            combined = [.. Args.Where(a => Named(a) is var name && name != ModeOption && (AddsUp(name) || !rest.Any(o => Named(o) == name))),
+                .. strict ? Array.Empty<string>() : [$"{ModeOption}={PermissionMode}"], .. rest];
+        }
 
-        // CB-3615: the mode is said once, here. Of the client's or this computer's own arguments only a stricter one stays.
-        var (rest, strict) = WithoutMode(own);
-        return [.. Args.Where(a => Named(a) is var name && name != ModeOption && (AddsUp(name) || !rest.Any(o => Named(o) == name))),
-            .. strict ? Array.Empty<string>() : [$"{ModeOption}={PermissionMode}"], .. rest];
+        if (string.IsNullOrEmpty(StartGuidance)) return combined;
+        // CB-4345: merge into an existing --append-system-prompt so Claude Code gets both in one flag;
+        // otherwise append at the end so leading argument order stays unchanged.
+        var list = combined.ToList();
+        var at = list.FindIndex(a => Named(a) == AppendPromptOption);
+        if (at >= 0)
+        {
+            if (list[at].StartsWith(AppendPromptPrefix, StringComparison.Ordinal))
+            {
+                list[at] = AppendPromptPrefix + WorkGuidance.Combine(list[at][AppendPromptPrefix.Length..], StartGuidance, SingleLineGuidance);
+            }
+            else if (at + 1 < list.Count)
+            {
+                list[at + 1] = WorkGuidance.Combine(list[at + 1], StartGuidance, SingleLineGuidance);
+            }
+            else
+            {
+                list[at] = AppendPromptPrefix + StartGuidance;
+            }
+        }
+        else
+        {
+            list.Add(AppendPromptPrefix + StartGuidance);
+        }
+
+        return list;
     }
 
     /// <summary>The arguments without anything that skips the checks or names a mode; <c>plan</c> and <c>dontAsk</c> stay (Strict).</summary>
@@ -437,16 +513,20 @@ public sealed partial record ClaudeStartArgs(
                 }
 
                 var added = option.Name == "append-system-prompt";
-                if ((TextProblem(text, lines: added, dash: added) ?? ItemProblem(option.Name, text, ctx, out text)) is { } bad) return bad;
+                var limit = added ? MaxLength - WorkGuidance.For(ClaudeOptions.App).Length - 2 : MaxLength;
+                if ((TextProblem(text, lines: added, dash: added, maxLength: limit) ?? ItemProblem(option.Name, text, ctx, out text)) is { } bad) return bad;
                 values = [text];
                 return null;
         }
     }
 
-    private static string? TextProblem(string text, bool lines, bool dash = false)
+    private static string? TextProblem(string text, bool lines, bool dash = false, int maxLength = MaxLength)
     {
         if (string.IsNullOrWhiteSpace(text)) return "the value is empty.";
-        if (text.Length > MaxLength) return $"longer than {MaxLength} characters.";
+        if (text.Length > maxLength)
+            return maxLength < MaxLength
+                ? $"longer than {maxLength} characters (counted with the client's start rules against the {MaxLength}-character budget)."
+                : $"longer than {MaxLength} characters.";
         if (text.Any(c => char.IsControl(c) && !(lines && c is '\n' or '\r' or '\t'))) return lines ? "it holds a control character." : "it holds a line break or a control character.";
         return !dash && text.StartsWith('-') ? "a value can't start with a dash." : null;
     }
