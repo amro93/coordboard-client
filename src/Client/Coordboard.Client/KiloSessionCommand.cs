@@ -124,7 +124,19 @@ public static class KiloSessionCommand
                 return 2;
             }
 
-            var (attachPort, attachError) = AttachPort(args, config.Current.Agents.GetValueOrDefault(handle)?.KiloSessionPort, handle);
+            // The agent as its own project sees it: the first project may have one of the same name, with another folder and port.
+            ConfigStore own;
+            try
+            {
+                own = new AgentAddress(project, handle).StoreIn(config);
+            }
+            catch (InvalidOperationException e)
+            {
+                return await RefuseAsync(e.Message).ConfigureAwait(false);
+            }
+
+            var agent = own.Current.Agents.GetValueOrDefault(handle);
+            var (attachPort, attachError) = AttachPort(args, agent?.KiloSessionPort, handle);
             if (attachError is not null)
             {
                 return await RefuseAsync(attachError).ConfigureAwait(false);
@@ -136,7 +148,7 @@ public static class KiloSessionCommand
                 return await RefuseAsync("kilo is not installed (or not on PATH)").ConfigureAwait(false);
             }
 
-            var projectKey = project ?? config.Current.Project;
+            var projectKey = own.Current.Project;
             if (string.IsNullOrWhiteSpace(projectKey))
             {
                 return await RefuseAsync("client has no project configured").ConfigureAwait(false);
@@ -148,7 +160,7 @@ public static class KiloSessionCommand
                 return await RefuseAsync($"kilo-session {handle}: no session password found in credential store").ConfigureAwait(false);
             }
 
-            var workDir = config.Current.Agents.GetValueOrDefault(handle)?.WorkDir;
+            var workDir = agent?.WorkDir;
             var attachDir = string.IsNullOrWhiteSpace(workDir) ? Environment.CurrentDirectory : workDir;
             var attachUrl = $"http://127.0.0.1:{attachPort.ToString(CultureInfo.InvariantCulture)}";
             // CB-1584: no --session: the conversation the board pushes to (the folder's latest), else Kilo starts a new one.

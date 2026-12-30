@@ -46,10 +46,11 @@ public interface IKiloProcessLauncher
 
     /// <summary>
     /// Opens the window. CB-2966: <paramref name="configPath"/> is this client's settings file when it isn't the default one, and
-    /// <paramref name="reportFile"/> the file the window's command tells how it went (<see cref="KiloWindowReport"/>).
+    /// <paramref name="reportFile"/> the file the window's command tells how it went (<see cref="KiloWindowReport"/>);
+    /// <paramref name="project"/> is the agent's project when it isn't the client's first one.
     /// </summary>
     int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password,
-        string? configPath = null, string? reportFile = null);
+        string? configPath = null, string? reportFile = null, string? project = null);
 }
 
 public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
@@ -150,7 +151,7 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
     }
 
     public int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password,
-        string? configPath = null, string? reportFile = null)
+        string? configPath = null, string? reportFile = null, string? project = null)
     {
         // Prefer running `coordboard-client kilo-session <handle> --attach <port>` inside a visible terminal
         // so the server password stays in the OS credential store (never on any command line) and uses the running client build (CB-693).
@@ -163,7 +164,9 @@ public sealed class RealKiloProcessLauncher : IKiloProcessLauncher
                 attachArgs.Add(conversationId);
             }
 
-            // CB-2966: without it the window's command reads the default client.json, which may not exist or be another client's.
+            // CB-2966: without its project the command looks for the password of the first project's session and ends; without the
+            // settings file it reads the default client.json, which may not exist or be another client's.
+            if (!string.IsNullOrWhiteSpace(project)) attachArgs.AddRange(["--project", project]);
             if (!string.IsNullOrWhiteSpace(configPath)) attachArgs.AddRange(["--config", configPath]);
             if (!string.IsNullOrWhiteSpace(reportFile)) attachArgs.AddRange([KiloWindowReport.Option, reportFile]);
 
@@ -793,7 +796,7 @@ public sealed class KiloSessionManager(
     {
         // Only the client's own command reports; Kilo started directly (no client program known) can't.
         using var report = clientExe is not null && File.Exists(clientExe) ? KiloWindowReport.Create() : null;
-        _launcher.StartAttachTab(handle, port, workDir, conversation, clientExe, kiloExe, password, config.OwnFilePath, report?.FilePath);
+        _launcher.StartAttachTab(handle, port, workDir, conversation, clientExe, kiloExe, password, config.OwnFilePath, report?.FilePath, FurtherProject);
         if (report is null) return;
         var (ended, silent) = await report.WaitAsync(WindowReportWait, WindowStays, ct).ConfigureAwait(false);
         if (ended is not null) throw new InvalidOperationException($"the window closed at once: {ended}");
@@ -1268,8 +1271,11 @@ public sealed class KiloSessionManager(
         return null;
     }
 
-    /// <summary>CB-2966: a command for a person names this client's settings file too, when it isn't the default one.</summary>
-    private string ConfigOption() => config.OwnFilePath is { } own ? $" --config \"{own}\"" : "";
+    /// <summary>CB-2966: the project this manager works for when it isn't the client's first one, which a command means without naming it.</summary>
+    private string? FurtherProject => config.EnrolmentKey is null ? null : config.Current.Project;
+
+    /// <summary>CB-2966: a command for a person names the project and this client's settings file too, when they aren't the default ones.</summary>
+    private string ConfigOption() => (FurtherProject is { } project ? $" --project {project}" : "") + (config.OwnFilePath is { } own ? $" --config \"{own}\"" : "");
 
     private string ManualStartCommand(string handle) => $"coordboard-client kilo-session {handle}{ConfigOption()}";
 

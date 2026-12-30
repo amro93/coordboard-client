@@ -43,7 +43,7 @@ public sealed class KiloSessionManagerTests
         public Task<bool> WaitServeReadyAsync(int port, CancellationToken ct) => Task.FromResult(ServeReady);
 
         public int StartAttachTab(string handle, int port, string workDir, string? conversationId, string? clientExe, string kiloExe, string password,
-            string? configPath = null, string? reportFile = null)
+            string? configPath = null, string? reportFile = null, string? project = null)
         {
             TabsStarted.Add((handle, port, workDir, conversationId, clientExe));
             return _nextPid++;
