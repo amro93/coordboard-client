@@ -20,11 +20,14 @@ public sealed class AcpSessionSupervisorTests : IDisposable
 
     private readonly string _dir = Directory.CreateTempSubdirectory("cb1970-").FullName;
 
+    private AgentStateStore? _store;
+
     private string PidFile => Path.Combine(_dir, "pids.txt");
 
     public void Dispose()
     {
         foreach (var pid in Alive()) Kill(pid); // only what a failed test left
+        _store?.Dispose();
         try
         {
             Directory.Delete(_dir, recursive: true);
@@ -75,8 +78,9 @@ public sealed class AcpSessionSupervisorTests : IDisposable
             AcpEnv = new() { ["FAKE_ACP"] = acp, ["FAKE_PIDS"] = PidFile },
         });
         h.AddAgent(Handle);
+        _store = new AgentStateStore(Path.Combine(_dir, AgentStateStore.FileName));
         var options = new AcpOptions { HandshakeTimeout = TimeSpan.FromSeconds(60), SessionTimeout = TimeSpan.FromSeconds(60) };
-        var client = new AcpSessionClient(new StdioAcpTransportFactory(options, NullLogger<StdioAcpTransport>.Instance), options, NullLogger<AcpSessionClient>.Instance);
+        var client = new AcpSessionClient(new StdioAcpTransportFactory(options, NullLogger<StdioAcpTransport>.Instance, new AcpProcessLedger(_store, h.Log)), options, NullLogger<AcpSessionClient>.Instance);
         var manager = new ConsoleSessionManager(client, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock,
             supervisor: new AcpSessionSupervisor(h.Sessions, h.Clock, h.Log));
         h.Host.AttachConsole(manager);
@@ -119,6 +123,83 @@ public sealed class AcpSessionSupervisorTests : IDisposable
         // At most: 2 s for the cancel, 5 s of grace, 5 s to end the tree, 5 s to let go of its pipes, and some room.
         watch.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(25));
         Alive().ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // another project's manager is only disposed
+    public async Task A_stop_right_after_a_restart_leaves_neither_the_old_nor_the_new_agent(bool stopped)
+    {
+        var (h, manager) = Make("deaf,child");
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Alive().Length == 2);
+
+        var restart = manager.OpenAsync(Handle, Guid.NewGuid());
+        var watch = Stopwatch.StartNew();
+        await StopAsync(manager, stopped);
+
+        watch.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(20));
+        Alive().ShouldBeEmpty();
+        _store!.LoadAcpProcesses().ShouldBeEmpty();
+        await restart.WaitAsync(TimeSpan.FromSeconds(30));
+        Alive().ShouldBeEmpty("the restart starts nothing after the stop");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stop_waits_for_a_close_that_is_on_its_way(bool stopped)
+    {
+        var (h, manager) = Make("deaf,child");
+        using var host = h;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => Alive().Length == 2);
+
+        var close = manager.CloseAsync(Handle, "test");
+        await StopAsync(manager, stopped);
+
+        Alive().ShouldBeEmpty();
+        _store!.LoadAcpProcesses().ShouldBeEmpty();
+        await close.WaitAsync(TimeSpan.FromSeconds(30));
+    }
+
+    [Fact]
+    public async Task No_agent_starts_once_the_client_stops()
+    {
+        var (h, manager) = Make("child");
+        using var host = h;
+        await manager.StopAsync(CancellationToken.None);
+
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldNotBe("done");
+
+        Pids().ShouldBeEmpty();
+        Consoles(h).ShouldBeEmpty();
+    }
+
+    private static Task StopAsync(ConsoleSessionManager manager, bool stopped) =>
+        stopped ? manager.StopAsync(CancellationToken.None) : manager.DisposeAsync().AsTask();
+
+    [Fact]
+    public async Task A_session_asked_for_while_the_old_one_ends_is_refused_when_the_client_stops_meanwhile()
+    {
+        var clock = TimeProvider.System;
+        var registry = new SessionRegistry(clock);
+        var supervisor = new AcpSessionSupervisor(registry, clock, new ActivityLog(clock));
+        var old = new SlowSession();
+        var first = (await supervisor.AcquireAsync("CB", Handle))!;
+        await first.OpenAsync(_ => Task.FromResult(new AcpOpenResult(old, null)));
+        var second = supervisor.AcquireAsync("CB", Handle);
+        await old.Asked.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        var stop = supervisor.StopAsync();
+        stop.IsCompleted.ShouldBeFalse("the old process still runs");
+        old.Gone.SetResult(true);
+
+        await stop.WaitAsync(TimeSpan.FromSeconds(30));
+        (await second.WaitAsync(TimeSpan.FromSeconds(30))).ShouldBeNull();
+        registry.Active().ShouldBeEmpty();
+        old.Graces.ToArray().ShouldBe([AcpSessionSupervisor.Grace], "there is one end, and both wait for it");
     }
 
     [Fact]

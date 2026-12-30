@@ -257,6 +257,9 @@ public sealed class ConsoleSessionManager(
 
     private readonly Dictionary<string, OpenConsole> _open = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
+
+    /// <summary>CB-4052: the consoles being closed. They have left <see cref="_open"/> already, and a stop waits for them too.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<OpenConsole, Task> _closing = new();
     private readonly CancellationTokenSource _loopCts = new();
     private Task? _loop;
 
@@ -942,6 +945,7 @@ public sealed class ConsoleSessionManager(
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _supervisor.RefuseNew(); // CB-4052
         await _loopCts.CancelAsync().ConfigureAwait(false);
         if (_loop is not null)
         {
@@ -952,11 +956,15 @@ public sealed class ConsoleSessionManager(
         lock (_gate) handles = [.. _open.Keys];
         // CB-1970: together, so that one agent that doesn't react does not use up the time of the others.
         await Task.WhenAll(handles.Select(h => CloseAsync(h, "client stopped", CancellationToken.None))).ConfigureAwait(false);
+        // CB-4052: a close, a restart or a lost session on its way is in no list of open consoles, but its agent may still run.
+        await Task.WhenAll([_supervisor.StopAsync(), .. _closing.Values]).ConfigureAwait(false);
         _budget.Leave(this);
     }
 
     public async ValueTask DisposeAsync()
     {
+        // CB-4052: the manager of another project than the first is only disposed, never stopped.
+        await _supervisor.StopAsync().ConfigureAwait(false);
         await _loopCts.CancelAsync().ConfigureAwait(false);
         _loopCts.Dispose();
         _budget.Leave(this);
@@ -1300,7 +1308,7 @@ public sealed class ConsoleSessionManager(
 
         if (lease is null)
         {
-            open.OpenError = ClosedMeanwhile;
+            open.OpenError = StillOpen() ? "the client is stopping" : ClosedMeanwhile; // CB-4052
             return false;
         }
 
@@ -2160,6 +2168,21 @@ public sealed class ConsoleSessionManager(
 
     /// <summary>Closes the console; <c>code</c> is the page's code for the reason, and without one <see cref="CloseCode"/> knows it.</summary>
     private async Task CloseOpenAsync(OpenConsole open, string reason, CancellationToken ct, string? code = null)
+    {
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = _closing.TryAdd(open, closed.Task);
+        try
+        {
+            await CloseOnceAsync(open, reason, ct, code).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (first) _closing.TryRemove(open, out _);
+            closed.TrySetResult();
+        }
+    }
+
+    private async Task CloseOnceAsync(OpenConsole open, string reason, CancellationToken ct, string? code)
     {
         CancellationTokenSource? turn;
         IAcpSession? session;

@@ -54,8 +54,15 @@ public sealed class Enrolments(IServiceProvider machine, ConfigStore config, Cli
     {
         config.Changed -= OnChanged;
         if (_stopping is not null) await _stopping.CancelAsync().ConfigureAwait(false);
-        foreach (var e in _running.Values) await StopOneAsync(e, cancellationToken).ConfigureAwait(false);
+        // CB-4052: together, so that a project whose agent doesn't react does not use up the time of the others.
+        await Task.WhenAll(_running.Values.Select(e => StopOneAsync(e, cancellationToken))).ConfigureAwait(false);
         _running.Clear();
+    }
+
+    /// <summary>CB-4052: the client's stop has begun: no console of these projects starts an agent any more.</summary>
+    public void RefuseNewConsoles()
+    {
+        foreach (var e in _running.Values) e.Services.GetRequiredService<Agents.Acp.IAcpSessionSupervisor>().RefuseNew();
     }
 
     public async ValueTask DisposeAsync()
