@@ -246,6 +246,7 @@ public sealed class SafeStartTests : IDisposable
         ["Agents/KiloSessionManager.cs"] = "a window of the client itself, wt.exe or a terminal; Kilo itself goes through SafeStart",
         ["Agents/MergeBoardApi.cs"] = "git",
         ["Agents/MergeWorker.cs"] = "git, and a gate command a person wrote (CB-1296)",
+        ["Agents/TestChanges.cs"] = "git",
         ["Agents/VerifyGates.cs"] = "git, and a gate command a person wrote (CB-1296)",
         ["Agents/Workspace.cs"] = "git",
         ["Agents/WorktreeGuard.cs"] = "git",

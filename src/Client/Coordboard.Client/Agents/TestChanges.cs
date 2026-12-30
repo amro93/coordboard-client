@@ -72,7 +72,7 @@ public static partial class TestChanges
     [GeneratedRegex(@"\b(?:public|internal)\b[^(=;]*?\b(?<name>\w+)\s*(?:<[^>(]*>)?\s*\(")]
     private static partial Regex CSharpMethod();
 
-    [GeneratedRegex(@"(?<![\w.])(?:test|it)(?:\.(?:skip|only|fixme|fail))?\s*\(\s*(?<q>[""'`])(?<name>(?:\\.|(?!\k<q>).)+)\k<q>")]
+    [GeneratedRegex(@"(?<![\w.])(?:test|it)(?:\.(?:skip|only|fixme|fail))?\s*\(\s*(?<q>[""'`])(?<name>(?:\\.|(?!\k<q>)[^\\\r\n])+)\k<q>")]
     private static partial Regex ScriptTest();
 
     [GeneratedRegex(@"^\s*(?:async\s+)?def\s+(?<name>test\w*)\s*\(", RegexOptions.Multiline)]
