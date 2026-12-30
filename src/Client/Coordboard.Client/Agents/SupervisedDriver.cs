@@ -57,6 +57,22 @@ public enum CheckOutcome
 /// <summary>CB-496: the check step's outcome, the block reason or the next nudge's prompt.</summary>
 public sealed record CheckResult(CheckOutcome Outcome, string? Reason = null, string? NudgePrompt = null);
 
+/// <summary>CB-3129: why a card's lease is no longer renewed.</summary>
+public enum LeaseEnd
+{
+    /// <summary>What the lease was kept for has ended.</summary>
+    Ended,
+
+    /// <summary>The board refused the fence: the card is no longer this supervisor's.</summary>
+    Fenced,
+
+    /// <summary>Too many renewals failed in a row.</summary>
+    SelfFenced,
+
+    /// <summary>An urgent message stops the turn.</summary>
+    Interrupted,
+}
+
 /// <summary>What the supervisor did before a turn of a supervised agent.</summary>
 public enum TurnStart
 {
@@ -213,8 +229,10 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
             {
                 // CB-510 (sop-v2/08 §1): verify in the agent's worktree before the claim can reach verifying.
                 // CB-3067: the settings are read now, so a yes taken back during the turn counts.
-                var failure = await VerifyGates.RunAsync(run.Spec, workDir,
-                    new CommandCheck(config.Current, card.Key, Commands.StartOf(project, card.Key, card.Fence)), ct).ConfigureAwait(false);
+                var (failure, lease) = await RunGatesAsync(project, handle, card, run.Spec, workDir, ct).ConfigureAwait(false);
+                if (lease == LeaseEnd.Fenced) return new CheckResult(CheckOutcome.Fenced);
+                if (lease == LeaseEnd.SelfFenced)
+                    return new CheckResult(CheckOutcome.Unchecked, "the lease could not be renewed during the check");
                 if (failure is { Fatal: true })
                 {
                     if (failure.Refusal is not null) NoteRefused(project, handle, card.Key, run.Spec, failure.Refusal);
@@ -271,6 +289,33 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
             log.Write(LogKinds.Error, handle, $"could not check {card.Key} (fence {card.Fence}): {e.Message}; it stays at checking for the next wake");
             return new CheckResult(CheckOutcome.Unchecked, e.Message);
         }
+    }
+
+    /// <summary>
+    /// CB-3129: the gates, with the card's lease renewed at once and at every beat until they have ended, so the board does
+    /// not take a finished card back while its commands run. When the lease is lost, the command that runs is stopped and
+    /// what the gates said does not count. The renewing has ended when this returns: nothing renews during the write after it.
+    /// </summary>
+    private async Task<(GateFailure? Failure, LeaseEnd Lease)> RunGatesAsync(string project, string handle, DrivenCard card, string? spec, string? workDir, CancellationToken ct)
+    {
+        using var gates = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var ended = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var lease = KeepLeaseAsync(project, handle, card, checkpoint: null, _ => gates.Cancel(), interrupt: null, ended.Token, "the check", renewNow: true);
+        GateFailure? failure;
+        LeaseEnd end;
+        try
+        {
+            failure = await VerifyGates.RunAsync(spec, workDir,
+                new CommandCheck(config.Current, card.Key, Commands.StartOf(project, card.Key, card.Fence)), gates.Token, clock).ConfigureAwait(false);
+        }
+        finally
+        {
+            await ended.CancelAsync().ConfigureAwait(false);
+            end = await lease.ConfigureAwait(false);
+        }
+
+        ct.ThrowIfCancellationRequested(); // the client stops: commands cut off by it say nothing about the card
+        return (failure, end);
     }
 
     /// <summary>
@@ -407,10 +452,11 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
     /// until <paramref name="ct"/> ends the turn. A 409 calls <paramref name="fenced"/> at once (the card is not this
     /// supervisor's). Any other failure is retried at the next beat; after <see cref="ClientConfig.MaxHeartbeatFailures"/>
     /// failures in a row the client self-fences: it calls <paramref name="fenced"/> and stops, so the agent is killed
-    /// before its lease can run out and another supervisor can claim the card.
+    /// before its lease can run out and another supervisor can claim the card. <paramref name="during"/> names in the log what
+    /// the lease is kept for; <paramref name="renewNow"/> makes the first renewal at once instead of after the first interval.
     /// </summary>
-    public async Task KeepLeaseAsync(string project, string handle, DrivenCard card, Func<SupervisedCheckpoint?>? checkpoint,
-        Action<string> fenced, Action<string>? interrupt, CancellationToken ct)
+    public async Task<LeaseEnd> KeepLeaseAsync(string project, string handle, DrivenCard card, Func<SupervisedCheckpoint?>? checkpoint,
+        Action<string> fenced, Action<string>? interrupt, CancellationToken ct, string during = "the turn", bool renewNow = false)
     {
         ArgumentNullException.ThrowIfNull(card);
         ArgumentNullException.ThrowIfNull(fenced);
@@ -420,11 +466,16 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
         {
             while (!ct.IsCancellationRequested)
             {
-                // CB-594: create the beat first, then signal that it is registered, then wait for it: a test that advances the fake
-                // clock after seeing LeaseLoopsStarted cannot miss the timer.
-                var beat = Task.Delay(HeartbeatEvery, clock, ct);
-                Interlocked.Increment(ref _leaseLoopsStarted);
-                await beat.ConfigureAwait(false);
+                if (!renewNow)
+                {
+                    // CB-594: create the beat first, then signal that it is registered, then wait for it: a test that advances the
+                    // fake clock after seeing LeaseLoopsStarted cannot miss the timer.
+                    var beat = Task.Delay(HeartbeatEvery, clock, ct);
+                    Interlocked.Increment(ref _leaseLoopsStarted);
+                    await beat.ConfigureAwait(false);
+                }
+
+                renewNow = false;
                 try
                 {
                     // CB-1958: AuthHandler sends the token and renews it after a 401, so an expired token is not a failed beat.
@@ -447,7 +498,7 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
 
                         log.Write(LogKinds.Wake, handle, $"urgent message for {card.Key}: stopping the turn to deliver it");
                         interrupt($"urgent message for {card.Key}: stopping the turn so the next one carries it");
-                        return;
+                        return LeaseEnd.Interrupted;
                     }
 
                     if (!lease.Urgent) _urgentInterrupts.TryRemove(handle, out _);
@@ -455,9 +506,9 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
                 catch (ServerApiException e) when (e.Status == 409)
                 {
                     Metrics.FenceRejected(project, "lease");
-                    log.Write(LogKinds.Error, handle, $"fenced: lost {card.Key} (fence {card.Fence}) during the run; stopping it ({e.Message})");
+                    log.Write(LogKinds.Error, handle, $"fenced: lost {card.Key} (fence {card.Fence}) during {during}; stopping it ({e.Message})");
                     fenced($"fenced: {card.Key} is no longer this supervisor's (fence {card.Fence})");
-                    return;
+                    return LeaseEnd.Fenced;
                 }
                 catch (Exception e) when (!Cancelled(e, ct))
                 {
@@ -465,9 +516,9 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
                     if (failures >= maxFailures)
                     {
                         log.Write(LogKinds.Error, handle,
-                            $"self-fenced: {card.Key} (fence {card.Fence}): {failures} heartbeats failed in a row ({e.Message}); stopping the run before its lease runs out");
+                            $"self-fenced: {card.Key} (fence {card.Fence}): {failures} heartbeats failed in a row ({e.Message}); stopping {during} before its lease runs out");
                         fenced($"self-fenced: {card.Key}: {failures} heartbeats failed in a row; stopped before its lease could run out");
-                        return;
+                        return LeaseEnd.SelfFenced;
                     }
 
                     log.Write(LogKinds.Error, handle,
@@ -477,11 +528,12 @@ public sealed class SupervisedDriver(IServerApi api, ConfigStore config, Activit
         }
         catch (OperationCanceledException)
         {
-            // the turn ended
+            // the turn or the check ended
         }
 
         // CB-3128: the other ends have a line of their own, so a card whose lease is no longer renewed always says why.
-        log.Write(LogKinds.Info, handle, $"{card.Key}: the turn ended, so its lease is no longer renewed (fence {card.Fence})");
+        log.Write(LogKinds.Info, handle, $"{card.Key}: {during} ended, so its lease is no longer renewed (fence {card.Fence})");
+        return LeaseEnd.Ended;
     }
 
     /// <summary>

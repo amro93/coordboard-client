@@ -163,6 +163,23 @@ public sealed class NoBoardToolsTests
     }
 
     [Fact]
+    public async Task CB3130_a_notice_that_times_out_is_told_at_the_next_such_run()
+    {
+        using var h = new HostHarness();
+        h.AddAgent();
+        h.Api.ToolAnswer = (_, _) => throw new TaskCanceledException("timed out");
+        (await RunWithoutToolsAsync(h)).Result.ShouldBe(RunResults.Error);
+        var agent = h.Host.Find(Agent)!;
+        agent.BoardToolsReported.ShouldBeFalse();
+
+        h.Api.ToolAnswer = null;
+        agent.BackoffUntil = null;
+        await RunWithoutToolsAsync(h);
+        agent.BoardToolsReported.ShouldBeTrue();
+        Posts(h).Count.ShouldBe(2); // the one that got no answer, and this one
+    }
+
+    [Fact]
     public async Task A_run_with_the_board_tools_is_not_stopped()
     {
         using var h = new HostHarness();

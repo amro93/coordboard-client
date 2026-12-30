@@ -94,7 +94,8 @@ export function AgentDrawer({ agent, projectUrl = null, onClose }: { agent: Agen
     },
   });
 
-  const live = sessions.data?.live.filter((l) => l.session.handle === agent.handle) ?? [];
+  // CB-3131: while the client does not answer, nobody knows whether these sessions still live.
+  const live = agent.status === "unknown" ? [] : (sessions.data?.live.filter((l) => l.session.handle === agent.handle) ?? []);
   const ended = sessions.data?.ended.filter((e) => e.handle === agent.handle).slice(-10).reverse() ?? [];
   const timeline = [
     ...live.map((l) => ({ key: `live-${l.session.runId}`, at: l.session.startedAt, kind: t("drawer.live"), what: `${l.session.kind} · ${l.session.app ?? ""}`, note: l.session.stale ?? (l.heartbeatAgeSeconds != null ? duration(t, l.heartbeatAgeSeconds) : t("common.none")), ok: !l.session.stale })),

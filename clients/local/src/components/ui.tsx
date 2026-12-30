@@ -43,6 +43,7 @@ const statusKeys = {
   paused: "status.paused",
   "at limit": "status.atLimit",
   "no session": "status.noSession",
+  unknown: "status.unknown",
 } as const satisfies Record<AgentStatus, ParseKeys<"local">>;
 
 const statusColors: Record<AgentStatus, string> = {
@@ -53,6 +54,7 @@ const statusColors: Record<AgentStatus, string> = {
   paused: "bg-status-paused",
   "at limit": "bg-status-limit",
   "no session": "bg-status-waiting",
+  unknown: "bg-status-idle",
 };
 
 export function StatusBadge({ status, detail }: { status: AgentStatus; detail?: string | null }) {

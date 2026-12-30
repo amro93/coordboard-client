@@ -1206,23 +1206,22 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         if (!forced && claim.Messages.Count == 0 && Driver.IsSupervised(a.Handle) && Driver.IsUnchecked(claim.CurrentCard)
             && claim.CurrentCard is { Fence: { } uncheckedFence } uncheckedCard)
         {
-            // CB-3178: in the card's own folder, as right after the turn; without it the gates had nothing to look at and passed.
-            var again = new DrivenCard(uncheckedCard.Key, uncheckedFence);
-            var (checkDir, checkTree) = await CardFolderAsync(cfg, a.Handle, project, again, ct);
+            // CB-3129: in the folder of its turn. Without one no gate ran, and the card passed unverified.
+            var left = new DrivenCard(uncheckedCard.Key, uncheckedFence);
+            var (checkDir, checkTree) = await TurnFolderAsync(a.Handle, cfg, project, left, ct);
             lock (a.Gate)
             {
                 a.ActiveWorktree = checkTree;
             }
 
-            var recheck = await Driver.CheckAsync(project, a.Handle, again,
-                new TurnFacts(false, null, null, null, null, false, null), ct, checkDir);
+            var recheck = await Driver.CheckAsync(project, a.Handle, left, new TurnFacts(false, null, null, null, null, false, null), ct, checkDir);
             lock (a.Gate)
             {
                 a.NudgePrompt = recheck.Outcome == CheckOutcome.Nudged ? recheck.NudgePrompt : a.NudgePrompt;
                 a.Card = recheck.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced ? null : claim.CurrentCard;
             }
 
-            await FinishWorktreeAsync(a, recheck.Outcome);
+            await SettleWorktreeAsync(a, recheck.Outcome);
             return new WakeResult(WakeOutcome.NothingNew);
         }
 
@@ -1419,7 +1418,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             prompt = (nudgeUsed ?? SupervisedDriver.NudgePromptFor(driven.Key, new TurnFacts(false, null, null, null, null, false, null))) + "\n\n" + prompt;
         }
         var local = cfg.Agents.GetValueOrDefault(a.Handle);
-        var (workDir, wtSpec) = await CardFolderAsync(cfg, a.Handle, project, driven, ct);
+        var (workDir, wtSpec) = await TurnFolderAsync(a.Handle, cfg, project, driven, ct);
         lock (a.Gate)
         {
             a.ActiveWorktree = wtSpec;
@@ -1544,6 +1543,45 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         _metrics?.Record(Hosting.MetricSeries.WakesStarted, a.Handle);
         if (newConversation is not null) _ = ReportNewConversationAsync(a.Handle, newConversation, claim.CurrentCard?.Key);
         return new WakeResult(WakeOutcome.Started, task);
+    }
+
+    /// <summary>The folder a turn works in: the agent's own, or for a supervised card in a repository the card's worktree (CB-506).</summary>
+    private async Task<(string? WorkDir, WorktreeSpec? Worktree)> TurnFolderAsync(string handle, Config.ClientConfig cfg, string project, DrivenCard? driven, CancellationToken ct)
+    {
+        var workDir = cfg.Agents.GetValueOrDefault(handle)?.WorkDir;
+        if (driven is null || _worktrees is null || string.IsNullOrWhiteSpace(workDir)) return (workDir, null);
+        var facts = _workspace.Probe(workDir);
+        if (!facts.Repo) return (workDir, null);
+        var repoName = Path.GetFileName(workDir.TrimEnd('\\', '/'));
+        if (string.IsNullOrWhiteSpace(repoName)) repoName = "repo";
+        var spec = new WorktreeSpec(cfg.Tenant ?? "default", project, repoName, facts.Remote ?? workDir, driven.Key, driven.Fence, SourceRepoDir: workDir);
+        return (await _worktrees.EnsureAsync(spec, ct), spec);
+    }
+
+    /// <summary>After a card's check: its commits go back to the agent's repository, and a worktree nothing needs any more goes.</summary>
+    private async Task SettleWorktreeAsync(AgentState a, CheckOutcome outcome)
+    {
+        WorktreeSpec? worktree;
+        lock (a.Gate)
+        {
+            worktree = a.ActiveWorktree;
+            if (outcome is CheckOutcome.Blocked or CheckOutcome.Fenced or CheckOutcome.Verifying) a.ActiveWorktree = null;
+        }
+
+        if (worktree is null || _worktrees is null) return;
+        if (outcome is CheckOutcome.Verifying or CheckOutcome.Nudged or CheckOutcome.Blocked)
+        {
+            await _worktrees.SyncBranchToSourceAsync(worktree, ct: CancellationToken.None);
+        }
+
+        WorktreeOutcome? end = outcome switch
+        {
+            CheckOutcome.Verifying => WorktreeOutcome.Done,
+            CheckOutcome.Blocked => WorktreeOutcome.Blocked,
+            CheckOutcome.Fenced => WorktreeOutcome.Cancelled,
+            _ => null,
+        };
+        if (end is { } known) await _worktrees.CompleteAsync(worktree, known, CancellationToken.None);
     }
 
     private async Task<Leftovers?> KeepLeftoversAsync(AgentState a, string? workDir, string? card, RunRecord? lastRun, string deviceToken, string project, CancellationToken ct)
@@ -1873,7 +1911,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         finally
         {
             await _sessions.EndAsync(run.RunId, "run ended");
-            await leaseCts.CancelAsync(); // before anything that can fail: a card without a run must not be kept
+            await leaseCts.CancelAsync(); // before anything that can fail: a card without a run must not be kept (its check renews by itself, CB-3129)
             process?.Dispose();
             if (lease is not null) await lease;
         }
@@ -1989,52 +2027,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
                         if (check.Outcome is CheckOutcome.Blocked or CheckOutcome.Fenced) a.Card = null;
                     }
 
-                    await FinishWorktreeAsync(a, check.Outcome);
+                    await SettleWorktreeAsync(a, check.Outcome);
                 }
             }
         }
-    }
-
-    /// <summary>
-    /// CB-506: where the work on a card is on this computer: the card's own worktree when the agent's folder is a repository,
-    /// else the agent's folder. The turn and every check of the card use the same one (CB-3178).
-    /// </summary>
-    private async Task<(string? WorkDir, WorktreeSpec? Worktree)> CardFolderAsync(ClientConfig cfg, string handle, string project, DrivenCard? card, CancellationToken ct)
-    {
-        var workDir = cfg.Agents.GetValueOrDefault(handle)?.WorkDir;
-        if (card is null || _worktrees is null || string.IsNullOrWhiteSpace(workDir)) return (workDir, null);
-        var facts = _workspace.Probe(workDir);
-        if (!facts.Repo) return (workDir, null);
-        var repoName = Path.GetFileName(workDir.TrimEnd('\\', '/'));
-        if (string.IsNullOrWhiteSpace(repoName)) repoName = "repo";
-        var spec = new WorktreeSpec(cfg.Tenant ?? "default", project, repoName, facts.Remote ?? workDir, card.Key, card.Fence, SourceRepoDir: workDir);
-        return (await _worktrees.EnsureAsync(spec, ct), spec);
-    }
-
-    /// <summary>CB-506: after a check: brings the card's commits back to the agent's repository and closes a worktree that is no longer needed.</summary>
-    private async Task FinishWorktreeAsync(AgentState a, CheckOutcome outcome)
-    {
-        WorktreeSpec? worktree;
-        lock (a.Gate)
-        {
-            worktree = a.ActiveWorktree;
-            if (outcome is CheckOutcome.Blocked or CheckOutcome.Fenced or CheckOutcome.Verifying) a.ActiveWorktree = null;
-        }
-
-        if (worktree is null || _worktrees is null) return;
-        if (outcome is CheckOutcome.Verifying or CheckOutcome.Nudged or CheckOutcome.Blocked)
-        {
-            await _worktrees.SyncBranchToSourceAsync(worktree, ct: CancellationToken.None);
-        }
-
-        WorktreeOutcome? end = outcome switch
-        {
-            CheckOutcome.Verifying => WorktreeOutcome.Done,
-            CheckOutcome.Blocked => WorktreeOutcome.Blocked,
-            CheckOutcome.Fenced => WorktreeOutcome.Cancelled,
-            _ => null,
-        };
-        if (end is { } done) await _worktrees.CompleteAsync(worktree, done, CancellationToken.None);
     }
 
     /// <summary>CB-680: the meter's block reason from the board note ("max_nudges: ..." -> "max_nudges").</summary>
@@ -2318,6 +2314,25 @@ var readOnly = a.Card?.PlanRequired ?? false;
             ScheduleWake(a, startAgainAt, "the last run could not start");
         }
 
+        // CB-3130: the wake that waited for this run starts whatever happens to its reports.
+        try
+        {
+            await ReportEndAsync(a, run, app, usage, gaveUpOn, lost, backoffUntil);
+        }
+        finally
+        {
+            Console?.OnWakeEnded(a.Handle);
+            if ((pending || conversationGone) && !_stopping)
+            {
+                _ = WakeAsync(a.Handle, conversationGone ? "the last conversation is gone" : "push during run");
+            }
+        }
+    }
+
+    /// <summary>Everything the board hears about a run that ended; what it does not take is sent again in the background.</summary>
+    private async Task ReportEndAsync(AgentState a, RunRecord run, string app, RunUsage usage, IReadOnlyList<long>? gaveUpOn, LostBackground? lost,
+        DateTimeOffset? backoffUntil)
+    {
         await SaveAndReportAsync(run);
         if (gaveUpOn is not null)
         {
@@ -2351,12 +2366,6 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 QueueReportRetry(new PendingReport(a.Handle, "limit report", SendLimitAsync, null));
             }
-        }
-
-        Console?.OnWakeEnded(a.Handle);
-        if ((pending || conversationGone) && !_stopping)
-        {
-            _ = WakeAsync(a.Handle, conversationGone ? "the last conversation is gone" : "push during run");
         }
     }
 
@@ -2861,7 +2870,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var text = await _api.CallToolAsync(token, _config.Current.Project!, "agents", new { }, ct).ConfigureAwait(false);
             return AgentStartAsk.ParseParticipants(text);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) // CB-3130: a time-out is a failed read
         {
             _log.Write(LogKinds.Error, handle, $"reading the project's agents from the board failed: {e.Message}");
             return null;
@@ -2931,7 +2940,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 new { to = recipient, title, body, priority = "high" }, CancellationToken.None).ConfigureAwait(false);
             _log.Write(LogKinds.Info, a.Handle, $"told {recipient}: runs start without the board's tools ({missing})");
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException || !_reportRetryCts.IsCancellationRequested) // CB-3130: a time-out too
         {
             lock (a.Gate)
             {
@@ -4489,21 +4498,27 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
-        var report = SaveAndReportAsync(run); // saved when this comes back, whether or not the report is waited for
-        if (waitForReport) await report;
-        // CB-841: a run that ends on its own (not taken over, not revoked) hands the agent back to the newest session it
-        // displaced whose process is still open, so the app's session stays attached and `wait` keeps working.
-        if (exitCode != TakenOverExitCode && exitCode != RevokedExitCode && !_stopping && entry.Displaced.Count > 0)
+        // CB-3130: the wake that waited for this run starts whatever happens to its report.
+        try
         {
-            await RestoreDisplacedAsync(run.Handle, entry.Displaced).ConfigureAwait(false);
+            var report = SaveAndReportAsync(run); // saved when this comes back, whether or not the report is waited for
+            if (waitForReport) await report;
+            // CB-841: a run that ends on its own (not taken over, not revoked) hands the agent back to the newest session it
+            // displaced whose process is still open, so the app's session stays attached and `wait` keeps working.
+            if (exitCode != TakenOverExitCode && exitCode != RevokedExitCode && !_stopping && entry.Displaced.Count > 0)
+            {
+                await RestoreDisplacedAsync(run.Handle, entry.Displaced).ConfigureAwait(false);
+            }
         }
-
-        // CB-1943: a console prompt queued behind this attached session starts now that it ended (when a push wake is not
-        // already taking the agent); that wake ends its turn through FinishRunAsync, which calls OnWakeEnded too.
-        if (!pending) Console?.OnWakeEnded(run.Handle);
-        if (pending)
+        finally
         {
-            _ = WakeAsync(run.Handle, "push during attached run");
+            // CB-1943: a console prompt queued behind this attached session starts now that it ended (when a push wake is not
+            // already taking the agent); that wake ends its turn through FinishRunAsync, which calls OnWakeEnded too.
+            if (!pending) Console?.OnWakeEnded(run.Handle);
+            if (pending)
+            {
+                _ = WakeAsync(run.Handle, "push during attached run");
+            }
         }
 
         return true;
@@ -4915,6 +4930,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
+    /// <summary>
+    /// False when the board did not take it, also when it did not answer in time: a time-out is an OperationCanceledException
+    /// too, and only with the host's own stop signal does that mean a stop (CB-3130).
+    /// </summary>
     private async Task<bool> TrySendAsync(string handle, string what, Func<Task> send)
     {
         try
@@ -4922,7 +4941,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             await send().ConfigureAwait(false);
             return true;
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException || !_reportRetryCts.IsCancellationRequested)
         {
             _log.Write(LogKinds.Error, handle, $"{what} failed: {e.Message}");
             return false;
