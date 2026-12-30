@@ -33,7 +33,8 @@ public sealed class McpProxy(
     Hosting.ClientMetrics? metrics = null,
     Agents.HandoverPreflight? handover = null,
     Agents.ReadingCommands? reading = null,
-    AgentHttpAddress? address = null)
+    AgentHttpAddress? address = null,
+    Agents.HandoverTestChanges? testChanges = null)
 {
     public const string AgentHeader = "X-Coordboard-Agent";
 
@@ -703,6 +704,10 @@ public sealed class McpProxy(
             return unpushedCached;
         }
 
+        // CB-3029: the hand-over says which tests it removes or skips; nothing is refused for it.
+        if (testChanges is not null && HandoverOf(body) is { } handed)
+            body = await testChanges.AddAsync(binding.Handle, handed.Card, handed.Note, body, ct);
+
         if (reading?.Answer(binding.Handle, body) is { } allowed)
         {
             var allowedCached = new CachedMcpResponse(StatusCodes.Status200OK, "application/json", [], allowed);
@@ -1045,6 +1050,10 @@ public sealed class McpProxy(
             }), ct);
             return null;
         }
+
+        // CB-3029: the hand-over says which tests it removes or skips; nothing is refused for it.
+        if (testChanges is not null && HandoverOf(body) is { } handed)
+            body = await testChanges.AddAsync(binding.Handle, handed.Card, handed.Note, body, ct);
 
         if (reading?.Answer(binding.Handle, body) is { } allowed)
         {

@@ -239,6 +239,9 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task<MergeCommits> GetMergeCommitsAsync(string deviceToken, string project, string handle, string? card, CancellationToken ct) =>
         GetAsync<MergeCommits>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/merge-commits{(string.IsNullOrWhiteSpace(card) ? "" : "?card=" + Esc(card))}", deviceToken, ct);
 
+    public Task<TestChangeSetting> GetTestChangeSettingAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
+        GetAsync<TestChangeSetting>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/test-changes", deviceToken, ct);
+
     public async Task<IReadOnlyList<TrunkCandidate>> GetTrunkCandidatesAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
         await GetAsync<List<TrunkCandidate>>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/trunk-candidates", deviceToken, ct);
 
