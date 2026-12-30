@@ -63,7 +63,8 @@ on Windows → Run workflow** with the version people have and the new one, both
 (`gh workflow run update-trial.yml -f from=1.4.2 -f to=1.5.0`). On empty Windows computers it installs the old version, connects it
 to a stand-in for the board, presses **Update** on the client's page and checks what runs afterwards: with the published build, with
 one that can't serve and with one that hangs, for a program folder and for a .NET tool. The run's summary lists every check with its
-time. It uses no account, no key and no agent app, so it does not show an agent at work. The files are in `deploy/update-trial`.
+time. The old version has to be 1.4.0 or newer: the trial signs in with `connect --code`. It uses no account, no key and no agent app,
+so it does not show an agent at work. The files are in `deploy/update-trial`.
 
 ## Release checklist (macOS)
 
