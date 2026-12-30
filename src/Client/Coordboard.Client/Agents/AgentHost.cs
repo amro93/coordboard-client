@@ -2297,6 +2297,25 @@ var readOnly = a.Card?.PlanRequired ?? false;
             ScheduleWake(a, startAgainAt, "the last run could not start");
         }
 
+        // CB-3130: the wake that waited for this run starts whatever happens to its reports.
+        try
+        {
+            await ReportEndAsync(a, run, app, usage, gaveUpOn, lost, backoffUntil);
+        }
+        finally
+        {
+            Console?.OnWakeEnded(a.Handle);
+            if ((pending || conversationGone) && !_stopping)
+            {
+                _ = WakeAsync(a.Handle, conversationGone ? "the last conversation is gone" : "push during run");
+            }
+        }
+    }
+
+    /// <summary>Everything the board hears about a run that ended; what it does not take is sent again in the background.</summary>
+    private async Task ReportEndAsync(AgentState a, RunRecord run, string app, RunUsage usage, IReadOnlyList<long>? gaveUpOn, LostBackground? lost,
+        DateTimeOffset? backoffUntil)
+    {
         await SaveAndReportAsync(run);
         if (gaveUpOn is not null)
         {
@@ -2330,12 +2349,6 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 QueueReportRetry(new PendingReport(a.Handle, "limit report", SendLimitAsync, null));
             }
-        }
-
-        Console?.OnWakeEnded(a.Handle);
-        if ((pending || conversationGone) && !_stopping)
-        {
-            _ = WakeAsync(a.Handle, conversationGone ? "the last conversation is gone" : "push during run");
         }
     }
 
@@ -2840,7 +2853,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var text = await _api.CallToolAsync(token, _config.Current.Project!, "agents", new { }, ct).ConfigureAwait(false);
             return AgentStartAsk.ParseParticipants(text);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) // CB-3130: a time-out is a failed read
         {
             _log.Write(LogKinds.Error, handle, $"reading the project's agents from the board failed: {e.Message}");
             return null;
@@ -2910,7 +2923,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 new { to = recipient, title, body, priority = "high" }, CancellationToken.None).ConfigureAwait(false);
             _log.Write(LogKinds.Info, a.Handle, $"told {recipient}: runs start without the board's tools ({missing})");
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException || !_reportRetryCts.IsCancellationRequested) // CB-3130: a time-out too
         {
             lock (a.Gate)
             {
@@ -4468,21 +4481,27 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
         }
 
-        var report = SaveAndReportAsync(run); // saved when this comes back, whether or not the report is waited for
-        if (waitForReport) await report;
-        // CB-841: a run that ends on its own (not taken over, not revoked) hands the agent back to the newest session it
-        // displaced whose process is still open, so the app's session stays attached and `wait` keeps working.
-        if (exitCode != TakenOverExitCode && exitCode != RevokedExitCode && !_stopping && entry.Displaced.Count > 0)
+        // CB-3130: the wake that waited for this run starts whatever happens to its report.
+        try
         {
-            await RestoreDisplacedAsync(run.Handle, entry.Displaced).ConfigureAwait(false);
+            var report = SaveAndReportAsync(run); // saved when this comes back, whether or not the report is waited for
+            if (waitForReport) await report;
+            // CB-841: a run that ends on its own (not taken over, not revoked) hands the agent back to the newest session it
+            // displaced whose process is still open, so the app's session stays attached and `wait` keeps working.
+            if (exitCode != TakenOverExitCode && exitCode != RevokedExitCode && !_stopping && entry.Displaced.Count > 0)
+            {
+                await RestoreDisplacedAsync(run.Handle, entry.Displaced).ConfigureAwait(false);
+            }
         }
-
-        // CB-1943: a console prompt queued behind this attached session starts now that it ended (when a push wake is not
-        // already taking the agent); that wake ends its turn through FinishRunAsync, which calls OnWakeEnded too.
-        if (!pending) Console?.OnWakeEnded(run.Handle);
-        if (pending)
+        finally
         {
-            _ = WakeAsync(run.Handle, "push during attached run");
+            // CB-1943: a console prompt queued behind this attached session starts now that it ended (when a push wake is not
+            // already taking the agent); that wake ends its turn through FinishRunAsync, which calls OnWakeEnded too.
+            if (!pending) Console?.OnWakeEnded(run.Handle);
+            if (pending)
+            {
+                _ = WakeAsync(run.Handle, "push during attached run");
+            }
         }
 
         return true;
@@ -4894,6 +4913,10 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
     }
 
+    /// <summary>
+    /// False when the board did not take it, also when it did not answer in time: a time-out is an OperationCanceledException
+    /// too, and only with the host's own stop signal does that mean a stop (CB-3130).
+    /// </summary>
     private async Task<bool> TrySendAsync(string handle, string what, Func<Task> send)
     {
         try
@@ -4901,7 +4924,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             await send().ConfigureAwait(false);
             return true;
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException || !_reportRetryCts.IsCancellationRequested)
         {
             _log.Write(LogKinds.Error, handle, $"{what} failed: {e.Message}");
             return false;
