@@ -206,7 +206,7 @@ public static class CheckJudge
 
         var own = !facts.OwnPushAllowed ? new ReadinessItem(ReadinessKeys.PushOwn, ReadinessStates.Failed, "the rules refuse a push of the agent's own branch", ReadinessStates.Retry)
             : facts.OwnPushReached ? new(ReadinessKeys.PushOwn, ReadinessStates.Ok)
-            : !facts.HasRemote ? new(ReadinessKeys.PushOwn, ReadinessStates.Failed, "the agent's folder is not connected to a repository (git has no remote \"origin\"): choose a clone of the project's repository as its folder", ReadinessStates.Retry)
+            : !facts.HasRemote ? new(ReadinessKeys.PushOwn, ReadinessStates.Failed, "the agent's folder is not connected to a repository (git has no remote \"origin\"). Give it a folder of a clone: coordboard-client link <handle> --app <app> --folder DIR --force; on a cloud computer coordboard-cloud.sh link <handle> --from REPO_DIR", ReadinessStates.Retry)
             : new(ReadinessKeys.PushOwn, ReadinessStates.Failed, "the repository's server did not accept a trial push: check the git sign-in on this computer", ReadinessStates.Retry);
 
         var script = facts.Script switch

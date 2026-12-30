@@ -451,6 +451,34 @@ cmd_callback() {
   else die "the callback returned HTTP $code (a sign-in link is good for 10 minutes and one use: run '$SELF signin --browser' for a new one)"; fi
 }
 
+# The work copy the client makes at the first sign-in: of a repository it started itself, without a remote, and nothing in it yet.
+started_by_client() {
+  [ -f "$1/.git" ] && [ -z "$(git -C "$1" remote)" ] \
+    && [ "$(git -C "$1" log --format=%s HEAD 2>/dev/null)" = "coordboard: workspace created" ]
+}
+
+# Puts a work copy of $2 in the place of that one. Only the files "link" itself wrote may be in it (they go along: a person may have
+# answered Claude Code's questions there); anything else is somebody's. The new one is made before the old one goes.
+replace_started() {
+  local folder="$1" from="$2" handle="$3" own file new="$1.new"
+  [ ! -e "$new" ] || die "$new is in the way: look at it, then move it away and run this again"
+  if [ -n "$(cd "$folder" && find . ! -type d ! -path ./.git ! -path './.mcp.json*' ! -path './.claude/settings.local.json*')" ]; then
+    die "$folder has files of its own, so --from can't be used there. Look at them, then move them away, or name another folder with --folder and --from"
+  fi
+  own="$(git -C "$folder" rev-parse --path-format=absolute --git-common-dir)"
+  git -C "$from" worktree add -q -B "agent/$handle" "$new" || die "git could not make a work copy of $from (above). $folder is as it was."
+  for file in "$folder"/.mcp.json* "$folder"/.claude/settings.local.json*; do
+    [ -e "$file" ] && [ ! -e "$new${file#"$folder"}" ] || continue
+    mkdir -p "$(dirname "$new${file#"$folder"}")"
+    cp -p "$file" "$new${file#"$folder"}"
+  done
+  if ! git --git-dir="$own" worktree remove --force "$folder"; then
+    git -C "$from" worktree remove --force "$new"
+    die "git could not remove $folder (above)"
+  fi
+  git -C "$from" worktree move "$new" "$folder"
+}
+
 cmd_link() {
   local handle="${1:-}"; shift || true
   [[ "$handle" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "usage: $SELF link <handle> [--folder DIR | --from REPO_DIR]"
@@ -460,9 +488,12 @@ cmd_link() {
     local key; key="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("project","").lower())' "$CONF/client.json")"
     folder="$HOME/projects/${key:+$key-}$handle"
   fi
-  # The client may have made this folder already, empty: --from still has to fill it.
-  if [ -n "$from" ] && [ -d "$folder" ] && ! git -C "$folder" remote get-url origin >/dev/null 2>&1 && [ -n "$(ls -A "$folder")" ]; then
-    die "$folder has files but no repository, so --from can't be used there. Look at them, then move the folder away, or name another one with --folder and --from"
+  # The client may have made this folder already: --from still has to fill it.
+  if [ -n "$from" ] && [ -d "$folder" ] && [ -n "$(ls -A "$folder")" ] && started_by_client "$folder"; then
+    say "Putting a worktree of $from for $handle in $folder (branch agent/$handle), in place of the empty one the client made"
+    replace_started "$folder" "$from" "$handle"
+  elif [ -n "$from" ] && [ -d "$folder" ] && ! git -C "$folder" remote get-url origin >/dev/null 2>&1 && [ -n "$(ls -A "$folder")" ]; then
+    die "$folder has files and is not connected to a repository, so --from can't be used there. Look at them, then move the folder away, or name another one with --folder and --from"
   fi
   if [ ! -d "$folder" ] || { [ -n "$from" ] && [ -z "$(ls -A "$folder")" ]; }; then
     if [ -n "$from" ]; then

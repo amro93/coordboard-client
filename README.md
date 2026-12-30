@@ -334,7 +334,8 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
     client up to 1.3.0 only signs the computer in, and it can't make a code for this script: `signin` then takes this way by
     itself and says so.
 - **`link <handle>`** connects an agent that is on the board's Team page already, in `~/projects/<key>-<handle>` (or
-  `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`).
+  `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`, also in place of the empty
+  folder the client made at the first sign-in).
 - **`update`** takes the latest release and restarts the client. If the new one doesn't answer, the one from before is put
   back and runs on. The client keeps the proxy settings it ran with as long as these reach the board, so an agent may run
   `update` from its own run too, whose proxy ends with it. A client whose settings no longer
