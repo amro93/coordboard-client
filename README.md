@@ -289,6 +289,14 @@ Linux container without systemd) needs: it downloads the published client, check
 it running. It needs no copy of this repository and no .NET SDK, and it builds nothing unless you tell it to
 (see `--from-source`). Every step checks what is already done, so it is safe to run again.
 
+**Not on your own computer.** There a second client could end up beside the installed one, or replace its sign-in. So the
+script stops before it downloads anything on Windows (also in Git Bash), on a Mac, and on a Linux computer where another
+coordboard-client runs or is a systemd service, and names the page for a normal computer,
+[coordboard.com/setup-guide](https://coordboard.com/setup-guide). A machine that this script set up is never refused.
+
+In a new cloud session choose a cloud environment, not your own computer, and *No repository*. A repository that is open in
+the session has nothing to do with the set-up: the agent works in `~/projects`.
+
 ```bash
 curl -fsSLO https://github.com/amro93/coordboard-client/releases/latest/download/coordboard-cloud.sh
 bash coordboard-cloud.sh up --project KEY                        # download + start, then show a short code
@@ -339,7 +347,7 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
     itself and says so.
 - **`link <handle>`** connects an agent that is on the board's Team page already, in `~/projects/<key>-<handle>` (or
   `--folder DIR`, or `--from REPO_DIR` for a new worktree of a checkout on branch `agent/<handle>`, also in place of the empty
-  folder the client made at the first sign-in).
+  folder the client made at the first sign-in). Use `--from` only for the project's own repository.
 - **`update`** takes the latest release and restarts the client. If the new one doesn't answer, the one from before is put
   back and runs on. The client keeps the proxy settings it ran with as long as these reach the board, so an agent may run
   `update` from its own run too, whose proxy ends with it. A client whose settings no longer

@@ -10,7 +10,8 @@
 #   coordboard-cloud.sh signin [--wait]                     show a short code to approve on the board in any browser; the
 #                                                            board then makes this computer's agent. --wait waits for it
 #   coordboard-cloud.sh link <handle> [--folder DIR | --from REPO_DIR]
-#                                                            connect an agent the board has already (Claude Code) in its folder
+#                                                            connect an agent the board has already (Claude Code) in its folder;
+#                                                            --from only for the project's own repository, when the person names it
 #   coordboard-cloud.sh status                              daemon, version, sign-in, device and push connection
 #   coordboard-cloud.sh keepalive [SECONDS]                 heartbeat for the session's background task (see README)
 #   coordboard-cloud.sh update                              take the latest published client and restart it
@@ -21,6 +22,16 @@
 # The short code is shown on the screen and written to no file; no other secret is printed. The keyring password is generated
 # once and kept in ~/.config/coordboard/keyring.pass (mode 600).
 set -euo pipefail
+
+# CB-4329: on a person's own computer this would put a second client beside the installed one, or replace its sign-in.
+not_here() {
+  echo "error: coordboard-cloud.sh is only for a Claude Code cloud session (claude.ai/code) or a Linux container, and this is $1: nothing was downloaded or changed; to connect this computer, follow https://coordboard.com/setup-guide" >&2
+  exit 1
+}
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) not_here "Windows";;
+  Darwin) not_here "a Mac";;
+esac
 
 RELEASES="${COORDBOARD_CLIENT_REPO:-https://github.com/amro93/coordboard-client}"
 RELEASES="${RELEASES%.git}"
@@ -172,6 +183,15 @@ build_from_source() {
   # Git settings that some sandboxes put in the environment break the build's own git calls.
   (cd "$src" && env -u GIT_CONFIG_COUNT DOTNET_CLI_TELEMETRY_OPTOUT=1 "$dotnet" publish src/Client/Coordboard.Client/Coordboard.Client.csproj -c Release -r "$rid" \
     --self-contained true -p:Version="$VERSION" -p:SourceRevisionId=source -o "$new" --nologo --disable-build-servers) >> "$log" 2>&1 || die "could not build the client (it needs api.nuget.org): see $log. The client was not changed."
+}
+
+# A Linux computer with a client of its own, running or as a systemd service, is not for this script either. One that this
+# script set up is: its restart daemon says so. (The client guide has a daemon of the same name to write by hand.)
+no_client_of_its_own() {
+  ! grep -qsF 'written by coordboard-cloud.sh' "$BIN/keep-coordboard-client.sh" || return 0
+  ! grep -qsF coordboard-client "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"/*.service /etc/systemd/user/*.service /etc/systemd/system/*.service \
+    || not_here "a computer whose coordboard-client is a systemd service"
+  ! pgrep -x coordboard-clie >/dev/null || not_here "a computer where another coordboard-client runs"
 }
 
 # Puts the latest published client into $INSTALL_DIR, or with --from-source, when that can't be downloaded, the same release
@@ -469,7 +489,7 @@ MSG
     browser_signin; return
   fi
   [ "$rc" = 0 ] || exit 1
-  if [ -n "$agent" ]; then say "Ready: $agent. The client makes its work folder in ~/projects and starts it when the board has work for it. See '$SELF status'."
+  if [ -n "$agent" ]; then say "Ready: $agent. The client makes its work folder in ~/projects and starts it when the board has work for it. A repository that is open in this session has nothing to do with it. See '$SELF status'."
   elif [ -n "$again" ]; then say "Ready: signed in again, with the agents this computer had. See '$SELF status'."
   else say "Signed in, but this computer has no agent yet: add one on the board's Team page, then run '$SELF link <handle>'."; fi
 }
@@ -532,7 +552,7 @@ replace_started() {
 
 cmd_link() {
   local handle="${1:-}"; shift || true
-  [[ "$handle" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "usage: $SELF link <handle> [--folder DIR | --from REPO_DIR]"
+  [[ "$handle" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "usage: $SELF link <handle> [--folder DIR | --from REPO_DIR] (--from: only the project's own repository, when the person names it)"
   local folder="" from=""
   while [ $# -gt 0 ]; do case "$1" in --folder) folder="$2"; shift 2;; --from) from="$2"; shift 2;; *) die "unknown option $1";; esac; done
   if [ -z "$folder" ]; then
@@ -665,6 +685,7 @@ cmd_up() {
   local server="" project=""
   while [ $# -gt 0 ]; do case "$1" in --server) server="$2"; shift 2;; --project) project="$2"; shift 2;; --from-source) FROM_SOURCE=1; shift;; *) die "unknown option $1";; esac; done
   UP_OPTIONS="${server:+ --server $server}${project:+ --project $project}"
+  no_client_of_its_own
   install_deps
   keyring_password
   latest_release
@@ -686,6 +707,7 @@ cmd_up() {
 
 # Takes the release's own copy of this script first, when it has one, and goes on with that.
 cmd_update() {
+  no_client_of_its_own
   latest_release
   if [ -n "$(checksum_of coordboard-cloud.sh)" ]; then
     fetch_checked coordboard-cloud.sh
@@ -708,5 +730,5 @@ case "${1:-}" in
   keepalive) shift; cmd_keepalive "$@";;
   update) cmd_update;;
   stop) stop_daemon; say "Stopped";;
-  *) sed -n '2,22p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 1;;
+  *) sed -n '2,23p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 1;;
 esac
