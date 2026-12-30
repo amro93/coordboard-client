@@ -117,8 +117,8 @@ export function AuditPage() {
   );
 }
 
-export function DevicesPage({ device, setupRequested, version, port, savedPort = null, clis, lastUpdate = null }: {
-  device: DeviceState | null; setupRequested: boolean; version: string | null; port: number | null; savedPort?: number | null;
+export function DevicesPage({ device, answering, setupRequested, version, port, savedPort = null, clis, lastUpdate = null }: {
+  device: DeviceState | null; answering: boolean; setupRequested: boolean; version: string | null; port: number | null; savedPort?: number | null;
   clis: CliStatus[]; lastUpdate?: ClientUpdateOutcome | null;
 }) {
   const { t } = useTranslation();
@@ -154,7 +154,7 @@ export function DevicesPage({ device, setupRequested, version, port, savedPort =
         )}
       </Card>
       {device && !setupRequested && <SetupPanel device={device} open={false} />}
-      <ProjectsPanel />
+      <ProjectsPanel answering={answering} />
       <Card title={t("settings.title")}>
         <SettingsForm onDone={() => undefined} />
       </Card>

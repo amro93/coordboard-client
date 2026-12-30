@@ -105,7 +105,7 @@ export function OverviewPage({ agents, metrics }: { agents: Agent[]; metrics: Li
           testId="kpi-agents"
           label={t("overview.kpi.agents")}
           value={String(agents.length)}
-          hint={t("overview.kpi.working", { count: working })}
+          hint={agents.some((a) => a.status === "unknown") ? t("overview.kpi.unknown") : t("overview.kpi.working", { count: working })}
         />
       </div>
 
