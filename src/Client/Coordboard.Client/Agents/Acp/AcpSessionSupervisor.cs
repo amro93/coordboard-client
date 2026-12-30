@@ -22,6 +22,15 @@ public interface IAcpSessionSupervisor
     /// go, then its tree is ended. Every caller waits for the same end. False when something of it still runs.
     /// </summary>
     Task<bool> EndAsync(AcpLease lease, string reason);
+
+    /// <summary>CB-4052: the client is stopping: from here on <see cref="AcquireAsync"/> answers null, so no agent starts any more.</summary>
+    void RefuseNew();
+
+    /// <summary>
+    /// CB-4052: <see cref="RefuseNew"/>, then ends every session there still is and waits until their processes are gone: also one
+    /// that is only starting, and one whose end somebody else has begun. Every caller waits for the same stop.
+    /// </summary>
+    Task StopAsync();
 }
 
 /// <inheritdoc cref="IAcpSessionSupervisor"/>
@@ -40,13 +49,18 @@ public sealed class AcpSessionSupervisor(ISessionRegistry sessions, TimeProvider
 
     private readonly ConcurrentDictionary<string, Seat> _seats = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>CB-4052: a lease is taken under it, so the stop either sees the lease or has refused it.</summary>
+    private readonly Lock _gate = new();
+    private bool _refusing;
+    private Task? _stop;
+
     public async Task<AcpLease?> AcquireAsync(string project, string handle, Func<bool>? wanted = null, CancellationToken ct = default)
     {
         var seat = SeatOf(project, handle);
         await seat.Turn.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (wanted?.Invoke() == false) return null;
+            if (Refusing || wanted?.Invoke() == false) return null;
             if (Volatile.Read(ref seat.Lease) is { } old && !await EndAsync(old, "replaced by a new session").ConfigureAwait(false)
                 && !await old.EndAgainAsync().ConfigureAwait(false))
             {
@@ -54,8 +68,13 @@ public sealed class AcpSessionSupervisor(ISessionRegistry sessions, TimeProvider
             }
 
             var lease = new AcpLease(new SessionEntry(Guid.CreateVersion7(), SessionKind.AcpConsole, project, handle, clock.GetUtcNow(), null), Grace);
-            sessions.Register(lease.Entry, async _ => await lease.EndAsync().ConfigureAwait(false));
-            Volatile.Write(ref seat.Lease, lease);
+            lock (_gate)
+            {
+                if (_refusing) return null; // the stop began while the old one was ending
+                sessions.Register(lease.Entry, async _ => await lease.EndAsync().ConfigureAwait(false));
+                Volatile.Write(ref seat.Lease, lease);
+            }
+
             return lease;
         }
         finally
@@ -84,6 +103,35 @@ public sealed class AcpSessionSupervisor(ISessionRegistry sessions, TimeProvider
         if (gone) Interlocked.CompareExchange(ref SeatOf(entry.Project, entry.Handle).Lease, null, lease);
         else log.Write(LogKinds.Error, entry.Handle, "console: the agent's process did not end; no new one starts beside it");
         return gone;
+    }
+
+    private bool Refusing
+    {
+        get
+        {
+            lock (_gate) return _refusing;
+        }
+    }
+
+    public void RefuseNew()
+    {
+        lock (_gate) _refusing = true;
+    }
+
+    public Task StopAsync()
+    {
+        lock (_gate)
+        {
+            _refusing = true;
+            // A seat keeps its lease until the tree is gone, whoever ends it: so this list also has the ones already on their way out.
+            return _stop ??= Task.WhenAll(_seats.Values.Select(s => Volatile.Read(ref s.Lease)).OfType<AcpLease>().Select(l => Task.Run(() => StopOneAsync(l))));
+        }
+    }
+
+    private async Task StopOneAsync(AcpLease lease)
+    {
+        if (await EndAsync(lease, "client stopping").ConfigureAwait(false) || await lease.EndAgainAsync().ConfigureAwait(false)) return;
+        log.Write(LogKinds.Error, lease.Entry.Handle, "console: the client stops, but the agent's process could not be ended: end it on this computer");
     }
 
     private Seat SeatOf(string project, string handle) => _seats.GetOrAdd($"{project}/{handle}", _ => new Seat());

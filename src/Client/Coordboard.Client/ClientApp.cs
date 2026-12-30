@@ -233,6 +233,12 @@ public static class ClientApp
         var app = builder.Build();
         Configure(app);
         _ = app.Services.GetRequiredService<Setup.PortChangeLog>(); // listens to client.json from the start
+        // CB-4052: from the first moment of a stop, before the services end one after the other, no console starts an agent.
+        app.Lifetime.ApplicationStopping.Register(() =>
+        {
+            app.Services.GetRequiredService<IAcpSessionSupervisor>().RefuseNew();
+            app.Services.GetRequiredService<Enrolments>().RefuseNewConsoles();
+        });
         // CB-2086: the build the update helper started acknowledges readiness on disk once the server is listening;
         // the helper polls that file, so it needs no loopback TCP connection (some sandboxes deny one from .NET).
         var updateReady = app.Services.GetRequiredService<Update.UpdateReadyGate>();
