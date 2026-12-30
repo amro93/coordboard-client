@@ -404,6 +404,7 @@ public sealed class AttachTakeoverTests
 
         var answers = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => JsonDocument.Parse(l).RootElement).ToList();
         answers.Count.ShouldBe(2);
+        answers = [.. answers.OrderBy(a => a.GetProperty("id").GetInt32())]; // CB-4082: the second call no longer waits for the first
         answers[0].GetProperty("id").GetInt32().ShouldBe(5);
         answers[0].GetProperty("error").GetProperty("message").GetString()!.ShouldContain("no answer");
         answers[1].GetProperty("id").GetInt32().ShouldBe(6);

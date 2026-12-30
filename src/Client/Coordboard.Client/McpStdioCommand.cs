@@ -293,7 +293,8 @@ public static class McpStdioCommand
 
     /// <summary>
     /// Forwards newline-delimited JSON-RPC messages (MCP stdio transport) to the streamable HTTP endpoint and writes each
-    /// answer as one line. Keeps the MCP session id the server hands out. <paramref name="unreachable"/>: told the address a
+    /// answer as one line. Calls go one after another, in the app's order; only a <c>board_wait</c> stays open beside them, so
+    /// that a call sent during it is answered at once (CB-4082). Keeps the MCP session id the server hands out. <paramref name="unreachable"/>: told the address a
     /// call could not connect to, before the next try asks for the connection again (CB-3632). Public for tests.
     /// </summary>
     public static async Task PumpAsync(HttpClient http, Connection connection, TextReader input, TextWriter output, TextWriter log, CancellationToken ct = default, Func<string?>? reason = null, int? port = null, Func<bool>? final = null, Func<int?>? portTried = null,
@@ -301,12 +302,138 @@ public static class McpStdioCommand
     {
         string? session = null;
         string? lastEventId = null;
-        while (await input.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
+        string? token = null; // the newest one the connection gave
+        using var renewing = new SemaphoreSlim(1, 1);
+        using var writing = new SemaphoreSlim(1, 1);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var open = new Dictionary<string, CancellationTokenSource>(StringComparer.Ordinal); // the board_wait calls without an answer yet, by request id
+        var waits = new List<(Task Done, CancellationTokenSource Cancel)>(); // only this loop cancels and disposes them
+        try
         {
-            if (string.IsNullOrWhiteSpace(line))
+            while (await input.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
             {
-                continue;
+                foreach (var ended in waits.FindAll(w => w.Done.IsCompleted))
+                {
+                    waits.Remove(ended);
+                    ended.Cancel.Dispose();
+                    await ended.Done.ConfigureAwait(false); // the app reads no more: that ends the server, as for any other call
+                }
+
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                if (OpenWaitId(line) is { } id && Started(id) is { } cancel)
+                {
+                    waits.Add((WaitBesideAsync(id, line, cancel), cancel));
+                    continue;
+                }
+
+                if (CancelledId(line) is { } gone)
+                {
+                    lock (open)
+                    {
+                        if (open.TryGetValue(gone, out var wait))
+                        {
+                            wait.Cancel();
+                        }
+                    }
+                }
+
+                await ForwardAsync(line, beside: false, ct).ConfigureAwait(false);
             }
+
+            await Task.WhenAll(waits.Select(w => w.Done)).ConfigureAwait(false);
+        }
+        finally
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            await Task.WhenAll(waits.Select(w => w.Done)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            waits.ForEach(w => w.Cancel.Dispose());
+        }
+
+        CancellationTokenSource? Started(string id)
+        {
+            var cancel = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+            lock (open)
+            {
+                if (open.TryAdd(id, cancel))
+                {
+                    return cancel;
+                }
+            }
+
+            cancel.Dispose();
+            return null;
+        }
+
+        async Task WaitBesideAsync(string id, string line, CancellationTokenSource cancel)
+        {
+            try
+            {
+                await ForwardAsync(line, beside: true, cancel.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested && !stop.IsCancellationRequested)
+            {
+                // The app cancelled it: a cancelled request gets no answer.
+            }
+            finally
+            {
+                lock (open)
+                {
+                    open.Remove(id);
+                }
+            }
+        }
+
+        // A call's connection. After a 401 it is renewed, but once for all calls that were refused with the same token: a
+        // second renewal would drop the attach the first one has just made.
+        async Task<(string Url, string Token)?> ConnectAsync(string? refusedToken, CancellationToken callCt)
+        {
+            if (refusedToken is null)
+            {
+                return Newest(await connection(false, callCt).ConfigureAwait(false));
+            }
+
+            await renewing.WaitAsync(callCt).ConfigureAwait(false);
+            try
+            {
+                return Newest(await connection(refusedToken == token, callCt).ConfigureAwait(false));
+            }
+            finally
+            {
+                renewing.Release();
+            }
+        }
+
+        (string Url, string Token)? Newest((string Url, string Token)? got)
+        {
+            token = got?.Token ?? token;
+            return got;
+        }
+
+        async Task WriteAsync(params IEnumerable<string> lines)
+        {
+            await writing.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                foreach (var one in lines)
+                {
+                    await output.WriteLineAsync(one).ConfigureAwait(false);
+                }
+
+                await output.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                writing.Release();
+            }
+        }
+
+        async Task ForwardAsync(string line, bool beside, CancellationToken ct)
+        {
+            var (sessionThen, lastEventIdThen) = (session, lastEventId);
 
             // CB-3995: sent again only when it never left; else the board may have done it, and the agent looks first.
             var toolCall = Proxy.McpProxy.ToolNames(Encoding.UTF8.GetBytes(line)).Count > 0;
@@ -314,10 +441,12 @@ public static class McpStdioCommand
             string? failure = null;
             string? refused = null;
             var reattached = false;
+            string? refusedToken = null;
             for (var attempt = 0; attempt < 4 && response is null; attempt++)
             {
                 // attempt > 0 after 401: re-attach; after transient network/502/503: retry with backoff and Last-Event-ID.
-                var conn = await connection(reattached, ct).ConfigureAwait(false);
+                var conn = await ConnectAsync(refusedToken, ct).ConfigureAwait(false);
+                refusedToken = null;
                 if (conn is not { } c)
                 {
                     var r = reason?.Invoke();
@@ -390,6 +519,7 @@ public static class McpStdioCommand
                     refused = await sent.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                     sent.Dispose();
                     reattached = true;
+                    refusedToken = c.Token;
                     continue;
                 }
 
@@ -414,42 +544,87 @@ public static class McpStdioCommand
 
             if (response is null)
             {
-                await WriteErrorAsync(output, line, failure ?? "The board call failed.").ConfigureAwait(false);
-                continue;
+                await WriteAsync(ErrorAnswers(line, failure ?? "The board call failed.")).ConfigureAwait(false);
+                return;
             }
 
             using (response)
             {
                 if (response.Headers.TryGetValues("Mcp-Session-Id", out var ids))
                 {
-                    session = ids.FirstOrDefault() ?? session;
+                    // A wait can end long after it was sent: what a later call has brought meanwhile stays.
+                    var given = ids.FirstOrDefault() ?? session;
+                    if (!beside || session == sessionThen)
+                    {
+                        session = given;
+                    }
                 }
 
                 var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
                     await log.WriteLineAsync($"board answered {(int)response.StatusCode}").ConfigureAwait(false);
-                    await WriteErrorAsync(output, line, $"The board refused the call ({(int)response.StatusCode}): {Trim(body)}").ConfigureAwait(false);
-                    continue;
+                    await WriteAsync(ErrorAnswers(line, $"The board refused the call ({(int)response.StatusCode}): {Trim(body)}")).ConfigureAwait(false);
+                    return;
                 }
 
-                lastEventId = ExtractLastEventId(body) ?? lastEventId;
+                if (!beside || lastEventId == lastEventIdThen)
+                {
+                    lastEventId = ExtractLastEventId(body) ?? lastEventId;
+                }
+
                 var toolsChanged = false;
+                var answers = new List<string>();
                 foreach (var message in Messages(body, response.Content.Headers.ContentType?.MediaType))
                 {
                     // CB-408: the daemon sends list_changed itself, so the initialize answer says so; a result the board
                     // marks as changing the caller's tools is followed by notifications/tools/list_changed.
-                    await output.WriteLineAsync(Proxy.ToolListRelay.AdvertiseListChanged(message)).ConfigureAwait(false);
+                    answers.Add(Proxy.ToolListRelay.AdvertiseListChanged(message));
                     toolsChanged |= Proxy.ToolListRelay.Changed(message);
                 }
 
                 if (toolsChanged)
                 {
-                    await output.WriteLineAsync(Proxy.ToolListRelay.Notification).ConfigureAwait(false);
+                    answers.Add(Proxy.ToolListRelay.Notification);
                 }
 
-                await output.FlushAsync(ct).ConfigureAwait(false);
+                await WriteAsync(answers).ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>The request id (as JSON) of a line that is one <c>board_wait</c> call; null for anything else.</summary>
+    private static string? OpenWaitId(string line)
+    {
+        if (!line.Contains("board_wait", StringComparison.Ordinal) || Proxy.McpProxy.ToolNames(Encoding.UTF8.GetBytes(line)) is not [var tool] || !Hosting.MetricSeries.IsLongPoll(tool))
+        {
+            return null;
+        }
+
+        using var doc = JsonDocument.Parse(line);
+        return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("id", out var id) ? id.GetRawText() : null;
+    }
+
+    /// <summary>The request id (as JSON) the app no longer wants an answer for (<c>notifications/cancelled</c>), or null.</summary>
+    private static string? CancelledId(string line)
+    {
+        if (!line.Contains("notifications/cancelled", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                   && doc.RootElement.TryGetProperty("method", out var method) && method.ValueKind == JsonValueKind.String && method.GetString() == "notifications/cancelled"
+                   && doc.RootElement.TryGetProperty("params", out var p) && p.ValueKind == JsonValueKind.Object && p.TryGetProperty("requestId", out var id)
+                ? id.GetRawText()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
         }
     }
 
@@ -491,7 +666,7 @@ public static class McpStdioCommand
     }
 
     /// <summary>A JSON-RPC error answer for a request (notifications get none).</summary>
-    private static async Task WriteErrorAsync(TextWriter output, string requestLine, string message)
+    private static string[] ErrorAnswers(string requestLine, string message)
     {
         JsonElement id;
         try
@@ -499,19 +674,18 @@ public static class McpStdioCommand
             using var doc = JsonDocument.Parse(requestLine);
             if (!doc.RootElement.TryGetProperty("id", out var found))
             {
-                return;
+                return [];
             }
 
             id = found.Clone();
         }
         catch (JsonException)
         {
-            return;
+            return [];
         }
 
         var error = new { jsonrpc = "2.0", id, error = new { code = -32000, message } };
-        await output.WriteLineAsync(JsonSerializer.Serialize(error)).ConfigureAwait(false);
-        await output.FlushAsync().ConfigureAwait(false);
+        return [JsonSerializer.Serialize(error)];
     }
 
     private static string? ExtractLastEventId(string body)
