@@ -57,6 +57,8 @@ public sealed class AcpProcessLedgerTests : IDisposable
     {
         var process = Process.Start(new ProcessStartInfo("dotnet", [FakeAgent, "acp-child"]) { UseShellExecute = false })!;
         _started.Add(process);
+        // CB-4246: Windows does not name a program in the first moment after its start; a row written then would hold no name.
+        SpinWait.SpinUntil(() => ProcessIdentity.Of(process.Id) is { Program.Length: > 0 }, TimeSpan.FromSeconds(30)).ShouldBeTrue();
         return process;
     }
 
