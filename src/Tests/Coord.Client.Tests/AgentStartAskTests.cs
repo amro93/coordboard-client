@@ -279,10 +279,13 @@ public sealed class AgentStartAskTests
     }
 
     [Fact]
-    public void PickRecipient_ignores_a_person_holding_scrum_master()
+    public void PickRecipient_does_not_ask_the_scrum_master_role_when_a_person_holds_it()
     {
-        AgentStartAsk.PickRecipient([new AgentStartAsk.BoardParticipant("amro", true, ["scrum_master"])], "kilo-1")
-            .ShouldBe("role:project_manager");
+        var person = new AgentStartAsk.BoardParticipant("amro", true, ["scrum_master"]);
+
+        AgentStartAsk.PickRecipient([person, Agent("claude-ba", "project_manager")], "kilo-1").ShouldBe("role:project_manager");
+        // CB-4169: with no project manager the board would refuse a post to that role, so the project's people are asked.
+        AgentStartAsk.PickRecipient([person], "kilo-1").ShouldBe("amro");
     }
 
     [Fact]

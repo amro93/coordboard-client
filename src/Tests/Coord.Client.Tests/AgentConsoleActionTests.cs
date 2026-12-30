@@ -1,3 +1,4 @@
+using Coordboard.Client.Config;
 using Coordboard.Client.Server;
 using Shouldly;
 using Xunit;
@@ -46,11 +47,11 @@ public sealed class AgentConsoleActionTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)] // it used to be posted with the computer's own token, which the board refuses (CB-4169)
-    public async Task CB4169_the_operators_message_starts_the_next_turn_and_no_board_tool_is_called_for_it(bool supervised)
+    public void CB4169_the_operators_message_starts_the_next_turn_and_no_board_tool_is_called_for_it(bool supervised)
     {
         using var h = new HostHarness();
         h.AddAgent();
-        h.Config.Update(c => c.Agents[Handle].Supervised = supervised);
+        h.Config.Update(c => c.Agents[Handle] = new AgentLocalConfig { Supervised = supervised });
 
         h.Host.SendMessage(Handle, "after the build").ShouldBeTrue();
 

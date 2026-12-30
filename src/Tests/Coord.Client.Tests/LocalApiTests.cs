@@ -616,7 +616,7 @@ public sealed class LocalApiTests : IAsyncLifetime
 
         res.StatusCode.ShouldBe(HttpStatusCode.OK);
         var text = await res.Content.ReadAsStringAsync();
-        (JsonDocument.Parse(text).RootElement.GetProperty("result").GetString() ?? "").ShouldContain("message sent");
+        (JsonDocument.Parse(text).RootElement.GetProperty("result").GetString() ?? "").ShouldContain("message kept for the agent's next turn");
         text.ShouldNotContain("from the body");
     }
 
