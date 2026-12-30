@@ -593,6 +593,37 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     }
 
     /// <summary>
+    /// CB-3633: makes the recorded folders that were deleted again. The board offers an agent without its folder no work, so
+    /// nothing else may wake it. Only for an agent whose wake would start a run now; a failed try is repeated after
+    /// <see cref="AgentFolders.RetryAfter"/>, and a folder that exists is not looked at. With its folder back the agent is woken
+    /// for what waited.
+    /// </summary>
+    public async Task RestoreFoldersAsync(CancellationToken ct = default)
+    {
+        foreach (var a in Agents.ToList())
+        {
+            if (_config.Current.Agents.GetValueOrDefault(a.Handle)?.WorkDir is not { Length: > 0 } || HasWorkFolder(a.Handle))
+            {
+                continue;
+            }
+
+            try
+            {
+                await NeedsFolderAsync(a.Handle, a, ct).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // the other agents' folders and the doctor's run go on
+            catch (Exception e) when (e is not OperationCanceledException)
+#pragma warning restore CA1031
+            {
+                _log.Write(LogKinds.Error, a.Handle, $"making the deleted work folder again failed: {e.Message}");
+                continue;
+            }
+
+            if (HasWorkFolder(a.Handle)) _ = WakeAsync(a.Handle, "its work folder was made again");
+        }
+    }
+
+    /// <summary>
     /// CB-3635: after a move the agent's runs go on with their conversation in the new folder, so Open window has to look for it
     /// there. A conversation of a card's own worktree stays where it is.
     /// </summary>

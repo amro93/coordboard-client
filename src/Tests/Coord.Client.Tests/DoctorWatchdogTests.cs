@@ -203,6 +203,36 @@ public sealed class DoctorWatchdogTests
     }
 
     [Fact]
+    public async Task CB3633_a_deleted_work_folder_is_there_again_after_the_next_doctor_run()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "cb3633-" + Guid.NewGuid().ToString("N"));
+        var own = Path.Combine(root, "own");
+        try
+        {
+            using var h = new HostHarness();
+            h.AddAgent("coord-client-1", app: "opencode");
+            h.Config.Update(c => c.Agents["coord-client-1"] = new AgentLocalConfig { WorkDir = own, App = "opencode" });
+            var folders = new AgentFolders(h.Config, new FakeGit { Missing = true }, "coordboard-client", null, h.Api, h.DeviceTokens, h.Log, h.Clock);
+            h.Host.Folders = folders;
+            var store = CredentialVault.InMemory();
+            var keys = new DeviceKeys(store);
+            var device = new DeviceService(h.Api, h.Config, new SignInService(h.Api, h.Config, store, h.Clock), keys, new DeviceTokenSource(h.Api, h.Config, keys, h.Clock), h.Clock, h.Log);
+            var push = new PushListener(h.Api, h.DeviceTokens, h.Host, h.Config, h.Clock, h.Log);
+            var doctor = new DoctorService(h.Config, h.Host, device, push, new EmptyProbe(), h.Clock, folders: folders);
+            var watchdog = new DoctorWatchdog(doctor, new DoctorReporter(h.Api, h.DeviceTokens, h.Config, h.Clock, h.Log), push, h.Clock, h.Log, folders: folders, host: h.Host);
+
+            await watchdog.RunOnceAsync();
+
+            Directory.Exists(own).ShouldBeTrue("nobody woke the agent and no message came");
+            doctor.Last.ShouldNotBeNull().Findings.ShouldNotContain(f => f.Id == "agent-needs-work-folder:coord-client-1");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public async Task A_lost_session_heals_by_itself_and_the_board_gets_the_finding_and_what_was_tried()
     {
         // CB-726: self-heal first. The agent's session is gone on the machine; the watchdog's run releases it by itself

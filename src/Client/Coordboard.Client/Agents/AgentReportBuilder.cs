@@ -189,7 +189,9 @@ public sealed partial class AgentReportBuilder
         if (workDir is not null && status is "idle" or "listening" or "no session" && !_probe.FolderExists(workDir))
         {
             status = NoWorkFolder;
-            reason = $"its work folder {workDir} does not exist";
+            // CB-3633: and why the client could not make it again.
+            reason = $"its work folder {workDir} does not exist"
+                + (refusal?.StartsWith(AgentFolders.SetUpFailed(Path.GetFullPath(workDir)), StringComparison.Ordinal) == true ? $": {refusal}" : "");
         }
         // CB-3608: so can one whose folder the client refuses: idle would mean it is free, and the board would offer it work.
         // CB-3762: also while it waits after failed runs: no run starts after the wait either.
