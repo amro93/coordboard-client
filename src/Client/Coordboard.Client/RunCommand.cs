@@ -46,56 +46,9 @@ public static class RunCommand
         var childArgs = args[(sep + 2)..];
         var command = ReportRedactor.CommandLine(fileName, childArgs);
         var workDir = Environment.CurrentDirectory;
-        // CB-86: a client that is not listening must not crash the wrapper with an HttpRequestException: say it clearly.
-        HttpResponseMessage attach;
-        try
-        {
-            attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, takeover, AttachVia.Run, command, force, FileName: fileName, Args: childArgs, WorkDir: workDir));
-        }
-        catch (HttpRequestException e)
-        {
-            Console.Error.WriteLine($"coordboard-client is not reachable on port {port}: {e.Message}. Start it and run this again.");
-            return 3;
-        }
-
-        if (!attach.IsSuccessStatusCode)
-        {
-            var refusal = await attach.Content.ReadAsStringAsync();
-            // CB-528: a takeover of a headless run asks before it stops that run (non-interactive: --force).
-            if (takeover && !force && refusal.Contains("run headless by this client", StringComparison.Ordinal) && !Console.IsInputRedirected)
-            {
-                Console.Error.WriteLine($"attach refused: {refusal}");
-                Console.Error.Write("Stop that headless run and take the agent over here? [y/N] ");
-                if (Console.ReadLine()?.Trim().ToLowerInvariant() is "y" or "yes")
-                {
-                    attach.Dispose();
-                    try
-                    {
-                        attach = await http.PostAsJsonAsync(address.Prefix + "/api/local/attach", new AttachRequest(address.Handle, Environment.ProcessId, true, AttachVia.Run, command, Force: true, FileName: fileName, Args: childArgs, WorkDir: workDir));
-                    }
-                    catch (HttpRequestException e)
-                    {
-                        Console.Error.WriteLine($"coordboard-client is not reachable on port {port}: {e.Message}. Start it and run this again.");
-                        return 3;
-                    }
-
-                    refusal = await attach.Content.ReadAsStringAsync();
-                }
-                else
-                {
-                    attach.Dispose();
-                    return 4;
-                }
-            }
-
-            if (!attach.IsSuccessStatusCode)
-            {
-                // CB-665: print the reason read before the dispose; never touch Content after it.
-                Console.Error.WriteLine($"attach refused: {refusal}");
-                attach.Dispose();
-                return 4;
-            }
-        }
+        var request = new AttachRequest(address.Handle, Environment.ProcessId, takeover, AttachVia.Run, command, force, FileName: fileName, Args: childArgs, WorkDir: workDir);
+        var (attach, refused) = await AttachAsync(http, address.Prefix, request, Console.IsInputRedirected ? null : Console.In, Console.Error);
+        if (attach is null) return refused;
 
         using var attached = attach;
         var info = await attached.Content.ReadFromJsonAsync<JsonElement>();
@@ -202,6 +155,41 @@ public static class RunCommand
         }
 
         return exit;
+    }
+
+    /// <summary>
+    /// Asks the running client for the agent: its answer, or null and the exit code to end with (3: the client does not answer,
+    /// 4: it refused, and why is on <paramref name="error"/>). <paramref name="answers"/>: where a person answers a question; null when nobody does.
+    /// </summary>
+    internal static async Task<(HttpResponseMessage? Attached, int ExitCode)> AttachAsync(HttpClient http, string prefix, AttachRequest request, TextReader? answers, TextWriter error)
+    {
+        while (true)
+        {
+            HttpResponseMessage attach;
+            try
+            {
+                attach = await http.PostAsJsonAsync(prefix + "/api/local/attach", request);
+            }
+            catch (HttpRequestException e)
+            {
+                // CB-86: a client that is not listening must not crash the wrapper: say it clearly.
+                await error.WriteLineAsync($"coordboard-client is not reachable on port {http.BaseAddress?.Port}: {e.Message}. Start it and run this again.");
+                return (null, 3);
+            }
+
+            if (attach.IsSuccessStatusCode) return (attach, 0);
+
+            // CB-665: the reason is read before the dispose; never touch Content after it.
+            var refusal = await attach.Content.ReadAsStringAsync();
+            attach.Dispose();
+            await error.WriteLineAsync($"attach refused: {refusal}");
+
+            // CB-528: a takeover of a headless run asks before it stops that run (non-interactive: --force).
+            if (answers is null || !request.Takeover || request.Force || !refusal.Contains("run headless by this client", StringComparison.Ordinal)) return (null, 4);
+            await error.WriteAsync("Stop that headless run and take the agent over here? [y/N] ");
+            if ((await answers.ReadLineAsync())?.Trim().ToLowerInvariant() is not ("y" or "yes")) return (null, 4);
+            request = request with { Force = true };
+        }
     }
 
     /// <summary>

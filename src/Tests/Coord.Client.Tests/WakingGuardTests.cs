@@ -696,7 +696,7 @@ public sealed class WakingGuardTests
         (await first).Outcome.ShouldBe(WakeOutcome.Started);
         await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
         h.Runner.Last.Spec.StdIn!.ShouldContain("Check the cache before the login form");
-        h.Host.Find(Agent)!.OperatorNote.ShouldBeNull();
+        h.Host.Find(Agent)!.OperatorNotes.ShouldBeEmpty();
     }
 
     [Fact]
@@ -751,11 +751,11 @@ public sealed class WakingGuardTests
 
         (await first).Outcome.ShouldBe(WakeOutcome.Paused);
         h.Runner.Started.ShouldBeEmpty();
-        h.Host.Find(Agent)!.OperatorNote.ShouldBe("Check the cache first");
+        h.Host.Find(Agent)!.OperatorNotes.ShouldBe(["Check the cache first"]);
 
         h.Host.Resume(Agent).ShouldBeTrue();
         await HostHarness.Eventually(() => h.Runner.Started.Count == 1);
         h.Runner.Last.Spec.StdIn!.ShouldContain("Check the cache first");
-        h.Host.Find(Agent)!.OperatorNote.ShouldBeNull();
+        h.Host.Find(Agent)!.OperatorNotes.ShouldBeEmpty();
     }
 }

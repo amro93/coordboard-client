@@ -354,8 +354,8 @@ public sealed class AgentState(string handle)
     // run
     public bool Waking { get; set; }
 
-    /// <summary>CB-582: a message the operator sent from the console; the next turn starts with it, then it clears.</summary>
-    public string? OperatorNote { get; set; }
+    /// <summary>CB-582: the messages the operator sent from the console, oldest first; the next turn starts with all of them, then they clear.</summary>
+    public IReadOnlyList<string> OperatorNotes { get; set; } = [];
 
     public bool Running { get; set; }
 

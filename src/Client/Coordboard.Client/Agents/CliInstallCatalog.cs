@@ -109,7 +109,7 @@ public static class CliInstallCatalog
         return status with { PinnedVersion = pinned, UpgradeAvailable = status.Available && IsNewerPinned(status.Version, pinned) };
     }
 
-    private static Version? ParseVersion(string? value)
+    internal static Version? ParseVersion(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
         var text = value.Trim();

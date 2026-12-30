@@ -1399,13 +1399,10 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         {
             prompt = WakePrompt.Build(wake) + "\n\n" + prompt;
         }
-        // CB-582: a message the operator sent from the console starts the next turn. CB-2642: it is cleared only when a run
-        // begins (below), so a start that is cancelled keeps it for the next run.
-        var operatorNote = a.OperatorNote;
-        if (!string.IsNullOrWhiteSpace(operatorNote))
-        {
-            prompt = $"## Message from the operator\n{operatorNote}\n\n{prompt}";
-        }
+        // CB-582: the messages the operator sent from the console start the next turn, in their order (CB-3279). CB-2642: they are
+        // cleared only when a run begins (below), so a start that is cancelled keeps them for the next run.
+        var operatorNotes = a.OperatorNotes;
+        prompt = string.Concat(operatorNotes.Select(note => $"## Message from the operator\n{note}\n\n")) + prompt;
         // CB-496 (sop-v2/04 §6.3): a nudge turn starts with the nudge (why the last turn did not ack, and how to ack).
         string? nudgeUsed = null;
         if (driven is not null && claim.CurrentCard?.RunStep == SupervisedDriver.Nudging)
@@ -1456,10 +1453,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
                 a.LostBackground = null;
             }
 
-            if (operatorNote is not null && a.OperatorNote == operatorNote)
-            {
-                a.OperatorNote = null; // a note sent during the start is kept for the next run
-            }
+            a.OperatorNotes = [.. a.OperatorNotes.Skip(operatorNotes.Count)]; // one sent during the start is kept for the next run
 
             if (nudgeUsed is not null && a.NudgePrompt == nudgeUsed)
             {
@@ -2778,14 +2772,14 @@ var readOnly = a.Card?.PlanRequired ?? false;
         return true;
     }
 
-    /// <summary>CB-582: interrupt the current turn (it ends gracefully as *interrupted*) and start the next turn with the operator's message.</summary>
+    /// <summary>CB-582: interrupt the current turn (it ends gracefully as *interrupted*) and start the next turn with the operator's message, after those that wait already.</summary>
     public bool Interrupt(string handle, string message)
     {
         if (!_agents.TryGetValue(handle, out var a)) return false;
         if (string.IsNullOrWhiteSpace(message)) return false;
         lock (a.Gate)
         {
-            a.OperatorNote = message.Trim();
+            a.OperatorNotes = [.. a.OperatorNotes, message.Trim()];
         }
 
         Stop(a, RunResults.Interrupted, "interrupted from the console; the next turn starts with the operator's message");
@@ -2801,7 +2795,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         if (!_agents.TryGetValue(handle, out var a) || string.IsNullOrWhiteSpace(message)) return false;
         lock (a.Gate)
         {
-            a.OperatorNote = message.Trim();
+            a.OperatorNotes = [.. a.OperatorNotes, message.Trim()];
         }
 
         _log.Write(LogKinds.Info, handle, "operator message queued for the next turn");
