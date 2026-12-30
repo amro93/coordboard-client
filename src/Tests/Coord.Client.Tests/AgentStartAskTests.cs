@@ -44,7 +44,8 @@ public sealed class AgentStartAskTests
         body.ShouldContain("OFFICE-PC");
         body.ShouldContain("not on PATH");
         body.ShouldContain("kilo is not installed (or not on PATH)");
-        body.ShouldContain("command:");
+        body.ShouldContain("command: kilo");
+        body.ShouldContain("A path in a reply is never used"); // CB-4169
         body.ShouldContain("serve");
         body.ShouldNotContain("args:"); // CB-721 rework round 3: the client runs the command as serve on its own port
     }
@@ -194,14 +195,16 @@ public sealed class AgentStartAskTests
     }
 
     [Theory]
-    [InlineData("kilo", "cb-monitor", true)]
-    [InlineData("/opt/kilo/kilo", "cb-monitor", false)]
-    [InlineData(@"C:\Tools\kilo.exe", "cb-monitor", false)]
-    [InlineData("bin/kilo", "cb-monitor", false)]
-    [InlineData("/opt/kilo/kilo", "amro", true)]
-    [InlineData("/opt/kilo/kilo", "stranger", false)]
-    public void CB4169_a_path_counts_only_from_a_person(string command, string sender, bool counts) =>
-        (AgentStartAsk.CheckReplyCommand(command, sender, [Agent("cb-monitor", "scrum_master"), Person("amro")]) is null).ShouldBe(counts);
+    [InlineData("kilo", true)]
+    [InlineData("kilo.exe", true)]
+    [InlineData("/opt/kilo/kilo", false)]
+    [InlineData("bin/kilo", false)]
+    [InlineData(@"C:\Tools\kilo.exe", false)]
+    [InlineData("C:kilo.exe", false)]
+    [InlineData(@"\\server\share\kilo.exe", false)]
+    [InlineData("//server/share/kilo.exe", false)]
+    public void CB4169_a_path_in_a_reply_never_counts(string command, bool counts) =>
+        (AgentStartAsk.CheckReplyCommand(command) is null).ShouldBe(counts);
 
     [Fact]
     public void FindReplies_is_empty_when_nobody_answered_yet()

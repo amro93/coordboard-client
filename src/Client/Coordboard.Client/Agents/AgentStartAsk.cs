@@ -104,10 +104,10 @@ public static class AgentStartAsk
             $"""
             The client on {machine} cannot start {handle}: {tried}. The exact error is: {error}.
 
-            How should it run {handle}? Reply in this thread with the run recipe:
-            command: <the {expectedCommand} command or its full path, e.g. {expectedCommand}>
+            How should it run {handle}? Reply in this thread with the command as the first line:
+            command: {expectedCommand}
 
-            A full path counts only when a person answers: it decides what runs on that computer. An agent can name the command alone, or ask a person to answer here. The client runs the command as `serve` on its own port, so no arguments are needed. It tries a recipe once and says here how it went. If the person who answers for that computer sets the run recipe on the agent's page instead, the client picks it up on its own.
+            The client looks the command up on that computer (its PATH), so it has to be installed there. A path in a reply is never used, whoever sends it: only the person who answers for that computer sets one, as the run recipe on the agent's page, and the client picks that up on its own. The client runs the command as `serve` on its own port, so no arguments are needed. It tries a recipe once and says here how it went.
             """);
     }
 
@@ -150,17 +150,17 @@ public static class AgentStartAsk
     }
 
     /// <summary>
-    /// CB-4169: why the command of a trusted sender's reply can't be used, or null. A full path decides what runs on this
-    /// computer, which on the board only a person may set (the run recipe, CB-1463): an agent, also the asked one, can name
-    /// only the command, which is then looked up on this computer's own PATH.
+    /// CB-4169: why the command of a reply can't be used, or null. A path decides what runs on this computer, and only the
+    /// person who answers for the computer may set that, on the agent's page (CB-1463). Anyone who can write in the thread can
+    /// reply, so a reply names the command alone, whoever sends it. Checked before the command is looked up: on Windows
+    /// looking for a network path already contacts its server.
     /// </summary>
-    public static string? CheckReplyCommand(string command, string sender, IReadOnlyList<BoardParticipant>? participants)
+    public static string? CheckReplyCommand(string command)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
-        ArgumentException.ThrowIfNullOrWhiteSpace(sender);
-        return command.IndexOfAny(['/', '\\', ':']) < 0 || participants?.Any(p => p.IsPerson && IsSame(p.Handle, sender)) == true
+        return command.IndexOfAny(['/', '\\', ':']) < 0
             ? null
-            : $"{sender} is an agent, and a path ({command}) counts only from a person";
+            : $"a path ({command}) in a reply is never used: the person who answers for this computer sets it as the run recipe on the agent's page";
     }
 
     /// <summary>

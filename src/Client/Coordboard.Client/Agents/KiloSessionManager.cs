@@ -479,7 +479,8 @@ public sealed class KiloSessionManager(
         }
 
         var kiloCommand = DefaultAdapters.Resolve(config.Current, "kilo-code").Command;
-        var expectedCommand = string.IsNullOrWhiteSpace(kiloCommand) ? "kilo" : kiloCommand;
+        // CB-4169: the command's name, also when client.json has a path: a recipe is compared by name.
+        var expectedCommand = string.IsNullOrWhiteSpace(kiloCommand) ? "kilo" : Path.GetFileNameWithoutExtension(kiloCommand);
         var usedRecipe = false;
         var recipeNote = "";
         string? recipeText = null;
@@ -847,7 +848,7 @@ public sealed class KiloSessionManager(
             }
 
             var (argsValid, argsReason) = AgentStartAsk.ValidateReplyArgs(args);
-            if (argsValid && AgentStartAsk.CheckReplyCommand(command, reply.Sender, participants) is { } pathReason)
+            if (argsValid && AgentStartAsk.CheckReplyCommand(command) is { } pathReason)
             {
                 (argsValid, argsReason) = (false, pathReason);
             }
