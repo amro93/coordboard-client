@@ -2047,7 +2047,12 @@ public sealed class ConsoleSessionManager(
     private async Task<string?> ReopenInAutoAsync(OpenConsole open, IAcpSession session)
     {
         bool talked;
-        lock (open.Gate) talked = open.Talked;
+        lock (open.Gate)
+        {
+            talked = open.Talked;
+            open.ReopenUntold |= talked; // before it: the old session ends also when no new one comes up
+        }
+
         _log.Write(LogKinds.Info, open.Handle, "console session is opened again: a person said yes to Auto mode since it was opened");
         await DropSessionAsync(open.Handle, open, session, AutoReason, onPurpose: true).ConfigureAwait(false);
         lock (open.Gate)
@@ -2123,8 +2128,6 @@ public sealed class ConsoleSessionManager(
             (wrong, var reopen) = await KeepModeAsync(open, session, mayReopen: true, linked.Token).ConfigureAwait(false);
             if (reopen)
             {
-                bool talked;
-                lock (open.Gate) talked = open.Talked;
                 var failed = await ReopenInAutoAsync(open, session).ConfigureAwait(false);
                 if (failed is not null || open.Session is not { } again)
                 {
@@ -2134,11 +2137,12 @@ public sealed class ConsoleSessionManager(
                 }
 
                 session = again;
-                lock (open.Gate) open.ReopenUntold |= talked;
                 (wrong, _) = await KeepModeAsync(open, session, mayReopen: false, linked.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (linked.IsCancellationRequested)
+#pragma warning disable CA1031 // CB-4520: whatever a Stop breaks off here, the person gets the text back
+        catch (Exception) when (linked.IsCancellationRequested)
+#pragma warning restore CA1031
         {
             // Told below. The session stays open, and the next turn looks at its mode again.
         }
