@@ -59,6 +59,9 @@ public sealed class FakeServerApi : IServerApi
     /// <summary>CB-3615: what the board answers before a start (null: with checks), and every question it got.</summary>
     public Func<string, StartModeAnswer?>? StartMode { get; set; }
 
+    /// <summary>CB-4520: the board doesn't answer that question; who asks waits until they give up.</summary>
+    public bool StartModeHangs { get; set; }
+
     public ConcurrentQueue<(string Handle, string Start, bool ByHand, bool Peek)> StartAsks { get; } = new();
 
     /// <summary>CB-3898: why bypass can't be used, as each question said it.</summary>
@@ -72,14 +75,15 @@ public sealed class FakeServerApi : IServerApi
 
     public ConcurrentQueue<string> ChecksChosen { get; } = new();
 
-    public Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, string? noBypass, string? auto, CancellationToken ct)
+    public async Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, string? noBypass, string? auto, CancellationToken ct)
     {
         StartAsks.Enqueue((handle, start, setByHand, peek));
         NoBypass.Enqueue(noBypass);
         Auto.Enqueue(auto);
+        if (StartModeHangs) await Task.Delay(Timeout.Infinite, ct);
         var answer = StartMode?.Invoke(handle);
-        return Task.FromResult(ReadsNoBypass && noBypass is not null && answer?.Mode == StartModeAnswer.Bypass
-            ? answer with { Mode = StartModeAnswer.Checks, Reason = noBypass } : answer);
+        return ReadsNoBypass && noBypass is not null && answer?.Mode == StartModeAnswer.Bypass
+            ? answer with { Mode = StartModeAnswer.Checks, Reason = noBypass } : answer;
     }
 
     public Task ChooseChecksAsync(string deviceToken, string project, string handle, CancellationToken ct)

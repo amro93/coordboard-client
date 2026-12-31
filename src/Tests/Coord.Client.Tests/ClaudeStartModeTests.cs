@@ -609,6 +609,120 @@ public sealed class ClaudeStartModeTests : IDisposable
         await manager.CloseAsync(Handle, "test");
     }
 
+    /// <summary>CB-4520: the page got the text back, once, and nothing else of that turn.</summary>
+    private static async Task ShouldBeLostAsync(HostHarness h, ConsoleSessionManager manager, string text)
+    {
+        await HostHarness.Eventually(() => Uploaded(h, "prompt.lost").Count > 0 && !manager.IsTurnRunning(Handle));
+        var lost = Uploaded(h, "prompt.lost").ShouldHaveSingleItem().Data;
+        lost.GetProperty("text").GetString().ShouldBe(text);
+        lost.GetProperty("by").GetString().ShouldBe("alice");
+        lost.GetProperty("reason").GetString().ShouldBe("Stop was pressed before it ran");
+        Uploaded(h, "error").ShouldBeEmpty();
+        Uploaded(h, "user_prompt").ShouldNotContain(e => e.Data.GetProperty("text").GetString() == text);
+    }
+
+    [Fact]
+    public async Task CB4520_stop_while_the_session_is_opened_again_gives_the_text_back_and_keeps_the_new_session()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = InCloud(h);
+        acp.CanReopen = true;
+        await TalkAsync(manager, acp);
+        var before = acp.Session!;
+
+        h.Api.StartMode = _ => Auto;
+        acp.Modes = acp.Modes! with { Current = "auto" };
+        var slow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        acp.SlowOpen = slow.Task;
+        await SayAsync(manager, "go on");
+        await HostHarness.Eventually(() => acp.Opens.Count == 2);
+        (await manager.CancelAsync(Handle)).Status.ShouldBe("done");
+        slow.SetResult();
+
+        await ShouldBeLostAsync(h, manager, "go on");
+        acp.Session.ShouldNotBe(before);
+        acp.Session!.Disposed.ShouldBeFalse();
+        acp.Session.Prompts.ShouldBeEmpty();
+
+        await SayAsync(manager, "and on");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
+        acp.Session!.Prompts[0].ShouldBe($"{ConsoleSessionManager.ReopenedNote}\n\nand on", "the stopped prompt did not bring it");
+        acp.Session.Modes!.Current.ShouldBe("auto");
+        acp.Opens.Count.ShouldBe(2);
+        acp.AskedModes.ShouldBe(["default", "auto"]);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB4520_stop_while_the_board_is_asked_gives_the_text_back()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = InCloud(h);
+        await TalkAsync(manager, acp);
+        await HostHarness.Eventually(() => !manager.IsTurnRunning(Handle));
+
+        var asked = h.Api.StartAsks.Count;
+        h.Api.StartModeHangs = true;
+        await SayAsync(manager, "go on");
+        await HostHarness.Eventually(() => h.Api.StartAsks.Count > asked);
+        (await manager.CancelAsync(Handle)).Status.ShouldBe("done");
+        await ShouldBeLostAsync(h, manager, "go on");
+
+        h.Api.StartModeHangs = false;
+        await SayAsync(manager, "and on");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 2);
+        acp.Session!.Prompts[1].ShouldBe("and on");
+        acp.Opens.Count.ShouldBe(1);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB4520_a_wake_stopped_before_it_ran_is_cancelled_and_loses_no_prompt()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = InCloud(h);
+        await TalkAsync(manager, acp);
+        await HostHarness.Eventually(() => !manager.IsTurnRunning(Handle));
+
+        var asked = h.Api.StartAsks.Count;
+        h.Api.StartModeHangs = true;
+        using var wake = manager.TryCreateWakeProcess(Handle, "new work", TimeSpan.FromMinutes(1)).ShouldNotBeNull();
+        await HostHarness.Eventually(() => h.Api.StartAsks.Count > asked);
+        (await manager.CancelAsync(Handle)).Status.ShouldBe("done");
+
+        (await wake.Exit).ShouldBe(0);
+        wake.ResultOverride.ShouldBe(RunResults.Cancelled);
+        acp.Session!.Prompts.Count.ShouldBe(1);
+        await manager.CloseAsync(Handle, "test"); // sends what is left
+        Uploaded(h, "prompt.lost").ShouldBeEmpty();
+        Uploaded(h, "error").ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CB4520_stop_during_the_switch_to_auto_is_no_refusal_of_it()
+    {
+        var (h, manager, acp) = Console(Auto, "auto");
+        using var host = InCloud(h);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        h.Api.StartMode = _ => Checks;
+        await SayAsync(manager, "hello");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
+
+        h.Api.StartMode = _ => Auto;
+        acp.Session!.ModeHangs = true;
+        await SayAsync(manager, "go on");
+        await HostHarness.Eventually(() => acp.Session!.ModeAsks.Count == 2);
+        (await manager.CancelAsync(Handle)).Status.ShouldBe("done");
+        await ShouldBeLostAsync(h, manager, "go on");
+
+        acp.Session!.ModeHangs = false;
+        await SayAsync(manager, "and on");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 2);
+        acp.Session!.ModeAsks.ShouldBe(["default", "auto", "auto"], "tried again, not given up");
+        acp.Session.Modes!.Current.ShouldBe("auto");
+        await manager.CloseAsync(Handle, "test");
+    }
+
     [Fact]
     public async Task CB4403_a_model_without_auto_is_not_opened_again_with_every_prompt()
     {

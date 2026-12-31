@@ -2976,7 +2976,10 @@ public sealed class ConsoleSessionTests
         /// <summary>CB-3616: the mode each open asked for (null: the agent's own).</summary>
         public List<string?> AskedModes { get; } = [];
 
-        public Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default,
+        /// <summary>CB-4520: an open takes until this ends.</summary>
+        public Task? SlowOpen { get; set; }
+
+        public async Task<AcpOpenResult> OpenAsync(AcpAgentCommand agent, string folder, CancellationToken ct = default,
             IReadOnlyList<AcpMcpServer>? mcpServers = null, Func<AcpPermissionRequest, CancellationToken, Task<bool>>? permissions = null,
             string? mode = null, string? resumeSessionId = null)
         {
@@ -2991,12 +2994,14 @@ public sealed class ConsoleSessionTests
 
             lock (FailOpens)
             {
-                if (FailOpens.TryDequeue(out var failure)) return Task.FromResult(new AcpOpenResult(null, AcpDelivery.Failed(failure, $"open failed: {failure}")));
+                if (FailOpens.TryDequeue(out var failure)) return new AcpOpenResult(null, AcpDelivery.Failed(failure, $"open failed: {failure}"));
             }
+
+            if (SlowOpen is { } slow) await slow;
 
             Permissions = permissions;
             Session = new FakeSession(WaitForCancel, Forgets || resumeSessionId is null ? $"s{n}" : resumeSessionId) { Models = Models, RefuseModel = RefuseModel, Modes = Modes, Commands = Commands, RefuseMode = RefuseMode, RefusedMode = RefusedMode, CanReopen = CanReopen, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null && !Forgets, RefusePrompt = RefusePrompt };
-            return Task.FromResult(new AcpOpenResult(Session, null));
+            return new AcpOpenResult(Session, null);
         }
 
         public Task<AcpDelivery> DeliverAsync(AcpAgentCommand agent, string folder, string text, CancellationToken ct = default) =>
@@ -3082,12 +3087,23 @@ public sealed class ConsoleSessionTests
 
         public List<string> ModeAsks { get; } = [];
 
-        public Task<AcpModeSwitch> SetModeAsync(string modeId, CancellationToken ct = default)
+        /// <summary>CB-4520: the agent doesn't answer a mode switch; given up by the caller it is refused, like the real session's.</summary>
+        public bool ModeHangs { get; set; }
+
+        public async Task<AcpModeSwitch> SetModeAsync(string modeId, CancellationToken ct = default)
         {
             ModeAsks.Add(modeId);
-            if (RefuseMode is not null && (RefusedMode is null || RefusedMode == modeId)) return Task.FromResult(AcpModeSwitch.Refused(RefuseMode));
+            if (ModeHangs)
+            {
+                var given = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                await using var up = ct.Register(() => given.TrySetResult());
+                await given.Task;
+                return AcpModeSwitch.Refused("session/set_mode cancelled");
+            }
+
+            if (RefuseMode is not null && (RefusedMode is null || RefusedMode == modeId)) return AcpModeSwitch.Refused(RefuseMode);
             Modes = Modes! with { Current = modeId };
-            return Task.FromResult(AcpModeSwitch.Switched(modeId));
+            return AcpModeSwitch.Switched(modeId);
         }
 
         public AcpEffort? Effort { get; set; }
