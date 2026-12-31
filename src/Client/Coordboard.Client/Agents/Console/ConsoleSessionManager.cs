@@ -263,6 +263,9 @@ public sealed class ConsoleSessionManager(
 
         /// <summary>CB-4403: the open session has a conversation to keep: it was asked something, or goes on with an earlier one.</summary>
         public bool Talked { get; set; }
+
+        /// <summary>CB-4520: it was opened again for Auto mode, and the agent has not been told yet that its background work ended.</summary>
+        public bool ReopenUntold { get; set; }
         public CancellationTokenSource? TurnCts { get; set; }
 
         /// <summary>CB-4048: the turn of <see cref="TurnCts"/>; it stays when that turn is over.</summary>
@@ -2013,6 +2016,7 @@ public sealed class ConsoleSessionManager(
         // The board records a start in bypass mode before it happens, one in Auto mode once the session took it.
         if (!checks && !auto && await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false) != wanted) return default;
         var switched = await session.SetModeAsync(wanted, ct).ConfigureAwait(false);
+        if (!switched.Ok) ct.ThrowIfCancellationRequested(); // CB-4520: stopped, not refused: the next turn tries again
         var refusedAuto = auto && !switched.Ok;
         if (refusedAuto)
         {
@@ -2022,6 +2026,7 @@ public sealed class ConsoleSessionManager(
             open.AutoTriesLeft = 0;
             checks = true;
             switched = now == "default" ? AcpModeSwitch.Switched(now) : await session.SetModeAsync("default", ct).ConfigureAwait(false);
+            if (!switched.Ok) ct.ThrowIfCancellationRequested();
         }
 
         ReportModes(open, session);
@@ -2112,24 +2117,33 @@ public sealed class ConsoleSessionManager(
         }
 
         // CB-3615: "back to checks" counts from the next turn, also in a session that has been open since before.
-        var (wrong, reopen) = await KeepModeAsync(open, session, mayReopen: true, linked.Token).ConfigureAwait(false);
-        var reopened = false;
-        if (reopen)
+        string? wrong = null;
+        try
         {
-            bool talked;
-            lock (open.Gate) talked = open.Talked;
-            var failed = await ReopenInAutoAsync(open, session).ConfigureAwait(false);
-            if (failed is not null || open.Session is not { } again)
+            (wrong, var reopen) = await KeepModeAsync(open, session, mayReopen: true, linked.Token).ConfigureAwait(false);
+            if (reopen)
             {
-                failed ??= ClosedBeforeTurn;
-                if (!isWake) open.Uploader.Enqueue("prompt.lost", new { text = prompt, by, files = Names(files), reason = failed });
-                return AcpDelivery.Failed(failed == ClosedBeforeTurn ? AcpFailure.Cancelled : AcpFailure.Refused, failed);
-            }
+                bool talked;
+                lock (open.Gate) talked = open.Talked;
+                var failed = await ReopenInAutoAsync(open, session).ConfigureAwait(false);
+                if (failed is not null || open.Session is not { } again)
+                {
+                    failed ??= ClosedBeforeTurn;
+                    if (!isWake) open.Uploader.Enqueue("prompt.lost", new { text = prompt, by, files = Names(files), reason = failed });
+                    return AcpDelivery.Failed(failed == ClosedBeforeTurn ? AcpFailure.Cancelled : AcpFailure.Refused, failed);
+                }
 
-            session = again;
-            reopened = talked;
-            (wrong, _) = await KeepModeAsync(open, session, mayReopen: false, linked.Token).ConfigureAwait(false);
+                session = again;
+                lock (open.Gate) open.ReopenUntold |= talked;
+                (wrong, _) = await KeepModeAsync(open, session, mayReopen: false, linked.Token).ConfigureAwait(false);
+            }
         }
+        catch (OperationCanceledException) when (linked.IsCancellationRequested)
+        {
+            // Told below. The session stays open, and the next turn looks at its mode again.
+        }
+
+        if (linked.IsCancellationRequested) return StoppedBeforeTurn(open, linked, prompt, by, files, isWake);
 
         if (wrong is { } wrongMode)
         {
@@ -2150,15 +2164,18 @@ public sealed class ConsoleSessionManager(
         var sentPrompt = prompt;
         var isSlashCommand = sentPrompt.TrimStart().StartsWith('/');
         bool prependGuidance;
+        bool tellReopened;
         lock (open.Gate)
         {
+            tellReopened = !isSlashCommand && open.ReopenUntold;
+            if (tellReopened) open.ReopenUntold = false;
             // CB-4345: never prepend before a slash command ("/..."); keep GuidanceSent false so the next normal prompt carries it.
             prependGuidance = !isSlashCommand && !open.GuidanceSent && !open.AttachedOnly && DefaultAdapters.NormalizeApp(AppFor(open.Handle)) != Claude.ClaudeOptions.App;
             if (prependGuidance) open.GuidanceSent = true;
         }
 
         if (prependGuidance) sentPrompt = WorkGuidance.Prepend(AppFor(open.Handle), sentPrompt);
-        if (reopened && !isSlashCommand) sentPrompt = $"{ReopenedNote}\n\n{sentPrompt}";
+        if (tellReopened) sentPrompt = $"{ReopenedNote}\n\n{sentPrompt}";
         AcpDelivery delivery;
         try
         {
@@ -2211,6 +2228,25 @@ public sealed class ConsoleSessionManager(
         }
 
         return delivery;
+    }
+
+    /// <summary>
+    /// CB-4520: the turn was stopped before the agent got it. The page gets a person's prompt back with the reason and offers
+    /// Send again, as for a queued one (CB-2672); a wake has no text to give back.
+    /// </summary>
+    private static AcpDelivery StoppedBeforeTurn(OpenConsole open, CancellationTokenSource turn, string prompt, string? by, IReadOnlyList<LocalPromptFile> files, bool isWake)
+    {
+        string reason;
+        lock (open.Gate)
+        {
+            reason = open.Closed ? ClosedBeforeTurn : open.TurnCancelReason ?? (isWake ? "cancelled" : StopDroppedReason);
+            open.TurnIsWake = false;
+            open.TurnCancelReason = null;
+            if (ReferenceEquals(open.TurnCts, turn)) open.TurnCts = null; // CB-1717: it is disposed when the turn returns
+        }
+
+        if (!isWake) open.Uploader.Enqueue("prompt.lost", new { text = prompt, by, files = Names(files), reason });
+        return AcpDelivery.Failed(AcpFailure.Cancelled, reason);
     }
 
     /// <summary>Writes the end of a turn the board knows, once; false when there is none to write (any more).</summary>
