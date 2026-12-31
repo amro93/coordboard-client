@@ -11,7 +11,8 @@ public interface ICommandRunner
 
 public sealed record CommandResult(int ExitCode, string StdOut, string StdErr);
 
-public sealed class SystemCommandRunner : ICommandRunner
+/// <param name="sessionBus">CB-4427: the D-Bus session the helper is started in; null: this process's own.</param>
+public sealed class SystemCommandRunner(string? sessionBus = null) : ICommandRunner
 {
     public async Task<CommandResult> RunAsync(string fileName, IReadOnlyList<string> args, string? stdin, CancellationToken ct)
     {
@@ -26,6 +27,11 @@ public sealed class SystemCommandRunner : ICommandRunner
         foreach (var a in args)
         {
             psi.ArgumentList.Add(a);
+        }
+
+        if (sessionBus is not null)
+        {
+            psi.Environment["DBUS_SESSION_BUS_ADDRESS"] = sessionBus;
         }
 
         using var p = Process.Start(psi)!;

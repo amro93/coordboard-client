@@ -708,9 +708,13 @@ public sealed partial record ClaudeStartArgs(
         }
     }
 
-    /// <summary>The client's log folder, the only place a debug log is written to.</summary>
+    /// <summary>
+    /// The client's log folder, the only place a debug log is written to; <c>mcp</c> keeps its log there too. CB-4427: the user's
+    /// data folder is created when it is missing (a new Linux user), because its path is "" then and the log landed in the
+    /// folder the app was started in.
+    /// </summary>
     public static string LogFolder =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create), "coordboard-cb", "logs");
 
     private static string? LogProblem(string item, out string full)
     {

@@ -42,7 +42,8 @@ if (VersionCommand.IsVersionRequest(args))
 }
 
 Coordboard.Client.Update.ClientUpdateContext.StartDirectory = Environment.CurrentDirectory;
-if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wait" or "status" && !File.Exists(configPath))
+var waitsForSignIn = command is "wait" && rest.FirstOrDefault()?.StartsWith('-') != false && !rest.Contains("--check"); // CB-4427: no agent named: client.json may still come
+if (explicitConfig is not null && command is "run" or "link" or "doctor" or "wait" or "status" && !waitsForSignIn && !File.Exists(configPath))
 {
     Console.Error.WriteLine($"client.json not found at {Path.GetFullPath(configPath)}");
     return 2;
@@ -173,12 +174,16 @@ switch (command)
                                                    agent's own worktree: a repository's main checkout is refused
                                                    when it has worktrees (--force links it anyway). The app
                                                    also becomes the agent's app on the board
-            coordboard-client mcp <handle>         the stdio MCP server those settings start (attaches through the client)
-            coordboard-client wait <handle> [--project KEY] [--seconds N | --follow]
+            coordboard-client mcp [<handle>]       the stdio MCP server those settings start (attaches through the client);
+                                                   without a handle it takes the one agent of this computer, and it may be
+                                                   started before the sign-in: the tools appear after it
+            coordboard-client wait [<handle>] [--project KEY] [--seconds N | --follow]
                                                    wait until the board has new work for an attached agent, print the
                                                    [board] line and exit (run it in the background before ending a turn);
                                                    --follow stays attached the whole session and prints one line per wake
-                                                   (run it under a monitor: the agent never shows as gone while it works)
+                                                   (run it under a monitor: the agent never shows as gone while it works);
+                                                   without a handle it takes the one agent of this computer, and waits for
+                                                   the sign-in when there is none yet
             coordboard-client kilo-session <handle> [--port N] [--project KEY] [--kilo PATH]
                                                    run an interactive Kilo session (kilo serve + attach here) that the
                                                    board wakes with a prompt when there is new work (no board_wait loop)

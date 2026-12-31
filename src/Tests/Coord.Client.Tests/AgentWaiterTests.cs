@@ -234,7 +234,8 @@ public sealed class AgentWaiterTests
         var error = new StringWriter();
         (await WaitCommand.ExecuteAsync([Agent], new ConfigStore(null, new ClientConfig()), TextWriter.Null, error, http, _ => Task.FromResult<string?>("s"))).ShouldBe(2);
         error.ToString().ShouldContain("not running");
-        (await WaitCommand.ExecuteAsync([], new ConfigStore(null, new ClientConfig()), TextWriter.Null, error, http)).ShouldBe(2);
+        (await WaitCommand.ExecuteAsync(["--folow"], new ConfigStore(null, new ClientConfig()), TextWriter.Null, error, http)).ShouldBe(2, "CB-4427: only a command line without anything unknown means the one agent here");
+        (await WaitCommand.ExecuteAsync(["--seconds", "5", Agent], new ConfigStore(null, new ClientConfig()), TextWriter.Null, error, http)).ShouldBe(2);
 
         // CB-2931: a question that failed is no "not attached" (2).
         var check = new StringWriter();

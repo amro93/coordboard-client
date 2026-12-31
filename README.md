@@ -148,6 +148,13 @@ the client is reachable or not, and connects in the background. While it can't, 
 call says why, with the port that was tried and another port a coordboard client answers on; when the client is reached,
 the tools appear by themselves.
 
+**Without an agent's name (CB-4427).** `coordboard-client mcp` and `coordboard-client wait` take the one agent of this computer
+from `client.json`, so one setting fits every computer. Both may start before the sign-in: `mcp` answers the app at once and
+announces the tools after it, `wait` goes on waiting. With several agents they name them, and one has to be given (an agent
+that moved to another computer can still be in the list). On Linux both also work from a shell outside the client's keyring
+session: when the shell's own keyring has no key of the client, it is read over the message bus of the running client, and only
+if that client runs under the same user.
+
 **The old HTTP address of an agent (CB-3350)** (`/agents/<handle>/mcp`, written by `link` before 2026-12-07) is being retired. The
 client counts who calls it, per agent, and tells the board. It can be switched off for the computer on the local page
 (`"httpAgentAddress": false` in `client.json`) and for every computer by the workspace; a call is then refused with the command

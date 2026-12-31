@@ -36,6 +36,7 @@ public sealed class McpEarlyAnswer
     private static readonly TimeSpan RetryUpTo = TimeSpan.FromSeconds(30);
 
     private readonly string _handle;
+    private readonly bool _named;
     private readonly TextWriter _output;
     private readonly TextWriter _log;
     private readonly Func<bool, CancellationToken, Task<bool>> _attach;
@@ -54,7 +55,7 @@ public sealed class McpEarlyAnswer
     private bool _answeredEmptyTools;
     private volatile string? _error;
 
-    /// <param name="handle">The agent.</param>
+    /// <param name="handle">The agent; null (CB-4427): the one agent of this computer, not known yet.</param>
     /// <param name="output">What the app reads (a <see cref="FilteringWriter"/>: the upstream initialize answer is dropped).</param>
     /// <param name="log">The decision log.</param>
     /// <param name="attach">Attaches: true the first time (it may take a session over and wait for a starting client), false
@@ -67,11 +68,12 @@ public sealed class McpEarlyAnswer
     /// independent of the attach. Without it the first message never waits longer than <paramref name="firstWait"/>.</param>
     /// <param name="patientWait">See <see cref="DefaultPatientWait"/>.</param>
     /// <param name="reasonKnown">The attach has a reason why it can't (also while a try still goes on): no longer wait.</param>
-    public McpEarlyAnswer(string handle, TextWriter output, TextWriter log, Func<bool, CancellationToken, Task<bool>> attach,
+    public McpEarlyAnswer(string? handle, TextWriter output, TextWriter log, Func<bool, CancellationToken, Task<bool>> attach,
         Func<string> why, Func<bool> final, TimeSpan? firstWait = null, TimeProvider? clock = null,
         Func<CancellationToken, Task<bool>>? clientAnswers = null, TimeSpan? patientWait = null, Func<bool>? reasonKnown = null)
     {
-        _handle = handle;
+        _handle = handle ?? "mcp";
+        _named = handle is not null;
         _output = output;
         _log = log;
         _attach = attach;
@@ -323,8 +325,8 @@ public sealed class McpEarlyAnswer
                 {
                     ["protocolVersion"] = version,
                     ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = true } },
-                    ["serverInfo"] = new JsonObject { ["name"] = $"coordboard ({_handle})", ["version"] = "1" },
-                    ["instructions"] = $"Board tools for agent {_handle}. They are not there yet: {Why()} The tools appear by themselves once the coordboard client is reached.",
+                    ["serverInfo"] = new JsonObject { ["name"] = _named ? $"coordboard ({_handle})" : "coordboard", ["version"] = "1" },
+                    ["instructions"] = $"Board tools for {(_named ? $"agent {_handle}" : "this computer's agent")}. They are not there yet: {Why()} The tools appear by themselves once the coordboard client is reached.",
                 })).ConfigureAwait(false);
                 return;
             case "ping":
