@@ -218,6 +218,139 @@ public sealed class ClaudeStartModeTests : IDisposable
         (report.CannotWorkReason ?? "").ShouldNotContain("start option");
     }
 
+    private static readonly StartModeAnswer Auto = new(StartModeAnswer.Auto, "chosen", "Amr", new DateTimeOffset(2026, 12, 31, 9, 0, 0, TimeSpan.Zero));
+
+    /// <summary>A Claude cloud session: the client runs as root, with this Claude Code.</summary>
+    private static HostHarness InCloud(HostHarness h, string version = "2.1.358")
+    {
+        h.Host.RunsAsRoot = true;
+        h.Host.InCloud = true;
+        h.Host.ClaudeOptions = new ClaudeOptions(h.Config, new ClaudeHelp((_, argument, _) =>
+            Task.FromResult<string?>(argument == "--version" ? $"{version} (Claude Code)" : "  --permission-mode <mode>  Mode")));
+        return h;
+    }
+
+    private static JsonElement Permissions(string settings) => JsonDocument.Parse(settings).RootElement.GetProperty("permissions");
+
+    private static void ShouldStayInsideAndAskNobody(JsonElement permissions)
+    {
+        foreach (var name in new[] { "blockWritesOutsideWorkingDirectories", "blockReadsOutsideWorkingDirectories", "denyInsteadOfPrompting" })
+            permissions.GetProperty(name).GetBoolean().ShouldBeTrue(name);
+    }
+
+    [Fact]
+    public async Task CB4402_in_a_cloud_session_a_run_starts_in_auto_with_its_settings_and_the_git_lock()
+    {
+        using var h = InCloud(Harness(Auto));
+
+        var (_, process) = await h.StartRunAsync(Handle);
+        var spec = process.Spec;
+        process.ExitWith(0);
+
+        ModeOf(spec.Args).ShouldBe("auto");
+        ShouldStayInsideAndAskNobody(Permissions(spec.Args.Single(a => a.StartsWith("--settings="))["--settings=".Length..]));
+        spec.Env.Values.ShouldContain("core.hooksPath");
+        h.Api.Auto.ShouldAllBe(a => a == AutoUse.Open);
+        h.Api.StartAsks.Select(a => a.Peek).ShouldBe([true, false], "the board records one start");
+        h.Host.View(h.Host.Find(Handle)!).StartMode.ShouldBe("auto");
+        var report = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, x => x, _home).Build(h.Host.Find(Handle)!);
+        (report.Auto, report.Bypass).ShouldBe((AutoUse.Open, BypassUse.Root));
+        report.Command.ShouldNotBeNull().ShouldContain("--permission-mode=auto");
+    }
+
+    [Theory]
+    [InlineData(AutoUse.NotCloud, "manual")]
+    [InlineData(AutoUse.OwnOption, "plan")]
+    [InlineData(AutoUse.GitHooks, "manual")]
+    [InlineData(AutoUse.OldClaude, "manual")]
+    public async Task CB4402_where_auto_cannot_be_used_the_agent_starts_with_checks_and_the_board_hears_why(string reason, string mode)
+    {
+        using var h = InCloud(CannotBypass(reason, Auto), reason == AutoUse.OldClaude ? "2.1.318" : "2.1.358");
+        h.Host.InCloud = reason != AutoUse.NotCloud;
+
+        var args = await RunAsync(h);
+
+        ModeOf(args).ShouldBe(mode);
+        args.ShouldNotContain(a => a.StartsWith("--settings"));
+        h.Api.Auto.ShouldAllBe(a => a == reason);
+        h.Host.AutoReport(Handle).ShouldBe(reason);
+        h.Host.StartsInAuto(Handle).ShouldBeFalse();
+        h.Host.View(h.Host.Find(Handle)!).StartMode.ShouldBe("checks");
+        h.Log.Snapshot().ShouldContain(e => e.Message.Contains("Auto mode can't be used") && e.Message.Contains(AutoUse.Say(reason)));
+    }
+
+    [Fact]
+    public async Task CB4402_settings_given_by_hand_would_take_the_place_of_the_modes_own_so_there_is_no_auto()
+    {
+        using var h = InCloud(Harness(Auto, adapter: a => a.FreshArgs = [.. a.FreshArgs, "--settings", "mine.json"]));
+        ModeOf(await RunAsync(h)).ShouldBe("manual");
+        h.Host.AutoReport(Handle).ShouldBe(AutoUse.OwnOption);
+    }
+
+    [Fact]
+    public async Task CB4402_a_yes_to_bypass_never_becomes_auto()
+    {
+        using var h = InCloud(Harness(Bypass, agent: a => a.AcpMode = "bypassPermissions"));
+        ModeOf(await RunAsync(h)).ShouldBe("manual");
+        h.Host.StartsInAuto(Handle).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task CB4402_a_window_in_auto_has_one_settings_file_with_the_mode_and_the_git_lock()
+    {
+        using var h = InCloud(Harness(Auto));
+        var chosen = await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Window, null, ct: Ct);
+
+        var window = ClaudeWindow.Plan(new ConfigStore(Path.Combine(_root, "client.json"), h.Config.Current), Handle, _work, "c1", "/opt/coordboard-client", out _, chosen).ShouldNotBeNull();
+        window.Write();
+
+        ModeOf(window.Args).ShouldBe("auto");
+        window.Args.Count(a => a.StartsWith("--settings")).ShouldBe(1);
+        var text = File.ReadAllText(window.Args[window.Args.ToList().IndexOf("--settings") + 1]);
+        ShouldStayInsideAndAskNobody(Permissions(text));
+        text.ShouldContain("core.hooksPath");
+    }
+
+    [Fact]
+    public async Task CB4402_a_console_in_auto_refuses_a_question_without_the_board_and_goes_back_to_checks()
+    {
+        var (h, manager, acp) = Console(Auto, "auto");
+        using var host = InCloud(h);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+
+        acp.AskedModes.ShouldBe(["auto"]);
+        ShouldStayInsideAndAskNobody(Permissions(acp.Opens[0].Command.SessionMeta!["claudeCode"]!["options"]!["settings"]!.ToJsonString()));
+
+        h.Api.StartMode = _ => Checks;
+        (await manager.PromptAsync(Handle, null, "go on", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
+        acp.Session!.ModeAsks.ShouldBe(["default"]);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB4402_a_console_opened_with_checks_never_goes_into_auto_without_its_settings()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = InCloud(h);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+
+        h.Api.StartMode = _ => Auto;
+        (await manager.PromptAsync(Handle, null, "go on", "alice")).Status.ShouldBe("done");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
+
+        acp.Session!.ModeAsks.ShouldBeEmpty("the next session starts in it");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Theory]
+    [InlineData("true", null, true)]
+    [InlineData(null, "1", true)]
+    [InlineData("false", "0", false)]
+    [InlineData(null, null, false)]
+    public void CB4402_a_cloud_session_is_known_by_claudes_variable_or_the_scripts(string? claude, string? script, bool cloud) =>
+        AutoMode.InCloud(name => name == "CLAUDE_CODE_REMOTE" ? claude : name == AutoMode.CloudVariable ? script : null).ShouldBe(cloud);
+
     [Fact]
     public async Task CB3898_once_the_cause_is_gone_the_choice_counts_again()
     {

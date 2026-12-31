@@ -354,6 +354,17 @@ Releases up to 1.3.0 don't have the script as a file. Until the next one is out,
   `update` from its own run too, whose proxy ends with it. A client whose settings no longer
   reach the board starts again with this shell's, also when nothing newer is out. **`stop`** stops the daemon and the client.
 
+**Auto mode.** The client runs as root in a cloud session, and there Claude Code refuses bypass mode. Instead an agent can start
+in Claude Code's Auto mode, only after a yes of its own on the board; an earlier yes to bypass mode never counts for it.
+
+- Nobody is asked: a second model judges each command, and the client refuses what would still become a question.
+- Claude Code's file tools read and write only in the agent's folder. **Shell commands can leave it** and reach everything in the
+  container, also the sign-ins there. Keep no other passwords or keys in it. Your own computer can't be reached from there.
+- The git hooks that refuse a push to `main` are needed for it, and Claude Code 2.1.319 or later.
+- Where it can't be used, the agent starts with permission checks and the client's log says why. The client uses it only where
+  `up` ran in a Claude cloud session, never on another computer. A session that is open already changes nothing before its next start.
+- The way back: *with permission checks* on the board or on the client's page.
+
 **Staying online.** A cloud session's container stops when the session is idle, and the client with it; the startup
 triggers bring it back when the session resumes. `coordboard-cloud.sh keepalive` writes a heartbeat (with the machine's
 uptime, so a restart shows) to `~/.local/share/coordboard/heartbeat.log` for about two hours: start it as a background

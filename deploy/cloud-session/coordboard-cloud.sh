@@ -304,12 +304,16 @@ daemon_runs() { pgrep -u "$(id -u)" -f "$BIN/keep-coordboard-client.sh" >/dev/nu
 install_daemon() {
   mkdir -p "$BIN" "$DATA"
   local acp_path; acp_path="$(dirname "$(command -v claude-agent-acp 2>/dev/null || command -v node)")"
+  # CB-4402: the client may start an agent in Auto mode in a Claude cloud session only. Claude Code's own variable is not there when the
+  # daemon starts from a shell of the container, so the daemon says it; once a cloud session, it stays one.
+  local cloud=""
+  if [ "${CLAUDE_CODE_REMOTE:-}" = true ] || grep -qsF 'COORDBOARD_CLOUD_SESSION=1' "$BIN/keep-coordboard-client.sh"; then cloud=" COORDBOARD_CLOUD_SESSION=1"; fi
   local keep; keep="$(mktemp)"
   cat > "$keep" <<DAEMON
 #!/usr/bin/env bash
 # Keeps coordboard-client serve running (written by coordboard-cloud.sh). One keyring session holds all its starts, so the new
 # build of an update can read the sign-in too (CB-4183). The script runs itself again inside that session.
-export PATH="$INSTALL_DIR:\$HOME/.local/bin:$acp_path:\$PATH" COORDBOARD_NO_BROWSER=1
+export PATH="$INSTALL_DIR:\$HOME/.local/bin:$acp_path:\$PATH" COORDBOARD_NO_BROWSER=1$cloud
 # A .NET SDK of this machine's own stays there for the agents; the client doesn't need it.
 [ -d "\$HOME/.dotnet" ] && export PATH="\$PATH:\$HOME/.dotnet:\$HOME/.dotnet/tools" DOTNET_ROOT="\$HOME/.dotnet"
 [ -z "\${CLAUDE_CODE_EXECUTABLE:-}" ] && command -v claude >/dev/null && export CLAUDE_CODE_EXECUTABLE="\$(command -v claude)"

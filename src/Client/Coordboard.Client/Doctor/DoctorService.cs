@@ -47,7 +47,7 @@ public sealed class DoctorService(
                 ReadFile,
                 (antigravity ?? AntigravityHomesSource.Real).Homes(),
                 acpInstall?.LastFailure,
-                host.StartsInBypass);
+                host.StartsUnasked);
             var findings = Checks
                 .SelectMany(check => Safe(check, context))
                 // CB-542: an unreadable process list is a finding, not a silently healthy report.

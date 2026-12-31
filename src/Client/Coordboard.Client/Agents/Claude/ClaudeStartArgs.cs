@@ -53,6 +53,9 @@ public sealed partial record ClaudeStartArgs(
     /// <summary>CB-3615: the start asks nothing: a person chose bypass mode for this agent on this computer.</summary>
     public bool Bypass { get; init; }
 
+    /// <summary>CB-4402: the start is in Auto mode, with <see cref="AutoMode.Settings"/>: a question of the agent is refused, not asked.</summary>
+    public bool Auto { get; init; }
+
     /// <summary>CB-3615: the permission mode on the command line; null: not decided yet (<see cref="WithMode"/>).</summary>
     public string? PermissionMode { get; init; }
 
@@ -233,6 +236,8 @@ public sealed partial record ClaudeStartArgs(
     private const string AppendPromptOption = "--append-system-prompt";
     private const string AppendPromptPrefix = AppendPromptOption + "=";
     public const string BypassMode = "bypassPermissions";
+    public const string AutoModeName = "auto";
+    public const string SettingsOption = "--settings";
 
     /// <summary>
     /// CB-4345: adds the short work guidance for Claude Code to every start (run, window, console). On Windows through a
@@ -307,6 +312,26 @@ public sealed partial record ClaudeStartArgs(
             PermissionMode = bypass ? BypassMode : chosen ?? "manual",
             Mode = bypass ? BypassMode : Mode ?? "default",
         };
+    }
+
+    /// <summary>
+    /// CB-4402: the start in Auto mode. Its settings go with it: for the console among the session's options, for a run on the command
+    /// line, for a window in its settings file.
+    /// </summary>
+    public ClaudeStartArgs WithAuto()
+    {
+        if (Problems.Count > 0) return this;
+        var meta = Meta?.DeepClone().AsObject() ?? [];
+        var claude = Child(meta, "claudeCode");
+        Child(claude, "options")["settings"] = AutoMode.Settings();
+        return this with { Auto = true, PermissionMode = AutoModeName, Mode = AutoModeName, Meta = meta };
+
+        static JsonObject Child(JsonObject of, string name)
+        {
+            if (of[name] is JsonObject child) return child;
+            of[name] = child = [];
+            return child;
+        }
     }
 
     /// <summary>CB-3615: the arguments of a run as it will start, for the checks whether it can work.</summary>
@@ -385,6 +410,9 @@ public sealed partial record ClaudeStartArgs(
         return null;
     }
 
+    /// <summary>CB-4402: whether the arguments name a settings file or text: Claude Code takes only one.</summary>
+    public static bool GivesSettings(IEnumerable<string> args) => args.Any(a => Named(a) == SettingsOption);
+
     private static string Named(string arg) => arg.IndexOf('=', StringComparison.Ordinal) is > 0 and var at ? arg[..at] : arg;
 
     /// <summary>Of these Claude Code takes every one given, not the last.</summary>
@@ -408,7 +436,9 @@ public sealed partial record ClaudeStartArgs(
             // CB-3615: the mode is said once, here. Of the client's or this computer's own arguments only a stricter one stays.
             var (rest, strict) = WithoutMode(own);
             combined = [.. Args.Where(a => Named(a) is var name && name != ModeOption && (AddsUp(name) || !rest.Any(o => Named(o) == name))),
-                .. strict ? Array.Empty<string>() : [$"{ModeOption}={PermissionMode}"], .. rest];
+                .. strict ? Array.Empty<string>() : [$"{ModeOption}={PermissionMode}"],
+                // CB-4402: a window brings them in its own file.
+                .. Auto && !GivesSettings(rest) ? [$"{SettingsOption}={AutoMode.Settings().ToJsonString()}"] : Array.Empty<string>(), .. rest];
         }
 
         if (string.IsNullOrEmpty(StartGuidance)) return combined;
