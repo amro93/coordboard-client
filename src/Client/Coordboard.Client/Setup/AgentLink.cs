@@ -323,6 +323,7 @@ public static class AgentLink
         {
             case "claude-code":
                 Write(Path.Combine(folder, ".mcp.json"), e => ClaudeMcpJson(e, exe, handle, configPath));
+                KeepRulesOutOfGit(folder);
                 Write(Path.Combine(folder, ".claude", "settings.local.json"), ClaudeEnableServer);
                 if (headlessRules is not null)
                 {
@@ -389,6 +390,12 @@ public static class AgentLink
             $"    cmd: {command}\n" +
             "    args:\n" + argsYaml;
     }
+
+    /// <summary>
+    /// CB-4490: Claude Code's rules file of this folder and its copies, out of git before the agent's first "git add -A": once a commit
+    /// has it, Claude Code ignores every allowed command in it for good.
+    /// </summary>
+    public static void KeepRulesOutOfGit(string folder) => ExcludeFromGit(folder, "/.claude/settings.local.json*");
 
     /// <summary>
     /// The written settings hold this machine's paths: keep them out of commits (the repository's info/exclude, shared by

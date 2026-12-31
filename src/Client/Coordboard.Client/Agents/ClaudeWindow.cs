@@ -70,10 +70,10 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
 
         args.AddRange(["--allowedTools", TemplateAdapter.BoardToolsAllow]);
         (string, string)? settings = null;
-        if (chosen is { Env.Count: > 0 })
+        if (chosen is { Env.Count: > 0 } or { Rules: not null })
         {
             var path = Path.Combine(SettingsFolder(config), $"{new AgentAddress(cfg.Project, handle).ToString().Replace('/', '-')}.settings.json");
-            settings = (path, Claude.GitLock.Settings(chosen.Env, chosen.Auto ? Claude.AutoMode.Settings() : null));
+            settings = (path, Claude.GitLock.Settings(chosen.Env, chosen.StartSettings()));
             args.AddRange([Claude.ClaudeStartArgs.SettingsOption, path]);
         }
 
@@ -147,7 +147,7 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
     /// <c>windows</c> next to the client's config. CB-1178: without a config file the folder is per process: a shared temp path
     /// made concurrent runs write the same file at once, and Windows refused the second writer.
     /// </summary>
-    private static string SettingsFolder(ConfigStore config) =>
+    internal static string SettingsFolder(ConfigStore config) =>
         config.FilePath is { Length: > 0 } f && Path.GetDirectoryName(f) is { Length: > 0 } d
             ? Path.Combine(d, "windows")
             : Path.Combine(Path.GetTempPath(), $"coordboard-windows-{Environment.ProcessId}");

@@ -56,6 +56,12 @@ public sealed partial record ClaudeStartArgs(
     /// <summary>CB-4402: the start is in Auto mode, with <see cref="AutoMode.Settings"/>: a question of the agent is refused, not asked.</summary>
     public bool Auto { get; init; }
 
+    /// <summary>CB-4490: the owner's allowed commands (<see cref="GivenRules"/>), when Claude Code would ignore the folder's own file.</summary>
+    public JsonObject? Rules { get; init; }
+
+    /// <summary>CB-4490: the file a run gets <see cref="StartSettings"/> in: too long for a command line, and a claude.cmd would break its quotes.</summary>
+    public string? RulesFile { get; init; }
+
     /// <summary>CB-3615: the permission mode on the command line; null: not decided yet (<see cref="WithMode"/>).</summary>
     public string? PermissionMode { get; init; }
 
@@ -325,13 +331,36 @@ public sealed partial record ClaudeStartArgs(
         var claude = Child(meta, "claudeCode");
         Child(claude, "options")["settings"] = AutoMode.Settings();
         return this with { Auto = true, PermissionMode = AutoModeName, Mode = AutoModeName, Meta = meta };
+    }
 
-        static JsonObject Child(JsonObject of, string name)
-        {
-            if (of[name] is JsonObject child) return child;
-            of[name] = child = [];
-            return child;
-        }
+    /// <summary>
+    /// CB-4490: the start with the owner's allowed commands, beside what Auto mode brings. Not in bypass mode, which asks nobody.
+    /// </summary>
+    /// <param name="rules">What <see cref="GivenRules.For"/> made.</param>
+    /// <param name="file">Where the start writes them for a run.</param>
+    public ClaudeStartArgs WithRules(JsonObject rules, string file)
+    {
+        if (Problems.Count > 0 || Bypass) return this;
+        var with = this with { Rules = rules, RulesFile = file };
+        var meta = Meta?.DeepClone().AsObject() ?? [];
+        Child(Child(meta, "claudeCode"), "options")["settings"] = with.StartSettings();
+        return with with { Meta = meta };
+    }
+
+    /// <summary>The settings that go with the start itself: Auto mode's and the owner's rules; null when it has neither.</summary>
+    public JsonObject? StartSettings()
+    {
+        if (!Auto && Rules is null) return null;
+        var settings = Auto ? AutoMode.Settings() : [];
+        foreach (var (name, value) in Rules ?? []) Child(settings, "permissions")[name] = value?.DeepClone();
+        return settings;
+    }
+
+    private static JsonObject Child(JsonObject of, string name)
+    {
+        if (of[name] is JsonObject child) return child;
+        of[name] = child = [];
+        return child;
     }
 
     /// <summary>CB-3615: the arguments of a run as it will start, for the checks whether it can work.</summary>
@@ -438,7 +467,8 @@ public sealed partial record ClaudeStartArgs(
             combined = [.. Args.Where(a => Named(a) is var name && name != ModeOption && (AddsUp(name) || !rest.Any(o => Named(o) == name))),
                 .. strict ? Array.Empty<string>() : [$"{ModeOption}={PermissionMode}"],
                 // CB-4402: a window brings them in its own file.
-                .. Auto && !GivesSettings(rest) ? [$"{SettingsOption}={AutoMode.Settings().ToJsonString()}"] : Array.Empty<string>(), .. rest];
+                .. GivesSettings(rest) || StartSettings() is not { } settings ? Array.Empty<string>()
+                    : [$"{SettingsOption}={RulesFile ?? settings.ToJsonString()}"], .. rest];
         }
 
         if (string.IsNullOrEmpty(StartGuidance)) return combined;

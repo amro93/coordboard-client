@@ -197,6 +197,7 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         // CB-4195: a window's line names files. They are written for it, so that it works when a person pastes it.
         var env = host.LockFor(handle, write: kind == ClaudeStartKind.Window && chosen.Error is null);
         chosen = host.Decided(chosen, agent?.StartMode, env, await host.NoAutoAsync(chosen, program, ct).ConfigureAwait(false)).WithGuidance(kind, program);
+        chosen = host.WithOwnersRules(handle, chosen, folder: null, write: false); // CB-4490
         if (chosen.Error is not null) return new(start, null, [], null, null, chosen.Problems, chosen.Notes);
         if (kind == ClaudeStartKind.Console)
         {
