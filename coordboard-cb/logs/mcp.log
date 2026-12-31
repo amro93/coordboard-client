@@ -1,0 +1,8 @@
+2026-12-31 08:44:53Z pid 16390 cwd /root/projects/cb-claude-cloud-1/.claude/worktrees/client-4427 port 7788 config /root/projects/cb-claude-cloud-1/.claude/worktrees/client-4427/bin/try-4427/home-o0xn6i8p/.config/coordboard/client.json
+2026-12-31 08:44:53Z This computer is not connected to the board yet. Its agent is taken by itself after the sign-in.
+2026-12-31 08:44:53Z mcp: started by an unknown app (the look at the process table took 34 ms)
+2026-12-31 08:44:55Z mcp: not attached when the app's first call had waited; answering the app and connecting in the background
+2026-12-31 08:44:57Z try-agent: the only agent on this computer
+2026-12-31 08:44:57Z try-agent attached (took over any earlier session); board tools through http://127.0.0.1:51789/mcp
+2026-12-31 08:44:57Z try-agent: attach on port 51789 -> ok
+2026-12-31 08:44:57Z mcp: attached after the app's first call was answered; initializing upstream

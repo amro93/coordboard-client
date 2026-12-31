@@ -14,6 +14,7 @@ namespace Coordboard.Client;
 /// its own process as the owner, then forwards each JSON-RPC message from stdin to the client's MCP proxy with the local
 /// token and writes the answers to stdout. The token never leaves this process: no settings file, no environment
 /// variable the app can show. Logs go to stderr only (stdout is the protocol).
+/// CB-4427: without a handle it serves the one agent of this computer, also when the sign-in that brings it is still to come.
 /// </summary>
 public static class McpStdioCommand
 {
@@ -52,15 +53,19 @@ public static class McpStdioCommand
         Func<int, CancellationToken, Task<bool>>? clientAnswers = null)
     {
         var handle = args.FirstOrDefault(a => !a.StartsWith('-') && a != Option(args, "--config") && a != Option(args, "--workspace"));
-        if (handle is null)
+        var workspace = Option(args, "--workspace");
+        if (handle is null && args.Contains("--workspace"))
         {
-            await log.WriteLineAsync("usage: coordboard-client mcp <handle> [--config <client.json>] [--workspace <folder>]").ConfigureAwait(false);
+            await log.WriteLineAsync("usage: coordboard-client mcp [<handle>] [--config <client.json>] | mcp <handle> --workspace <folder>").ConfigureAwait(false);
             return 2;
         }
 
+        // CB-4427: without a handle, inside a run the client started (CB-426, below) it is that run's agent.
+        handle ??= Environment.GetEnvironmentVariable("COORDBOARD_AGENT") is { Length: > 0 } inRun && RunToken(inRun, Environment.GetEnvironmentVariable) is not null ? inRun : null;
+
         // CB-426: inside a run the client started itself (headless agent), the app's MCP server is a child of that run and
         // inherits its local token: use it, no attach (the client already holds the run, so an attach would be refused).
-        if (RunToken(Config.AgentAddress.Parse(handle).Handle, Environment.GetEnvironmentVariable) is { } run)
+        if (handle is not null && RunToken(Config.AgentAddress.Parse(handle).Handle, Environment.GetEnvironmentVariable) is { } run)
         {
             await log.WriteLineAsync($"{handle}: inside a client-started run, board tools through {run.Url}").ConfigureAwait(false);
             using var proxy = new HttpClient { Timeout = Agents.BoardCallLimits.Bridge };
@@ -75,7 +80,7 @@ public static class McpStdioCommand
             }
         }
 
-        var workspace = Option(args, "--workspace");
+        var name = handle ?? "mcp"; // in the log lines; the agent's own once it is known
         var explicitConfig = Option(args, "--config");
         var port = config.LocalPort;
 
@@ -85,7 +90,7 @@ public static class McpStdioCommand
         {
             var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
             Directory.CreateDirectory(logDir);
-            var stream = new FileStream(Path.Combine(logDir, $"mcp-{handle.Replace('/', '-')}.log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            var stream = new FileStream(Path.Combine(logDir, handle is null ? "mcp.log" : $"mcp-{handle.Replace('/', '-')}.log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
             file = new StreamWriter(stream) { AutoFlush = true };
             await file.WriteLineAsync($"{DateTimeOffset.UtcNow:u} pid {Environment.ProcessId} cwd {Environment.CurrentDirectory} port {port}{(port != config.Current.Port ? $" (the running client's; client.json says {config.Current.Port})" : "")} config {config.FilePath ?? "(in-memory)"}{(workspace is not null ? $" workspace {workspace}" : "")}").ConfigureAwait(false);
         }
@@ -98,7 +103,8 @@ public static class McpStdioCommand
         using var both = new TeeWriter(log, file ?? TextWriter.Null);
         log = both;
 
-        if (explicitConfig is not null && !config.FileExists)
+        // Without a handle a missing client.json is a computer that is not signed in yet: waited for, like an agent (CB-4427).
+        if (handle is not null && explicitConfig is not null && !config.FileExists)
         {
             var missing = $"client.json not found at {Path.GetFullPath(explicitConfig)}";
             await log.WriteLineAsync($"{handle}: {missing}").ConfigureAwait(false);
@@ -112,7 +118,8 @@ public static class McpStdioCommand
         // was not running yet, and answers each call with the reason while it can't.
         // CB-3462: the port is asked for at every attempt (the running client leaves the one it listens on beside
         // client.json), and a reason names another port a coordboard client answers on.
-        await using var attacher = new LocalAttacher(() => config.LocalPort, handle, log, (tried, token) => OtherClientAsync(config, tried, null, token), cliSecret,
+        await using var attacher = new LocalAttacher(() => config.LocalPort, handle, log, (tried, token) => OtherClientAsync(config, tried, null, token),
+            cliSecret ?? ((p, token) => RunningClientKeyring.CliSecretAsync(config, p, token)),
             runningPort: () => config.RunningPort);
 
         // CB-697: say which app started this server, so the client refuses one a stray app started (Antigravity's global
@@ -122,20 +129,42 @@ public static class McpStdioCommand
         {
             var took = System.Diagnostics.Stopwatch.StartNew();
             attacher.Launcher = await LauncherAsync(probe ?? new Doctor.SystemProbe(listeners: false), Environment.ProcessId, ct).ConfigureAwait(false);
-            await log.WriteLineAsync($"{handle}: started by {(attacher.Launcher is { } l ? $"{l.Process} pid {l.Pid}{(l.App is null ? "" : $" ({l.App})")}" : "an unknown app")} (the look at the process table took {took.ElapsedMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture)} ms)").ConfigureAwait(false);
+            await log.WriteLineAsync($"{name}: started by {(attacher.Launcher is { } l ? $"{l.Process} pid {l.Pid}{(l.App is null ? "" : $" ({l.App})")}" : "an unknown app")} (the look at the process table took {took.ElapsedMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture)} ms)").ConfigureAwait(false);
         }, CancellationToken.None);
 
         async Task<bool> AttachAsync(bool takeover, TimeSpan wait, CancellationToken token)
         {
+            await AgentAsync(token).ConfigureAwait(false);
             await launcher.WaitAsync(token).ConfigureAwait(false);
             var ok = await attacher.TryAttachAsync(takeover, wait, token).ConfigureAwait(false);
-            await log.WriteLineAsync($"{handle}: attach on port {attacher.LastPort?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?"} -> {(ok ? "ok" : attacher.LastReason ?? "failed")}").ConfigureAwait(false);
+            await log.WriteLineAsync($"{name}: attach on port {attacher.LastPort?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?"} -> {(ok ? "ok" : attacher.LastReason ?? "failed")}").ConfigureAwait(false);
             return ok;
+        }
+
+        // CB-4427: without a handle the first attach begins when this computer has one agent; until then each call is answered
+        // with what is missing. The attach's own, longer pauses between tries only start after that.
+        async Task AgentAsync(CancellationToken token)
+        {
+            while (!attacher.Named)
+            {
+                config.Reload();
+                var (agent, why, _) = Config.OnlyAgent.In(config.Current, "mcp");
+                if (agent is not null)
+                {
+                    name = agent.ToString();
+                    attacher.Name(agent);
+                    await log.WriteLineAsync($"{name}: the only agent on this computer").ConfigureAwait(false);
+                    return;
+                }
+
+                attacher.NoAgent(why);
+                await Task.Delay(Config.OnlyAgent.LookEvery, token).ConfigureAwait(false);
+            }
         }
 
         // CB-412: an app with a global MCP config (Antigravity) starts this server in every window: attach only in the
         // window whose workspace is the agent's worktree.
-        if (workspace is not null)
+        if (workspace is not null && handle is not null)
         {
             return await GatedAsync(handle, workspace, attacher, AttachAsync, input, output, log, ct).ConfigureAwait(false);
         }
@@ -147,7 +176,7 @@ public static class McpStdioCommand
         using var writer = new FilteringWriter(output);
         var early = new McpEarlyAnswer(handle, writer, log,
             (first, token) => AttachAsync(first, first ? TimeSpan.FromSeconds(20) : TimeSpan.Zero, token),
-            () => NotAttached(attacher.LastReason, attacher.LastPort ?? port, attacher.RefusedForGood),
+            () => !attacher.Named && attacher.LastReason is { } noAgent ? noAgent : NotAttached(attacher.LastReason, attacher.LastPort ?? port, attacher.RefusedForGood),
             () => attacher.RefusedForGood, firstWait,
             clientAnswers: token => (clientAnswers ?? Setup.PortOption.IsCoordboardClientAsync)(config.LocalPort, token),
             reasonKnown: () => attacher.LastReason is not null);

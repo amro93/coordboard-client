@@ -272,6 +272,41 @@ public sealed class PortMoveTests : IDisposable
         why.ShouldContain("the coordboard client is not running on this device");
     }
 
+    [Fact]
+    public async Task CB4427_without_a_handle_the_app_is_answered_before_the_sign_in_and_gets_the_tools_after_it()
+    {
+        await using var client = await StubClient.StartAsync();
+        var config = new ConfigStore(ConfigPath); // no client.json yet
+        await using var wire = new Wire();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        var watch = Stopwatch.StartNew();
+        var server = McpStdioCommand.ExecuteAsync(["--config", ConfigPath], config, wire.Input, wire.Output, TextWriter.Null, cts.Token,
+            cliSecret: (_, _) => Task.FromResult<string?>("s"), probe: new EmptyProbe());
+        wire.Send(Initialize);
+        var first = await wire.AnswerAsync(1, cts.Token);
+        var took = watch.Elapsed;
+        wire.Send("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""");
+        var tools = await wire.AnswerAsync(2, cts.Token);
+        wire.Send("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_inbox"}}""");
+        var early = await wire.AnswerAsync(3, cts.Token);
+        client.Attaches.ShouldBe(0);
+
+        File.WriteAllText(ConfigPath, $$$"""{"server":"https://board.test","project":"CB","port":{{{client.Port}}},"agents":{"{{{Agent}}}":{} } }""");
+        await wire.LineAsync("notifications/tools/list_changed", cts.Token);
+        wire.Send("""{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_inbox"}}""");
+        var late = await wire.AnswerAsync(4, cts.Token);
+        wire.Close();
+        (await server).ShouldBe(0);
+
+        took.ShouldBeLessThan(TimeSpan.FromSeconds(3));
+        first.GetProperty("result").GetProperty("instructions").GetString()!.ShouldContain("not connected to the board yet");
+        tools.GetProperty("result").GetProperty("tools").GetArrayLength().ShouldBe(0);
+        early.GetProperty("error").GetProperty("message").GetString()!.ShouldContain("after the sign-in");
+        late.GetProperty("result").GetProperty("echo").GetString().ShouldBe("tools/call");
+        client.LastAttach.GetProperty("handle").GetString().ShouldBe(Agent);
+    }
+
     // Review round 2: every attach waits for the look at the process table (powershell and Win32_Process on Windows). When
     // that took longer than the first call's 1.5 s, this server answered initialize itself, and the session never saw the
     // board's instructions, though the client ran and answered.
@@ -747,6 +782,8 @@ public sealed class PortMoveTests : IDisposable
         public void Close() => _in.Close();
 
         public Task<JsonElement> AnswerAsync(int id, CancellationToken ct) => _out.AnswerAsync(id, ct);
+
+        public Task<string> LineAsync(string part, CancellationToken ct) => _out.LineAsync(l => l.Contains(part, StringComparison.Ordinal), ct);
 
         public ValueTask DisposeAsync()
         {
