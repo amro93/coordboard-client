@@ -19,6 +19,8 @@ public sealed class LimitedAccountTests
     [InlineData("kilo-code", null, null)]
     [InlineData("claude-code", "anthropic/opus", null)] // one sign-in per computer
     [InlineData("codex", "openai/gpt", null)]
+    [InlineData("antigravity", "google/gemini", null)]
+    [InlineData("gemini-cli", "google/gemini", null)]
     public void The_account_is_the_models_provider_only_where_an_app_has_several(string app, string? model, string? account) =>
         MachineSlots.AccountOf(app, model).ShouldBe(account);
 

@@ -28,7 +28,7 @@ public sealed class MachineSlots(ConfigStore config, TimeProvider clock, Supervi
     }
 
     /// <summary>These have one sign-in per computer, whatever model an agent uses.</summary>
-    private static readonly HashSet<string> OneSignIn = new(["claude-code", "codex", "antigravity"], StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> OneSignIn = new(["claude-code", "codex", "antigravity", "gemini-cli"], StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// CB-3187: what an agent's usage limit belongs to when that is less than the whole app: in an app that works with several
