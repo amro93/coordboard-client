@@ -137,9 +137,9 @@ export function AgentDrawer({ agent, projectUrl = null, asRoot = false, onClose 
             <>
               <dt className="text-muted-foreground">{t("startMode.label")}</dt>
               <dd data-testid="drawer-start-mode">
-                {agent.startMode === "bypass" ? (
+                {agent.startMode !== "checks" ? (
                   <span className="inline-flex flex-wrap items-center gap-2">
-                    <DotText tone="bad">{t("startMode.isBypass")}</DotText>
+                    <DotText tone="bad">{t(agent.startMode === "auto" ? "startMode.isAuto" : "startMode.isBypass")}</DotText>
                     <Button hint={t("hint.backToChecks")}
                       disabled={pending != null}
                       onClick={() => run(t("startMode.back"), t("hint.backToChecks"), () => agentAction(agent.handle, "with-checks"), false)}

@@ -225,9 +225,9 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task<ConsoleWatchersAnswer> GetConsoleWatchersAsync(string deviceToken, string project, string handle, CancellationToken ct) =>
         GetAsync<ConsoleWatchersAnswer>($"/api/v1/coord/projects/{Esc(project)}/agents/{Esc(handle)}/console/watchers", deviceToken, ct);
 
-    public async Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, string? noBypass, CancellationToken ct) =>
+    public async Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, string? noBypass, string? auto, CancellationToken ct) =>
         await PostAsync<StartModeAnswer?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/agents/{Esc(handle)}/start-mode", deviceToken,
-            new { start, setByHand, peek, noBypass }, ct).ConfigureAwait(false);
+            new { start, setByHand, peek, noBypass, auto }, ct).ConfigureAwait(false);
 
     public async Task ChooseChecksAsync(string deviceToken, string project, string handle, CancellationToken ct)
     {

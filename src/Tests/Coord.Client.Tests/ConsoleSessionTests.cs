@@ -2944,6 +2944,9 @@ public sealed class ConsoleSessionTests
 
         public string? RefuseMode { get; init; }
 
+        /// <summary>CB-4402: the only mode <see cref="RefuseMode"/> is for (null: every one).</summary>
+        public string? RefusedMode { get; init; }
+
         public AcpEffort? Effort { get; init; }
 
         public string? RefuseEffort { get; init; }
@@ -2989,7 +2992,7 @@ public sealed class ConsoleSessionTests
             }
 
             Permissions = permissions;
-            Session = new FakeSession(WaitForCancel, Forgets || resumeSessionId is null ? $"s{n}" : resumeSessionId) { Models = Models, RefuseModel = RefuseModel, Modes = Modes, Commands = Commands, RefuseMode = RefuseMode, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null && !Forgets, RefusePrompt = RefusePrompt };
+            Session = new FakeSession(WaitForCancel, Forgets || resumeSessionId is null ? $"s{n}" : resumeSessionId) { Models = Models, RefuseModel = RefuseModel, Modes = Modes, Commands = Commands, RefuseMode = RefuseMode, RefusedMode = RefusedMode, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null && !Forgets, RefusePrompt = RefusePrompt };
             return Task.FromResult(new AcpOpenResult(Session, null));
         }
 
@@ -3070,12 +3073,14 @@ public sealed class ConsoleSessionTests
 
         public string? RefuseMode { get; init; }
 
+        public string? RefusedMode { get; init; }
+
         public List<string> ModeAsks { get; } = [];
 
         public Task<AcpModeSwitch> SetModeAsync(string modeId, CancellationToken ct = default)
         {
             ModeAsks.Add(modeId);
-            if (RefuseMode is not null) return Task.FromResult(AcpModeSwitch.Refused(RefuseMode));
+            if (RefuseMode is not null && (RefusedMode is null || RefusedMode == modeId)) return Task.FromResult(AcpModeSwitch.Refused(RefuseMode));
             Modes = Modes! with { Current = modeId };
             return Task.FromResult(AcpModeSwitch.Switched(modeId));
         }

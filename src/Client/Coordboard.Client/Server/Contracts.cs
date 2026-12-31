@@ -75,11 +75,42 @@ public static class BypassUse
     };
 }
 
-/// <summary>CB-3615: the board's answer before a start: <c>checks</c> or <c>bypass</c>, why, and who chose it when.</summary>
+/// <summary>
+/// CB-4402: whether a Claude Code agent can start in Auto mode on this computer, as the client tells the board. Only this name goes
+/// there. The board offers the mode for <see cref="Open"/> only, and says then that shell commands can leave the agent's folder.
+/// </summary>
+public static class AutoUse
+{
+    /// <summary>It can start in Auto mode; shell commands can leave its folder.</summary>
+    public const string Open = "open";
+
+    /// <summary>The client does not run in a Claude cloud session.</summary>
+    public const string NotCloud = "not_cloud";
+
+    /// <summary>The agent's own start options, or this computer's own arguments, name a permission mode or settings.</summary>
+    public const string OwnOption = "own_option";
+
+    /// <summary>The git hooks that refuse a push to main could not be written.</summary>
+    public const string GitHooks = "git_hooks";
+
+    /// <summary>The installed Claude Code is too old, or could not say its version.</summary>
+    public const string OldClaude = "old_claude";
+
+    public static string Say(string reason) => reason switch
+    {
+        NotCloud => "the client does not run in a Claude cloud session",
+        OwnOption => "this agent's own start options name another permission mode or settings",
+        OldClaude => $"it needs Claude Code {Agents.Claude.AutoMode.Needs} or later",
+        _ => "the git hooks that refuse a push to main could not be written",
+    };
+}
+
+/// <summary>CB-3615: the board's answer before a start: <c>checks</c>, <c>bypass</c> or <c>auto</c> (CB-4402), why, and who chose it when.</summary>
 public sealed record StartModeAnswer(string Mode, string Reason, string? By = null, DateTimeOffset? At = null)
 {
     public const string Checks = "checks";
     public const string Bypass = "bypass";
+    public const string Auto = "auto";
 }
 
 /// <summary>
@@ -311,7 +342,8 @@ public sealed record AgentReport(
     HttpAddressUse? HttpAddress = null, // CB-3350: null when it never called the old address
     string? QueuedGate = null, // CB-2816: its test that waits for its turn ("CB-12 review (#2, eta ~12 min)"), whatever the status reason says
     OwnRunReport? Run = null, // CB-4263: null when no run of the client's own goes
-    string? Bypass = null); // CB-3898: BypassUse, for a Claude Code agent
+    string? Bypass = null, // CB-3898: BypassUse, for a Claude Code agent
+    string? Auto = null); // CB-4402: AutoUse, for a Claude Code agent; null: not known yet
 
 /// <summary>
 /// CB-4263: the run this client started for the agent and that still goes, whatever the status says (one that waits in the gate
