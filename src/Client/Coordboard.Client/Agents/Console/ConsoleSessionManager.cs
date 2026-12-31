@@ -1973,20 +1973,25 @@ public sealed class ConsoleSessionManager(
         // CB-4402: the settings that go with Auto mode are given when a session opens. One opened without them stays with checks.
         if (wanted == Claude.ClaudeStartArgs.AutoModeName && !open.Auto) wanted = "default";
         var checks = wanted == "default";
+        var auto = wanted == Claude.ClaudeStartArgs.AutoModeName;
         if (now == wanted) return null;
-        if (!checks && await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false) != wanted) return null;
+        // The board records a start in bypass mode before it happens, one in Auto mode once the session took it.
+        if (!checks && !auto && await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false) != wanted) return null;
         var switched = await session.SetModeAsync(wanted, ct).ConfigureAwait(false);
-        if (!switched.Ok && wanted == Claude.ClaudeStartArgs.AutoModeName && now != "default")
+        var refusedAuto = auto && !switched.Ok;
+        if (refusedAuto)
         {
-            // The model has no Auto mode, and the adapter went to one that asks less: with checks then.
+            // The model has no Auto mode, and the adapter may stand in one that asks less: with checks then, for the rest of this session.
+            _log.Write(LogKinds.Info, open.Handle, $"goes on with permission checks: the session refused Auto mode ({Short(switched.Error)})");
+            open.Auto = false;
             checks = true;
-            switched = await session.SetModeAsync("default", ct).ConfigureAwait(false);
+            switched = now == "default" ? AcpModeSwitch.Switched(now) : await session.SetModeAsync("default", ct).ConfigureAwait(false);
         }
 
         ReportModes(open, session);
         if (switched.Ok)
         {
-            if (checks) await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false); // the board shows the mode it runs in
+            if ((checks || auto) && !refusedAuto) await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false); // the board shows the mode it runs in
             _log.Write(LogKinds.Info, open.Handle, $"console mode is {switched.Current} from this turn on");
             return null;
         }

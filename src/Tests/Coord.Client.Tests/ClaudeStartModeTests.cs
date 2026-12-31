@@ -321,11 +321,67 @@ public sealed class ClaudeStartModeTests : IDisposable
         acp.AskedModes.ShouldBe(["auto"]);
         ShouldStayInsideAndAskNobody(Permissions(acp.Opens[0].Command.SessionMeta!["claudeCode"]!["options"]!["settings"]!.ToJsonString()));
 
+        (await acp.Permissions!(EditQuestion, Ct)).ShouldBeFalse("refused at once");
+
         h.Api.StartMode = _ => Checks;
         (await manager.PromptAsync(Handle, null, "go on", "alice")).Status.ShouldBe("done");
         await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
         acp.Session!.ModeAsks.ShouldBe(["default"]);
+
+        // The uploads keep their order: one question at the board means that the one in Auto mode never went there.
+        var asked = acp.Permissions!(EditQuestion, Ct);
+        await HostHarness.Eventually(() => Uploaded(h, "permission.requested").Count > 0);
+        asked.IsCompleted.ShouldBeFalse("with checks a person answers");
+        Uploaded(h, "permission.requested").Count.ShouldBe(1);
         await manager.CloseAsync(Handle, "test");
+        (await asked).ShouldBeFalse();
+    }
+
+    private static readonly AcpPermissionRequest EditQuestion = new("Edit", "Edit README.md", """{"toolCallId":"t1","kind":"edit"}""");
+
+    private static List<ConsoleEventUpload> Uploaded(HostHarness h, string kind) =>
+        h.Api.ConsoleUploads.SelectMany(u => u.Request.Events).Where(e => e.Kind == kind).ToList();
+
+    [Theory]
+    [InlineData("acceptEdits")] // the adapter fell back to a mode that asks less
+    [InlineData("default")]
+    public async Task CB4402_a_session_that_refuses_auto_goes_on_with_checks_and_asks_the_board(string current)
+    {
+        var (h, manager, acp) = Console(Auto, current, refuse: "this model has no Auto mode", refusedMode: "auto");
+        using var host = InCloud(h);
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+
+        foreach (var turn in new[] { 1, 2 })
+        {
+            await HostHarness.Eventually(() => !manager.IsTurnRunning(Handle));
+            (await manager.PromptAsync(Handle, null, "go on", "alice")).Status.ShouldBe("done");
+            await HostHarness.Eventually(() => acp.Session!.Prompts.Count == turn);
+        }
+
+        acp.Session!.ModeAsks.ShouldBe(current == "default" ? ["auto"] : ["auto", "default"], "it is not tried again with every turn");
+        h.Api.StartAsks.Count(a => !a.Peek).ShouldBe(1, "only the opening: the board does not hear of a turn in Auto mode that never was");
+        h.Log.Snapshot().ShouldContain(e => e.Message.Contains("the session refused Auto mode"));
+        await HostHarness.Eventually(() => Uploaded(h, "modes").LastOrDefault()?.Data.GetProperty("current").GetString() == "default");
+        var asked = acp.Permissions!(EditQuestion, Ct);
+        await HostHarness.Eventually(() => Uploaded(h, "permission.requested").Count == 1);
+        await manager.CloseAsync(Handle, "test");
+        (await asked).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task CB4402_a_wake_over_acp_in_auto_refuses_a_question_without_the_board()
+    {
+        using var h = InCloud(Harness(Auto, acp: "claude-agent-acp"));
+        var acp = new ConsoleSessionTests.FakeAcp();
+        h.Host.AcpClient = acp;
+        h.Api.ToolAnswer = (tool, _) => tool == "acp_permission_request" ? """{"behavior":"allow","updatedInput":{}}""" : $"{tool}: ok";
+        var wake = await h.Host.WakeAsync(Handle, "test");
+        await wake.Run!;
+        acp.AskedModes.ShouldBe(["auto"]);
+
+        (await acp.Permissions!(EditQuestion, Ct)).ShouldBeFalse();
+
+        lock (h.Api.ToolCalls) h.Api.ToolCalls.ShouldNotContain(c => c.Tool == "acp_permission_request");
     }
 
     [Fact]
@@ -564,12 +620,13 @@ public sealed class ClaudeStartModeTests : IDisposable
         await manager.CloseAsync(Handle, "test");
     }
 
-    private (HostHarness H, ConsoleSessionManager Manager, ConsoleSessionTests.FakeAcp Acp) Console(StartModeAnswer answer, string current, string? refuse = null)
+    private (HostHarness H, ConsoleSessionManager Manager, ConsoleSessionTests.FakeAcp Acp) Console(StartModeAnswer answer, string current, string? refuse = null, string? refusedMode = null)
     {
         var h = Harness(answer, acp: "claude-agent-acp");
         var acp = new ConsoleSessionTests.FakeAcp
         {
             RefuseMode = refuse,
+            RefusedMode = refusedMode,
             Modes = new AcpModes(current, [new("default", "Default", null), new("plan", "Plan", null), new("bypassPermissions", "Bypass", null)]),
         };
         var manager = new ConsoleSessionManager(acp, h.Host, h.Config, h.LocalTokens, h.AgentTokens, h.Api, h.DeviceTokens, h.Log, h.Clock);
