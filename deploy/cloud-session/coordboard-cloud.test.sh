@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CB-3682, CB-3676, CB-3844, CB-4183, CB-4329: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
+# CB-3682, CB-3676, CB-3844, CB-4183, CB-4329, CB-4428: checks coordboard-cloud.sh with a stand-in release server and a stand-in client: bash deploy/cloud-session/coordboard-cloud.test.sh
 # The script finds "its" client by process name, so the test runs in a process space of its own (unshare, as root): it can
 # never see or stop a real client of this machine. Where that isn't possible it refuses to run.
 set -euo pipefail
@@ -33,7 +33,11 @@ real_git="$(command -v git)"
 tool() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$tools/$1"; chmod +x "$tools/$1"; }
 tool secret-tool 'exit 0'
 tool gnome-keyring-daemon 'cat > /dev/null'
-tool dbus-send 'echo "   boolean true"'
+tool dbus-send 'case "$*" in
+  *string:Locked*) echo "   variant       boolean false";;
+  *string:Items*) echo "   variant       array ["; cat "$HOME/keyring-items" 2>/dev/null; echo "      ]";;
+  *) echo "   boolean true";;
+esac'
 tool dbus-run-session 'echo session >> "$HOME/keyring-sessions"; shift; export DBUS_SESSION_BUS_ADDRESS=stand-in; exec "$@"'
 tool claude-agent-acp 'exit 0'
 tool claude 'exit 0'
@@ -110,6 +114,9 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_PUT(self):
         c = read(); c.update(json.loads(self.rfile.read(int(self.headers["Content-Length"])))); json.dump(c, open(conf, "w")); self.send_response(204); self.end_headers()
     def do_POST(self):
+        if self.path == "/api/local/projects/sign-out":
+            open("$work/signouts", "a").write("sign-out\n")
+            return self.answer(200, json.load(open("$work/signout")))
         open("$work/signins", "a").write("signin\n")
         if open("$work/board").read().strip() == "connected":
             return self.answer(200, {"state": "connected", "lines": [{"text": "This computer is already connected to project ACME with agent cloud-1."}]})
@@ -147,7 +154,7 @@ cloud() { # cloud <script> <arguments>: like a person's shell in the cloud sessi
   : > "$work/downloads"; : > "$work/starts"
   local script="$1"; shift
   env -i HOME="$home" PATH="$tools:/usr/local/bin:/usr/bin:/bin" ${net:+http_proxy="$net" no_proxy=127.0.0.1} COORDBOARD_CLIENT_REPO="http://127.0.0.1:$releases_port" \
-    COORDBOARD_KEEPALIVE_SECONDS=0.2 COORDBOARD_RETRY_SECONDS=0 COORDBOARD_START_SECONDS=5 COORDBOARD_WAIT_SECONDS="${waits:-3}" bash "$script" "$@" > "$work/out" 2>&1 < /dev/null
+    COORDBOARD_KEEPALIVE_SECONDS=0.2 COORDBOARD_RETRY_SECONDS=0 COORDBOARD_START_SECONDS=5 COORDBOARD_WAIT_SECONDS="${waits:-3}" bash "$script" "$@" > "$work/out" 2>&1 < "${typed:-/dev/null}"
 }
 # The same at a terminal, as a person sees it.
 cloud_at_terminal() {
@@ -573,5 +580,108 @@ made cloud-6; "$real_git" -C "$repo" worktree add -q -b agent/cloud-6 "$work/els
 refute "when git can't make the new one" cloud "$kept" link cloud-6 --from "$repo"
 expect "the old one is as it was" test -f "$home/projects/acme-cloud-6/.mcp.json"
 forbid
+
+# --- remove (CB-4428): everything of ours goes, everything else stays byte for byte
+shares="$home/.local/share"; settings="$home/.claude/settings.json"; was="$work/was"
+echo no > "$work/no"; echo yes > "$work/yes"
+set_up_to_remove() { # a computer with files of its own, set up, connected, with an agent that has worked
+  fresh; release 1.4.1 answers; echo connected > "$work/board"; : > "$work/signouts"
+  mkdir -p "$home/.claude" "$home/.local/bin" "$was"
+  printf 'alias ll="ls -l"\n# no line end after this' > "$home/.bashrc"; printf 'umask 022\n' > "$home/.profile"
+  printf '{"model": "opus",\n "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo grüße"}]}]}}' > "$settings"
+  echo mine > "$home/.local/bin/cb"
+  cp "$home/.bashrc" "$home/.profile" "$settings" "$was/"
+  cloud "$here/coordboard-cloud.sh" up --server "$board" --project ACME || bad "set-up to remove"
+  python3 - "$home" <<'PY'
+import json, sys
+path = sys.argv[1] + "/.config/coordboard/client.json"; c = json.load(open(path))
+c.update(deviceId="11111111-1111-1111-1111-111111111111", deviceName="cloud box", agents={"cloud-1": {"workDir": sys.argv[1] + "/projects/acme-cloud-1"}})
+json.dump(c, open(path, "w"))
+PY
+  mkdir -p "$home/projects/acme-cloud-1" "$shares/coordboard-cb/logs" "$shares/coordboard-cb-client-abc1234" "$shares/keyrings" \
+    "$home/.claude/skills/board-connect" "$home/.claude/skills/mine" "$home/.cache/keyring-ABC123"
+  echo work > "$home/projects/acme-cloud-1/notes"; : > "$shares/coordboard-cb-client-abc1234/coordboard-client"
+  echo coordboard-client > "$home/.claude/skills/board-connect/SKILL.md"; echo mine > "$home/.claude/skills/mine/SKILL.md"
+  echo keys > "$shares/keyrings/login.keyring"; : > "$home/.cache/keyring-ABC123/control"
+}
+own_files_same() { cmp -s "$home/.bashrc" "$was/.bashrc" && cmp -s "$home/.profile" "$was/.profile" && cmp -s "$settings" "$was/settings.json"; }
+nothing_left() { [ -z "$(find "$home" \( -iname '*coordboard*' -o -name 'keyring*' -o -name board-connect \) ! -name keyring-sessions ! -name keyring-items)" ]; }
+
+set_up_to_remove
+expect "up put our lines in" grep -q start-coordboard-client-daemon.sh "$settings"
+refute "remove without an answer stops" cloud "$kept" remove
+expect "it says how to go on" said "remove --yes"
+typed="$work/no" expect "remove, answered no, ends well" cloud "$kept" remove
+expect "it says that nothing was changed" said "Nothing was changed."
+expect "the client still runs" running
+expect "nothing was asked of the board" test ! -s "$work/signouts"
+expect "and the files are there" test -x "$kept" -a -d "$installed" -a -f "$home/.config/coordboard/client.json"
+echo '[{"project": "ACME", "done": true, "why": null}]' > "$work/signout"
+typed="$work/yes" expect "remove, answered yes, ends well" cloud "$kept" remove
+expect "it named the work folder before it asked" said "KEPT, with everything in it: $home/projects/acme-cloud-1"
+expect "the computer is signed out on the board" said "Signed out on the board (project ACME)"
+refute "no client is left" running
+refute "and no daemon" pgrep -f keep-coordboard-client.sh
+expect "no file of ours is left" nothing_left
+expect "the person's three files are as they were" own_files_same
+expect "a program of the person's with the name of a launcher stays" test "$(cat "$home/.local/bin/cb")" = mine
+expect "and their own skill" test -f "$home/.claude/skills/mine/SKILL.md"
+expect "the agent's work is there" test "$(cat "$home/projects/acme-cloud-1/notes")" = work
+expect "again: it ends well" cloud "$here/coordboard-cloud.sh" remove
+expect "and says that nothing is to remove" said "Nothing to remove"
+
+# Claude's settings were changed since, the board can't be reached, and the keyring holds something else.
+set_up_to_remove
+python3 - "$settings" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1])); s["theme"] = "dark"; json.dump(s, open(sys.argv[1], "w"), indent=2, ensure_ascii=False)
+PY
+echo '         object path "/org/freedesktop/secrets/collection/login/7"' > "$home/keyring-items"
+echo '[{"project": "ACME", "done": false, "why": "the board can'"'"'t be reached"}]' > "$work/signout"
+expect "remove --yes asks nothing" cloud "$kept" remove --yes
+expect "it says why the computer is still on the board" said "still on the board in project ACME: the board can't be reached"
+expect "and where to remove it" said "page Devices, and press Revoke at \"cloud box\""
+expect "a keyring with somebody else's passwords stays" test -f "$shares/keyrings/login.keyring"
+expect "with the password that opens it" test -s "$home/.config/coordboard/keyring.pass"
+expect "and that is said" said "other programs keep passwords in it"
+expect "nothing else of the settings stays" test "$(ls -A "$home/.config/coordboard")" = keyring.pass
+expect "Claude's settings lose our hook only" python3 -c '
+import json, sys
+s = json.load(open(sys.argv[1])); sys.exit(s != {"model": "opus", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo grüße"}]}]}, "theme": "dark"})' "$settings"
+expect "again: nothing to remove" cloud "$here/coordboard-cloud.sh" remove
+expect "it says so" said "Nothing to remove"
+
+# Another client of the same user beside it, with its own settings, that runs from the folder of an update.
+set_up_to_remove
+install -m 755 "$work/other/coordboard-client" "$shares/coordboard-cb-client-abc1234/coordboard-client"
+env HOME="$home" "$shares/coordboard-cb-client-abc1234/coordboard-client" serve --config "$work/other/client.json" > /dev/null 2>&1 < /dev/null &
+second=$!; sleep 1
+expect "another client runs from an update's folder" kill -0 "$second"
+expect "remove beside another client ends well" cloud "$kept" remove --yes
+expect "the other client runs on" kill -0 "$second"
+expect "its folder stays" test -f "$shares/coordboard-cb-client-abc1234/coordboard-client"
+expect "and the keyring it uses" test -f "$shares/keyrings/login.keyring"
+kill "$second" || true
+
+# An agent that the client started can't remove the client from under itself.
+set_up_to_remove
+mkdir -p "$work/agent"; printf '#!/bin/bash\nbash "%s" remove --yes\nexit $?\n' "$kept" > "$work/agent/coordboard-client"; chmod +x "$work/agent/coordboard-client"
+from_an_agent() { env -i HOME="$home" PATH="$tools:/usr/local/bin:/usr/bin:/bin" "$work/agent/coordboard-client" serve > "$work/out" 2>&1 < /dev/null; }
+refute "remove from an agent's own shell stops" from_an_agent
+expect "it says why" said "this shell was started by the client"
+expect "the client's files are still there" test -d "$installed" -a -x "$kept"
+
+# A work folder inside a folder that would go: it stops before anything.
+sed -i "s|$home/projects/acme-cloud-1|$home/.config/coordboard/work|" "$home/.config/coordboard/client.json"; mkdir "$home/.config/coordboard/work"
+refute "a work folder inside the settings folder stops it" cloud "$kept" remove --yes
+expect "it names the folder" said "$home/.config/coordboard/work"
+expect "and the client runs on" running
+
+# A client that this script did not set up is not its to remove.
+fresh
+mkdir -p "$installed"; echo theirs > "$installed/coordboard-client"
+expect "a client installed another way: remove ends well" cloud "$here/coordboard-cloud.sh" remove --yes
+expect "with nothing to remove" said "Nothing to remove"
+expect "and it stays" test "$(cat "$installed/coordboard-client")" = theirs
 
 [ "$failed" = 0 ] && echo "all checks passed" || { echo "some checks FAILED"; exit 1; }

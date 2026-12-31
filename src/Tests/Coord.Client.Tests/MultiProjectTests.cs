@@ -439,6 +439,28 @@ public sealed class MultiProjectTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Signing_out_of_the_boards_asks_each_project_and_one_refusal_does_not_hold_up_the_other()
+    {
+        // CB-4428: before coordboard is removed from the computer.
+        await _store.SetStringAsync(CredentialKeys.RefreshToken(Board1), "refresh");
+        await _store.SetStringAsync(CredentialKeys.RefreshToken(Board2, Cb2.GetRequiredService<ConfigStore>().Current.EnrolmentKey!), "refresh");
+        _api1.RevokeFailure = new HttpRequestException("no route to host");
+
+        var r = await _client.SendAsync(Admin(HttpMethod.Post, "/api/local/projects/sign-out"));
+
+        r.StatusCode.ShouldBe(HttpStatusCode.OK, await r.Content.ReadAsStringAsync());
+        var answers = await r.Content.ReadFromJsonAsync<JsonElement>();
+        answers.GetArrayLength().ShouldBe(2);
+        answers[0].GetProperty("project").GetString().ShouldBe("BIM");
+        answers[0].GetProperty("done").GetBoolean().ShouldBeFalse();
+        answers[0].GetProperty("why").GetString().ShouldBe("the board can't be reached");
+        answers[1].GetProperty("project").GetString().ShouldBe("CB2");
+        answers[1].GetProperty("done").GetBoolean().ShouldBeTrue();
+        _api2.Revoked.ShouldHaveSingleItem().Project.ShouldBe("CB2");
+        (await _client.SendAsync(Admin(HttpMethod.Post, "/projects/CB2/api/local/projects/sign-out"))).StatusCode.ShouldBe(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
     public async Task Task_tokens_are_kept_per_enrolment_and_never_sent_to_another_board()
     {
         var tokens1 = _app.Services.GetRequiredService<Coordboard.Client.Auth.IAgentTokenSource>();

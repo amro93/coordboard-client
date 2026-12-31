@@ -16,7 +16,9 @@
 #   coordboard-cloud.sh keepalive [SECONDS]                 heartbeat for the session's background task (see README)
 #   coordboard-cloud.sh update                              take the latest published client and restart it
 #   coordboard-cloud.sh stop                                stop the restart daemon and the client
-#   coordboard-cloud.sh signin --browser                    sign in without a short code: a link for your own browser, then
+#   coordboard-cloud.sh remove [--yes]                      take coordboard off this computer again: lists what goes and asks
+#                                                            once (--yes: doesn't ask); the agents' work folders stay
+#   coordboard-cloud.sh signin --browser                   sign in without a short code: a link for your own browser, then
 #   coordboard-cloud.sh callback '<127.0.0.1 address>'      the address it landed on (after a lost sign-in; see README)
 #
 # The short code is shown on the screen and written to no file; no other secret is printed. The keyring password is generated
@@ -45,6 +47,7 @@ DATA="$HOME/.local/share/coordboard"
 CONF="$HOME/.config/coordboard"
 PASSFILE="$CONF/keyring.pass"
 JAR="$CONF/.local-page.cookies"
+CLAUDE_BEFORE="$CONF/claude-settings.before"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 # How the messages name this script: the kept copy once it is there, because a new shell may not find it otherwise.
 SELF="$0"; [ ! -x "$BIN/coordboard-cloud.sh" ] || SELF="$BIN/coordboard-cloud.sh"
@@ -372,14 +375,21 @@ install_triggers() {
   done
   # Claude Code's SessionStart hook: starts the daemon whenever this session (and its container) starts.
   mkdir -p "$HOME/.claude"
-  python3 - "$HOME/.claude/settings.json" "$BIN/start-coordboard-client-daemon.sh" <<'PY'
-import json, os, sys
-path, cmd = sys.argv[1], sys.argv[2]
-s = json.load(open(path)) if os.path.exists(path) and os.path.getsize(path) else {}
+  # The file from before is kept ($CLAUDE_BEFORE), with the checksum of the file as it is written here: "remove" puts it back.
+  python3 - "$HOME/.claude/settings.json" "$BIN/start-coordboard-client-daemon.sh" "$CLAUDE_BEFORE" <<'PY'
+import hashlib, json, os, sys
+path, cmd, kept = sys.argv[1:4]
+before = open(path, "rb").read() if os.path.exists(path) else None
+s = json.loads(before) if before else {}
 starts = s.setdefault("hooks", {}).setdefault("SessionStart", [])
 if not any(h.get("command") == cmd for e in starts for h in e.get("hooks", [])):
     starts.append({"hooks": [{"type": "command", "command": cmd}]})
-    json.dump(s, open(path, "w"), indent=2)
+    after = json.dumps(s, indent=2, ensure_ascii=False).encode()
+    if before is not None:
+        with open(os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f: f.write(before)
+    elif os.path.exists(kept): os.remove(kept)
+    with open(kept + ".sha256", "w") as f: f.write(hashlib.sha256(after).hexdigest())
+    with open(path, "wb") as f: f.write(after)
 PY
 }
 
@@ -709,6 +719,292 @@ cmd_up() {
   fi
 }
 
+# --- remove (CB-4428): takes away what "up" and the client put here, and nothing else.
+
+# This script set up the client here: its restart daemon says so, or what an interrupted "remove" left, which deletes the daemon
+# before this script's kept copy. A client that somebody installed another way is not this script's to remove.
+set_up_here() {
+  grep -qsF 'written by coordboard-cloud.sh' "$BIN/keep-coordboard-client.sh" || { [ -s "$PASSFILE" ] && [ -f "$BIN/coordboard-cloud.sh" ]; }
+}
+
+# This command was started by the client itself (an agent's run): stopping the client would end it halfway.
+started_by_the_client() {
+  local pid=$$ own; own=" $(client_pids | tr '\n' ' ') "
+  while [ "${pid:-0}" -gt 1 ]; do
+    case "$own" in *" $pid "*) return 0;; esac
+    pid="$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null || true)"
+  done
+  return 1
+}
+
+# Clients of this home folder that are not this script's (their own client.json). Asked once this script's have ended.
+other_clients() {
+  local pid
+  for pid in $(pgrep -u "$(id -u)" -x coordboard-clie || true); do
+    if { tr '\0' '\n' < "/proc/$pid/environ"; } 2>/dev/null | grep -qxF "HOME=$HOME"; then echo "$pid"; fi
+  done
+}
+used_by_another() {
+  local pid
+  for pid in $(other_clients); do
+    if [[ "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" == "$1"/* ]] || { tr '\0' '\n' < "/proc/$pid/cmdline"; } 2>/dev/null | grep -qF "$1/"; then return 0; fi
+  done
+  return 1
+}
+
+# What is there to delete, one path per line; the kept copy of this script is not among them, it goes last. A folder with another
+# name counts only with the install's marker: "coordboard-client" can also lie in a folder of tools (~/.dotnet/tools).
+program_folders() {
+  local dir
+  for dir in "$INSTALL_DIR" "$INSTALL_DIR.previous" "$INSTALL_DIR.new" "$(dirname "$INSTALL_DIR")"/coordboard-cb-client-*; do
+    case "${dir##*/}" in
+      coordboard-client|coordboard-client.previous|coordboard-client.new|coordboard-cb-client-*) [ ! -f "$dir/coordboard-client" ] || echo "$dir";;
+      *) [ ! -f "$dir/$MARKER" ] || echo "$dir";;
+    esac
+  done
+}
+launchers() {
+  local file
+  case "$(readlink "$BIN/coordboard-client" 2>/dev/null || true)" in "$INSTALL_DIR"/*|*/coordboard-cb-client-*/*) echo "$BIN/coordboard-client";; esac
+  for file in "$BIN/coordboard" "$BIN/cb"; do
+    ! { grep -qsF 'launcher for coordboard-client' "$file" && grep -qsF "$INSTALL_DIR/" "$file"; } || echo "$file"
+  done
+  for file in "$BIN/start-coordboard-client-daemon.sh" "$BIN/keep-coordboard-client.sh"; do [ ! -f "$file" ] || echo "$file"; done
+}
+skill_folders() {
+  local dir
+  for dir in "$HOME/.claude/skills/board-connect" "$HOME/.kilo/skills/board-connect" "$HOME/.gemini/antigravity/skills/board-connect"; do
+    ! grep -qsF coordboard-client "$dir/SKILL.md" || echo "$dir"
+  done
+}
+start_up_files() {
+  local file
+  for file in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.claude/settings.json"; do
+    ! grep -qsF start-coordboard-client-daemon.sh "$file" || echo "$file"
+  done
+}
+
+# The folders the agents work in, from client.json, and the client's own work copies of repositories. They are never deleted.
+work_folders() {
+  python3 - "$CONF/client.json" "$DATA/worktrees" <<'PY'
+import json, os, sys
+try: c = json.load(open(sys.argv[1]))
+except (OSError, ValueError): c = {}
+seen = []
+for p in [c] + list(c.get("projects") or []):
+    seen += [(a or {}).get("workDir") for a in (p.get("agents") or {}).values()]
+seen += [c.get("worktreesRoot"), sys.argv[2] if os.path.isdir(sys.argv[2]) and os.listdir(sys.argv[2]) else None]
+for folder in dict.fromkeys(f for f in seen if f and os.path.isdir(f)): print(folder)
+PY
+}
+
+# Signs this computer out on the board: the running client asks for it, as the person who signed in. Sets BOARD to one line per
+# project, "done" or "open" and what to say. A client that is stopped is started for it; one too old for it, or without the board,
+# leaves it to the person.
+leave_board() {
+  local answer=""
+  if [ -n "$(conf_value deviceId)" ] || grep -qs '"deviceId": *"' "$CONF/client.json"; then
+    [ -n "$(client_pid)" ] || [ ! -x "$BIN/start-coordboard-client-daemon.sh" ] || "$BIN/start-coordboard-client-daemon.sh" || true
+    if client_answers "${COORDBOARD_START_SECONDS:-30}"; then
+      answer="$({ local_page && API_PATH=projects/sign-out api -X POST --max-time 60; } 2>/dev/null)" || answer=""
+    fi
+  fi
+  BOARD="$(python3 - "$CONF/client.json" "$answer" "$DEFAULT_SERVER" <<'PY'
+import json, sys
+def read(load):
+    try: return load()
+    except (OSError, ValueError): return None
+c = read(lambda: json.load(open(sys.argv[1]))) or {}
+answers = read(lambda: json.loads(sys.argv[2]))
+answers = {a.get("project"): a for a in answers} if isinstance(answers, list) else {}
+for p in [c] + list(c.get("projects") or []):
+    if not p.get("project") or not p.get("deviceId"): continue
+    server = (p.get("server") or "").rstrip("/")
+    page = p.get("boardWebUrl") or c.get("boardWebUrl") or ("https://app.coordboard.com" if server == sys.argv[3] else server)
+    a = answers.get(p["project"]) or {"why": "the client could not ask the board"}
+    if a.get("done"): print("done Signed out on the board (project %s)" % p["project"])
+    else: print("open This computer is still on the board in project %s: %s. Remove it there: open %s, project %s, page Devices, and press Revoke at \"%s\"."
+                % (p["project"], a.get("why"), page.rstrip("/"), p["project"], p.get("deviceName") or "this computer"))
+PY
+)"
+}
+
+# Takes our line out of the shell's start-up files and our hook out of Claude Code's settings. Every other byte stays: Claude's file
+# is put back as it was before "up" when nobody has changed it since, else only our hook goes, in the file's own layout.
+remove_triggers() {
+  python3 - "$HOME" "$BIN/start-coordboard-client-daemon.sh" "$CLAUDE_BEFORE" <<'PY'
+import hashlib, json, os, shutil, sys
+home, cmd, kept = sys.argv[1:4]
+
+def put(path, data):
+    path = os.path.realpath(path)
+    with open(path + ".coordboard-new", "wb") as f: f.write(data)
+    shutil.copymode(path, path + ".coordboard-new")
+    os.replace(path + ".coordboard-new", path)
+
+def read(path):
+    try:
+        with open(path, "rb") as f: return f.read()
+    except FileNotFoundError: return None
+
+START = b'[ -x "$HOME/.local/bin/start-coordboard-client-daemon.sh" ]'
+END = b"# keep coordboard-client running"
+for name in (".bashrc", ".profile"):
+    path = os.path.join(home, name); old = read(path)
+    if old is None: continue
+    new = b"".join(l for l in old.splitlines(True) if not (l.startswith(START) and l.rstrip(b"\r\n").endswith(END)))
+    if new == old: continue
+    if new: put(path, new)
+    else: os.remove(path)  # "up" made it: it held our line only
+
+path = os.path.join(home, ".claude", "settings.json"); old = read(path)
+if old is None or cmd.encode() not in old: sys.exit()
+written = read(kept + ".sha256")
+if written is not None and written.decode().strip() == hashlib.sha256(old).hexdigest():
+    before = read(kept)
+    if before is None: os.remove(path)
+    else: put(path, before)
+    sys.exit()
+try:
+    text = old.decode(); s = json.loads(text)
+    layout = next(((i, a, e) for i in (2, 4, "\t", None) for a in (False, True) for e in ("", "\n")
+                   if json.dumps(s, indent=i, ensure_ascii=a) + e == text), (2, False, "\n" if text.endswith("\n") else ""))
+    groups = s["hooks"]["SessionStart"]
+    for g in groups[:]:
+        ours = [h for h in g.get("hooks", []) if h.get("command") == cmd]
+        if not ours: continue
+        g["hooks"] = [h for h in g["hooks"] if h.get("command") != cmd]
+        if not g["hooks"]: groups.remove(g)
+    if not groups: del s["hooks"]["SessionStart"]
+    if not s["hooks"]: del s["hooks"]
+except (ValueError, KeyError, TypeError, AttributeError):
+    sys.exit("error: %s can't be read as Claude Code's settings: take the SessionStart hook with %s out by hand" % (path, cmd))
+if s: put(path, (json.dumps(s, indent=layout[0], ensure_ascii=layout[1]) + layout[2]).encode())
+else: os.remove(path)
+PY
+}
+
+# Takes the client's keys out of the keyring, in a session of its own (the client's has ended). The keyring goes too when nothing
+# else is in it. Otherwise it stays with its password file, because nobody could open it without: KEYRING_KEPT then says why.
+clear_keyring() {
+  local rings="$HOME/.local/share/keyrings" answer; KEYRING_KEPT=""
+  [ -f "$rings/login.keyring" ] || return 0
+  if [ -n "$(other_clients)" ]; then KEYRING_KEPT="another coordboard-client uses it"; return; fi
+  answer="$(timeout 60 dbus-run-session -- bash -s "$PASSFILE" 2>/dev/null <<'KEYS' || true
+gnome-keyring-daemon --unlock --components=secrets < "$1" > /dev/null 2>&1
+for _ in $(seq 1 20); do
+  dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null | grep -q 'boolean true' && break
+  sleep 0.5
+done
+login=/org/freedesktop/secrets/collection/login
+ask() { dbus-send --session --print-reply --dest=org.freedesktop.secrets "$login" org.freedesktop.DBus.Properties.Get string:org.freedesktop.Secret.Collection "string:$1" < /dev/null; }
+ask Locked | grep -q 'boolean false' || { echo closed; exit; }
+secret-tool clear service coordboard < /dev/null
+items="$(ask Items)" || { echo closed; exit; }
+case "$items" in *"object path"*) echo others;; *array*) echo empty;; *) echo closed;; esac
+KEYS
+)"
+  case "$answer" in
+    *empty)
+      rm -f "$rings/login.keyring"
+      if ! ls "$rings"/*.keyring >/dev/null 2>&1; then rm -f "$rings/user.keystore" "$rings/default"; rmdir "$rings" 2>/dev/null || true; fi;;
+    *others) KEYRING_KEPT="other programs keep passwords in it; the client's are gone";;
+    *) KEYRING_KEPT="it could not be opened, so the client's keys are still in it";;
+  esac
+  # The keyring's sockets: it leaves their folders behind each time it ends.
+  for _ in $(seq 1 10); do pgrep -u "$(id -u)" -x gnome-keyring-d >/dev/null || break; sleep 0.5; done
+  if ! pgrep -u "$(id -u)" -x gnome-keyring-d >/dev/null; then
+    local dir
+    for dir in "$HOME/.cache"/keyring-??????; do [ ! -d "$dir" ] || { rm -f "$dir/control"; rmdir "$dir" 2>/dev/null || true; }; done
+  fi
+}
+
+# Ends the heartbeat of this home folder: it would start the daemon again.
+end_keepalive() {
+  local pid own; own="$(config_of $$)"
+  for pid in $(pgrep -u "$(id -u)" -f 'coordboard-cloud\.sh keepalive' || true); do
+    if [ "$pid" != $$ ] && [ "$(config_of "$pid" || true)" = "$own" ]; then kill "$pid" 2>/dev/null || true; fi
+  done
+}
+
+cmd_remove() {
+  local yes=0 link line path answer folders programs starts skills own_launchers kept=()
+  while [ $# -gt 0 ]; do case "$1" in --yes|-y) yes=1;; *) die "unknown option $1";; esac; shift; done
+  if ! set_up_here; then say "Nothing to remove: coordboard-cloud.sh has set up no client on this computer."; return; fi
+  link="$(readlink "$BIN/coordboard-client" 2>/dev/null || true)"
+  # "up" may have had COORDBOARD_INSTALL_DIR: its link says where the client is.
+  if [ -z "${COORDBOARD_INSTALL_DIR:-}" ] && [ -f "${link%/*}/$MARKER" ]; then INSTALL_DIR="${link%/*}"; fi
+  ! started_by_the_client || die "this shell was started by the client, for one of its agents: removing the client would end it halfway. Run '$SELF remove' in a terminal or session of your own. Nothing was changed."
+
+  folders="$(work_folders)"; programs="$(program_folders)"; starts="$(start_up_files)"; skills="$(skill_folders)"; own_launchers="$(launchers)"
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    while IFS= read -r line; do
+      case "$(readlink -m "$path")/" in
+        "$(readlink -m "$DATA/worktrees")"/*) ;;
+        "$(readlink -m "${line:-$CONF}")"/*) die "a work folder is inside a folder that would be deleted: $path. Move it away first. Nothing was changed.";;
+      esac
+    done <<< "$CONF"$'\n'"$DATA"$'\n'"$HOME/.local/share/coordboard-cb"$'\n'"$programs"$'\n'"$skills"
+  done <<< "$folders"
+
+  say "This takes coordboard off this computer:"
+  echo "  the client and its restart service are stopped, and the work its agents are doing right now ends"
+  while IFS= read -r line; do [ -z "$line" ] || echo "  $line"; done <<< "$(python3 -c '
+import json,sys
+c=json.load(open(sys.argv[1]))
+for p in [c]+list(c.get("projects") or []):
+    if p.get("project") and p.get("deviceId"): print("this computer is signed out on the board: project %s on %s" % (p["project"],p.get("server")))' "$CONF/client.json" 2>/dev/null || true)"
+  while IFS= read -r path; do [ -z "$path" ] || echo "  deleted: $path ($(du -sh "$path" 2>/dev/null | cut -f1))"; done <<< "$programs"
+  for path in "$CONF" "$DATA" "$HOME/.local/share/coordboard-cb"; do [ ! -d "$path" ] || echo "  deleted: $path (settings, sign-in and logs)"; done
+  while IFS= read -r path; do [ -z "$path" ] || echo "  deleted: $path"; done <<< "$own_launchers"$'\n'"$skills"$'\n'"$BIN/coordboard-cloud.sh"
+  while IFS= read -r path; do [ -z "$path" ] || echo "  only our start-up line or hook is taken out: $path"; done <<< "$starts"
+  while IFS= read -r path; do [ -z "$path" ] || echo "  KEPT, with everything in it: $path (work folder)"; done <<< "$folders"
+
+  if [ "$yes" = 0 ]; then
+    printf 'Remove it? Type yes: '
+    answer=""; IFS= read -r answer || { echo; die "nobody answered. Nothing was changed. In a script or an agent's shell, run it with --yes once the person has said yes: $SELF remove --yes"; }
+    case "$answer" in y|Y|yes|Yes|YES) ;; *) say "Nothing was changed."; return;; esac
+  fi
+
+  leave_board
+  # First everything that would start the client again, then the client.
+  remove_triggers || kept+=("the hook in $HOME/.claude/settings.json: take it out by hand (above)")
+  rm -f "$BIN/start-coordboard-client-daemon.sh"
+  end_keepalive
+  stop_daemon
+  if [ -n "$(client_pid)" ] || daemon_runs; then die "the client has not ended yet. Its files are still here: run '$SELF remove' again in a minute"; fi
+  # The connections of agents' apps to it (mcp, wait).
+  for line in $(clients '.*'); do kill "$line" 2>/dev/null || true; done
+  for _ in $(seq 1 20); do [ -n "$(clients '.*')" ] || break; sleep 0.5; done
+  clear_keyring
+
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    if used_by_another "$path"; then kept+=("$path: another coordboard-client runs from it"); else rm -rf "$path"; fi
+  done <<< "$programs"
+  while IFS= read -r path; do [ -z "$path" ] || rm -rf "$path"; done <<< "$skills"
+  rm -rf "$HOME/.local/share/coordboard-cb"
+  if [ -d "$DATA" ]; then
+    find "$DATA" -mindepth 1 -maxdepth 1 ! -name worktrees -exec rm -rf {} +
+    rmdir "$DATA/worktrees" "$DATA" 2>/dev/null || rmdir "$DATA" 2>/dev/null || true
+  fi
+  while IFS= read -r path; do [ -z "$path" ] || rm -f "$path"; done <<< "$own_launchers"
+  if [ -n "$KEYRING_KEPT" ]; then
+    find "$CONF" -mindepth 1 -maxdepth 1 ! -name "$(basename "$PASSFILE")" -exec rm -rf {} +
+    kept+=("the keyring in $HOME/.local/share/keyrings: $KEYRING_KEPT. Its password is in $PASSFILE")
+  else
+    rm -rf "$CONF"
+  fi
+  rm -f "$BIN/coordboard-cloud.sh"
+
+  say "coordboard is removed from this computer."
+  while IFS= read -r line; do [ -z "$line" ] || echo "  ${line#* }"; done <<< "$BOARD"
+  while IFS= read -r path; do [ -z "$path" ] || echo "  Kept: $path (work folder)"; done <<< "$folders"
+  for line in ${kept[@]+"${kept[@]}"}; do echo "  Kept: $line"; done
+  echo "  Its agents stay on the board's Team page: retire them there if nobody needs them any more."
+  echo "  Not removed, because other programs may use them: Node.js packages (claude-agent-acp) and system packages (gnome-keyring, libsecret-tools, dbus)."
+}
+
 # Takes the release's own copy of this script first, when it has one, and goes on with that.
 cmd_update() {
   no_client_of_its_own
@@ -734,5 +1030,6 @@ case "${1:-}" in
   keepalive) shift; cmd_keepalive "$@";;
   update) cmd_update;;
   stop) stop_daemon; say "Stopped";;
-  *) sed -n '2,23p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 1;;
+  remove) shift; cmd_remove "$@";;
+  *) sed -n '2,25p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'; exit 1;;
 esac

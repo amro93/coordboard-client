@@ -98,6 +98,9 @@ public sealed class HttpServerApi(HttpClient http, ConfigStore config, TimeSpan?
     public Task<DeviceInfo> GetDeviceAsync(string bearer, string project, Guid deviceId, CancellationToken ct) =>
         GetAsync<DeviceInfo>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}", bearer, ct);
 
+    public Task RevokeDeviceAsync(string userToken, string project, Guid deviceId, CancellationToken ct) =>
+        PostAsync<JsonElement?>($"/api/v1/coord/projects/{Esc(project)}/devices/{deviceId}/revoke", userToken, new { }, ct);
+
     public Task<IssuedToken> GetDeviceTokenAsync(Guid deviceId, string assertion, CancellationToken ct) =>
         PostAsync<IssuedToken>("/api/v1/coord/devices/token", null, new { deviceId, assertion }, ct);
 
