@@ -380,7 +380,10 @@ in Claude Code's Auto mode, only after a yes of its own on the board; an earlier
   container, also the sign-ins there. Keep no other passwords or keys in it. Your own computer can't be reached from there.
 - The git hooks that refuse a push to `main` are needed for it, and Claude Code 2.1.319 or later.
 - Where it can't be used, the agent starts with permission checks and the client's log says why. The client uses it only where
-  `up` ran in a Claude cloud session, never on another computer. A session that is open already changes nothing before its next start.
+  `up` ran in a Claude cloud session, never on another computer.
+- A yes reaches a console session that is open already with its next prompt or wake (CB-4403): the client ends the session between two turns and
+  opens it again with its conversation. Commands the agent had started in the background end with it, and the agent is told so. A
+  turn that is running goes on with permission checks until it ends.
 - The way back: *with permission checks* on the board or on the client's page.
 
 **Staying online.** A cloud session's container stops when the session is idle, and the client with it; the startup

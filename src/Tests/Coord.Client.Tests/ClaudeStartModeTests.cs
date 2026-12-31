@@ -490,17 +490,142 @@ public sealed class ClaudeStartModeTests : IDisposable
     }
 
     [Fact]
-    public async Task CB4402_a_console_opened_with_checks_never_goes_into_auto_without_its_settings()
+    public async Task CB4403_an_open_session_that_cannot_keep_its_conversation_stays_with_checks()
     {
         var (h, manager, acp) = Console(Checks, "default");
         using var host = InCloud(h);
-        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await TalkAsync(manager, acp);
 
         h.Api.StartMode = _ => Auto;
-        (await manager.PromptAsync(Handle, null, "go on", "alice")).Status.ShouldBe("done");
-        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
+        await SayAsync(manager, "go on");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 2);
 
-        acp.Session!.ModeAsks.ShouldBeEmpty("the next session starts in it");
+        acp.Opens.Count.ShouldBe(1);
+        acp.Session!.ModeAsks.ShouldBeEmpty("never in Auto mode without the settings that go with it");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    /// <summary>An open console, with checks, whose agent was asked something already.</summary>
+    private static async Task TalkAsync(ConsoleSessionManager manager, ConsoleSessionTests.FakeAcp acp)
+    {
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        await SayAsync(manager, "hello");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
+    }
+
+    private static async Task SayAsync(ConsoleSessionManager manager, string text)
+    {
+        await HostHarness.Eventually(() => !manager.IsTurnRunning(Handle));
+        (await manager.PromptAsync(Handle, null, text, "alice")).Status.ShouldBe("done");
+    }
+
+    [Fact]
+    public async Task CB4403_a_yes_reaches_an_open_session_with_its_conversation_at_the_next_prompt()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = InCloud(h);
+        acp.CanReopen = true;
+        await TalkAsync(manager, acp);
+        var before = acp.Session!;
+
+        h.Api.StartMode = _ => Auto;
+        acp.Modes = acp.Modes! with { Current = "auto" };
+        await SayAsync(manager, "go on");
+        await HostHarness.Eventually(() => acp.Session != before && acp.Session!.Prompts.Count == 1);
+
+        before.Disposed.ShouldBeTrue("never two processes in one conversation");
+        acp.Resumes.ShouldBe([null, before.SessionId]);
+        acp.AskedModes.ShouldBe(["default", "auto"]);
+        ShouldStayInsideAndAskNobody(Permissions(acp.Opens[1].Command.SessionMeta!["claudeCode"]!["options"]!["settings"]!.ToJsonString()));
+        acp.Session!.Prompts[0].ShouldBe($"{ConsoleSessionManager.ReopenedNote}\n\ngo on");
+        (await acp.Permissions!(EditQuestion, Ct)).ShouldBeFalse("refused at once, nobody is asked");
+
+        await SayAsync(manager, "and on");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 2);
+        acp.Session!.Prompts[1].ShouldBe("and on");
+        acp.Opens.Count.ShouldBe(2, "once is enough");
+        await HostHarness.Eventually(() => Uploaded(h, "session.reconnected").Count == 1);
+        Uploaded(h, "session.reconnected")[0].Data.GetProperty("resumed").GetBoolean().ShouldBeTrue();
+        Uploaded(h, "session.lost").ShouldBeEmpty("it was no accident");
+        Uploaded(h, "permission.requested").ShouldBeEmpty();
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB4403_a_yes_reaches_an_open_session_also_with_a_wake()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = InCloud(h);
+        acp.CanReopen = true;
+        await TalkAsync(manager, acp);
+        await HostHarness.Eventually(() => !manager.IsTurnRunning(Handle));
+
+        h.Api.StartMode = _ => Auto;
+        using var wake = manager.TryCreateWakeProcess(Handle, "new work", TimeSpan.FromMinutes(1)).ShouldNotBeNull();
+
+        (await wake.Exit).ShouldBe(0);
+        acp.Resumes.ShouldBe([null, "s1"]);
+        acp.AskedModes.ShouldBe(["default", "auto"]);
+        acp.Session!.Prompts.ShouldHaveSingleItem().ShouldContain("new work");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB4403_a_session_nobody_has_spoken_to_is_replaced_by_a_new_one()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = InCloud(h);
+        acp.CanReopen = true;
+        (await manager.OpenAsync(Handle, Guid.NewGuid())).Status.ShouldBe("done");
+        var before = acp.Session!;
+
+        h.Api.StartMode = _ => Auto;
+        await SayAsync(manager, "go on");
+        await HostHarness.Eventually(() => acp.Session != before && acp.Session!.Prompts.Count == 1);
+
+        acp.Resumes.ShouldBe([null, null], "the app may not have kept an empty conversation");
+        acp.AskedModes.ShouldBe(["default", "auto"]);
+        acp.Session!.Prompts.ShouldBe(["go on"]);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB4403_when_the_conversation_is_gone_the_prompt_runs_in_a_new_one()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = InCloud(h);
+        acp.CanReopen = true;
+        await TalkAsync(manager, acp);
+        var before = acp.Session!;
+
+        h.Api.StartMode = _ => Auto;
+        acp.Forgets = true;
+        await SayAsync(manager, "go on");
+        await HostHarness.Eventually(() => acp.Session != before && acp.Session!.Prompts.Count == 1);
+
+        acp.AskedModes[^1].ShouldBe("auto");
+        await HostHarness.Eventually(() => Uploaded(h, "session.reconnected").Count == 1);
+        Uploaded(h, "session.reconnected")[0].Data.GetProperty("resumed").GetBoolean().ShouldBeFalse("the page says that it is a new conversation");
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB4403_a_model_without_auto_is_not_opened_again_with_every_prompt()
+    {
+        var (h, manager, acp) = Console(Checks, "default", refuse: "this model has no Auto mode", refusedMode: "auto");
+        using var host = InCloud(h);
+        acp.CanReopen = true;
+        await TalkAsync(manager, acp);
+        var before = acp.Session!;
+
+        h.Api.StartMode = _ => Auto;
+        await SayAsync(manager, "go on");
+        await HostHarness.Eventually(() => acp.Session != before && acp.Session!.Prompts.Count == 1);
+        await SayAsync(manager, "and on");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 2);
+
+        acp.Opens.Count.ShouldBe(2);
+        acp.Session!.ModeAsks.ShouldBe(["auto"]);
         await manager.CloseAsync(Handle, "test");
     }
 
