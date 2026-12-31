@@ -383,7 +383,8 @@ in Claude Code's Auto mode, only after a yes of its own on the board; an earlier
   `up` ran in a Claude cloud session, never on another computer.
 - A yes reaches a console session that is open already with its next prompt or wake (CB-4403): the client ends the session between two turns and
   opens it again with its conversation. Commands the agent had started in the background end with it, and the agent is told so. A
-  turn that is running goes on with permission checks until it ends.
+  turn that is running goes on with permission checks until it ends. Stop while it is opened again gives the prompt back on the
+  page, with *Send again*; the session stays open for the next one (CB-4520).
 - The way back: *with permission checks* on the board or on the client's page.
 
 **Staying online.** A cloud session's container stops when the session is idle, and the client with it; the startup

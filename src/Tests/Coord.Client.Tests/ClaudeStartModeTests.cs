@@ -629,6 +629,95 @@ public sealed class ClaudeStartModeTests : IDisposable
         await manager.CloseAsync(Handle, "test");
     }
 
+    /// <summary>Presses Stop once, while the board is asked and <paramref name="when"/> holds; the question then ends as the real one does.</summary>
+    private static Func<string, StartModeAnswer?> StopWhile(ConsoleSessionManager manager, StartModeAnswer answer, Func<bool> when, bool cancelsQuestion)
+    {
+        var pressed = 0;
+        return _ =>
+        {
+            if (!when() || Interlocked.Exchange(ref pressed, 1) == 1) return answer;
+            manager.CancelAsync(Handle).GetAwaiter().GetResult().Status.ShouldBe("done");
+            return cancelsQuestion ? throw new OperationCanceledException() : answer;
+        };
+    }
+
+    private static async Task ShouldGiveBackAsync(HostHarness h, string text)
+    {
+        await HostHarness.Eventually(() => Uploaded(h, "prompt.lost").Count == 1);
+        var lost = Uploaded(h, "prompt.lost")[0].Data;
+        lost.GetProperty("text").GetString().ShouldBe(text);
+        lost.GetProperty("by").GetString().ShouldBe("alice");
+        lost.GetProperty("reason").GetString().ShouldBe("Stop was pressed before it ran");
+        Uploaded(h, "error").ShouldBeEmpty("no raw error beside it");
+    }
+
+    [Fact]
+    public async Task CB4520_stop_while_the_session_is_opened_again_gives_the_text_back_and_the_next_prompt_runs_in_auto()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = InCloud(h);
+        acp.CanReopen = true;
+        await TalkAsync(manager, acp);
+        var before = acp.Session!;
+        await HostHarness.Eventually(() => !manager.IsTurnRunning(Handle));
+
+        acp.Modes = acp.Modes! with { Current = "auto" };
+        h.Api.StartMode = StopWhile(manager, Auto, () => before.Disposed, cancelsQuestion: false);
+        await SayAsync(manager, "go on");
+        await ShouldGiveBackAsync(h, "go on");
+        acp.Session.ShouldNotBe(before, "the opening goes on");
+        acp.Session!.Prompts.ShouldBeEmpty();
+        acp.Session!.Disposed.ShouldBeFalse();
+
+        await SayAsync(manager, "and now");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 1);
+        acp.Session!.Prompts[0].ShouldBe($"{ConsoleSessionManager.ReopenedNote}\n\nand now", "the agent has not heard of it yet");
+        acp.AskedModes.ShouldBe(["default", "auto"]);
+        acp.Opens.Count.ShouldBe(2, "it is the session that was opened again");
+        Uploaded(h, "prompt.lost").Count.ShouldBe(1);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB4520_stop_during_the_question_to_the_board_gives_the_text_back()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = h;
+        await TalkAsync(manager, acp);
+        await HostHarness.Eventually(() => !manager.IsTurnRunning(Handle));
+
+        h.Api.StartMode = StopWhile(manager, Checks, () => true, cancelsQuestion: true);
+        await SayAsync(manager, "go on");
+        await ShouldGiveBackAsync(h, "go on");
+        acp.Session!.Prompts.Count.ShouldBe(1, "only the one before");
+
+        await SayAsync(manager, "and now");
+        await HostHarness.Eventually(() => acp.Session!.Prompts.Count == 2);
+        acp.Opens.Count.ShouldBe(1);
+        await manager.CloseAsync(Handle, "test");
+    }
+
+    [Fact]
+    public async Task CB4520_a_wake_stopped_before_it_began_is_cancelled_and_loses_no_prompt()
+    {
+        var (h, manager, acp) = Console(Checks, "default");
+        using var host = h;
+        await TalkAsync(manager, acp);
+        await HostHarness.Eventually(() => !manager.IsTurnRunning(Handle));
+
+        h.Api.StartMode = StopWhile(manager, Checks, () => true, cancelsQuestion: true);
+        using var wake = manager.TryCreateWakeProcess(Handle, "new work", TimeSpan.FromMinutes(1)).ShouldNotBeNull();
+
+        (await wake.Exit).ShouldBe(0);
+        wake.ResultOverride.ShouldBe(RunResults.Cancelled);
+        acp.Session!.Prompts.Count.ShouldBe(1);
+        // The uploads keep their order: once the close is there, everything before it is.
+        await manager.CloseAsync(Handle, "test");
+        await HostHarness.Eventually(() => Uploaded(h, "session.closed").Count == 1);
+        Uploaded(h, "prompt.lost").ShouldBeEmpty();
+        Uploaded(h, "error").ShouldBeEmpty();
+    }
+
     [Theory]
     [InlineData("true", null, true)]
     [InlineData(null, "1", true)]

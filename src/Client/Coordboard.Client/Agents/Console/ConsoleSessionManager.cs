@@ -263,6 +263,9 @@ public sealed class ConsoleSessionManager(
 
         /// <summary>CB-4403: the open session has a conversation to keep: it was asked something, or goes on with an earlier one.</summary>
         public bool Talked { get; set; }
+
+        /// <summary>CB-4520: the agent has not been told yet that its session was opened again (<see cref="ReopenedNote"/>).</summary>
+        public bool TellReopened { get; set; }
         public CancellationTokenSource? TurnCts { get; set; }
 
         /// <summary>CB-4048: the turn of <see cref="TurnCts"/>; it stays when that turn is over.</summary>
@@ -2013,6 +2016,7 @@ public sealed class ConsoleSessionManager(
         // The board records a start in bypass mode before it happens, one in Auto mode once the session took it.
         if (!checks && !auto && await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false) != wanted) return default;
         var switched = await session.SetModeAsync(wanted, ct).ConfigureAwait(false);
+        if (!switched.Ok) ct.ThrowIfCancellationRequested(); // CB-4520: a Stop is no refusal of the mode
         var refusedAuto = auto && !switched.Ok;
         if (refusedAuto)
         {
@@ -2042,7 +2046,12 @@ public sealed class ConsoleSessionManager(
     private async Task<string?> ReopenInAutoAsync(OpenConsole open, IAcpSession session)
     {
         bool talked;
-        lock (open.Gate) talked = open.Talked;
+        lock (open.Gate)
+        {
+            talked = open.Talked;
+            open.TellReopened |= talked;
+        }
+
         _log.Write(LogKinds.Info, open.Handle, "console session is opened again: a person said yes to Auto mode since it was opened");
         await DropSessionAsync(open.Handle, open, session, AutoReason, onPurpose: true).ConfigureAwait(false);
         lock (open.Gate)
@@ -2112,12 +2121,20 @@ public sealed class ConsoleSessionManager(
         }
 
         // CB-3615: "back to checks" counts from the next turn, also in a session that has been open since before.
-        var (wrong, reopen) = await KeepModeAsync(open, session, mayReopen: true, linked.Token).ConfigureAwait(false);
-        var reopened = false;
-        if (reopen)
+        string? wrong = null;
+        var reopen = false;
+        try
         {
-            bool talked;
-            lock (open.Gate) talked = open.Talked;
+            (wrong, reopen) = await KeepModeAsync(open, session, mayReopen: true, linked.Token).ConfigureAwait(false);
+        }
+        catch (Exception) when (linked.IsCancellationRequested)
+        {
+            // told below
+        }
+
+        // Not when it was stopped meanwhile: the next prompt opens it again.
+        if (reopen && !linked.IsCancellationRequested)
+        {
             var failed = await ReopenInAutoAsync(open, session).ConfigureAwait(false);
             if (failed is not null || open.Session is not { } again)
             {
@@ -2127,9 +2144,18 @@ public sealed class ConsoleSessionManager(
             }
 
             session = again;
-            reopened = talked;
-            (wrong, _) = await KeepModeAsync(open, session, mayReopen: false, linked.Token).ConfigureAwait(false);
+            try
+            {
+                (wrong, _) = await KeepModeAsync(open, session, mayReopen: false, linked.Token).ConfigureAwait(false);
+            }
+            catch (Exception) when (linked.IsCancellationRequested)
+            {
+                // told below
+            }
         }
+
+        // CB-4520: stopped before it began. The page gets the text back, as for a prompt Stop drops from the queue (CB-2672).
+        if (linked.IsCancellationRequested) return StoppedBeforeTurn(open, prompt, by, files, isWake);
 
         if (wrong is { } wrongMode)
         {
@@ -2158,7 +2184,14 @@ public sealed class ConsoleSessionManager(
         }
 
         if (prependGuidance) sentPrompt = WorkGuidance.Prepend(AppFor(open.Handle), sentPrompt);
-        if (reopened && !isSlashCommand) sentPrompt = $"{ReopenedNote}\n\n{sentPrompt}";
+        bool tellReopened;
+        lock (open.Gate)
+        {
+            tellReopened = open.TellReopened && !isSlashCommand;
+            if (tellReopened) open.TellReopened = false;
+        }
+
+        if (tellReopened) sentPrompt = $"{ReopenedNote}\n\n{sentPrompt}";
         AcpDelivery delivery;
         try
         {
@@ -2211,6 +2244,17 @@ public sealed class ConsoleSessionManager(
         }
 
         return delivery;
+    }
+
+    /// <summary>CB-4520: the end of a turn that was stopped, or whose console was closed, before it began.</summary>
+    private static AcpDelivery StoppedBeforeTurn(OpenConsole open, string prompt, string? by, IReadOnlyList<LocalPromptFile> files, bool isWake)
+    {
+        lock (open.Gate)
+        {
+            var reason = open.Closed ? ClosedBeforeTurn : StopDroppedReason;
+            if (!isWake) open.Uploader.Enqueue("prompt.lost", new { text = prompt, by, files = Names(files), reason });
+            return AcpDelivery.Failed(AcpFailure.Cancelled, open.TurnCancelReason ?? reason);
+        }
     }
 
     /// <summary>Writes the end of a turn the board knows, once; false when there is none to write (any more).</summary>
