@@ -18,9 +18,10 @@ public sealed class LocalAttacher : IAsyncDisposable
 {
     private static readonly TimeSpan RetryEvery = TimeSpan.FromSeconds(5);
 
-    private readonly string _handle;
-    private readonly string _name;
-    private readonly string _prefix;
+    // Empty until Name (CB-4427): an mcp server without a handle learns its agent after the sign-in.
+    private string _handle = "";
+    private string _name = "";
+    private string _prefix = "";
     private readonly TextWriter _log;
     private readonly Func<int?, CancellationToken, Task<string?>> _secret;
     private readonly Func<int>? _port;
@@ -46,9 +47,9 @@ public sealed class LocalAttacher : IAsyncDisposable
     /// (or before it ran at all) finds it where it listens now. <paramref name="otherClient"/>: given the port that did not
     /// answer, the port a coordboard client does answer on, or null; the reason then names both.
     /// <paramref name="runningPort"/>: the port of the client that runs with this config, or null
-    /// (<see cref="UnreachableAsync"/>).
+    /// (<see cref="UnreachableAsync"/>). CB-4427: a null <paramref name="handle"/> is given later (<see cref="Name"/>).
     /// </summary>
-    public LocalAttacher(Func<int> port, string handle, TextWriter log, Func<int, CancellationToken, Task<int?>>? otherClient = null,
+    public LocalAttacher(Func<int> port, string? handle, TextWriter log, Func<int, CancellationToken, Task<int?>>? otherClient = null,
         Func<int, CancellationToken, Task<string?>>? secret = null, HttpClient? localApi = null, TimeProvider? clock = null,
         Func<int?>? runningPort = null)
         : this(handle, log,
@@ -69,18 +70,34 @@ public sealed class LocalAttacher : IAsyncDisposable
     {
     }
 
-    private LocalAttacher(string handle, TextWriter log, Func<int?, CancellationToken, Task<string?>> secret, HttpClient localApi, TimeProvider clock)
+    private LocalAttacher(string? handle, TextWriter log, Func<int?, CancellationToken, Task<string?>> secret, HttpClient localApi, TimeProvider clock)
     {
-        // CB-342: "PROJECT/handle" attaches to an agent of another project this client serves.
-        var address = Config.AgentAddress.Parse(handle);
-        _handle = address.Handle;
-        _name = address.ToString();
-        _prefix = address.Prefix;
+        if (handle is not null)
+        {
+            Name(Config.AgentAddress.Parse(handle));
+        }
+
         _log = log;
         _secret = secret;
         _http = localApi;
         _clock = clock;
     }
+
+    /// <summary>CB-4427: whether the agent is known; before, no attach is tried.</summary>
+    public bool Named => _handle.Length > 0;
+
+    /// <summary>Sets the agent. CB-342: "PROJECT/handle" attaches to an agent of another project this client serves.</summary>
+    public void Name(Config.AgentAddress address)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        _name = address.ToString();
+        _prefix = address.Prefix;
+        _handle = address.Handle;
+        _lastReason = null; // "no agent yet" is over
+    }
+
+    /// <summary>CB-4427: there is no agent to attach yet, and why.</summary>
+    public void NoAgent(string why) => Fail(why, retry: false);
 
     /// <summary>The exit code reported when the run ends (on dispose).</summary>
     public int ExitCode { get; set; }
@@ -218,7 +235,7 @@ public sealed class LocalAttacher : IAsyncDisposable
 
     private async Task<(bool Done, bool Retry)> AttemptAsync(bool takeover, CancellationToken ct)
     {
-        if (_final)
+        if (_final || !Named)
         {
             return (false, false);
         }
