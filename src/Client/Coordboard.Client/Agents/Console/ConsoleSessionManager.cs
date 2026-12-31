@@ -108,6 +108,13 @@ public sealed class ConsoleSessionManager(
     /// <summary>CB-1945: why an earlier conversation is opened again: a person chose it on the page.</summary>
     internal const string ContinuedReason = "a person continues this conversation";
 
+    /// <summary>CB-4403: why an open session is opened again after a yes to Auto mode; the page shows it on the reopen line.</summary>
+    internal const string AutoReason = "it works without questions from now on";
+
+    /// <summary>CB-4403: what the agent has to know when its session was opened again in the middle of its work.</summary>
+    internal const string ReopenedNote =
+        "(From the coordboard client: your session was opened again, so that you work without permission questions. Commands and agents you had started in the background have ended; start them again if you still need them.)";
+
     /// <summary>
     /// CB-2525: the events that end a turn on the board. The board can't write them itself, so they are kept (also over a
     /// restart, <see cref="ConsoleSessionMemory"/>) until it has accepted them.
@@ -250,6 +257,12 @@ public sealed class ConsoleSessionManager(
 
         /// <summary>CB-4402: opened in Auto mode, so with the settings that go with it.</summary>
         public bool Auto { get; set; }
+
+        /// <summary>CB-4403: how often it may still be opened again for Auto mode, so not with every turn; none once it refused that mode.</summary>
+        public int AutoTriesLeft { get; set; } = 3;
+
+        /// <summary>CB-4403: the open session has a conversation to keep: it was asked something, or goes on with an earlier one.</summary>
+        public bool Talked { get; set; }
         public CancellationTokenSource? TurnCts { get; set; }
 
         /// <summary>CB-4048: the turn of <see cref="TurnCts"/>; it stays when that turn is over.</summary>
@@ -1597,6 +1610,7 @@ public sealed class ConsoleSessionManager(
             open.OnlyThat = false; // from here on a lost session goes on as any other
             open.Folder = workDir;
             if (!session.Resumed) open.PersonsOwn = false;
+            open.Talked = session.Resumed;
             // CB-4345: decide after open from session.Resumed (not pre-open resume id), so a failed session/load or a
             // reopen that starts a new conversation still delivers the start rules on its first prompt.
             open.GuidanceSent = DefaultAdapters.NormalizeApp(app) == Claude.ClaudeOptions.App || open.AttachedOnly || session.Resumed;
@@ -1665,8 +1679,9 @@ public sealed class ConsoleSessionManager(
     /// Forgets a dead ACP session but keeps the console (its transcript, queue and the agent's session id to resume):
     /// <c>session.lost</c> tells the page, waiting permission requests are denied, and its local MCP token is revoked.
     /// A no-op when the session was already replaced or the console closed (a close disposes the session itself).
+    /// CB-4403: <paramref name="onPurpose"/>, when the client ends it to open it again at once: nothing is reported lost.
     /// </summary>
-    private async Task DropSessionAsync(string handle, OpenConsole open, IAcpSession session, string why)
+    private async Task DropSessionAsync(string handle, OpenConsole open, IAcpSession session, string why, bool onPurpose = false)
     {
         string? token;
         Action<AcpSessionUpdateEvent>? onUpdate;
@@ -1696,12 +1711,16 @@ public sealed class ConsoleSessionManager(
 
         if (onUpdate is not null) session.UpdateReceived -= onUpdate;
         if (token is not null) localTokens.Revoke(token);
-        bool attachedOnly;
-        lock (open.Gate) attachedOnly = open.AttachedOnly;
-        open.Uploader.Enqueue("session.lost", new { reason = why, reopens = !attachedOnly });
-        _log.Write(LogKinds.Error, handle, attachedOnly
-            ? $"attached Kilo session lost ({why}); the person's window ended it or closed"
-            : $"console session lost ({why}); the next prompt or Restart opens a new one");
+        if (!onPurpose)
+        {
+            bool attachedOnly;
+            lock (open.Gate) attachedOnly = open.AttachedOnly;
+            open.Uploader.Enqueue("session.lost", new { reason = why, reopens = !attachedOnly });
+            _log.Write(LogKinds.Error, handle, attachedOnly
+                ? $"attached Kilo session lost ({why}); the person's window ended it or closed"
+                : $"console session lost ({why}); the next prompt or Restart opens a new one");
+        }
+
         await EndSessionAsync(handle, session, lease, why).ConfigureAwait(false);
     }
 
@@ -1967,19 +1986,32 @@ public sealed class ConsoleSessionManager(
     /// <summary>
     /// CB-3615: a Claude Code session works in the mode a person chose last: with checks, or bypass. A stricter mode (plan) stays;
     /// a mode Claude Code went into by itself (its plan was accepted with "edits without asking") ends with the turn. The reason
-    /// when the checks can't be switched on again: then the turn does not start.
+    /// when the checks can't be switched on again: then the turn does not start. CB-4403: Reopen, when a person said yes to Auto
+    /// mode since the session was opened: its settings can only be given to a new process.
     /// </summary>
-    private async Task<string?> KeepModeAsync(OpenConsole open, IAcpSession session, CancellationToken ct)
+    private async Task<(string? Wrong, bool Reopen)> KeepModeAsync(OpenConsole open, IAcpSession session, bool mayReopen, CancellationToken ct)
     {
-        if (DefaultAdapters.NormalizeApp(AppFor(open.Handle)) != Claude.ClaudeOptions.App || session.Modes?.Current is not { } now || now is "plan" or "dontAsk") return null;
+        if (DefaultAdapters.NormalizeApp(AppFor(open.Handle)) != Claude.ClaudeOptions.App || session.Modes?.Current is not { } now || now is "plan" or "dontAsk") return default;
         var wanted = await _host.ConsoleModeAsync(open.Handle, peek: true, ct).ConfigureAwait(false);
-        // CB-4402: the settings that go with Auto mode are given when a session opens. One opened without them stays with checks.
-        if (wanted == Claude.ClaudeStartArgs.AutoModeName && !open.Auto) wanted = "default";
+        // CB-4402: the settings that go with Auto mode are given when a session opens. One opened without them never goes into it.
+        if (wanted == Claude.ClaudeStartArgs.AutoModeName && !open.Auto)
+        {
+            // An agent that can't go on with a conversation keeps the one it has, with checks.
+            lock (open.Gate)
+            {
+                mayReopen &= !open.AttachedOnly && open.AutoTriesLeft > 0 && (session.CanReopen || !open.Talked);
+                if (mayReopen) open.AutoTriesLeft--;
+            }
+
+            if (mayReopen) return (null, true);
+            wanted = "default";
+        }
+
         var checks = wanted == "default";
         var auto = wanted == Claude.ClaudeStartArgs.AutoModeName;
-        if (now == wanted) return null;
+        if (now == wanted) return default;
         // The board records a start in bypass mode before it happens, one in Auto mode once the session took it.
-        if (!checks && !auto && await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false) != wanted) return null;
+        if (!checks && !auto && await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false) != wanted) return default;
         var switched = await session.SetModeAsync(wanted, ct).ConfigureAwait(false);
         var refusedAuto = auto && !switched.Ok;
         if (refusedAuto)
@@ -1987,6 +2019,7 @@ public sealed class ConsoleSessionManager(
             // The model has no Auto mode, and the adapter may stand in one that asks less: with checks then, for the rest of this session.
             _log.Write(LogKinds.Info, open.Handle, $"goes on with permission checks: the session refused Auto mode ({Short(switched.Error)})");
             open.Auto = false;
+            open.AutoTriesLeft = 0;
             checks = true;
             switched = now == "default" ? AcpModeSwitch.Switched(now) : await session.SetModeAsync("default", ct).ConfigureAwait(false);
         }
@@ -1996,10 +2029,44 @@ public sealed class ConsoleSessionManager(
         {
             if ((checks || auto) && !refusedAuto) await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false); // the board shows the mode it runs in
             _log.Write(LogKinds.Info, open.Handle, $"console mode is {switched.Current} from this turn on");
-            return null;
+            return default;
         }
 
-        return !checks ? null : $"the permission checks could not be switched on again ({Short(switched.Error)}): close the console session and open a new one";
+        return checks ? ($"the permission checks could not be switched on again ({Short(switched.Error)}): close the console session and open a new one", false) : default;
+    }
+
+    /// <summary>
+    /// CB-4403: ends the session between two turns and opens it again, now in Auto mode, with the conversation it had. The console,
+    /// its transcript and its queue stay. Null when it is open; else why not.
+    /// </summary>
+    private async Task<string?> ReopenInAutoAsync(OpenConsole open, IAcpSession session)
+    {
+        bool talked;
+        lock (open.Gate) talked = open.Talked;
+        _log.Write(LogKinds.Info, open.Handle, "console session is opened again: a person said yes to Auto mode since it was opened");
+        await DropSessionAsync(open.Handle, open, session, AutoReason, onPurpose: true).ConfigureAwait(false);
+        lock (open.Gate)
+        {
+            // First that conversation or none, which also tries again after a slow start.
+            open.OnlyThat = talked;
+            if (!talked)
+            {
+                // Nothing was said yet, and the app may not have kept an empty conversation.
+                open.LastAcpSessionId = null;
+                open.LostReason = null;
+            }
+        }
+
+        // Not the turn's own token: a Stop would leave the console without a session. A close ends the start by itself.
+        if (await EnsureSessionAsync(open.Handle, open, CancellationToken.None).ConfigureAwait(false)) return null;
+        lock (open.Gate)
+        {
+            if (open.Closed) return ClosedBeforeTurn;
+            open.OnlyThat = false;
+        }
+
+        // Then like any other lost session, so that the prompt still runs.
+        return await EnsureSessionAsync(open.Handle, open, CancellationToken.None).ConfigureAwait(false) ? null : open.OpenError ?? "its session could not be opened again";
     }
 
     private async Task<AcpDelivery> RunTurnAsync(OpenConsole open, string prompt, string? by, TimeSpan timeout, bool isWake, CancellationToken ct,
@@ -2045,7 +2112,26 @@ public sealed class ConsoleSessionManager(
         }
 
         // CB-3615: "back to checks" counts from the next turn, also in a session that has been open since before.
-        if (await KeepModeAsync(open, session, linked.Token).ConfigureAwait(false) is { } wrongMode)
+        var (wrong, reopen) = await KeepModeAsync(open, session, mayReopen: true, linked.Token).ConfigureAwait(false);
+        var reopened = false;
+        if (reopen)
+        {
+            bool talked;
+            lock (open.Gate) talked = open.Talked;
+            var failed = await ReopenInAutoAsync(open, session).ConfigureAwait(false);
+            if (failed is not null || open.Session is not { } again)
+            {
+                failed ??= ClosedBeforeTurn;
+                if (!isWake) open.Uploader.Enqueue("prompt.lost", new { text = prompt, by, files = Names(files), reason = failed });
+                return AcpDelivery.Failed(failed == ClosedBeforeTurn ? AcpFailure.Cancelled : AcpFailure.Refused, failed);
+            }
+
+            session = again;
+            reopened = talked;
+            (wrong, _) = await KeepModeAsync(open, session, mayReopen: false, linked.Token).ConfigureAwait(false);
+        }
+
+        if (wrong is { } wrongMode)
         {
             open.Uploader.Enqueue("error", new { message = wrongMode });
             return AcpDelivery.Failed(AcpFailure.Refused, wrongMode);
@@ -2055,6 +2141,7 @@ public sealed class ConsoleSessionManager(
         {
             if (turn.Ended) return AcpDelivery.Failed(AcpFailure.Cancelled, ClosedBeforeTurn);
             turn.Started = true;
+            open.Talked = true;
             open.Uploader.Enqueue("turn.started", new { source = isWake ? "wake" : "console", by });
         }
 
@@ -2071,6 +2158,7 @@ public sealed class ConsoleSessionManager(
         }
 
         if (prependGuidance) sentPrompt = WorkGuidance.Prepend(AppFor(open.Handle), sentPrompt);
+        if (reopened && !isSlashCommand) sentPrompt = $"{ReopenedNote}\n\n{sentPrompt}";
         AcpDelivery delivery;
         try
         {

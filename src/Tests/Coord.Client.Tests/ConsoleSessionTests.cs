@@ -2938,7 +2938,10 @@ public sealed class ConsoleSessionTests
 
         public string? RefuseModel { get; init; }
 
-        public AcpModes? Modes { get; init; }
+        public AcpModes? Modes { get; set; }
+
+        /// <summary>CB-4403: its sessions can be opened again with their conversation.</summary>
+        public bool CanReopen { get; set; }
 
         public IReadOnlyList<AcpCommand>? Commands { get; set; }
 
@@ -2992,7 +2995,7 @@ public sealed class ConsoleSessionTests
             }
 
             Permissions = permissions;
-            Session = new FakeSession(WaitForCancel, Forgets || resumeSessionId is null ? $"s{n}" : resumeSessionId) { Models = Models, RefuseModel = RefuseModel, Modes = Modes, Commands = Commands, RefuseMode = RefuseMode, RefusedMode = RefusedMode, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null && !Forgets, RefusePrompt = RefusePrompt };
+            Session = new FakeSession(WaitForCancel, Forgets || resumeSessionId is null ? $"s{n}" : resumeSessionId) { Models = Models, RefuseModel = RefuseModel, Modes = Modes, Commands = Commands, RefuseMode = RefuseMode, RefusedMode = RefusedMode, CanReopen = CanReopen, Effort = Effort, RefuseEffort = RefuseEffort, Resumed = resumeSessionId is not null && !Forgets, RefusePrompt = RefusePrompt };
             return Task.FromResult(new AcpOpenResult(Session, null));
         }
 
@@ -3007,6 +3010,8 @@ public sealed class ConsoleSessionTests
         public Task<string> Ended => _ended.Task;
 
         public bool Resumed { get; init; }
+
+        public bool CanReopen { get; init; }
 
         /// <summary>The agent process ends on its own (crash, exit) with this reason.</summary>
         public void Die(string why) => _ended.TrySetResult(why);
