@@ -32,18 +32,18 @@ public static class SessionContinuity
         DefaultAdapters.Resolve(config, app).CanCompact ?? AgentAppCatalog.Default.For(app).DefaultCanCompact;
 
     /// <summary>The context size past which the next wake starts fresh; 0 = never because of size.</summary>
-    public static int ContextLimit(ClientConfig config, string app) =>
+    public static int ContextLimit(ClientConfig config, string app, ProjectLimits? limits = null) =>
         DefaultAdapters.Resolve(config, app).ContextLimitTokens is { } limit
             ? Math.Max(0, limit)
-            : CanCompact(config, app) ? 0 : config.ContextLimitTokens;
+            : CanCompact(config, app) ? 0 : (limits ?? ProjectLimits.None).ContextTokensOn(config);
 
     /// <summary>
     /// CB-2293: the size past which an app that compacts itself is started fresh anyway. Only for an app whose adapter sets
     /// no limit and which compacts (the limit is then 0): its own compaction is trusted up to twice the project limit. Past
     /// that it starts fresh instead of waiting for the app to compact. 0 = no backstop.
     /// </summary>
-    public static int CompactingBackstop(ClientConfig config, string app) =>
-        DefaultAdapters.Resolve(config, app).ContextLimitTokens is null && CanCompact(config, app) ? 2 * config.ContextLimitTokens : 0;
+    public static int CompactingBackstop(ClientConfig config, string app, ProjectLimits? limits = null) =>
+        DefaultAdapters.Resolve(config, app).ContextLimitTokens is null && CanCompact(config, app) ? 2 * (limits ?? ProjectLimits.None).ContextTokensOn(config) : 0;
 
     /// <summary>Why the session cannot be resumed, or null when it can.</summary>
     public static string? CannotResume(ClientConfig config, string app, string? cliSessionId)
@@ -58,8 +58,8 @@ public static class SessionContinuity
         return needsCliSession && string.IsNullOrWhiteSpace(cliSessionId) ? "no resumable conversation was recorded" : null;
     }
 
-    /// <summary>Fresh or continue, from what the client knows before the claim.</summary>
-    public static (bool Fresh, string? Reason) Decide(ClientConfig config, string app, AgentState a)
+    /// <summary>Fresh or continue, from what the client knows before the claim. <paramref name="limits"/>: the project's (null: none known).</summary>
+    public static (bool Fresh, string? Reason) Decide(ClientConfig config, string app, AgentState a, ProjectLimits? limits = null)
     {
         if (a.SessionId is null)
         {
@@ -91,13 +91,13 @@ public static class SessionContinuity
             return (true, why);
         }
 
-        var limit = a.AutoCompact ? ContextLimit(config, app) : 0; // CB-2018: off: the app deals with its own context
+        var limit = a.AutoCompact ? ContextLimit(config, app, limits) : 0; // CB-2018: off: the app deals with its own context
         if (limit > 0 && a.LastContextTokens > limit)
         {
             return (true, $"context {a.LastContextTokens} > {limit} tokens");
         }
 
-        var backstop = a.AutoCompact ? CompactingBackstop(config, app) : 0; // CB-2293
+        var backstop = a.AutoCompact ? CompactingBackstop(config, app, limits) : 0; // CB-2293
         if (backstop > 0 && a.LastContextTokens > backstop)
         {
             return (true, $"context {a.LastContextTokens} > {backstop} tokens: fresh instead of waiting for the app to compact");

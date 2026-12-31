@@ -13,13 +13,12 @@ namespace Coordboard.Client.Agents;
 
 /// <summary>
 /// Starts agent runs and enforces the waking guards of SOP 12:
-/// one run at a time per agent; never restart on the same unread set (3 repeats → <c>stuck</c>);
+/// one run at a time per agent; never restart on the same unread set (as many repeats as the project says → <c>stuck</c>);
 /// exponential back-off after fast failures; fresh session per card or past the context limit, with a
 /// hand-over note; maximum run time; loop stop; pause/resume/revoke; usage-limit reports.
 /// </summary>
 public sealed class AgentHost : IDisposable, IConsoleHost
 {
-    public const int StuckAfterRepeats = 3;
     public static readonly TimeSpan FastFailure = TimeSpan.FromSeconds(60);
 
     /// <summary>CB-3801: how often a run whose program died by itself is started again before the board is told.</summary>
@@ -240,6 +239,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
     public IReadOnlyCollection<AgentState> Agents => _agents.Values.ToList();
 
+    /// <summary>CB-3244: the project's run limits, as the board's last agent list had them.</summary>
+    public ProjectLimits Limits { get; private set; } = ProjectLimits.None;
+
     /// <summary>CB-506: worktree leases currently held by active supervised agents on this host.</summary>
     public IReadOnlyList<ActiveLeaseKey> ActiveWorktreeLeases()
     {
@@ -275,6 +277,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     {
         var asked = askedAt ?? _clock.GetUtcNow();
         SwitchProjectIfChanged();
+        TakeLimits(agents);
         var added = new List<string>();
         var unreported = new List<RunRecord>();
         foreach (var info in agents)
@@ -396,6 +399,17 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         return added;
     }
 
+    /// <summary>CB-3244: the project's limits, before any agent is woken with the old ones. A list without agents says nothing about them.</summary>
+    private void TakeLimits(IReadOnlyList<AgentInfo> agents)
+    {
+        if (agents.Count == 0) return;
+        var limits = ProjectLimits.Of(agents[0]);
+        if (limits == Limits) return;
+        Limits = limits;
+        var cfg = _config.Current;
+        _log.Write(LogKinds.Info, null, $"run limits: {limits.RunMinutesOn(cfg)} min a run, {limits.ContextTokensOn(cfg)} context tokens, stuck after {limits.StuckAfter} repeats");
+    }
+
     /// <summary>
     /// The client was pointed at another project: the agents are saved under the old project, then the new project's
     /// saved state is loaded. Handles repeat across projects, so one project's session never reaches another.
@@ -434,6 +448,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             _detached.Clear();
             _log.Write(LogKinds.Info, null, $"project changed {_project ?? "(none)"} → {now ?? "(none)"}: agents saved, the new project's state loaded");
             _project = now;
+            Limits = ProjectLimits.None; // CB-3244: the new project's come with its agents
             _saved = new ConcurrentDictionary<string, SavedAgent>(_store.Load(_project).Agents, StringComparer.Ordinal);
             _savedAttached = LoadAttached(_store, _project);
         }
@@ -734,7 +749,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             {
                 // CB-675: a conversation that filled up, or that finished its card, is replaced; 60% of the configured
                 // context limit is the budget (the headless runs use the whole limit for a fresh session).
-                var budget = (long)(_config.Current.ContextLimitTokens * 0.6);
+                var budget = (long)(Limits.ContextTokensOn(_config.Current) * 0.6);
                 _ = pusher.NotifyAsync(kilo, new KiloPushContext(
                     c => OpenWorkAsync(handle, c),
                     c => CardInProgressAsync(handle, c),
@@ -980,7 +995,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         lock (a.Gate)
         {
             // CB-32 (SOP 12): continue by default; fresh only when continuing is impossible or the PO asks.
-            (preFresh, freshReason) = SessionContinuity.Decide(cfg, AppOf(a), a);
+            (preFresh, freshReason) = SessionContinuity.Decide(cfg, AppOf(a), a, Limits);
             claimSession = preFresh ? Guid.CreateVersion7() : a.SessionId!.Value;
         }
 
@@ -1243,7 +1258,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             lock (a.Gate)
             {
                 repeats = ++a.SameUnreadRepeats;
-                report = repeats >= StuckAfterRepeats && !a.StuckReported;
+                report = repeats >= Limits.StuckAfter && !a.StuckReported;
                 if (report)
                 {
                     a.StuckReported = true;
@@ -1690,6 +1705,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
     private async Task RunTurnAsync(AgentState a, RunRecord run, string app, string? workDir, string prompt, string project, DrivenCard? driven, RunUsage usage)
     {
         var cfg = _config.Current;
+        var maxRunMinutes = Limits.RunMinutesOn(cfg); // once: a run keeps the limit it started with
         // CB-670: the run's denied tools, read once from its work folder, let the Kilo parser read "I have no Bash tool"
         // as a permission denial (7.8.40 removes a denied tool instead of failing the call).
         usage.DeniedTools = string.IsNullOrWhiteSpace(workDir) ? null
@@ -1760,12 +1776,12 @@ var readOnly = a.Card?.PlanRequired ?? false;
             }
 
             var spec = adapter.Build(new RunContext(a.Handle, project, a.Model, run.SessionId, run.FreshSession, prompt, workDir, token, mcpUrl,
-                IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId, TraceParent: attempt?.TraceParent, MaxRunMinutes: cfg.MaxRunMinutes,
+                IsSupervised: supervised, ReadOnly: readOnly, CliSessionId: a.CliSessionId, TraceParent: attempt?.TraceParent, MaxRunMinutes: maxRunMinutes,
                 Claude: chosen));
             // CB-1204: an agent with an ACP command takes the turn over ACP; when it can't be opened, the same wake runs the CLI.
             try
             {
-                process = await StartAcpTurnAsync(a, workDir, prompt, token, mcpUrl, cfg, run.FreshSession ? null : a.CliSessionId, chosen).ConfigureAwait(false);
+                process = await StartAcpTurnAsync(a, workDir, prompt, token, mcpUrl, cfg, maxRunMinutes, run.FreshSession ? null : a.CliSessionId, chosen).ConfigureAwait(false);
                 process ??= _runner.Start(spec with { Owner = new Acp.AcpProcessOwner(project, a.Handle, run.RunId) });
             }
             catch (Exception e)
@@ -1859,7 +1875,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
             using var timeoutCts = new CancellationTokenSource();
             // CB-2351: the limit is on work: a run that only waits for its background command is not over time.
-            var timeout = BackgroundWork.WorkedTooLongAsync(() => ActivityOf(a), TimeSpan.FromMinutes(cfg.MaxRunMinutes), process.CloseInput, _clock, timeoutCts.Token);
+            var timeout = BackgroundWork.WorkedTooLongAsync(() => ActivityOf(a), TimeSpan.FromMinutes(maxRunMinutes), process.CloseInput, _clock, timeoutCts.Token);
             // CB-497 (sop-v2/13 C1): a supervised run that prints nothing for the idle timeout is *stalled*; a hang must
             // not sit until the time box. Hand-started runs keep their time box only.
             var idleEvery = TimeSpan.FromSeconds(Math.Max(1, cfg.IdleTimeoutSeconds));
@@ -1871,7 +1887,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             var first = await Task.WhenAny(pending);
             if (first == timeout)
             {
-                StopRun(a, run.RunId, RunResults.Timeout, $"run exceeded {cfg.MaxRunMinutes} min of work");
+                StopRun(a, run.RunId, RunResults.Timeout, $"run exceeded {maxRunMinutes} min of work");
             }
             else if (first == watch && await watch)
             {
@@ -3315,11 +3331,11 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// with the board's MCP (the run's URL and token; only to an agent that takes HTTP MCP servers). Null, after telling the
     /// board, when it can't be opened: the caller then starts the headless CLI for the same wake (the MCP path).
     /// </summary>
-    private async Task<IAgentProcess?> StartAcpTurnAsync(AgentState a, string? workDir, string prompt, string token, string mcpUrl, Config.ClientConfig cfg,
+    private async Task<IAgentProcess?> StartAcpTurnAsync(AgentState a, string? workDir, string prompt, string token, string mcpUrl, Config.ClientConfig cfg, int maxRunMinutes,
         string? resumeSessionId = null, Claude.ClaudeStartArgs? sameStart = null)
     {
         if (Console is { } console && string.Equals(mcpUrl, McpUrl, StringComparison.Ordinal)
-            && console.TryCreateWakeProcess(a.Handle, prompt, TimeSpan.FromMinutes(cfg.MaxRunMinutes)) is { } shared)
+            && console.TryCreateWakeProcess(a.Handle, prompt, TimeSpan.FromMinutes(maxRunMinutes)) is { } shared)
         {
             _log.Write(LogKinds.Wake, a.Handle, "wake over the open console session");
             return shared;
@@ -3392,7 +3408,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         _log.Write(LogKinds.Wake, a.Handle, $"wake over ACP ({session.Agent ?? command.Executable}; {(session.Resumed ? "resumed session" : "new session")}; mode {mode ?? "default"}; board MCP {(session.McpPassed ? "passed" : "not passed: the agent's own")})");
-        return new global::Coordboard.Client.Agents.Acp.AcpTurnProcess(session, prompt, TimeSpan.FromMinutes(cfg.MaxRunMinutes),
+        return new global::Coordboard.Client.Agents.Acp.AcpTurnProcess(session, prompt, TimeSpan.FromMinutes(maxRunMinutes),
             failure => _ = ReportAcpAsync(a.Handle, $"ACP turn failed ({failure.Failure}): {Short(failure.Detail)}; the run ended, the next wake tries again"));
 
         static string Short(string? s) => s is null ? "" : s.Length <= 200 ? s : s[..200];

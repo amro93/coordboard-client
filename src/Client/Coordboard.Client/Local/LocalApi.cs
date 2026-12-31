@@ -245,8 +245,8 @@ public static class LocalApi
                     // CB-4349: Claude Code refuses bypass mode for root, so the page doesn't offer it.
                     runsAsRoot = Agents.Claude.ClaudeStartArgs.RunsAsRoot,
                     credentialStore = store.StoreName,
-                    contextLimitTokens = cfg.ContextLimitTokens,
-                    maxRunMinutes = cfg.MaxRunMinutes,
+                    contextLimitTokens = host.Limits.ContextTokensOn(cfg), // CB-3244: what counts here, the project's or a lower one of this computer
+                    maxRunMinutes = host.Limits.RunMinutesOn(cfg),
                 },
                 // CB-584: the machine's build and the agent CLIs (CB-501), for the Devices and builds page.
                 version = AgentReportBuilder.ClientVersion,
@@ -382,8 +382,8 @@ public static class LocalApi
             {
                 limits = new
                 {
-                    cfg.ContextLimitTokens,
-                    cfg.MaxRunMinutes,
+                    ContextLimitTokens = host.Limits.ContextTokensOn(cfg),
+                    MaxRunMinutes = host.Limits.RunMinutesOn(cfg),
                     cfg.MaxConcurrentTasks,
                     runSlots = cfg.RunSlots.OrderBy(r => r.Key, StringComparer.OrdinalIgnoreCase).Select(r => new { app = r.Key, slots = r.Value }),
                 },

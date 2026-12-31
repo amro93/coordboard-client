@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
-  agentAction, getActions, getAgentLog, getRuns, getSessions, getSettings,
+  agentAction, getActions, getAgentLog, getRuns, getSessions, getPolicies,
   openApp, openWorktree, startKiloSession, type Agent,
 } from "@/api/local";
 import { Button, DotText, Empty, StatusBadge, Td, Th } from "@/components/ui";
@@ -23,7 +23,7 @@ export function AgentDrawer({ agent, projectUrl = null, asRoot = false, onClose 
   const runs = useQuery({ queryKey: ["runs", agent.handle], queryFn: () => getRuns(agent.handle), refetchInterval: 5_000 });
   const toolCalls = useQuery({ queryKey: ["agent-log", agent.handle], queryFn: () => getAgentLog(agent.handle), refetchInterval: 5_000 });
   const actionLog = useQuery({ queryKey: ["actions", agent.handle], queryFn: () => getActions(agent.handle), refetchInterval: 5_000 });
-  const settings = useQuery({ queryKey: ["settings"], queryFn: getSettings });
+  const policies = useQuery({ queryKey: ["policies"], queryFn: getPolicies }); // CB-3244: the limit that counts, not only this computer's
   const [confirm, setConfirm] = useState<{ label: string; hint: string; run: () => void; pauses: boolean } | null>(null);
   // CB-582: interrupt and send-message need the operator's words; both ask first.
   const [messageDialog, setMessageDialog] = useState<"interrupt" | "send-message" | null>(null);
@@ -103,7 +103,7 @@ export function AgentDrawer({ agent, projectUrl = null, asRoot = false, onClose 
     ...(runs.data ?? []).slice(-10).map((r) => ({ key: r.runId, at: r.startedAt, kind: t("drawer.run"), what: r.card ?? t("common.none"), note: `${duration(t, r.durationSeconds)} · ${r.result ?? t("common.none")}`, ok: !r.error })),
   ].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()).slice(0, 20);
 
-  const context = agent.lastContextTokens != null ? `${agent.lastContextTokens.toLocaleString()}${settings.data?.contextLimitTokens ? ` / ${settings.data.contextLimitTokens.toLocaleString()}` : ""}` : t("common.none");
+  const context = agent.lastContextTokens != null ? `${agent.lastContextTokens.toLocaleString()}${policies.data?.limits.contextLimitTokens ? ` / ${policies.data.limits.contextLimitTokens.toLocaleString()}` : ""}` : t("common.none");
 
   return (
     <>

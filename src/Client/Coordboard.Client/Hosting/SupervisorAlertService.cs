@@ -21,7 +21,7 @@ public sealed class SupervisorAlertService(
     public Snapshot Take()
     {
         var now = clock.GetUtcNow();
-        var maxRun = TimeSpan.FromMinutes(config.Current.MaxRunMinutes is > 0 and var m ? m : 60);
+        var maxRun = TimeSpan.FromMinutes(host.Limits.RunMinutesOn(config.Current) is > 0 and var m ? m : ClientConfig.BuiltInMaxRunMinutes);
         var runs = host.LiveSessions()
             .Select(r => new SupervisorAlerts.RunSignal(
                 r.Card ?? r.Handle,
