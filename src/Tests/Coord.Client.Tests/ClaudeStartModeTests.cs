@@ -245,6 +245,8 @@ public sealed class ClaudeStartModeTests : IDisposable
         h.Clock.Advance(AgentHost.HooksRetryAfter);
 
         h.Host.BypassReport(Handle).ShouldBe(BypassUse.Usable);
+        h.Host.StartsInBypass(Handle).ShouldBeFalse("the board has not answered to that report yet");
+        h.Host.Find(Handle)!.StartMode = StartModeAnswer.Bypass; // as the next list of agents says it
         h.Host.StartsInBypass(Handle).ShouldBeTrue();
         h.Runner.Started.Count.ShouldBe(1);
     }
