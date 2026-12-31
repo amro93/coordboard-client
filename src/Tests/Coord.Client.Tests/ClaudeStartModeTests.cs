@@ -258,6 +258,111 @@ public sealed class ClaudeStartModeTests : IDisposable
         report.Command.ShouldNotBeNull().ShouldContain("--permission-mode=auto");
     }
 
+    private static void SayYes(HostHarness h) => h.Config.Update(c => c.WorkRulesFingerprint = Coordboard.Client.Setup.WorkRules.Fingerprint([]));
+
+    private static List<string> Rules(JsonElement permissions, string name) => [.. permissions.GetProperty(name).EnumerateArray().Select(r => r.GetString()!)];
+
+    /// <summary>The owner's list and the refusals, with the agent's folder written out (CB-4490).</summary>
+    private void ShouldHoldTheOwnersRules(JsonElement permissions)
+    {
+        var allow = Rules(permissions, "allow");
+        allow.ShouldContain("Bash(git add*)");
+        allow.ShouldContain($"Bash(git push origin agent/{Handle}-*)");
+        allow.ShouldContain(GivenRules.InFolder("Edit(/**)", _work));
+        allow.ShouldNotContain("Edit(/**)", "in a settings file elsewhere it would name that file's own place");
+        var deny = Rules(permissions, "deny");
+        deny.ShouldContain(GivenRules.InFolder("Edit(/.claude/settings.local.json*)", _work));
+        deny.ShouldContain("Bash(git push origin * *)");
+    }
+
+    [Fact]
+    public async Task CB4490_a_run_gets_the_owners_allowed_commands_with_its_start_until_the_yes_is_taken_back()
+    {
+        using var h = Harness(Checks);
+        SayYes(h);
+        var (_, process) = await h.StartRunAsync(Handle);
+        var file = process.Spec.Args.Single(a => a.StartsWith("--settings="))["--settings=".Length..];
+        process.ExitWith(0);
+        file.ShouldNotStartWith(_work, Case.Insensitive, "never a file of the repository");
+        ShouldHoldTheOwnersRules(Permissions(await File.ReadAllTextAsync(file, Ct)));
+
+        h.Config.Update(c => c.WorkRulesFingerprint = null);
+        (await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct)).StartSettings().ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CB4490_a_window_and_a_console_get_them_too_but_not_a_start_in_bypass_mode()
+    {
+        using var h = Harness(Checks);
+        SayYes(h);
+        var window = await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Window, null, ct: Ct);
+        var plan = ClaudeWindow.Plan(h.Config, Handle, _work, null, "coordboard-client", out _, window).ShouldNotBeNull();
+        plan.Args.Count(a => a.StartsWith("--settings")).ShouldBe(1, "Claude Code takes only one");
+        var settings = plan.Settings.ShouldNotBeNull().Content;
+        ShouldHoldTheOwnersRules(Permissions(settings));
+        JsonDocument.Parse(settings).RootElement.GetProperty("env").EnumerateObject().ShouldNotBeEmpty("the git lock stays");
+
+        var console = await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Console, null, ct: Ct);
+        ShouldHoldTheOwnersRules(Permissions(console.Meta!["claudeCode"]!["options"]!["settings"]!.ToJsonString()));
+
+        using var free = Harness(Bypass);
+        SayYes(free);
+        (await free.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct)).StartSettings().ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CB4490_auto_mode_keeps_its_own_settings_beside_the_owners_rules()
+    {
+        using var h = InCloud(Harness(Auto));
+        SayYes(h);
+        var start = await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct);
+        var permissions = Permissions(start.StartSettings()!.ToJsonString());
+        ShouldStayInsideAndAskNobody(permissions);
+        ShouldHoldTheOwnersRules(permissions);
+    }
+
+    [Fact]
+    public async Task CB4490_a_settings_argument_given_by_hand_stays_the_only_one()
+    {
+        using var h = Harness(Checks, adapter: a => a.FreshArgs = [.. a.FreshArgs, "--settings", "mine.json"]);
+        SayYes(h);
+        var (_, process) = await h.StartRunAsync(Handle);
+        process.ExitWith(0);
+        process.Spec.Args.Count(a => a.StartsWith("--settings")).ShouldBe(1);
+        process.Spec.Args.ShouldContain("mine.json");
+    }
+
+    [Fact]
+    public async Task CB4490_a_start_keeps_the_rules_file_of_an_older_client_out_of_git()
+    {
+        Directory.CreateDirectory(Path.Combine(_work, ".git"));
+        using var h = Harness(Checks);
+        await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, peek: true, ct: Ct);
+        File.Exists(Path.Combine(_work, ".git", "info", "exclude")).ShouldBeFalse("only looked at");
+        await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct);
+        await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct);
+        File.ReadAllLines(Path.Combine(_work, ".git", "info", "exclude")).ShouldBe(["/.claude/settings.local.json*"]);
+    }
+
+    [Fact]
+    public void CB4490_writing_the_rules_keeps_them_and_their_copies_out_of_git()
+    {
+        Directory.CreateDirectory(Path.Combine(_work, ".git"));
+        Coordboard.Client.Setup.HeadlessPermissions.Apply(_work, ["Bash(git add*)"], sponsorApproved: true, Handle);
+        File.ReadAllLines(Path.Combine(_work, ".git", "info", "exclude")).ShouldContain("/.claude/settings.local.json*");
+    }
+
+    [Theory]
+    [InlineData("Bash(git add*)", false)]
+    [InlineData("Edit(//somewhere/else/**)", false)]
+    [InlineData("Edit(/**)", true)]
+    public void CB4490_only_a_rule_for_the_agents_folder_is_written_out(string rule, bool changes)
+    {
+        var made = GivenRules.InFolder(rule, _work);
+        if (!changes) made.ShouldBe(rule);
+        else made.ShouldBe($"Edit(/{(OperatingSystem.IsWindows() ? "/" + char.ToLowerInvariant(_work[0]) + _work[2..].Replace('\\', '/') : _work)}/**)");
+    }
+
     [Theory]
     [InlineData(AutoUse.NotCloud, "manual")]
     [InlineData(AutoUse.OwnOption, "plan")]

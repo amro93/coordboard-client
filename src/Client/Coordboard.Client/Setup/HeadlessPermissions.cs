@@ -213,6 +213,7 @@ public static class HeadlessPermissions
 
         var rules = handle is { Length: > 0 } h ? allow.Concat(OwnBranchPush(h)) : allow;
         var path = Path.Combine(folder, ".claude", "settings.local.json");
+        AgentLink.KeepRulesOutOfGit(folder);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var existing = File.Exists(path) ? File.ReadAllText(path) : null;
         var text = Merge(existing, rules, AllDenies(), replaced);
@@ -230,7 +231,6 @@ public static class HeadlessPermissions
     /// <summary>The old file under a new name beside it, out of git. An older copy is never replaced.</summary>
     private static string KeepCopy(string folder, string path, string text)
     {
-        AgentLink.ExcludeFromGit(folder, "/.claude/settings.local.json" + CopySuffix + "*");
         var stem = path + CopySuffix + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
         var copy = stem;
         for (var n = 2; File.Exists(copy); n++) copy = $"{stem}-{n}";

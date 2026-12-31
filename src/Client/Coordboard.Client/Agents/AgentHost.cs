@@ -1744,7 +1744,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             {
                 try
                 {
-                    chosen = await ClaudeStartAsync(a.Handle, Claude.ClaudeStartKind.Run, ClaudeOptions.Program()).ConfigureAwait(false);
+                    chosen = WithOwnersRules(a.Handle, await ClaudeStartAsync(a.Handle, Claude.ClaudeStartKind.Run, ClaudeOptions.Program()).ConfigureAwait(false), workDir, write: true);
                 }
                 catch (InvalidOperationException e)
                 {
@@ -3042,7 +3042,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         if (!peek) foreach (var note in chosen.Notes) _log.Write(LogKinds.Info, handle, $"start option {note.Message}");
         if (chosen.Error is not null) return chosen;
         if (sameStart is not null)
-            return (sameStart.Auto ? chosen.WithAuto() : chosen.WithMode(sameStart.Bypass, RunsAsRoot)).WithGuidance(start, program) with { Env = sameStart.Env };
+            return WithOwnersRules(handle, (sameStart.Auto ? chosen.WithAuto() : chosen.WithMode(sameStart.Bypass, RunsAsRoot)).WithGuidance(start, program) with { Env = sameStart.Env }, folder: null, write: !peek);
 
         // CB-3898: before the board is asked, so it hears whether bypass can be used here at all.
         var env = LockFor(handle, write: !peek);
@@ -3057,7 +3057,46 @@ var readOnly = a.Card?.PlanRequired ?? false;
             else LogNoBypass(handle, cannot);
         }
 
-        return Decided(chosen, mode, env, noAuto).WithGuidance(start, program);
+        var decided = Decided(chosen, mode, env, noAuto).WithGuidance(start, program);
+        return running ? decided : WithOwnersRules(handle, decided, folder: null, write: !peek);
+    }
+
+    /// <summary>
+    /// CB-4490: the start with the owner's allowed commands (<see cref="Claude.GivenRules"/>), so that they don't depend on a file in the
+    /// repository. Also keeps that file out of git from now on, for a folder set up by an older client.
+    /// </summary>
+    /// <param name="handle">The agent.</param>
+    /// <param name="chosen">Its start.</param>
+    /// <param name="folder">The folder it starts in; null: its work folder.</param>
+    /// <param name="write">Whether something starts; else only to show it.</param>
+    internal Claude.ClaudeStartArgs WithOwnersRules(string handle, Claude.ClaudeStartArgs chosen, string? folder, bool write)
+    {
+        var cfg = _config.Current;
+        folder ??= cfg.Agents.GetValueOrDefault(handle)?.WorkDir;
+        if (chosen.Error is not null || chosen.Bypass || string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return chosen;
+        try
+        {
+            if (write) Setup.AgentLink.KeepRulesOutOfGit(folder);
+            if (Claude.GivenRules.For(cfg, handle, folder) is not { } rules) return chosen;
+            // Claude Code takes one --settings. One given by hand on this computer stays, and the folder's own file has to do.
+            var own = DefaultAdapters.Resolve(cfg, Claude.ClaudeOptions.App);
+            if (Claude.ClaudeStartArgs.GivesSettings([.. own.FreshArgs, .. own.ResumeArgs, .. own.ReadOnlyArgs])) return chosen;
+            var file = Path.Combine(ClaudeWindow.SettingsFolder(_config), $"{new AgentAddress(cfg.Project, handle).ToString().Replace('/', '-')}.rules.json");
+            var with = chosen.WithRules(rules, file);
+            if (write)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                File.WriteAllText(file, with.StartSettings()!.ToJsonString());
+            }
+
+            return with;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // It starts all the same: a command that is allowed is asked about then.
+            if (write) _log.Write(LogKinds.Error, handle, $"the allowed commands could not be given to Claude Code at the start: {e.Message}");
+            return chosen;
+        }
     }
 
     /// <summary>CB-4402: whether this client runs in a Claude cloud session, the only place for Auto mode; a test sets its own.</summary>
