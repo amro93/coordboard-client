@@ -5,7 +5,9 @@ using Coordboard.Client.Agents.Acp;
 using Coordboard.Client.Agents.AgentConsole;
 using Coordboard.Client.Agents.Claude;
 using Coordboard.Client.Config;
+using Coordboard.Client.Doctor;
 using Coordboard.Client.Server;
+using NSubstitute;
 using Shouldly;
 using Xunit;
 
@@ -176,19 +178,108 @@ public sealed class ClaudeStartModeTests : IDisposable
         start.Before(["-p", $"--permission-mode={mode}"]).ShouldBe(["-p", $"--permission-mode={mode}"]);
     }
 
-    [Fact]
-    public async Task Bypass_against_a_mode_chosen_for_the_agent_starts_nothing_and_says_so()
+    /// <summary>One computer where the agent can't use bypass mode, for each reason (CB-3898).</summary>
+    private HostHarness CannotBypass(string reason, StartModeAnswer? answer)
     {
-        using var h = Harness(Bypass, agent: a => a.ClaudeOptions = Option("permission-mode", "plan"));
-        var run = await (await h.Host.WakeAsync(Handle, "test")).Run!;
+        var h = Harness(answer, agent: a => a.ClaudeOptions = reason == BypassUse.OwnOption ? Option("permission-mode", "plan") : null);
+        h.Host.RunsAsRoot = reason == BypassUse.Root;
+        if (reason == BypassUse.GitHooks)
+        {
+            h.Host.HooksFolder = Path.Combine(_root, "in-the-way");
+            File.WriteAllText(h.Host.HooksFolder, "a file where the folder should be");
+        }
 
-        run.Error.ShouldNotBeNull().ShouldContain("permission-mode plan");
-        h.Runner.Started.ShouldBeEmpty();
-        h.Api.StartAsks.ShouldAllBe(a => a.Peek); // the board must not record a start that never was
+        return h;
+    }
 
-        h.Api.StartMode = _ => Checks;
-        ModeOf((await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct)).Before(["-p"])).ShouldBe("plan");
-        h.Api.StartAsks.Last().Peek.ShouldBeFalse();
+    [Theory]
+    [InlineData(BypassUse.Root, "manual", true)]
+    [InlineData(BypassUse.Root, "manual", false)]
+    [InlineData(BypassUse.OwnOption, "plan", true)]
+    [InlineData(BypassUse.OwnOption, "plan", false)]
+    [InlineData(BypassUse.GitHooks, "manual", true)]
+    [InlineData(BypassUse.GitHooks, "manual", false)]
+    public async Task CB3898_an_agent_that_cannot_use_bypass_goes_on_with_checks(string reason, string mode, bool newBoard)
+    {
+        using var h = CannotBypass(reason, Bypass);
+        h.Api.ReadsNoBypass = newBoard;
+
+        ModeOf(await RunAsync(h)).ShouldBe(mode, "its own chosen mode counts, as at every start with checks");
+
+        h.Api.NoBypass.ShouldAllBe(r => r == reason);
+        // The board records the start with checks; an older one, which would record one in bypass mode, hears only the question.
+        h.Api.StartAsks.Select(a => a.Peek).ShouldBe(newBoard ? [true, false] : [true]);
+        h.Host.StartsInBypass(Handle).ShouldBeFalse();
+        h.Host.View(h.Host.Find(Handle)!).StartMode.ShouldBe("checks");
+        h.Log.Snapshot().ShouldContain(e => e.Message.Contains("starts with permission checks") && e.Message.Contains(BypassUse.Say(reason)));
+        var report = new AgentReportBuilder(h.Host, h.Config, new GitWorkspaceProbe(), h.Clock, x => x, _home).Build(h.Host.Find(Handle)!);
+        report.Bypass.ShouldBe(reason);
+        report.Command.ShouldNotBeNull().ShouldNotContain("bypass");
+        (report.CannotWorkReason ?? "").ShouldNotContain("start option");
+    }
+
+    [Fact]
+    public async Task CB3898_once_the_cause_is_gone_the_choice_counts_again()
+    {
+        using var h = CannotBypass(BypassUse.GitHooks, Bypass);
+        ModeOf(await RunAsync(h)).ShouldBe("manual");
+        await h.EndedAsync(Handle);
+
+        h.Host.HooksFolder = Path.Combine(_root, "hooks");
+
+        ModeOf((await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct)).Before(["-p"])).ShouldBe("bypassPermissions");
+        h.Host.BypassReport(Handle).ShouldBe(BypassUse.Usable);
+    }
+
+    [Fact]
+    public async Task CB3898_the_hooks_are_tried_again_without_a_start_for_an_agent_that_is_held()
+    {
+        using var h = CannotBypass(BypassUse.GitHooks, Bypass);
+        ModeOf(await RunAsync(h)).ShouldBe("manual");
+        await h.EndedAsync(Handle);
+        h.Clock.Advance(AgentHost.HooksRetryAfter);
+        h.Host.BypassReport(Handle).ShouldBe(BypassUse.GitHooks, "the obstacle is still there");
+
+        File.Delete(h.Host.HooksFolder!);
+        h.Host.BypassReport(Handle).ShouldBe(BypassUse.GitHooks, "looked at a moment ago");
+        h.Clock.Advance(AgentHost.HooksRetryAfter);
+
+        h.Host.BypassReport(Handle).ShouldBe(BypassUse.Usable);
+        h.Host.StartsInBypass(Handle).ShouldBeFalse("the board has not answered to that report yet");
+        h.Host.Find(Handle)!.StartMode = StartModeAnswer.Bypass; // as the next list of agents says it
+        h.Host.StartsInBypass(Handle).ShouldBeTrue();
+        h.Runner.Started.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public void CB3898_the_report_says_whether_bypass_can_be_used_and_only_for_claude_code()
+    {
+        using (var h = Harness(Checks))
+        {
+            h.Host.RunsAsRoot = false;
+            h.Host.BypassReport(Handle).ShouldBe(BypassUse.Usable);
+        }
+
+        using var other = Harness(Checks, app: "fake");
+        other.Host.BypassReport(Handle).ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData("run")]
+    [InlineData("window")]
+    public async Task CB3898_the_preview_shows_the_start_with_checks_and_why(string start)
+    {
+        using var h = CannotBypass(BypassUse.Root, Bypass);
+        h.Host.Find(Handle)!.StartMode = StartModeAnswer.Bypass;
+
+        using var store = new AgentStateStore(Path.Combine(_root, "windows.db"));
+        var opener = new AgentWindowOpener(h.Config, h.Host, store, new AppConversationLocator(_root, _ => null, (_, _, _, _) => Task.FromResult<string?>(null)),
+            Substitute.For<IAppProcesses>(), h.Clock, h.Log);
+        var preview = await h.Host.ClaudeOptions.PreviewAsync(h.Host, Handle, start, null, null, "/opt/coordboard-client", opener, Ct);
+
+        preview.Problems.ShouldBeEmpty();
+        ModeOf(preview.Args.Select(a => a.Text)).ShouldBe("manual");
+        preview.Notes.ShouldContain(n => n.Message.Contains("bypass mode can't be used") && n.Message.Contains("root"));
     }
 
     [Fact]

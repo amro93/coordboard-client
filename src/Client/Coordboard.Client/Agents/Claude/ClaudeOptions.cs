@@ -194,9 +194,9 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         var program = kind == ClaudeStartKind.Console ? ConsoleProgram(local) : Program();
         var chosen = await BuildAsync(options ?? local?.ClaudeOptions, extras ?? local?.ClaudeExtraOptions, kind, agent?.Model, program, ct).ConfigureAwait(false);
         // CB-3615: the board's last word; a start asks again. CB-4345: same start guidance as a real start.
-        chosen = chosen.WithMode(host.StartsInBypass(handle)).WithGuidance(kind, program);
         // CB-4195: a window's line names files. They are written for it, so that it works when a person pastes it.
-        chosen = kind == ClaudeStartKind.Window && chosen.Error is null ? host.WithGitLock(handle, chosen) : chosen with { Env = host.GitLockPreview() };
+        var env = host.LockFor(handle, write: kind == ClaudeStartKind.Window && chosen.Error is null);
+        chosen = host.Decided(chosen, agent?.StartMode == Server.StartModeAnswer.Bypass, env).WithGuidance(kind, program);
         if (chosen.Error is not null) return new(start, null, [], null, null, chosen.Problems, chosen.Notes);
         if (kind == ClaudeStartKind.Console)
         {

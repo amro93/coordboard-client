@@ -108,7 +108,9 @@ public sealed record DoctorContext(
     // CB-697: the Antigravity settings folders whose mcp_config.json the stray-entry check reads (null: not checked).
     IReadOnlyList<string>? AntigravityHomes = null,
     // CB-2286: why the last automatic install of the Claude ACP adapter failed and when it is tried again (null: it did not).
-    Agents.ClaudeAcpInstallState.Failure? AcpInstallFailure = null);
+    Agents.ClaudeAcpInstallState.Failure? AcpInstallFailure = null,
+    // CB-3898: whether an agent starts in bypass mode, as the board last said and as this computer can (null: as the board said).
+    Func<string, bool>? StartsInBypass = null);
 
 public interface IDoctorCheck
 {

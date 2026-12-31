@@ -323,7 +323,7 @@ public sealed partial class AgentReportBuilder
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
                 attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, StartModeByHand: byHand,
-                StartOptions: StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text);
+                StartOptions: StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text, Bypass: _host.BypassReport(a.Handle));
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
@@ -357,7 +357,7 @@ public sealed partial class AgentReportBuilder
             null, null, acpBridge ? null : attached?.AttachedAt,
             McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
             status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a), byHand,
-            StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text, Run: run);
+            StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text, Run: run, Bypass: _host.BypassReport(a.Handle));
     }
 
     /// <summary>CB-3617: a Claude Code agent's own start options, for the board to show; an empty list says that it has none.</summary>

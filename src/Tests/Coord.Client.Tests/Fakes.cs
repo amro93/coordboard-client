@@ -61,12 +61,21 @@ public sealed class FakeServerApi : IServerApi
 
     public ConcurrentQueue<(string Handle, string Start, bool ByHand, bool Peek)> StartAsks { get; } = new();
 
+    /// <summary>CB-3898: why bypass can't be used, as each question said it.</summary>
+    public ConcurrentQueue<string?> NoBypass { get; } = new();
+
+    /// <summary>CB-3898: a board that reads the reason answers "with checks" for it; false: an older one, which doesn't.</summary>
+    public bool ReadsNoBypass { get; set; } = true;
+
     public ConcurrentQueue<string> ChecksChosen { get; } = new();
 
-    public Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, CancellationToken ct)
+    public Task<StartModeAnswer?> AskStartModeAsync(string deviceToken, string project, Guid deviceId, string handle, string start, bool setByHand, bool peek, string? noBypass, CancellationToken ct)
     {
         StartAsks.Enqueue((handle, start, setByHand, peek));
-        return Task.FromResult(StartMode?.Invoke(handle));
+        NoBypass.Enqueue(noBypass);
+        var answer = StartMode?.Invoke(handle);
+        return Task.FromResult(ReadsNoBypass && noBypass is not null && answer?.Mode == StartModeAnswer.Bypass
+            ? answer with { Mode = StartModeAnswer.Checks, Reason = noBypass } : answer);
     }
 
     public Task ChooseChecksAsync(string deviceToken, string project, string handle, CancellationToken ct)

@@ -50,6 +50,31 @@ public sealed record AgentInfo(
     string? StartMode = null, // CB-3615: how a Claude Code agent starts next: checks or bypass (null: another app or an older board: checks)
     IReadOnlyList<string>? HandoverStatuses = null); // CB-2933: every status name that hands a card over in this project (null: an older board)
 
+/// <summary>
+/// CB-3898: whether a Claude Code agent can use bypass mode on this computer, as the client tells the board. Only the reason's name
+/// goes there, no path and no value.
+/// </summary>
+public static class BypassUse
+{
+    public const string Usable = "usable";
+
+    /// <summary>The client runs as root: Claude Code refuses bypass mode for it.</summary>
+    public const string Root = "runs_as_root";
+
+    /// <summary>The agent's own start options on this computer name another permission mode.</summary>
+    public const string OwnOption = "own_option";
+
+    /// <summary>The git hooks that refuse a push to main could not be written.</summary>
+    public const string GitHooks = "git_hooks";
+
+    public static string Say(string reason) => reason switch
+    {
+        Root => "the client runs as root here, and Claude Code refuses bypass mode for root",
+        OwnOption => "this agent's own start options name another permission mode",
+        _ => "the git hooks that refuse a push to main could not be written",
+    };
+}
+
 /// <summary>CB-3615: the board's answer before a start: <c>checks</c> or <c>bypass</c>, why, and who chose it when.</summary>
 public sealed record StartModeAnswer(string Mode, string Reason, string? By = null, DateTimeOffset? At = null)
 {
@@ -285,7 +310,8 @@ public sealed record AgentReport(
     StartOptionsReport? StartOptions = null, // CB-3617: only for a Claude Code agent
     HttpAddressUse? HttpAddress = null, // CB-3350: null when it never called the old address
     string? QueuedGate = null, // CB-2816: its test that waits for its turn ("CB-12 review (#2, eta ~12 min)"), whatever the status reason says
-    OwnRunReport? Run = null); // CB-4263: null when no run of the client's own goes
+    OwnRunReport? Run = null, // CB-4263: null when no run of the client's own goes
+    string? Bypass = null); // CB-3898: BypassUse, for a Claude Code agent
 
 /// <summary>
 /// CB-4263: the run this client started for the agent and that still goes, whatever the status says (one that waits in the gate
