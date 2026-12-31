@@ -1,9 +1,27 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { clearCliPath, installCli, setCliPath, type CliInstallResult, type CliStatus } from "@/api/local";
+import { clearCliPath, installCli, recheckClis, setCliPath, type CliInstallResult, type CliStatus } from "@/api/local";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui";
+
+/** CB-3177: for an app that was installed or changed by hand while the client runs. */
+export function RecheckClis() {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const recheck = useMutation({
+    mutationFn: recheckClis,
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["state"] }),
+  });
+  return (
+    <>
+      <Button hint={t("hint.cliRecheck")} onClick={() => recheck.mutate()} disabled={recheck.isPending} data-testid="cli-recheck">
+        {t(recheck.isPending ? "build.rechecking" : "build.recheck")}
+      </Button>
+      {recheck.error && <p className="w-full text-[11.5px] text-status-stuck-text [overflow-wrap:anywhere]" role="alert">{(recheck.error as Error).message}</p>}
+    </>
+  );
+}
 
 /** CB-655: one agent CLI in the Devices and builds card: its self-check and a path setting validated by --version. */
 export function CliPathRow({ cli }: { cli: CliStatus }) {

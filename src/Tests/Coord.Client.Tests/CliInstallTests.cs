@@ -46,6 +46,29 @@ public sealed class CliInstallTests
     }
 
     [Fact]
+    public async Task CB3177_an_app_installed_by_hand_since_the_check_is_not_asked_for_again()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        using var config = NewConfig(temp);
+        var runner = new ScriptedRunner(temp);
+        var byHand = false;
+        var registry = new AgentCliRegistry([new KiloCli()], runner, find: _ => null,
+            installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>(byHand ? [new(runner.InstalledPath, "npm global")] : []),
+            recipeInstalls: NoRecipeInstalls, configuredPath: _ => null);
+        var approval = new FakeApproval();
+        var service = new CliInstallService(registry, new CliPathService(config, registry), runner, approval, AgentStateStore.InMemory(), config,
+            new FakeTimeProvider(HostHarness.Start));
+        (await registry.EnsureCheckedAsync()).Single().Available.ShouldBeFalse();
+
+        byHand = true;
+        var result = await service.InstallAsync("kilo");
+
+        result.Outcome.ShouldBe(CliInstallService.AlreadyAvailable);
+        approval.Calls.ShouldBe(0);
+    }
+
+    [Fact]
     public async Task A_refused_install_runs_nothing_and_saves_nothing()
     {
         using var temp = new TempDir();

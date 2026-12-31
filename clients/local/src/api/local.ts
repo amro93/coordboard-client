@@ -276,6 +276,8 @@ export const setCliPath = (cli: string, path: string) =>
   apiFetch<CliStatus>(`${BASE}/clis/${encodeURIComponent(cli)}/path`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) });
 export const clearCliPath = (cli: string) =>
   apiFetch<void>(`${BASE}/clis/${encodeURIComponent(cli)}/path`, { method: "DELETE" });
+/** CB-3177: looks for every agent CLI again; answers when that is done. */
+export const recheckClis = () => apiFetch<CliStatus[]>(`${BASE}/clis/recheck`, { method: "POST" });
 /** CB-89: the outcome of one console action (a wake answers Started, Paused, AtLimit, NothingNew, ...). */
 export type AgentActionResult = { ok: boolean; result: string };
 /** CB-656: install a missing CLI; the client asks the PO on the board first and installs only after Approve. */

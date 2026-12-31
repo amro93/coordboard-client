@@ -429,8 +429,14 @@ public static class CommandResolver
     /// <summary>The full path of the command, or null when it is not installed.</summary>
     public static string? TryFind(string command) => TryFindIn(command, null, null);
 
+    /// <summary>
+    /// CB-3177: the same without the configured path. The self-check looks this way: its own last choice is a configured path too,
+    /// and would come back as "PATH", before a newer install and before a setting that was taken away.
+    /// </summary>
+    public static string? TryFindUnconfigured(string command) => TryFindIn(command, null, null, configured: false);
+
     /// <summary>CB-1588: testable seam; null profile or search path means the process environment.</summary>
-    internal static string? TryFindIn(string command, string? userProfile, string? searchPath)
+    internal static string? TryFindIn(string command, string? userProfile, string? searchPath, bool configured = true)
     {
         if (Path.IsPathRooted(command) || command.Contains(Path.DirectorySeparatorChar) || command.Contains(Path.AltDirectorySeparatorChar))
         {
@@ -443,7 +449,7 @@ public static class CommandResolver
             return File.Exists(command) ? command : null;
         }
 
-        if (Configured.TryGetValue(command, out var configured) && File.Exists(configured)) return configured;
+        if (configured && Configured.TryGetValue(command, out var path) && File.Exists(path)) return path;
         return OnPath(command, searchPath) ?? (IsClaude(command) ? BundledClaude() : IsKilo(command) ? KiloInstall(userProfile) : null);
     }
 

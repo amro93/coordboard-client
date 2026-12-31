@@ -1314,6 +1314,7 @@ public sealed class AgentCliRegistry
     private readonly TimeSpan _checkTimeout;
     private readonly ConcurrentDictionary<string, CliStatus> _statuses = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CliStatus> _recipeStatuses = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string?> _settings = new(StringComparer.OrdinalIgnoreCase); // CB-3177: the paths as last seen
 
     public AgentCliRegistry(IEnumerable<IAgentCli> clis, IProcessRunner? runner = null, Func<string, string?>? find = null, TimeSpan? checkTimeout = null, Func<string, string?>? configuredPath = null,
         Func<IAgentCli, CancellationToken, Task<IReadOnlyList<CliInstall>>>? installs = null,
@@ -1326,7 +1327,7 @@ public sealed class AgentCliRegistry
             .Where(r => !_clis.ContainsKey(DefaultAdapters.NormalizeApp(r.Cli)))
             .ToDictionary(r => DefaultAdapters.NormalizeApp(r.Cli), StringComparer.OrdinalIgnoreCase);
         _runner = runner ?? new SystemProcessRunner();
-        _find = find ?? CommandResolver.TryFind;
+        _find = find ?? CommandResolver.TryFindUnconfigured;
         _installs = installs ?? ((cli, ct) => CliDetection.FindAsync(cli, _runner, ct));
         _recipeInstalls = recipeInstalls ?? ((recipe, ct) => CliInstallCatalog.RecipeLocationsAsync(recipe, _runner, ct));
         _checkTimeout = checkTimeout ?? TimeSpan.FromSeconds(10);
@@ -1338,7 +1339,11 @@ public sealed class AgentCliRegistry
             if (!_clis.Values.Any(c => string.Equals(c.Command, recipe.Command, StringComparison.OrdinalIgnoreCase)))
                 CommandResolver.SetConfigured(recipe.Command, _configuredPath?.Invoke(recipe.Cli));
         }
+
+        foreach (var name in _clis.Keys.Concat(_recipes.Keys)) _settings[name] = Setting(name);
     }
+
+    private string? Setting(string name) => _configuredPath?.Invoke(name) is { Length: > 0 } path ? path : null;
 
     public IReadOnlyList<CliStatus> Statuses => _statuses.Values.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
 
@@ -1555,33 +1560,113 @@ public sealed class AgentCliRegistry
     {
         var cli = Get(name) ?? throw new InvalidOperationException($"unknown agent CLI {name}");
         var status = CliInstallCatalog.WithPin(await CheckPathAsync(cli, path, "setting", ct).ConfigureAwait(false));
-        _statuses[cli.Name] = status;
+        _statuses.TryAdd(cli.Name, status); // CB-3177: a path that is refused does not replace what is known
         return status;
+    }
+
+    /// <summary>
+    /// CB-3177: looks for one app again now, once the checks that run have ended, so that an app installed by hand is seen before
+    /// an install is asked for. Null for an app nobody here knows.
+    /// </summary>
+    public async Task<CliStatus?> CheckNowAsync(string name, CancellationToken ct = default)
+    {
+        name = DefaultAdapters.NormalizeApp(name);
+        await Settled.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        ct.ThrowIfCancellationRequested();
+        if (_clis.TryGetValue(name, out var cli))
+            return _statuses[cli.Name] = CliInstallCatalog.WithPin(await CheckOneAsync(cli, ct).ConfigureAwait(false));
+        if (_recipes.TryGetValue(name, out var recipe))
+            return _recipeStatuses[recipe.Cli] = CliInstallCatalog.WithPin(await CheckRecipeAsync(recipe, ct).ConfigureAwait(false));
+        return null;
     }
 
     /// <summary>
     /// CB-3387: a path that was just checked and saved is the app's status at once, also for an app without a run adapter (the
     /// Claude ACP adapter): the new check only follows, and until then the list said "not installed" right after its install.
+    /// CB-3177: it keeps the installs that were found before.
     /// </summary>
     public void Remember(CliStatus status)
     {
         ArgumentNullException.ThrowIfNull(status);
         var name = DefaultAdapters.NormalizeApp(status.Name);
-        if (_clis.TryGetValue(name, out var cli)) _statuses[cli.Name] = CliInstallCatalog.WithPin(status);
-        else if (_recipes.TryGetValue(name, out var recipe)) _recipeStatuses[recipe.Cli] = CliInstallCatalog.WithPin(status);
+        if (_clis.TryGetValue(name, out var cli)) _statuses[cli.Name] = WithInstalls(_statuses, cli.Name);
+        else if (_recipes.TryGetValue(name, out var recipe)) _recipeStatuses[recipe.Cli] = WithInstalls(_recipeStatuses, recipe.Cli);
+
+        CliStatus WithInstalls(ConcurrentDictionary<string, CliStatus> known, string key)
+        {
+            var found = known.GetValueOrDefault(key)?.Candidates ?? [];
+            if (status is { Path: { } path, Candidates: null })
+            {
+                bool IsIt(CliCandidate c) => string.Equals(c.Path, path, StringComparison.OrdinalIgnoreCase);
+                if (!found.Any(IsIt)) found = [new CliCandidate(path, "setting", status.Version, status.Available, true), .. found];
+                status = status with { Candidates = [.. found.Select(c => c with { InUse = IsIt(c) })] };
+            }
+
+            return CliInstallCatalog.WithPin(status);
+        }
+    }
+
+    /// <summary>CB-3177: ends when the checks that were started have ended, however they ended.</summary>
+    public Task Settled
+    {
+        get
+        {
+            lock (_checkGate)
+            {
+                return AfterAsync(Task.WhenAll(_check ?? Task.CompletedTask, _recipeCheck ?? Task.CompletedTask),
+                    () => Task.FromResult<IReadOnlyList<CliStatus>>([]));
+            }
+        }
+    }
+
+    /// <summary>CB-3177: checks every app and recipe again, for the page's Re-check; ends when both checks have.</summary>
+    public Task RecheckAsync()
+    {
+        lock (_checkGate)
+        {
+            var (check, recipes) = (_check ?? Task.CompletedTask, _recipeCheck ?? Task.CompletedTask);
+            _check = Task.Run(() => AfterAsync(check, () => CheckAllAsync()));
+            _recipeCheck = Task.Run(() => AfterAsync(recipes, () => CheckRecipesAsync()));
+            return Task.WhenAll(_check, _recipeCheck);
+        }
+    }
+
+    /// <summary>CB-3177: the path about to be saved by the client itself, which checks again on its own.</summary>
+    internal void Expect(string name, string? path) => _settings[DefaultAdapters.NormalizeApp(name)] = path;
+
+    /// <summary>
+    /// CB-3177: client.json changed. When a path in it did (<c>coordboard-client cli set-path</c> in a terminal, an edit by hand),
+    /// everything is checked again. True when it did.
+    /// </summary>
+    public bool FollowSettings()
+    {
+        var changed = false;
+        foreach (var (name, was) in _settings)
+        {
+            var now = Setting(name);
+            if (string.Equals(was, now, StringComparison.Ordinal)) continue;
+            _settings[name] = now;
+            changed = true;
+        }
+
+        if (changed) Invalidate();
+        return changed;
     }
 
     /// <summary>
     /// CB-655: a path change invalidates the cached self-check. CB-3387: every check that had been started runs again by
     /// itself, once the one still running has ended (so an old answer never comes last), and the apps keep their last known
-    /// status until then: dropping them made every other app "not found" for as long as the client ran.
+    /// status until then: dropping them made every other app "not found" for as long as the client ran. False when no check of
+    /// both kinds had been started, so none follows by itself.
     /// </summary>
-    public void Invalidate()
+    public bool Invalidate()
     {
         lock (_checkGate)
         {
+            var follows = _check is not null && _recipeCheck is not null;
             if (_check is { } check) _check = Task.Run(() => AfterAsync(check, () => CheckAllAsync()));
             if (_recipeCheck is { } recipes) _recipeCheck = Task.Run(() => AfterAsync(recipes, () => CheckRecipesAsync()));
+            return follows;
         }
     }
 

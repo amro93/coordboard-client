@@ -37,6 +37,7 @@ public sealed class CliPathService(ConfigStore config, AgentCliRegistry clis, IP
         var name = DefaultAdapters.NormalizeApp(cli);
         var status = await CheckAsync(name, path, ct).ConfigureAwait(false);
         if (!status.Available) throw new InvalidOperationException(status.Reason ?? "the path did not run --version");
+        clis.Expect(name, status.Path);
         config.Update(c => c.AgentClis[name] = new AgentCliPath { Path = status.Path });
         if (name == Acp.AcpRegistry.ClaudeAdapter) CommandResolver.UsesInstalledClaude = false; // CB-2286: another adapter is tried as it is
         // CB-655 MUST: runs and lookups resolve through CommandResolver; keep it on the saved path.
@@ -49,10 +50,12 @@ public sealed class CliPathService(ConfigStore config, AgentCliRegistry clis, IP
     public void Clear(string cli)
     {
         var name = DefaultAdapters.NormalizeApp(cli);
+        clis.Expect(name, null);
         config.Update(c => c.AgentClis.Remove(name));
         if (name == Acp.AcpRegistry.ClaudeAdapter) CommandResolver.UsesInstalledClaude = false;
-        if (CommandOf(name) is { } command) CommandResolver.SetConfigured(command, null);
-        clis.Invalidate();
+        // CB-3177: the check that follows gives the runs their new path. Until then they keep the old one: an app that is only
+        // in a detected folder, not on PATH, would not be found at all.
+        if (!clis.Invalidate() && CommandOf(name) is { } command) CommandResolver.SetConfigured(command, null);
     }
 
     /// <summary>The binary name for the resolver: the adapter's, else the install recipe's (an adapterless CLI).</summary>

@@ -301,6 +301,178 @@ public sealed class CliPathTests
         config.Current.AgentClis.ContainsKey("antigravity").ShouldBeFalse();
     }
 
+    /// <summary>Claude Code in a detected folder (not on PATH) and OpenCode, with a client.json; every file that is there runs.</summary>
+    private static (AgentCliRegistry Clis, CliPathService Paths, ConfigStore Config, string Detected) TwoApps(TempDir temp, Func<string, bool>? fails = null)
+    {
+        var detected = Path.Combine(temp.Path, "detected-claude");
+        File.WriteAllText(detected, "");
+        var config = new ConfigStore(Path.Combine(temp.Path, "client.json"));
+        var runner = new Runner(spec =>
+        {
+            var p = new FakeProcess(spec);
+            p.Emit("2.6.7");
+            p.ExitWith(fails?.Invoke(spec.FileName) == true ? 7 : 0);
+            return p;
+        });
+        var clis = new AgentCliRegistry([new ClaudeCodeCli(), new OpenCodeCli()], runner,
+            find: command => command == "opencode" ? "/usr/local/bin/opencode" : null,
+            configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null,
+            installs: (cli, _) => Task.FromResult<IReadOnlyList<CliInstall>>(cli.Name == "claude-code" && File.Exists(detected) ? [new(detected, "~/.local/bin")] : []),
+            recipeInstalls: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]));
+        return (clis, new CliPathService(config, clis), config, detected);
+    }
+
+    private static CliStatus Of(AgentCliRegistry clis, string name) => clis.Statuses.Single(s => s.Name == name);
+
+    [Fact]
+    public async Task CB3177_a_saved_path_keeps_every_app_and_its_installs()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var (clis, paths, config, detected) = TwoApps(temp);
+        using var _ = config;
+        await clis.RecheckAsync();
+        var own = Path.Combine(temp.Path, "own-claude");
+        await File.WriteAllTextAsync(own, "");
+
+        await paths.SetAsync("claude-code", own);
+
+        // At once, while the new check may still run, and also when it has ended.
+        Check();
+        await clis.Settled;
+        Check();
+
+        void Check()
+        {
+            clis.Statuses.ShouldAllBe(s => s.Available);
+            Of(clis, "claude-code").Candidates!.Select(c => (c.Path, c.InUse)).ShouldBe([(own, true), (detected, false)]);
+            Of(clis, "opencode").Candidates!.Single().Path.ShouldBe("/usr/local/bin/opencode");
+        }
+    }
+
+    [Fact]
+    public async Task CB3177_an_app_only_in_a_detected_folder_is_still_found_after_its_path_is_cleared()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var (clis, paths, config, detected) = TwoApps(temp);
+        using var _ = config;
+        var own = Path.Combine(temp.Path, "own-claude");
+        await File.WriteAllTextAsync(own, "");
+        await paths.SetAsync("claude-code", own);
+        await clis.RecheckAsync();
+
+        paths.Clear("claude-code");
+
+        CommandResolver.TryFind("claude").ShouldNotBeNull("a run that starts before the check has ended finds it too");
+        await clis.Settled;
+        (Of(clis, "claude-code").Path, Of(clis, "claude-code").Source).ShouldBe((detected, "detected at ~/.local/bin"));
+        CommandResolver.TryFind("claude").ShouldBe(detected);
+    }
+
+    [Fact]
+    public async Task CB3177_a_second_check_does_not_take_its_own_last_choice_for_PATH()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var older = Path.Combine(temp.Path, "older");
+        await File.WriteAllTextAsync(older, "");
+        List<CliInstall> installs = [new(older, "npm global")];
+        var cli = new FakeAgentCli("cb3177-not-on-path");
+        var runner = new Runner(spec =>
+        {
+            var p = new FakeProcess(spec);
+            p.Emit(spec.FileName == older ? "1.0.0" : "2.0.0");
+            p.ExitWith(0);
+            return p;
+        });
+        var clis = new AgentCliRegistry([cli], runner, installs: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([.. installs]),
+            recipeInstalls: (_, _) => Task.FromResult<IReadOnlyList<CliInstall>>([]));
+        await clis.CheckAllAsync();
+        CommandResolver.TryFind(cli.Command).ShouldBe(older);
+
+        await clis.CheckAllAsync();
+        clis.Statuses.Single().Source.ShouldBe("detected at npm global");
+
+        installs.Add(new("/newer/tool", "desktop app"));
+        await clis.CheckAllAsync();
+        clis.Statuses.Single().Path.ShouldBe("/newer/tool", "a newer install is taken");
+    }
+
+    [Fact]
+    public async Task CB3177_a_path_that_is_refused_leaves_the_list_as_it_was()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var bad = Path.Combine(temp.Path, "bad");
+        await File.WriteAllTextAsync(bad, "");
+        var (clis, paths, config, detected) = TwoApps(temp, fails: path => path == bad);
+        using var _ = config;
+        await clis.RecheckAsync();
+
+        await Should.ThrowAsync<InvalidOperationException>(() => paths.SetAsync("claude-code", bad));
+
+        (Of(clis, "claude-code").Available, Of(clis, "claude-code").Path).ShouldBe((true, detected));
+    }
+
+    [Fact]
+    public async Task CB3177_a_path_changed_in_the_file_is_followed_and_any_other_change_starts_no_check()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var (clis, _, config, _) = TwoApps(temp);
+        using var __ = config;
+        await clis.RecheckAsync();
+        var own = Path.Combine(temp.Path, "own-claude");
+        await File.WriteAllTextAsync(own, "");
+
+        config.Update(c => c.MaxRunMinutes = 17);
+        clis.FollowSettings().ShouldBeFalse();
+        config.Update(c => c.AgentClis["claude-code"] = new AgentCliPath { Path = own });
+        clis.FollowSettings().ShouldBeTrue();
+
+        await clis.Settled;
+        (Of(clis, "claude-code").Path, Of(clis, "claude-code").Source).ShouldBe((own, "setting"));
+        CommandResolver.TryFind("claude").ShouldBe(own);
+        clis.FollowSettings().ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task CB3177_the_clients_own_change_of_a_path_is_not_followed_a_second_time()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var (clis, paths, config, _) = TwoApps(temp);
+        using var __ = config;
+        var followed = 0;
+        config.Changed += _ => followed += clis.FollowSettings() ? 1 : 0;
+        var own = Path.Combine(temp.Path, "own-claude");
+        await File.WriteAllTextAsync(own, "");
+
+        await paths.SetAsync("claude-code", own);
+        paths.Clear("claude-code");
+
+        followed.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CB3177_an_app_put_in_a_known_folder_by_hand_is_found_by_the_recheck()
+    {
+        using var scope = CommandResolver.Isolate();
+        using var temp = new TempDir();
+        var (clis, _, config, detected) = TwoApps(temp);
+        using var __ = config;
+        File.Delete(detected);
+        await clis.RecheckAsync();
+        Of(clis, "claude-code").Available.ShouldBeFalse();
+
+        await File.WriteAllTextAsync(detected, "");
+        (await clis.CheckNowAsync("claude"))!.Path.ShouldBe(detected);
+        await clis.RecheckAsync();
+
+        Of(clis, "claude-code").Available.ShouldBeTrue();
+    }
+
     private sealed class Runner(Func<ProcessSpec, FakeProcess> start) : IProcessRunner
     {
         public IAgentProcess Start(ProcessSpec spec) => start(spec);
