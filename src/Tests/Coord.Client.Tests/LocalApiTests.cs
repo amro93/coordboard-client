@@ -503,6 +503,12 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CB3177_the_recheck_needs_the_pages_sign_in()
+    {
+        (await _client.SendAsync(Req(HttpMethod.Post, "/api/local/clis/recheck", admin: false))).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+    }
+
+    [Fact]
     public async Task Installing_a_missing_cli_asks_the_board_and_installs_nothing_when_refused()
     {
         // CB-656: the console's Install button asks the PO through the board's approval request; a refusal installs nothing.

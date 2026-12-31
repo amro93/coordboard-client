@@ -18,6 +18,32 @@ test("the console lists every detected install and marks the one in use", async 
   const claude = page.getByTestId("cli-candidates-claude-code");
   await expect(claude).toContainText("~/.local/bin");
 });
+test("CB-3177: Re-check looks for the apps again, says while it does, and says why when it can't", async ({ page }) => {
+  await mockConsole(page);
+  let fails = false;
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  await page.route(/\/api\/local\/clis\/recheck$/, async (route) => {
+    expect(route.request().method()).toBe("POST");
+    if (fails) return route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ detail: "no room on the disk" }) });
+    await held;
+    await route.fulfill({ json: [] });
+  });
+  await page.goto("/#/devices");
+  const button = page.getByTestId("cli-recheck");
+  await button.click();
+  await expect(button).toHaveText("Checking…");
+  await expect(button).toBeDisabled();
+  const state = page.waitForRequest(/\/api\/local\/state$/);
+  answer();
+  await state;
+  await expect(button).toHaveText("Re-check");
+  await expect(page.getByTestId("cli-candidates-kilo")).toBeVisible();
+
+  fails = true;
+  await button.click();
+  await expect(page.getByRole("alert")).toContainText("no room on the disk");
+});
 test("a CLI path can be edited, checked and saved, a bad one is refused, and the change is audited", async ({ page }) => {
   await mockConsole(page);
   const posts: string[] = [];

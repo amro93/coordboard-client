@@ -184,10 +184,19 @@ public static class ClientApp
         s.AddSingleton<Agents.Acp.IAcpSessionClient, Agents.Acp.AcpSessionClient>();
         s.AddSingleton<AgentCliRegistry>(sp =>
         {
-            CommandResolver.UsesInstalledClaude = config.Current.AgentClis.GetValueOrDefault(AcpRegistry.ClaudeAdapter)?.UseInstalledClaude == true; // CB-2286
-            return new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
+            UseInstalledClaude();
+            var clis = new AgentCliRegistry(sp.GetServices<IAgentCli>(), sp.GetRequiredService<IProcessRunner>(),
                 find: o.CliFind, installs: o.CliInstalls,
                 configuredPath: name => config.Current.AgentClis.TryGetValue(name, out var p) ? p.Path : null);
+            // CB-3177: a path changed in client.json from outside (`coordboard-client cli set-path`, by hand) counts at once.
+            config.Changed += _ =>
+            {
+                if (clis.FollowSettings()) UseInstalledClaude();
+            };
+            return clis;
+
+            void UseInstalledClaude() => // CB-2286
+                CommandResolver.UsesInstalledClaude = config.Current.AgentClis.GetValueOrDefault(AcpRegistry.ClaudeAdapter)?.UseInstalledClaude == true;
         });
         s.AddSingleton(sp => ClaudeAcpInstallState.For(config, sp.GetRequiredService<TimeProvider>())); // CB-2286
         AddProjectServices(s, config);

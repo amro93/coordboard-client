@@ -20,7 +20,7 @@ import { ProjectsPanel } from "@/components/projects-panel";
 import { SetupPanel } from "@/components/setup-panel";
 import { SettingsForm } from "@/components/settings-form";
 import { Card, Dl } from "@/components/ui";
-import { CliPathRow } from "@/components/cli-path-row";
+import { CliPathRow, RecheckClis } from "@/components/cli-path-row";
 import { BuildUpdate } from "@/components/build-update";
 
 export function PageHeading({ title, subtitle }: { title: string; subtitle?: string }) {
@@ -142,7 +142,10 @@ export function DevicesPage({ device, answering, setupRequested, version, port, 
             [t("build.update"), <BuildUpdate key="u" version={version} lastUpdate={lastUpdate} />],
           ]}
         />
-        <h3 className="mt-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("build.clis")}</h3>
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("build.clis")}</h3>
+          <RecheckClis />
+        </div>
         {clis.length === 0 ? (
           <p className="mt-1 text-xs text-muted-foreground">{t("build.noClis")}</p>
         ) : (

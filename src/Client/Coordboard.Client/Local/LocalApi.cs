@@ -547,12 +547,19 @@ public static class LocalApi
                 return Results.Problem(e.Message);
             }
         });
-        api.MapDelete("/clis/{cli}/path", (string cli, CliPathService paths, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue) =>
+        api.MapDelete("/clis/{cli}/path", async (string cli, CliPathService paths, AgentCliRegistry clis, AgentStateStore store, ConfigStore config, TimeProvider clock, ClientActionQueue queue, CancellationToken ct) =>
         {
             var oldPath = paths.Get(cli);
             paths.Clear(cli);
             Record(store, config, clock, $"cli:{cli}", "clear-path", oldPath ?? "(none)", true, queue);
+            await clis.Settled.WaitAsync(ct); // CB-3177: the page then reads what is used now, not the path just cleared
             return Results.NoContent();
+        });
+        // CB-3177: look for every agent CLI again, for one that was installed or changed by hand while the client runs.
+        api.MapPost("/clis/recheck", async (AgentCliRegistry clis, CliPathService paths, CancellationToken ct) =>
+        {
+            await clis.RecheckAsync().WaitAsync(ct);
+            return Results.Json(await CliStatusesAsync(clis, paths, ct), Json);
         });
         // CB-656: install a missing CLI. It asks the PO on the board first and installs only after Approve; the call stays
         // open while the request waits (the project's approval wait), then reports what happened.

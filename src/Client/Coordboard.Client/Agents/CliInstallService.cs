@@ -66,7 +66,8 @@ public sealed class CliInstallService(
             return new(name, Failed, reason);
         }
 
-        var present = await CurrentAsync(name, ct).ConfigureAwait(false);
+        // CB-3177: looked for again now: nobody is asked to approve an app that was installed by hand meanwhile.
+        var present = await clis.CheckNowAsync(name, ct).ConfigureAwait(false) ?? await CurrentAsync(name, ct).ConfigureAwait(false);
         var upgrade = present is { Available: true } && CliInstallCatalog.IsNewerPinned(present.Version, recipe.Version);
         if (present is { Available: true } && !upgrade)
         {
