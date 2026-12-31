@@ -322,7 +322,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             {
                 // CB-3822: the pause of the app on this computer came from that limit. Left alone it held every agent of the app
                 // until the old time, or until the client was started again.
-                _slots.Shorten(ProviderOf(a), info.LimitUntil);
+                _slots.Shorten(ProviderOf(a), info.LimitUntil, AccountOf(a));
                 _log.Write(LogKinds.Limit, info.Handle, info.LimitUntil is { } end ? $"the board shortened the usage limit: until {end:u}" : "the board cleared the usage limit");
                 _ = WakeAsync(info.Handle, "usage limit cleared on the board");
             }
@@ -485,6 +485,9 @@ public sealed class AgentHost : IDisposable, IConsoleHost
         return DefaultAdapters.NormalizeApp(local?.App ?? a.App ?? "generic");
     }
 
+    /// <summary>CB-3187: the account a usage limit of this agent belongs to, when it is less than the whole app.</summary>
+    private string? AccountOf(AgentState a) => MachineSlots.AccountOf(ProviderOf(a), a.Model);
+
     /// <summary>
     /// CB-2493: asked before an agent's messages and card are claimed; a reason holds the agent back (its first check has not
     /// ended yet, or a check showed that a push to the main branch was not refused).
@@ -505,7 +508,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
             if (a.Running || a.Waking || Console?.IsTurnRunning(handle) == true) return "the agent is working now";
             if (AttachedFor(handle) is not null) return "a person has this agent's session open";
             var app = ProviderOf(a);
-            if (!_slots.TryAcquire(app, out _, out var why)) return why;
+            if (!_slots.TryAcquire(app, out _, out var why, AccountOf(a))) return why;
             a.SlotApp = app;
             a.Waking = true;
             a.CheckStop = stop;
@@ -805,7 +808,7 @@ public sealed class AgentHost : IDisposable, IConsoleHost
 
             // CB-342: the machine's run slots and provider pauses, shared by every project this client serves.
             var app = ProviderOf(a);
-            if (!_slots.TryAcquire(app, out var retryAt, out var why))
+            if (!_slots.TryAcquire(app, out var retryAt, out var why, AccountOf(a)))
             {
                 _log.Write(LogKinds.Wake, handle, $"waits: {why}; tries again at {retryAt:HH:mm:ss} UTC ({reason})");
                 _metrics?.Record(Hosting.MetricSeries.SlotRefusals, handle);
@@ -1969,7 +1972,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
                     }
                     else
                     {
-                        _slots.Pause(app, until);
+                        _slots.Pause(app, until, AccountOf(a));
                     }
 
                     await Driver.TripBreakerAsync(project, a.Handle, app, kind, until, classified.Reason, CancellationToken.None);
@@ -2275,8 +2278,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             ReleaseSlot(a);
             if (usage.LimitHit && usage.LimitUntil is { } pauseUntil)
             {
-                // CB-342: one subscription per machine: the app pauses for every agent here, in every project.
-                _slots.Pause(ProviderOf(a), pauseUntil);
+                // CB-342: one subscription per machine: the app pauses for every agent here that spends it (CB-3187), in every project.
+                _slots.Pause(ProviderOf(a), pauseUntil, AccountOf(a));
             }
 
             a.RunTask = null;
@@ -4772,7 +4775,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
             turnedAway = a.TurnedAway;
         }
 
-        if (_slots.WhyPaused(ProviderOf(a)) is { } paused)
+        if (_slots.WhyPaused(ProviderOf(a), AccountOf(a)) is { } paused)
         {
             return paused
                    + (turnedAway is null ? "" : "; work is waiting for this agent");
