@@ -394,8 +394,20 @@ public static class AgentLink
     /// <summary>
     /// CB-4490: Claude Code's rules file of this folder and its copies, out of git before the agent's first "git add -A": once a commit
     /// has it, Claude Code ignores every allowed command in it for good.
+    /// CB-4511: a precaution, so it never stops what it goes with (the owner's yes, a start). Answers why it couldn't be done, or null.
     /// </summary>
-    public static void KeepRulesOutOfGit(string folder) => ExcludeFromGit(folder, "/.claude/settings.local.json*");
+    public static string? KeepRulesOutOfGit(string folder)
+    {
+        try
+        {
+            ExcludeFromGit(folder, "/.claude/settings.local.json*");
+            return null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return e.Message;
+        }
+    }
 
     /// <summary>
     /// The written settings hold this machine's paths: keep them out of commits (the repository's info/exclude, shared by

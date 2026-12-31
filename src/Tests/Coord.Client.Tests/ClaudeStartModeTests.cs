@@ -345,6 +345,20 @@ public sealed class ClaudeStartModeTests : IDisposable
     }
 
     [Fact]
+    public async Task CB4511_an_exclude_file_that_cannot_be_written_costs_neither_the_yes_nor_the_allowed_commands()
+    {
+        Directory.CreateDirectory(Path.Combine(_work, ".git", "info", "exclude")); // a folder in its place: no write can work
+        Coordboard.Client.Setup.HeadlessPermissions.Apply(_work, ["Bash(git add*)"], sponsorApproved: true, Handle);
+        (await File.ReadAllTextAsync(Path.Combine(_work, ".claude", "settings.local.json"), Ct)).ShouldContain("Bash(git add*)");
+
+        using var h = Harness(Checks);
+        SayYes(h);
+        var start = await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Run, null, ct: Ct);
+        ShouldHoldTheOwnersRules(Permissions(start.StartSettings().ShouldNotBeNull().ToJsonString()));
+        h.Log.Snapshot().ShouldContain(e => e.Message.Contains("could not be kept out of git"));
+    }
+
+    [Fact]
     public void CB4490_writing_the_rules_keeps_them_and_their_copies_out_of_git()
     {
         Directory.CreateDirectory(Path.Combine(_work, ".git"));
