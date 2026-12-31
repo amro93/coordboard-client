@@ -88,7 +88,8 @@ public static class McpStdioCommand
         StreamWriter? file = null;
         try
         {
-            var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "coordboard-cb", "logs");
+            // CB-4427: Create, because a new user's folder may not exist yet: its path is "" then, and the log went into the app's folder.
+            var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create), "coordboard-cb", "logs");
             Directory.CreateDirectory(logDir);
             var stream = new FileStream(Path.Combine(logDir, handle is null ? "mcp.log" : $"mcp-{handle.Replace('/', '-')}.log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
             file = new StreamWriter(stream) { AutoFlush = true };
