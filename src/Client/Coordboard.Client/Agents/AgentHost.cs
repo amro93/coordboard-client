@@ -3064,8 +3064,40 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// <summary>CB-3898: whether this client runs as root, so that Claude Code refuses bypass mode; a test sets its own.</summary>
     internal bool RunsAsRoot { get; set; } = Claude.ClaudeStartArgs.RunsAsRoot;
 
-    /// <summary>CB-3898: why the git hooks could not be written at the last start; null when they were, or none has started yet.</summary>
+    /// <summary>CB-3898: why the git hooks could not be written when last tried; null when they were, or none has started yet.</summary>
     private volatile string? _hooksUnwritten;
+    private long _hooksTriedAt;
+
+    /// <summary>How long an obstacle to the git hooks counts before the client looks again.</summary>
+    internal static readonly TimeSpan HooksRetryAfter = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// CB-3898: whether the git hooks still can't be written. Tried again here and not only at a start: with checks the agent may be
+    /// held for its command list, so without this no start would come that finds the folder in order.
+    /// </summary>
+    private bool HooksStillUnwritten()
+    {
+        if (_hooksUnwritten is null) return false;
+        if (_clock.GetElapsedTime(Volatile.Read(ref _hooksTriedAt)) >= HooksRetryAfter) TryHooks();
+        return _hooksUnwritten is not null;
+    }
+
+    private IReadOnlyDictionary<string, string>? TryHooks()
+    {
+        var folder = GitLockFolder();
+        Volatile.Write(ref _hooksTriedAt, _clock.GetTimestamp());
+        try
+        {
+            var env = Claude.GitLock.Install(folder);
+            _hooksUnwritten = null;
+            return env;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _hooksUnwritten = $"they could not be written to {folder} ({e.Message})";
+            return null;
+        }
+    }
 
     /// <summary>
     /// CB-3898: why the agent can't use bypass mode on this computer (<see cref="Server.BypassUse"/>); null when nothing stands
@@ -3074,7 +3106,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
     public string? NoBypass(string handle) => NoBypass(ClaudeOptions.ForReport(handle, null, null));
 
     private string? NoBypass(Claude.ClaudeStartArgs chosen) =>
-        chosen.NoBypass(RunsAsRoot) ?? (_hooksUnwritten is null ? null : Server.BypassUse.GitHooks);
+        chosen.NoBypass(RunsAsRoot) ?? (HooksStillUnwritten() ? Server.BypassUse.GitHooks : null);
 
     /// <summary>
     /// CB-3615: the environment with the lock inside git, its hooks written; null where they can't be. CB-4195: also for the window's
@@ -3173,19 +3205,9 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     private IReadOnlyDictionary<string, string>? GitLockEnv(string handle)
     {
-        var folder = GitLockFolder();
-        try
-        {
-            var env = Claude.GitLock.Install(folder);
-            _hooksUnwritten = null;
-            return env;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            _hooksUnwritten = $"they could not be written to {folder} ({e.Message})";
-            _log.Write(LogKinds.Error, handle, $"the git hooks that refuse a push to main: {_hooksUnwritten}");
-            return null;
-        }
+        if (TryHooks() is { } env) return env;
+        _log.Write(LogKinds.Error, handle, $"the git hooks that refuse a push to main: {_hooksUnwritten}");
+        return null;
     }
 
     /// <summary>CB-3881: the environment a start would get from <see cref="GitLockEnv"/>, to show it: no hook is written.</summary>

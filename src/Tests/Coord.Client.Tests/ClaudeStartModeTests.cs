@@ -232,6 +232,24 @@ public sealed class ClaudeStartModeTests : IDisposable
     }
 
     [Fact]
+    public async Task CB3898_the_hooks_are_tried_again_without_a_start_for_an_agent_that_is_held()
+    {
+        using var h = CannotBypass(BypassUse.GitHooks, Bypass);
+        ModeOf(await RunAsync(h)).ShouldBe("manual");
+        await h.EndedAsync(Handle);
+        h.Clock.Advance(AgentHost.HooksRetryAfter);
+        h.Host.BypassReport(Handle).ShouldBe(BypassUse.GitHooks, "the obstacle is still there");
+
+        File.Delete(h.Host.HooksFolder!);
+        h.Host.BypassReport(Handle).ShouldBe(BypassUse.GitHooks, "looked at a moment ago");
+        h.Clock.Advance(AgentHost.HooksRetryAfter);
+
+        h.Host.BypassReport(Handle).ShouldBe(BypassUse.Usable);
+        h.Host.StartsInBypass(Handle).ShouldBeTrue();
+        h.Runner.Started.Count.ShouldBe(1);
+    }
+
+    [Fact]
     public void CB3898_the_report_says_whether_bypass_can_be_used_and_only_for_claude_code()
     {
         using (var h = Harness(Checks))
