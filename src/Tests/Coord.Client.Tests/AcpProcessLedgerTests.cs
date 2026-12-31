@@ -57,6 +57,8 @@ public sealed class AcpProcessLedgerTests : IDisposable
     {
         var process = Process.Start(new ProcessStartInfo("dotnet", [FakeAgent, "acp-child"]) { UseShellExecute = false })!;
         _started.Add(process);
+        // CB-4246: Windows does not name a program in the first moment after its start; a row written then would hold no name.
+        SpinWait.SpinUntil(() => ProcessIdentity.Of(process.Id) is { Program.Length: > 0 }, TimeSpan.FromSeconds(30)).ShouldBeTrue();
         return process;
     }
 
@@ -75,7 +77,18 @@ public sealed class AcpProcessLedgerTests : IDisposable
     private int[] Pids() => FakeAgentPids.Read(PidFile);
 
     /// <summary>CB-4271: until the fake agents and their children run. Each is a dotnet start, which a busy machine takes seconds for.</summary>
-    private Task StartedAsync(int processes) => HostHarness.Eventually(() => Pids().Length == processes, 30_000);
+    private async Task StartedAsync(int processes)
+    {
+        try
+        {
+            await HostHarness.Eventually(() => Pids().Length == processes, 30_000);
+        }
+        catch (Exception e)
+        {
+            // CB-4246: the count alone did not tell a process that never came from a line that got lost.
+            throw new InvalidOperationException($"{processes} processes were awaited; the file holds: {string.Join(", ", Pids().Select(p => $"{p}{(Runs(p) ? "" : " (ended)")}"))}", e);
+        }
+    }
 
     private static bool Runs(int pid) => ProcessIdentity.Of(pid) is not null;
 
@@ -168,6 +181,44 @@ public sealed class AcpProcessLedgerTests : IDisposable
         line.Message.ShouldContain($"process {other.Id}");
         line.Message.ShouldContain("it is left running");
     }
+
+    /// <summary>CB-4246: Windows may not name a program at one moment. Before, one such moment left the agent running for good.</summary>
+    [Fact]
+    public async Task A_program_that_has_no_name_for_a_moment_is_looked_at_again_and_ended()
+    {
+        var left = Endless();
+        _store.SaveAcpProcess(RowOf(left));
+        var looks = 0;
+
+        await new AcpProcessLedger(_store, _log, $"{NextClient}@1", NextClient, Nameless(until: () => ++looks > 3)).ReapAsync();
+
+        Runs(left.Id).ShouldBeFalse();
+        looks.ShouldBe(4);
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+        _log.Snapshot().ShouldHaveSingleItem().Message.ShouldEndWith("which an earlier client had left running");
+    }
+
+    [Fact]
+    public async Task A_program_that_stays_without_a_name_is_left_running_and_is_ended_by_a_later_client_that_can_name_it()
+    {
+        var left = Endless();
+        _store.SaveAcpProcess(RowOf(left));
+
+        await new AcpProcessLedger(_store, _log, $"{NextClient}@1", NextClient, Nameless(until: () => false)).ReapAsync();
+
+        Runs(left.Id).ShouldBeTrue();
+        _store.LoadAcpProcesses().ShouldHaveSingleItem().Pid.ShouldBe(left.Id);
+        _log.Snapshot().ShouldHaveSingleItem().Message.ShouldContain("a program this client can't see: it is left running");
+
+        await NewClient().ReapAsync();
+
+        Runs(left.Id).ShouldBeFalse();
+        _store.LoadAcpProcesses().ShouldBeEmpty();
+    }
+
+    /// <summary>The real process, without the name of its program until then.</summary>
+    private static Func<int, ProcessIdentity?> Nameless(Func<bool> until) =>
+        pid => until() ? ProcessIdentity.Of(pid) : ProcessIdentity.Of(pid) is { } now ? now with { Program = "" } : null;
 
     /// <summary>CB-4053: process groups and replaced files are seen on Linux only, and setsid makes the group.</summary>
     private static bool SeesGroups => Directory.Exists("/proc") && GracefulStop.SetSid() is not null;

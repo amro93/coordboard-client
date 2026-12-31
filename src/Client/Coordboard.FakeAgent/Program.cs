@@ -198,6 +198,9 @@ public static class Program
         {
             try
             {
+                // CB-4246: one at a time. On Linux .NET keeps two that append apart neither by a lock nor by the system's own
+                // append: both write where the file ended when they opened it, and one line is lost.
+                using var turn = new FileStream(file + ".turn", FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
                 File.AppendAllText(file, Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "\n");
                 return;
             }
