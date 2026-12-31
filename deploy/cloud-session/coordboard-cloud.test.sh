@@ -653,14 +653,15 @@ expect "it says so" said "Nothing to remove"
 
 # Another client of the same user beside it, with its own settings, that runs from the folder of an update.
 set_up_to_remove
-cp "$work/other/coordboard-client" "$shares/coordboard-cb-client-abc1234/coordboard-client"
+install -m 755 "$work/other/coordboard-client" "$shares/coordboard-cb-client-abc1234/coordboard-client"
 env HOME="$home" "$shares/coordboard-cb-client-abc1234/coordboard-client" serve --config "$work/other/client.json" > /dev/null 2>&1 < /dev/null &
 second=$!; sleep 1
+expect "another client runs from an update's folder" kill -0 "$second"
 expect "remove beside another client ends well" cloud "$kept" remove --yes
 expect "the other client runs on" kill -0 "$second"
 expect "its folder stays" test -f "$shares/coordboard-cb-client-abc1234/coordboard-client"
 expect "and the keyring it uses" test -f "$shares/keyrings/login.keyring"
-kill "$second"
+kill "$second" || true
 
 # An agent that the client started can't remove the client from under itself.
 set_up_to_remove
