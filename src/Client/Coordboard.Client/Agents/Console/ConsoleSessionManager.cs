@@ -48,6 +48,9 @@ public interface IConsoleHost
 
     /// <summary>CB-2080: the agent's live Kilo session (<c>kilo serve</c>) registered on this client, or null when none runs.</summary>
     KiloSessionTarget? KiloSession(string handle);
+
+    /// <summary>CB-3244: the project's run limits, for the time a console turn may take.</summary>
+    ProjectLimits Limits => ProjectLimits.None;
 }
 
 /// <summary>CB-2309: what became of the agent's own run when a person took over.</summary>
@@ -1316,7 +1319,7 @@ public sealed class ConsoleSessionManager(
                     }
                 }
 
-                await RunTurnAsync(open, prompt.Text, prompt.By, TimeSpan.FromMinutes(_config.Current.MaxRunMinutes), isWake: false, CancellationToken.None, prompt.Files).ConfigureAwait(false);
+                await RunTurnAsync(open, prompt.Text, prompt.By, TimeSpan.FromMinutes(_host.Limits.RunMinutesOn(_config.Current)), isWake: false, CancellationToken.None, prompt.Files).ConfigureAwait(false);
             }
 #pragma warning disable CA1031 // a console turn failure is reported as an event, never crashes the client
             catch (Exception e)

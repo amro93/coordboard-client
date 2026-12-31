@@ -35,14 +35,20 @@ public sealed class ClientConfig
     /// </summary>
     public string? BoardWebUrl { get; set; }
 
-    /// <summary>A run whose context passed this many tokens makes the next wake start a fresh session.</summary>
-    public int ContextLimitTokens { get; set; } = 150_000;
+    /// <summary>CB-3244: the values this file gets when nobody chose one; they bound no project's limit (<see cref="Agents.ProjectLimits"/>).</summary>
+    public const int BuiltInContextLimitTokens = 150_000, BuiltInMaxRunMinutes = 60;
+
+    /// <summary>
+    /// A run whose context passed this many tokens makes the next wake start a fresh session. The project's own limit counts
+    /// when it is lower, or when this one is the built-in value: read it through <see cref="Agents.ProjectLimits"/>.
+    /// </summary>
+    public int ContextLimitTokens { get; set; } = BuiltInContextLimitTokens;
 
     /// <summary>
     /// A run that worked longer than this is killed and reported as <c>timeout</c>. Time in which its turn has ended and only
-    /// a background command runs does not count (CB-2351).
+    /// a background command runs does not count (CB-2351). Beside the project's limit it counts as <see cref="ContextLimitTokens"/> does.
     /// </summary>
-    public int MaxRunMinutes { get; set; } = 60;
+    public int MaxRunMinutes { get; set; } = BuiltInMaxRunMinutes;
 
     /// <summary>
     /// CB-497 (sop-v2/15, chaos C1): a supervised run that prints nothing for this many seconds is *stalled*: it is
