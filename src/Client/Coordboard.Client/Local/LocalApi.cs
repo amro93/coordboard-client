@@ -256,7 +256,7 @@ public static class LocalApi
                 clis = await CliStatusesAsync(clis, paths, ct),
                 agents = host.Agents.Select(host.View).OrderBy(a => a.Handle, StringComparer.Ordinal),
                 // CB-2919: the agents that wait for the yes to the command list, can't work, or may change files elsewhere.
-                rules = Setup.RulesOverview.Read(cfg, bypass: host.StartsInBypass).Where(r => r.WaitsForYes || !r.CanWork || r.Wider is not null)
+                rules = Setup.RulesOverview.Read(cfg, bypass: host.StartsUnasked).Where(r => r.WaitsForYes || !r.CanWork || r.Wider is not null)
                     .Select(r => new { r.Handle, r.CanWork, r.Why, r.WaitsForYes, r.Wider }),
                 // CB-728: the last update from the board (updated, or rolled back with its reason).
                 lastUpdate = Update.ClientBuilds.Read(Update.ClientBuilds.PathFor(config.FilePath))?.LastUpdate,

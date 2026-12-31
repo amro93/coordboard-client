@@ -196,7 +196,7 @@ public sealed class ClaudeOptions(ConfigStore config, ClaudeHelp? help = null)
         // CB-3615: the board's last word; a start asks again.
         // CB-4195: a window's line names files. They are written for it, so that it works when a person pastes it.
         var env = host.LockFor(handle, write: kind == ClaudeStartKind.Window && chosen.Error is null);
-        chosen = host.Decided(chosen, agent?.StartMode == Server.StartModeAnswer.Bypass, env);
+        chosen = host.Decided(chosen, agent?.StartMode, env, await host.NoAutoAsync(chosen, program, ct).ConfigureAwait(false));
         if (chosen.Error is not null) return new(start, null, [], null, null, chosen.Problems, chosen.Notes);
         if (kind == ClaudeStartKind.Console)
         {

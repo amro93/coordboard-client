@@ -3039,22 +3039,65 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var chosen = await ClaudeOptions.ForStartAsync(handle, start, Find(handle)?.Model, program, ct, starts: !peek && !running).ConfigureAwait(false);
         if (!peek) foreach (var note in chosen.Notes) _log.Write(LogKinds.Info, handle, $"start option {note.Message}");
         if (chosen.Error is not null) return chosen;
-        if (sameStart is not null) return chosen.WithMode(sameStart.Bypass, RunsAsRoot) with { Env = sameStart.Env };
+        if (sameStart is not null) return (sameStart.Auto ? chosen.WithAuto() : chosen.WithMode(sameStart.Bypass, RunsAsRoot)) with { Env = sameStart.Env };
 
         // CB-3898: before the board is asked, so it hears whether bypass can be used here at all.
         var env = LockFor(handle, write: !peek);
         var cannot = NoBypass(chosen);
+        var noAuto = await NoAutoAsync(chosen, program, ct).ConfigureAwait(false); // CB-4402: the same for Auto mode
         // Where it can't, ask first without saying that something starts: an older board says "bypass" all the same, and would record
         // a start in it that never was.
-        var bypass = await BypassNowAsync(handle, start, peek || cannot is not null, cannot, ct).ConfigureAwait(false);
+        var mode = await ModeNowAsync(handle, start, peek || cannot is not null, cannot, noAuto, ct).ConfigureAwait(false);
         if (cannot is not null && !peek)
         {
-            if (!bypass) await BypassNowAsync(handle, start, peek: false, cannot, ct).ConfigureAwait(false);
+            if (mode != Server.StartModeAnswer.Bypass) mode = await ModeNowAsync(handle, start, peek: false, cannot, noAuto, ct).ConfigureAwait(false);
             else LogNoBypass(handle, cannot);
         }
 
-        return Decided(chosen, bypass, env);
+        return Decided(chosen, mode, env, noAuto);
     }
+
+    /// <summary>CB-4402: whether this client runs in a Claude cloud session, the only place for Auto mode; a test sets its own.</summary>
+    internal bool InCloud { get; set; } = Claude.AutoMode.InCloud();
+
+    /// <summary>
+    /// CB-4402: why a start can't be in Auto mode on this computer (<see cref="Server.AutoUse"/>); null when it can. It then starts with
+    /// permission checks, whatever the board says.
+    /// </summary>
+    internal async Task<string?> NoAutoAsync(Claude.ClaudeStartArgs chosen, string? program, CancellationToken ct = default) =>
+        !InCloud ? Server.AutoUse.NotCloud
+            : NoAuto(chosen, (await ClaudeOptions.HelpAsync(program ?? ClaudeOptions.Program(), ct).ConfigureAwait(false))?.Version);
+
+    private string? NoAuto(Claude.ClaudeStartArgs chosen, string? version)
+    {
+        // Settings given by hand would take the place of the ones that go with the mode.
+        var own = DefaultAdapters.Resolve(_config.Current, Claude.ClaudeOptions.App);
+        return chosen.NoBypass(root: false) is not null || Claude.ClaudeStartArgs.GivesSettings([.. own.FreshArgs, .. own.ResumeArgs, .. own.ReadOnlyArgs])
+                ? Server.AutoUse.OwnOption
+            : _hooksUnwritten is not null ? Server.AutoUse.GitHooks
+            : !Claude.AutoMode.Knows(version) ? Server.AutoUse.OldClaude
+            : null;
+    }
+
+    /// <summary>CB-4402: what the board hears of it; null for an agent of another app, and until Claude Code has said its version.</summary>
+    public string? AutoReport(string handle)
+    {
+        if (!IsClaude(handle)) return null;
+        if (!InCloud) return Server.AutoUse.NotCloud;
+        // Read once per installed version; a report does not wait for the first time.
+        var help = ClaudeOptions.HelpAsync(ClaudeOptions.Program());
+        return help.IsCompletedSuccessfully ? NoAuto(ClaudeOptions.ForReport(handle, null, null), help.Result?.Version) ?? Server.AutoUse.Open : null;
+    }
+
+    /// <summary>CB-4402: whether the agent starts in Auto mode next, as the board last said and as this computer can.</summary>
+    public bool StartsInAuto(string handle) => Find(handle)?.StartMode == Server.StartModeAnswer.Auto && AutoReport(handle) == Server.AutoUse.Open;
+
+    /// <summary>Whether nobody is asked at the agent's next start: in bypass mode or in Auto mode. For the checks of whether it can work.</summary>
+    public bool StartsUnasked(string handle) => StartsInBypass(handle) || StartsInAuto(handle);
+
+    /// <summary>The start in the mode that comes next, for a report.</summary>
+    internal Claude.ClaudeStartArgs WithNextMode(string handle, Claude.ClaudeStartArgs chosen) =>
+        StartsInAuto(handle) ? chosen.WithAuto() : chosen.WithMode(StartsInBypass(handle));
 
     private void LogNoBypass(string handle, string cannot) =>
         _log.Write(LogKinds.Info, handle, $"starts with permission checks: bypass mode can't be used, {Server.BypassUse.Say(cannot)}");
@@ -3081,32 +3124,40 @@ var readOnly = a.Card?.PlanRequired ?? false;
     internal IReadOnlyDictionary<string, string>? LockFor(string handle, bool write) => write ? GitLockEnv(handle) : GitLockPreview();
 
     /// <summary>The start with its mode and the lock. CB-3898: bypass that can't be used here is a start with checks, and a note says why.</summary>
-    internal Claude.ClaudeStartArgs Decided(Claude.ClaudeStartArgs chosen, bool bypass, IReadOnlyDictionary<string, string>? env)
+    /// <param name="chosen">The agent's own options.</param>
+    /// <param name="mode">What the board said (<see cref="Server.StartModeAnswer"/>).</param>
+    /// <param name="env">The lock's environment; null: its hooks could not be written.</param>
+    /// <param name="noAuto">CB-4402: why Auto mode can't be used here; null when it can.</param>
+    internal Claude.ClaudeStartArgs Decided(Claude.ClaudeStartArgs chosen, string? mode, IReadOnlyDictionary<string, string>? env, string? noAuto)
     {
+        var bypass = mode == Server.StartModeAnswer.Bypass;
+        var auto = mode == Server.StartModeAnswer.Auto;
+        if (env is null) noAuto ??= Server.AutoUse.GitHooks;
         // Without the hooks a push still asks with checks; in bypass mode they are what is left.
         var cannot = NoBypass(chosen) ?? (env is null ? Server.BypassUse.GitHooks : null);
-        var decided = chosen.WithMode(bypass && cannot is null, RunsAsRoot);
+        var decided = auto && noAuto is null ? chosen.WithAuto() : chosen.WithMode(bypass && cannot is null, RunsAsRoot);
         if (decided.Error is not null) return decided;
         var notes = decided.Notes.ToList();
         if (bypass && cannot is not null) notes.Add(new("", $"It starts with permission checks: bypass mode can't be used, {Server.BypassUse.Say(cannot)}."));
+        if (auto && noAuto is not null) notes.Add(new("", $"It starts with permission checks: Auto mode can't be used, {Server.AutoUse.Say(noAuto)}."));
         if (env is null) notes.Add(new("", $"It starts without the git hooks that refuse a push to main: {_hooksUnwritten}."));
         return decided with { Notes = notes, Env = env ?? decided.Env };
     }
 
     /// <summary>
-    /// CB-3615: whether the agent starts in bypass mode now. Only a clear yes of the board counts: not reachable, an older board, no
-    /// answer yet or a person who no longer answers for this computer all mean with permission checks.
+    /// CB-3615: how the agent starts now (<see cref="Server.StartModeAnswer"/>). Only a clear yes of the board to bypass or Auto mode
+    /// counts: not reachable, an older board, no answer yet or a person who no longer answers for this computer all mean with checks.
     /// </summary>
-    private async Task<bool> BypassNowAsync(string handle, Claude.ClaudeStartKind start, bool peek, string? cannot, CancellationToken ct = default)
+    private async Task<string> ModeNowAsync(string handle, Claude.ClaudeStartKind start, bool peek, string? cannot, string? noAuto, CancellationToken ct = default)
     {
         var cfg = _config.Current;
-        if (cfg.Project is not { } project || cfg.DeviceId is not { } device) return false;
+        if (cfg.Project is not { } project || cfg.DeviceId is not { } device) return Server.StartModeAnswer.Checks;
         Server.StartModeAnswer? answer = null;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(StartModeWait);
         try
         {
-            answer = await _api.AskStartModeAsync(BoardBearer.Device, project, device, handle, start.ToString().ToLowerInvariant(), BypassSetByHand(handle), peek, cannot, limit.Token)
+            answer = await _api.AskStartModeAsync(BoardBearer.Device, project, device, handle, start.ToString().ToLowerInvariant(), BypassSetByHand(handle), peek, cannot, noAuto ?? Server.AutoUse.Open, limit.Token)
                 .ConfigureAwait(false);
         }
         catch (Exception e) when (!ct.IsCancellationRequested && e is ServerApiException or HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
@@ -3121,18 +3172,32 @@ var readOnly = a.Card?.PlanRequired ?? false;
         }
 
         if (cannot is not null && !peek && answer?.Reason == cannot) LogNoBypass(handle, cannot); // CB-3898: it would else be in bypass mode
-        var bypass = answer?.Mode == Server.StartModeAnswer.Bypass;
-        if (bypass && !peek && cannot is null)
+        var mode = answer?.Mode is Server.StartModeAnswer.Bypass or Server.StartModeAnswer.Auto ? answer.Mode : Server.StartModeAnswer.Checks;
+        if (mode == Server.StartModeAnswer.Auto && !peek)
+        {
+            _log.Write(LogKinds.Info, handle, noAuto is null ? $"starts in Auto mode, chosen by {answer!.By ?? "?"} on {answer.At:yyyy-MM-dd}; shell commands can leave its folder"
+                : $"starts with permission checks: Auto mode can't be used, {Server.AutoUse.Say(noAuto)}");
+        }
+
+        if (mode == Server.StartModeAnswer.Bypass && !peek && cannot is null)
         {
             _log.Write(LogKinds.Info, handle, answer!.By is { } by ? $"starts in bypass mode, chosen by {by} on {answer.At:yyyy-MM-dd}" : "starts in bypass mode, set by hand on this computer");
         }
 
-        return bypass;
+        return mode;
     }
 
-    /// <summary>CB-3615: the same answer as a start of the console would get: with checks where bypass can't be used here.</summary>
-    public async Task<bool> ConsoleInBypassAsync(string handle, bool peek, CancellationToken ct = default) =>
-        await ClaudeStartArgsAsync(handle, Claude.ClaudeStartKind.Console, program: null, peek, running: true, ct: ct).ConfigureAwait(false) is { Error: null, Bypass: true };
+    /// <summary>
+    /// CB-3615: the mode (ACP's name) a start of the console would get now: with checks where bypass or Auto mode (CB-4402) can't be
+    /// used here.
+    /// </summary>
+    public async Task<string> ConsoleModeAsync(string handle, bool peek, CancellationToken ct = default) =>
+        await ClaudeStartArgsAsync(handle, Claude.ClaudeStartKind.Console, program: null, peek, running: true, ct: ct).ConfigureAwait(false) switch
+        {
+            { Error: null, Bypass: true } => Claude.ClaudeStartArgs.BypassMode,
+            { Error: null, Auto: true } => Claude.ClaudeStartArgs.AutoModeName,
+            _ => "default",
+        };
 
     /// <summary>CB-3615: how long a start waits for the board's answer.</summary>
     public TimeSpan StartModeWait { get; set; } = TimeSpan.FromSeconds(10);
@@ -3154,7 +3219,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
     /// <summary>CB-3615: the arguments of a run with the mode it will start in; another app's stay as they are.</summary>
     public IReadOnlyList<string> AsItStarts(string handle, IReadOnlyList<string> args) =>
-        IsClaude(handle) ? Claude.ClaudeStartArgs.RunArgs(args, StartsInBypass(handle)) : args;
+        IsClaude(handle) ? Claude.ClaudeStartArgs.RunArgs(args, StartsUnasked(handle)) : args;
 
     /// <summary>CB-3615: "with permission checks", chosen on this client's own page. True when the board took it.</summary>
     public async Task<bool> ChooseChecksAsync(string handle, CancellationToken ct = default)
@@ -3388,6 +3453,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
 
         command = global::Coordboard.Client.Agents.Acp.AcpRegistry.WithClaudeExecutable(command); // CB-2286: a repaired adapter works for wakes too
         var required = true;
+        var auto = false; // CB-4402
         string? chosenMode = null; // CB-3616: a chosen permission mode is required like Goose's: without it the wake fails
         if (DefaultAdapters.NormalizeApp(app ?? "") == Claude.ClaudeOptions.App)
         {
@@ -3395,7 +3461,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
             if (claude.Error is { } wrong) throw new InvalidOperationException($"a start option of @{a.Handle} is wrong. {wrong}");
             command = command.For(claude);
             // CB-3615: always said, or the adapter takes a mode of its own or the conversation's last one.
-            chosenMode = !claude.Bypass && !claude.ModeChosen && local?.AcpMode == "plan" ? "plan" : claude.Mode;
+            auto = claude.Auto;
+            chosenMode = !claude.Bypass && !auto && !claude.ModeChosen && local?.AcpMode == "plan" ? "plan" : claude.Mode;
             // The headless run in its place has the same mode, unless a person chose one of their own.
             required = claude.ModeChosen || local?.AcpMode is not null;
         }
@@ -3404,7 +3471,7 @@ var readOnly = a.Card?.PlanRequired ?? false;
         var mode = chosenMode ?? local?.AcpMode ?? DefaultAdapters.DefaultAcpMode(app);
         command = command with { Owner = new Acp.AcpProcessOwner(cfg.Project ?? "", a.Handle, _localTokens.TryResolve(token, out var binding) ? binding.RunId : null) }; // CB-1971
         var opened = await acp.OpenAsync(command, workDir, CancellationToken.None, [board],
-            (request, ct) => AskBoardPermissionAsync(a.Handle, workDir, request, ct), mode, resumeSessionId).ConfigureAwait(false);
+            (request, ct) => AskBoardPermissionAsync(a.Handle, workDir, request, auto, ct), mode, resumeSessionId).ConfigureAwait(false);
         if (opened.Session is not { } session)
         {
             var failure = opened.Failure!;
@@ -3434,9 +3501,15 @@ var readOnly = a.Card?.PlanRequired ?? false;
     /// Waiting for you, risk, expiry, audit, five-minute wait and default deny). It sends only the masked preview the
     /// console page would show, never the raw tool input; anything but an explicit allow is a rejection.
     /// </summary>
-    private async Task<bool> AskBoardPermissionAsync(string handle, string folder, global::Coordboard.Client.Agents.Acp.AcpPermissionRequest request, CancellationToken ct)
+    private async Task<bool> AskBoardPermissionAsync(string handle, string folder, global::Coordboard.Client.Agents.Acp.AcpPermissionRequest request, bool auto, CancellationToken ct)
     {
         if (Reading is { } reading && await Task.Run(() => reading.Allows(handle, request, folder), ct).ConfigureAwait(false)) return true;
+        if (auto)
+        {
+            _log.Write(LogKinds.Run, handle, $"refused in Auto mode, nobody is asked: {ConsoleSessionManager.PermissionText(request.ToolName ?? request.Title) ?? "tool"}");
+            return false;
+        }
+
         string? toolKind = null;
         if (request.InputJson is { } json)
         {
@@ -4653,7 +4726,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
                 a.SessionId, a.SessionStartedAt, a.LastWakeAt, a.RunStarts.Count(t => t.UtcDateTime.Date == today),
                 a.LastContextTokens, a.BackoffUntil > now ? a.BackoffUntil : null, a.LimitUntil > now ? a.LimitUntil : null,
                 a.SameUnreadRepeats, a.LocalPaused, a.ForceFresh, a.RunId,
-                !IsClaude(a.Handle) ? null : StartsInBypass(a.Handle) ? Server.StartModeAnswer.Bypass : Server.StartModeAnswer.Checks);
+                !IsClaude(a.Handle) ? null : StartsInBypass(a.Handle) ? Server.StartModeAnswer.Bypass
+                    : StartsInAuto(a.Handle) ? Server.StartModeAnswer.Auto : Server.StartModeAnswer.Checks);
         }
     }
 

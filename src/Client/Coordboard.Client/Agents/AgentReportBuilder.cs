@@ -323,14 +323,14 @@ public sealed partial class AgentReportBuilder
             return new AgentReport(a.Handle, mode, appName, null, null, null, null, workDir, branch, session, sessionStarted, null, null,
                 attached?.WrapperPid, attached?.WrapperCommand ?? (mode == AgentModes.McpAttached && attached?.Via is AttachVia.Mcp ? $"coordboard-client mcp {a.Handle}" : null),
                 attached?.AttachedAt, mode == AgentModes.McpAttached ? McpSettingsFile(appKey, workDir) : null, status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, StartModeByHand: byHand,
-                StartOptions: StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text, Bypass: _host.BypassReport(a.Handle));
+                StartOptions: StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text, Bypass: _host.BypassReport(a.Handle), Auto: _host.AutoReport(a.Handle));
         }
 
         var template = DefaultAdapters.Resolve(cfg, local?.App ?? serverApp ?? "generic");
         string? fresh = null, resume = null, foundAt = null, via = null;
         if (!string.IsNullOrWhiteSpace(template.Command))
         {
-            var claude = appKey == Claude.ClaudeOptions.App ? _host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(template.Command)).WithMode(_host.StartsInBypass(a.Handle)) : null;
+            var claude = appKey == Claude.ClaudeOptions.App ? _host.WithNextMode(a.Handle, _host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(template.Command))) : null;
             fresh = Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: true, a.Model, claude);
             resume = template.ResumeArgs.Count > 0 ? Line(template, a.Handle, cfg.Project ?? "", session, workDir, freshSession: false, a.Model, claude) : null;
             foundAt = _find(template.Command);
@@ -357,7 +357,7 @@ public sealed partial class AgentReportBuilder
             null, null, acpBridge ? null : attached?.AttachedAt,
             McpSettingsFile(appKey, workDir), // CB-1450: the setup card reads that the permissions are written
             status, reason, since, nextWake, model, models, applied, gate?.Text, autoApprove, canWork, whyNot, _rules?.Readiness(a.Handle), Notice(a), byHand,
-            StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text, Run: run, Bypass: _host.BypassReport(a.Handle));
+            StartOptions(appKey, a.Handle), QueuedGate: ticket?.Text, Run: run, Bypass: _host.BypassReport(a.Handle), Auto: _host.AutoReport(a.Handle));
     }
 
     /// <summary>CB-3617: a Claude Code agent's own start options, for the board to show; an empty list says that it has none.</summary>
@@ -395,7 +395,7 @@ public sealed partial class AgentReportBuilder
         var args = _host.AsItStarts(a.Handle, DefaultAdapters.Resolve(cfg, app).FreshArgs); // CB-3615: the mode it starts in, not one set by hand
         var check = _host.ClaudeWork.Check(a.Handle, local?.WorkDir, args);
         // CB-3616: a wrong start option starts nothing: the board hears which one, never its value.
-        if (_host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(DefaultAdapters.Resolve(cfg, app).Command ?? "")).WithMode(_host.StartsInBypass(a.Handle)).Problems is { Count: > 0 } wrong)
+        if (_host.WithNextMode(a.Handle, _host.ClaudeOptions.ForReport(a.Handle, a.Model, _find(DefaultAdapters.Resolve(cfg, app).Command ?? ""))).Problems is { Count: > 0 } wrong)
         {
             return (false, $"a start option for Claude Code is wrong ({string.Join(", ", wrong.Select(p => Claude.ClaudeStartArgs.Short(p.Option)).Distinct())}), so the agent does not start: correct it in the client on that computer");
         }
@@ -417,7 +417,7 @@ public sealed partial class AgentReportBuilder
     {
         var cfg = _config.Current;
         return cfg.Agents.GetValueOrDefault(a.Handle) is { IsAttachedOnly: false } local
-               && Setup.RulesOverview.Of(cfg, a.Handle, local, _claudeHome, _host.StartsInBypass(a.Handle)) is { } r && (r.WaitsForYes || r.Wider is not null)
+               && Setup.RulesOverview.Of(cfg, a.Handle, local, _claudeHome, _host.StartsUnasked(a.Handle)) is { } r && (r.WaitsForYes || r.Wider is not null)
             ? new(r.WaitsForYes, r.Wider) : null;
     }
 

@@ -31,8 +31,8 @@ public interface IConsoleHost
     Task<Claude.ClaudeStartArgs> ClaudeStartAsync(string handle, Claude.ClaudeStartKind start, string? program) =>
         Task.FromResult(Claude.ClaudeStartArgs.None);
 
-    /// <summary>CB-3615: whether a console session that is open already works in bypass mode from its next turn on; peek: only asked.</summary>
-    Task<bool> ConsoleInBypassAsync(string handle, bool peek, CancellationToken ct = default) => Task.FromResult(false);
+    /// <summary>CB-3615: the mode (ACP's name) a console session that is open already works in from its next turn on; peek: only asked.</summary>
+    Task<string> ConsoleModeAsync(string handle, bool peek, CancellationToken ct = default) => Task.FromResult("default");
 
     void NotifyConsoleTurnEnded(string handle);
 
@@ -242,6 +242,9 @@ public sealed class ConsoleSessionManager(
         public string? TurnCancelReason { get; set; }
         public bool Pumping { get; set; }
         public bool Closed { get; set; }
+
+        /// <summary>CB-4402: opened in Auto mode, so with the settings that go with it.</summary>
+        public bool Auto { get; set; }
         public CancellationTokenSource? TurnCts { get; set; }
 
         /// <summary>CB-4048: the turn of <see cref="TurnCts"/>; it stays when that turn is over.</summary>
@@ -1401,6 +1404,7 @@ public sealed class ConsoleSessionManager(
                 var claude = await _host.ClaudeStartAsync(handle, Claude.ClaudeStartKind.Console, Claude.ClaudeOptions.AcpProgram(command)).ConfigureAwait(false);
                 command = command!.For(claude);
                 mode = claude.Mode;
+                open.Auto = claude.Auto;
             }
             catch (InvalidOperationException e)
             {
@@ -1960,20 +1964,29 @@ public sealed class ConsoleSessionManager(
     private async Task<string?> KeepModeAsync(OpenConsole open, IAcpSession session, CancellationToken ct)
     {
         if (DefaultAdapters.NormalizeApp(AppFor(open.Handle)) != Claude.ClaudeOptions.App || session.Modes?.Current is not { } now || now is "plan" or "dontAsk") return null;
-        var bypass = await _host.ConsoleInBypassAsync(open.Handle, peek: true, ct).ConfigureAwait(false);
-        var wanted = bypass ? Claude.ClaudeStartArgs.BypassMode : "default";
+        var wanted = await _host.ConsoleModeAsync(open.Handle, peek: true, ct).ConfigureAwait(false);
+        // CB-4402: the settings that go with Auto mode are given when a session opens. One opened without them stays with checks.
+        if (wanted == Claude.ClaudeStartArgs.AutoModeName && !open.Auto) wanted = "default";
+        var checks = wanted == "default";
         if (now == wanted) return null;
-        if (bypass && !await _host.ConsoleInBypassAsync(open.Handle, peek: false, ct).ConfigureAwait(false)) return null;
+        if (!checks && await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false) != wanted) return null;
         var switched = await session.SetModeAsync(wanted, ct).ConfigureAwait(false);
+        if (!switched.Ok && wanted == Claude.ClaudeStartArgs.AutoModeName && now != "default")
+        {
+            // The model has no Auto mode, and the adapter went to one that asks less: with checks then.
+            checks = true;
+            switched = await session.SetModeAsync("default", ct).ConfigureAwait(false);
+        }
+
         ReportModes(open, session);
         if (switched.Ok)
         {
-            if (!bypass) await _host.ConsoleInBypassAsync(open.Handle, peek: false, ct).ConfigureAwait(false); // the board shows the mode it runs in
-            _log.Write(LogKinds.Info, open.Handle, $"console mode is {wanted} from this turn on");
+            if (checks) await _host.ConsoleModeAsync(open.Handle, peek: false, ct).ConfigureAwait(false); // the board shows the mode it runs in
+            _log.Write(LogKinds.Info, open.Handle, $"console mode is {switched.Current} from this turn on");
             return null;
         }
 
-        return bypass ? null : $"the permission checks could not be switched on again ({Short(switched.Error)}): close the console session and open a new one";
+        return !checks ? null : $"the permission checks could not be switched on again ({Short(switched.Error)}): close the console session and open a new one";
     }
 
     private async Task<AcpDelivery> RunTurnAsync(OpenConsole open, string prompt, string? by, TimeSpan timeout, bool isWake, CancellationToken ct,
@@ -2133,6 +2146,13 @@ public sealed class ConsoleSessionManager(
         if (reading is not null && await Task.Run(() => reading.Allows(handle, request, workDir), ct).ConfigureAwait(false))
         {
             lock (open.Gate) return !open.Closed;
+        }
+
+        // CB-4402: in Auto mode nobody is asked. Only while it is in that mode: back with checks it asks as usual.
+        if (open.Auto && open.Session?.Modes?.Current is null or Claude.ClaudeStartArgs.AutoModeName)
+        {
+            _log.Write(LogKinds.Info, handle, $"refused in Auto mode, nobody is asked: {tool}");
+            return false;
         }
 
         var id = Guid.NewGuid();

@@ -93,10 +93,14 @@ public static class GitLock
     }
 
     /// <summary>The same for a window, which gets no environment of its own: a settings file for Claude Code's <c>--settings</c>.</summary>
-    public static string Settings(IReadOnlyDictionary<string, string> env)
+    /// <param name="env">The environment.</param>
+    /// <param name="with">CB-4402: other settings for the same file.</param>
+    public static string Settings(IReadOnlyDictionary<string, string> env, JsonObject? with = null)
     {
         ArgumentNullException.ThrowIfNull(env);
-        return new JsonObject { ["env"] = new JsonObject([.. env.Select(e => KeyValuePair.Create(e.Key, (JsonNode?)e.Value))]) }.ToJsonString();
+        var settings = with ?? [];
+        settings["env"] = new JsonObject([.. env.Select(e => KeyValuePair.Create(e.Key, (JsonNode?)e.Value))]);
+        return settings.ToJsonString();
     }
 
     private static void Write(string path, string script)

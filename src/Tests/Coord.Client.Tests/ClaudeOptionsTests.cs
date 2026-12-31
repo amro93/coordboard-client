@@ -752,7 +752,7 @@ public sealed class ClaudeOptionsTests : IDisposable
 
         await h.Host.ClaudeStartArgsAsync(Handle, ClaudeStartKind.Console, program: null, ct: ct);
         (await options.SaveAsync(Handle, Options(new { effort = "low" }), new Dictionary<string, string?>(), [], ct)).ShouldBeEmpty();
-        await h.Host.ConsoleInBypassAsync(Handle, peek: false, ct);
+        await h.Host.ConsoleModeAsync(Handle, peek: false, ct);
         options.ChangedSinceStart(Handle, ClaudeStartKind.Console).ShouldBeTrue("an open console that asks for its mode has not started again");
         h.Runner.Last.ExitWith(0);
     }

@@ -60,7 +60,7 @@ export type Agent = {
   forceFresh: boolean;
   runningRunId: string | null;
   /** CB-3615: how a Claude Code agent starts next; null or absent for other apps. */
-  startMode?: "checks" | "bypass" | null;
+  startMode?: "checks" | "bypass" | "auto" | null;
 };
 
 /** CB-584: the machine's build and the CLIs, with the device and agents. The CLI shape is CB-420's CliStatus below. */

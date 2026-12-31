@@ -73,8 +73,8 @@ public sealed record ClaudeWindow(IReadOnlyList<string> Args, string? File, stri
         if (chosen is { Env.Count: > 0 })
         {
             var path = Path.Combine(SettingsFolder(config), $"{new AgentAddress(cfg.Project, handle).ToString().Replace('/', '-')}.settings.json");
-            settings = (path, Claude.GitLock.Settings(chosen.Env));
-            args.AddRange(["--settings", path]);
+            settings = (path, Claude.GitLock.Settings(chosen.Env, chosen.Auto ? Claude.AutoMode.Settings() : null));
+            args.AddRange([Claude.ClaudeStartArgs.SettingsOption, path]);
         }
 
         return new(chosen?.Before(args) ?? args, file, content, chosen?.Program) { Settings = settings };
