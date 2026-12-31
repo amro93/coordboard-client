@@ -3076,7 +3076,8 @@ var readOnly = a.Card?.PlanRequired ?? false;
         if (chosen.Error is not null || chosen.Bypass || string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return chosen;
         try
         {
-            if (write) Setup.AgentLink.KeepRulesOutOfGit(folder);
+            if (write && Setup.AgentLink.KeepRulesOutOfGit(folder) is { } why)
+                _log.Write(LogKinds.Error, handle, $"Claude Code's rules file could not be kept out of git ({why}); the allowed commands count all the same");
             if (Claude.GivenRules.For(cfg, handle, folder) is not { } rules) return chosen;
             // Claude Code takes one --settings. One given by hand on this computer stays, and the folder's own file has to do.
             var own = DefaultAdapters.Resolve(cfg, Claude.ClaudeOptions.App);
