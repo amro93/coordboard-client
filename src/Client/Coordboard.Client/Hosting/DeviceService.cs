@@ -22,6 +22,9 @@ public static class DeviceStatuses
     public const string Error = "error";
 }
 
+/// <summary>CB-4428: whether one project's board took this computer off, and when not, why.</summary>
+public sealed record BoardSignOut(string Project, bool Done, string? Why);
+
 /// <summary>Device enrolment (§2), status, and key rotation (§4).</summary>
 public sealed class DeviceService(
     IServerApi api,
@@ -200,6 +203,48 @@ public sealed class DeviceService(
         deviceTokens.Invalidate();
         Status = DeviceStatuses.NotEnrolled;
     }
+
+    /// <summary>
+    /// CB-4428: takes this computer off the board, before the client is removed from it: the board revokes the device, and its
+    /// keys and its agents' sessions stop working. Asked with the signed-in person's own right; the device has none of its own
+    /// for it. Null: this project has no computer on the board. Never throws for a board that refuses or can't be reached: Why
+    /// says it, and the person does it on the board.
+    /// </summary>
+    public async Task<BoardSignOut?> SignOutOfBoardAsync(CancellationToken ct)
+    {
+        var cfg = config.Current;
+        if (cfg is not { DeviceId: { } deviceId, Project: { Length: > 0 } project } || cfg.ServerUri is null)
+        {
+            return null;
+        }
+
+        using var patience = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        patience.CancelAfter(BoardSignOutWait);
+        string why;
+        try
+        {
+            await api.RevokeDeviceAsync(await signIn.GetAccessTokenAsync(patience.Token), project, deviceId, patience.Token);
+            log.Write(LogKinds.Info, null, "this computer was taken off the board: coordboard is being removed from it");
+            return new BoardSignOut(project, true, null);
+        }
+        catch (NotSignedInException)
+        {
+            why = "nobody is signed in on this computer any more";
+        }
+        catch (ServerApiException e)
+        {
+            why = e.Status is 403 ? "the person who signed in here may not remove computers from this project" : $"the board refused it: {e.Words}";
+        }
+        catch (Exception e) when (e is HttpRequestException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            why = "the board can't be reached";
+        }
+
+        log.Write(LogKinds.Error, null, $"this computer was not taken off the board: {why}");
+        return new BoardSignOut(project, false, why);
+    }
+
+    private static readonly TimeSpan BoardSignOutWait = TimeSpan.FromSeconds(30);
 
     /// <summary>Where a project admin approves this device (server board UI).</summary>
     public string? ApprovalUrl()

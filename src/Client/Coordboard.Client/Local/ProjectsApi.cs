@@ -51,6 +51,17 @@ public static class ProjectsApi
             await enrolments.SyncAsync(ctx.RequestAborted).ConfigureAwait(false);
             return Results.NoContent();
         }).Audited("project-remove", c => c.HttpContext.GetRouteValue("project")?.ToString());
+
+        // CB-4428: coordboard is about to be removed from this computer (coordboard-cloud.sh remove): every project's board takes
+        // the computer off. What a board refuses comes back with the reason; nothing on this computer changes here.
+        api.MapPost("/sign-out", async (HttpContext ctx) =>
+        {
+            if (Machine(ctx) is not { } m) return NotHere();
+            var devices = new[] { ctx.RequestServices }.Concat(m.Enrolments.All.Select(e => e.Services))
+                .Select(s => s.GetRequiredService<DeviceService>()).ToList();
+            var answers = await Task.WhenAll(devices.Select(d => d.SignOutOfBoardAsync(ctx.RequestAborted))).ConfigureAwait(false);
+            return Results.Json(answers.OfType<BoardSignOut>(), Json);
+        }).Audited("board-sign-out");
     }
 
     /// <summary>

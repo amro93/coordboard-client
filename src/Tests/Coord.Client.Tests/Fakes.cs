@@ -325,6 +325,18 @@ public sealed class FakeServerApi : IServerApi
         return Task.FromResult(DeviceResponder?.Invoke(bearer) ?? new DeviceInfo("approved", "PC", "fp", null));
     }
 
+    /// <summary>CB-4428: the computers taken off the board, and with which token; or what the board answers instead.</summary>
+    public List<(string Bearer, string Project, Guid Device)> Revoked { get; } = [];
+
+    public Exception? RevokeFailure { get; set; }
+
+    public Task RevokeDeviceAsync(string userToken, string project, Guid deviceId, CancellationToken ct)
+    {
+        if (RevokeFailure is { } failure) return Task.FromException(failure);
+        Revoked.Add((userToken, project, deviceId));
+        return Task.CompletedTask;
+    }
+
     public Task<IssuedToken> GetDeviceTokenAsync(Guid deviceId, string assertion, CancellationToken ct)
     {
         DeviceTokenAttempts++;

@@ -27,6 +27,10 @@ public interface IServerApi
 
     Task<DeviceInfo> GetDeviceAsync(string bearer, string project, Guid deviceId, CancellationToken ct);
 
+    /// <summary>CB-4428: POST /devices/{deviceId}/revoke, as the signed-in person: the board refuses it (403) to one who may not manage computers.</summary>
+    Task RevokeDeviceAsync(string userToken, string project, Guid deviceId, CancellationToken ct) =>
+        throw new NotSupportedException("This server API implementation can't take a computer off the board.");
+
     // §3 device token, §4 rotation
     Task<IssuedToken> GetDeviceTokenAsync(Guid deviceId, string assertion, CancellationToken ct);
 

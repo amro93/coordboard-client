@@ -124,6 +124,41 @@ public sealed class DeviceStatusTests
     }
 
     [Fact]
+    public async Task Taking_the_computer_off_the_board_is_asked_as_the_person()
+    {
+        var h = await StatusHarness.CreateAsync(signedIn: true);
+
+        (await h.Device.SignOutOfBoardAsync(default)).ShouldBe(new BoardSignOut("BIM", true, null));
+        h.Api.Revoked.ShouldBe([("user-at", "BIM", h.Config.Current.DeviceId!.Value)]);
+    }
+
+    [Fact]
+    public async Task A_board_that_does_not_take_the_computer_off_is_an_answer_with_the_reason()
+    {
+        var h = await StatusHarness.CreateAsync(signedIn: true);
+
+        h.Api.RevokeFailure = new HttpRequestException("no route to host");
+        (await h.Device.SignOutOfBoardAsync(default)).ShouldBe(new BoardSignOut("BIM", false, "the board can't be reached"));
+
+        h.Api.RevokeFailure = new ServerApiException(403, "permission_denied");
+        (await h.Device.SignOutOfBoardAsync(default))!.Why!.ShouldContain("may not remove computers");
+
+        var nobody = await StatusHarness.CreateAsync(signedIn: false);
+        (await nobody.Device.SignOutOfBoardAsync(default))!.Why!.ShouldContain("nobody is signed in");
+        nobody.Api.Revoked.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_computer_that_is_not_on_the_board_has_nothing_to_take_off()
+    {
+        var h = await StatusHarness.CreateAsync(signedIn: true);
+        h.Config.Update(c => c.DeviceId = null);
+
+        (await h.Device.SignOutOfBoardAsync(default)).ShouldBeNull();
+        h.Api.Revoked.ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task A_refused_status_check_keeps_the_running_push_and_never_stops_another_enrolments_push()
     {
         using var approved = WorkerHarness.Create(new ClientConfig { Server = "https://board.test", Project = "BIM", DeviceId = Guid.NewGuid() });
